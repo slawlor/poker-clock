@@ -60,6 +60,12 @@
     <div id="https-body" class="muted">Loading…</div>
   </section>
   <section class="card">
+    <h2 style="margin-top:0">Session</h2>
+    <p class="muted">Log out on this browser (handy on a shared tablet).
+      Other devices stay logged in; changing the PIN signs everyone out.</p>
+    <button onclick="logout()">Log out</button>
+  </section>
+  <section class="card">
     <h2 style="margin-top:0">Running now</h2>
     <div id="live" class="muted">Loading…</div>
   </section>
@@ -67,6 +73,11 @@
 <script src="/static/app.js"></script>
 <script>
 document.getElementById("nav").innerHTML = nav("Admin");
+
+async function logout() {
+  await post("/admin/logout", {});
+  location.href = "/admin/login";
+}
 
 async function loadLogo() {
   const d = await api("/api/branding");

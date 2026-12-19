@@ -78,12 +78,7 @@ pub async fn branding_status(State(state): State<AppState>) -> ApiResult {
     }
 }
 
-pub async fn upload_logo(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn upload_logo(State(state): State<AppState>, body: Bytes) -> ApiResult {
     if body.is_empty() {
         return Err(bad("Choose an image file to upload"));
     }
@@ -105,8 +100,7 @@ pub async fn upload_logo(
     })))
 }
 
-pub async fn remove_logo(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn remove_logo(State(state): State<AppState>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     conn.execute("DELETE FROM branding WHERE id = 1", [])
         .map_err(|e| internal(e.into()))?;

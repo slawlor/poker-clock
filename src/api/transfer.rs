@@ -71,7 +71,7 @@ fn minus_one() -> i64 {
 records!(Entry, entries, player_id:i64, kind:String, amount_cents:i64, chips:i64, created_at:i64);
 records!(Finish, results, player_id:i64, alive:bool, finish_position:Option<i64>,
     payout_cents:i64, bounty_cents:i64, points:f64, eliminated_by_player_id:Option<i64>,
-    busted_at:Option<i64>, seat:usize, head_cents:i64, bust_order:i64,
+    busted_at:Option<i64>, seat:i64, head_cents:i64, bust_order:i64,
     chip_count:i64, deal_payout_cents:i64 = "minus_one");
 records!(Bounty, bounty_events, hunter_player_id:i64, victim_player_id:i64,
     amount_cents:i64, carried_cents:i64, created_at:i64);
@@ -180,10 +180,8 @@ fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError>
 
 pub async fn export(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(selection): Query<Selection>,
 ) -> Result<Response, ApiError> {
-    require_admin(&state, &headers)?;
     let scope = selection.scope.clone();
     let data = archive(&state.db.lock().unwrap(), selection)?;
     let attachment = format!(
@@ -319,7 +317,7 @@ impl Event {
                 || (row.alive
                     && size > 0
                     && (row.seat == 0
-                        || row.seat > alive.div_ceil(size) * size
+                        || row.seat > (alive.div_ceil(size) * size) as i64
                         || !seats.insert(row.seat)))
                 || (size == 0 && row.seat != 0)
             {
@@ -518,7 +516,6 @@ pub async fn import(
     Query(mode): Query<ImportMode>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     if !headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -562,24 +559,17 @@ mod tests {
         let dest = app();
         let _ = create_tournament(
             State(from.clone()),
-            HeaderMap::new(),
             Json(json!({"profile_id":1,"bounty_cents":2000,"options":{"mystery":true}})),
         )
         .await
         .unwrap();
         for name in ["A", "B"] {
-            let _ = register_player(
-                State(from.clone()),
-                HeaderMap::new(),
-                Path(1),
-                Json(json!({"name":name})),
-            )
-            .await
-            .unwrap();
+            let _ = register_player(State(from.clone()), Path(1), Json(json!({"name":name})))
+                .await
+                .unwrap();
         }
         let Json(before) = bust_player(
             State(from.clone()),
-            HeaderMap::new(),
             Path(1),
             Json(json!({"player_id":2,"eliminated_by_player_id":1})),
         )
@@ -598,9 +588,7 @@ mod tests {
                 before["mystery"]
             );
         }
-        let _ = finalize(State(dest.clone()), HeaderMap::new(), Path(1))
-            .await
-            .unwrap();
+        let _ = finalize(State(dest.clone()), Path(1)).await.unwrap();
         let finished = file(&dest, "tournaments", Some(1));
         import_data(&app().db.lock().unwrap(), read(&finished), true).unwrap();
     }
@@ -625,21 +613,15 @@ mod tests {
             db.execute("UPDATE profiles SET name='Special' WHERE id=1", [])
                 .unwrap();
         }
-        let _=create_tournament(State(from.clone()),HeaderMap::new(),Json(json!({"profile_id":1,"season_id":1,
+        let _=create_tournament(State(from.clone()),Json(json!({"profile_id":1,"season_id":1,
             "name":"Final","bounty_cents":2000,"options":{"progressive":true,"brand":"Club","seats_per_table":3}}))).await.unwrap();
         for name in ["Bob", "Alice"] {
-            let _ = register_player(
-                State(from.clone()),
-                HeaderMap::new(),
-                Path(1),
-                Json(json!({"name":name})),
-            )
-            .await
-            .unwrap();
+            let _ = register_player(State(from.clone()), Path(1), Json(json!({"name":name})))
+                .await
+                .unwrap();
         }
         let _ = desk_action(
             State(from.clone()),
-            HeaderMap::new(),
             Path(1),
             Json(json!({"action":"wait","name":"Eve"})),
         )
@@ -647,15 +629,12 @@ mod tests {
         .unwrap();
         let _ = bust_player(
             State(from.clone()),
-            HeaderMap::new(),
             Path(1),
             Json(json!({"player_id":2,"eliminated_by_player_id":3})),
         )
         .await
         .unwrap();
-        let _ = finalize(State(from.clone()), HeaderMap::new(), Path(1))
-            .await
-            .unwrap();
+        let _ = finalize(State(from.clone()), Path(1)).await.unwrap();
         from.db
             .lock()
             .unwrap()
@@ -719,24 +698,14 @@ mod tests {
     #[tokio::test]
     async fn invalid_dependency_rolls_back_and_running_clocks_pause() {
         let source = app();
-        let _ = create_tournament(
-            State(source.clone()),
-            HeaderMap::new(),
-            Json(json!({"profile_id":1})),
-        )
-        .await
-        .unwrap();
-        let _ = register_player(
-            State(source.clone()),
-            HeaderMap::new(),
-            Path(1),
-            Json(json!({"name":"Rae"})),
-        )
-        .await
-        .unwrap();
+        let _ = create_tournament(State(source.clone()), Json(json!({"profile_id":1})))
+            .await
+            .unwrap();
+        let _ = register_player(State(source.clone()), Path(1), Json(json!({"name":"Rae"})))
+            .await
+            .unwrap();
         let _ = clock_control(
             State(source.clone()),
-            HeaderMap::new(),
             Path(1),
             Json(json!({"action":"start"})),
         )
@@ -761,31 +730,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_only_and_version_checked() {
-        let mut app = app();
+    async fn version_checked() {
+        // Admin gating for export/import is middleware now (auth.rs),
+        // covered end-to-end in tests/api_flows.rs.
+        let app = app();
         let bytes = file(&app, "profiles", Some(1));
         assert_eq!(read(&bytes).profiles.len(), 1);
         let mut bad_file = read(&bytes);
         bad_file.version = 99;
         assert!(import_data(&app.db.lock().unwrap(), bad_file, true).is_err());
-        app.admin_pin = Some("123".into());
-        let result = export(
-            State(app.clone()),
-            HeaderMap::new(),
-            Query(Selection {
-                scope: "all".into(),
-                id: None,
-            }),
-        )
-        .await;
-        assert_eq!(result.unwrap_err().0, StatusCode::UNAUTHORIZED);
-        let result = import(
-            State(app),
-            HeaderMap::new(),
-            Query(ImportMode { apply: true }),
-            bytes.into(),
-        )
-        .await;
-        assert_eq!(result.unwrap_err().0, StatusCode::UNAUTHORIZED);
     }
 }

@@ -4,6 +4,7 @@
 #![recursion_limit = "256"]
 
 mod api;
+mod auth;
 mod db;
 mod money;
 mod pages;
@@ -11,7 +12,7 @@ mod state;
 mod structure;
 mod tls;
 
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use clap::Parser;
 use state::AppState;
@@ -108,32 +109,49 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    let conn = db::open(db_path)?;
     let app_state = AppState::builder()
-        .db(db::open(db_path)?)
-        .maybe_admin_pin(args.admin_pin.filter(|pin| !pin.is_empty()))
+        .db(conn)
+        .auth(std::sync::Arc::new(auth::AdminAuth::new(
+            args.admin_pin.filter(|pin| !pin.is_empty()),
+        )))
         .maybe_tls(tls_setup.as_ref().map(|setup| setup.info.clone()))
         .build();
 
+    // Admin sessions (tower-sessions) in the same SQLite file, so
+    // logins survive restarts. Ephemeral mode gets its own in-memory
+    // store. Expired rows are swept hourly.
+    let session_conn = if args.ephemeral {
+        tower_sessions_rusqlite_store::tokio_rusqlite::Connection::open_in_memory().await?
+    } else {
+        tower_sessions_rusqlite_store::tokio_rusqlite::Connection::open(&args.database_path).await?
+    };
+    let session_store = tower_sessions_rusqlite_store::RusqliteStore::new(session_conn);
+    session_store.migrate().await?;
+    {
+        let store = session_store.clone();
+        tokio::spawn(async move {
+            use tower_sessions::ExpiredDeletion;
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                let _ = store.delete_expired().await;
+            }
+        });
+    }
+
     tokio::spawn(state::run_engine(app_state.clone()));
 
-    let app = Router::new()
-        // Pages
+    // Public routes: clock/dashboard/standings and read-only API.
+    let public = Router::new()
         .route("/", get(pages::index))
         .route("/clock/{id}", get(pages::clock))
         .route("/tournaments/{id}/structure", get(pages::structure_sheet))
         .route("/profiles/{id}/structure", get(pages::structure_sheet))
         .route("/players/{id}", get(pages::player))
         .route("/seasons/{id}", get(pages::season))
-        .route("/admin", get(pages::admin_home))
-        .route("/admin/login", get(pages::login).post(api::login))
-        .route("/admin/data", get(pages::admin_data))
-        .route("/admin/players", get(pages::admin_players))
-        .route("/admin/profiles", get(pages::admin_profiles))
-        .route("/admin/profiles/new", get(pages::admin_profile_edit))
-        .route("/admin/profiles/{id}", get(pages::admin_profile_edit))
-        .route("/admin/seasons", get(pages::admin_seasons))
-        .route("/admin/tournaments", get(pages::admin_tournaments))
-        .route("/admin/tournaments/{id}", get(pages::admin_control))
+        .route("/admin/login", get(pages::login).post(auth::login))
+        .route("/admin/logout", post(auth::logout))
         .route("/static/app.css", get(pages::app_css))
         .route("/static/app.js", get(pages::app_js))
         .route("/static/structure.js", get(pages::structure_js))
@@ -157,65 +175,76 @@ async fn main() -> anyhow::Result<()> {
         .route("/favicon.ico", get(api::branding::favicon))
         // WebSocket clock feed
         .route("/ws/tournaments/{id}", get(pages::tournament_ws))
-        // JSON API
+        // Read-only JSON API
+        .route("/api/dashboard", get(api::dashboard))
+        .route("/api/players", get(api::list_players))
+        .route("/api/players/{id}", get(api::get_player))
+        .route("/api/players/{id}/stats", get(api::player_stats))
+        .route("/api/profiles", get(api::list_profiles))
+        .route("/api/profiles/{id}", get(api::get_profile))
+        .route("/api/seasons", get(api::list_seasons))
+        .route("/api/seasons/{id}/standings", get(api::get_standings))
+        .route(
+            "/api/seasons/{id}/standings.csv",
+            get(api::season_standings_csv),
+        )
+        .route("/api/tournaments", get(api::list_tournaments))
+        .route("/api/tournaments/{id}", get(api::get_tournament))
+        .route("/api/tournaments/{id}/state", get(api::get_state))
+        .route(
+            "/api/tournaments/{id}/results.csv",
+            get(api::tournament_results_csv),
+        )
+        .route("/api/tournaments/{id}/deal", get(api::get_deal))
+        .route("/api/branding", get(api::branding::branding_status))
+        .route("/api/branding/logo", get(api::branding::serve_logo));
+
+    // Admin pages: redirect to /admin/login without a session.
+    let admin_pages = Router::new()
+        .route("/admin", get(pages::admin_home))
+        .route("/admin/data", get(pages::admin_data))
+        .route("/admin/players", get(pages::admin_players))
+        .route("/admin/profiles", get(pages::admin_profiles))
+        .route("/admin/profiles/new", get(pages::admin_profile_edit))
+        .route("/admin/profiles/{id}", get(pages::admin_profile_edit))
+        .route("/admin/seasons", get(pages::admin_seasons))
+        .route("/admin/tournaments", get(pages::admin_tournaments))
+        .route("/admin/tournaments/{id}", get(pages::admin_control))
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            auth::require_admin_page,
+        ));
+
+    // Protected API: mutations, check-in desk, data transfer.
+    // 401 JSON without a session.
+    let admin_api = Router::new()
         .route("/api/data/export", get(api::transfer::export))
         .route(
             "/api/data/import",
             post(api::transfer::import)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
-        .route("/api/dashboard", get(api::dashboard))
-        .route(
-            "/api/players",
-            get(api::list_players).post(api::create_player),
-        )
+        .route("/api/players", post(api::create_player))
         .route(
             "/api/players/{id}",
-            get(api::get_player)
-                .put(api::update_player)
-                .delete(api::delete_player),
+            put(api::update_player).delete(api::delete_player),
         )
-        .route("/api/players/{id}/stats", get(api::player_stats))
-        .route(
-            "/api/profiles",
-            get(api::list_profiles).post(api::create_profile),
-        )
+        .route("/api/profiles", post(api::create_profile))
         .route(
             "/api/profiles/{id}",
-            get(api::get_profile)
-                .put(api::update_profile)
-                .delete(api::delete_profile),
+            put(api::update_profile).delete(api::delete_profile),
         )
         .route("/api/profiles/{id}/duplicate", post(api::duplicate_profile))
-        .route(
-            "/api/seasons",
-            get(api::list_seasons).post(api::create_season),
-        )
+        .route("/api/seasons", post(api::create_season))
         .route(
             "/api/seasons/{id}",
             put(api::update_season).delete(api::delete_season),
         )
-        .route("/api/seasons/{id}/standings", get(api::get_standings))
-        .route(
-            "/api/seasons/{id}/standings.csv",
-            get(api::season_standings_csv),
-        )
-        .route(
-            "/api/tournaments",
-            get(api::list_tournaments).post(api::create_tournament),
-        )
-        .route(
-            "/api/tournaments/{id}",
-            get(api::get_tournament).delete(api::delete_tournament),
-        )
+        .route("/api/tournaments", post(api::create_tournament))
+        .route("/api/tournaments/{id}", delete(api::delete_tournament))
         .route(
             "/api/tournaments/{id}/desk",
             get(api::arrivals).post(api::desk_action),
-        )
-        .route("/api/tournaments/{id}/state", get(api::get_state))
-        .route(
-            "/api/tournaments/{id}/results.csv",
-            get(api::tournament_results_csv),
         )
         .route("/api/tournaments/{id}/clock", post(api::clock_control))
         .route("/api/tournaments/{id}/register", post(api::register_player))
@@ -231,19 +260,24 @@ async fn main() -> anyhow::Result<()> {
             "/api/tournaments/{id}/chip_counts",
             post(api::set_chip_counts),
         )
-        .route("/api/tournaments/{id}/deal", get(api::get_deal))
         .route("/api/tournaments/{id}/deal/apply", post(api::apply_deal))
         .route("/api/structure/generate", post(api::generate_structure))
-        .route("/api/branding", get(api::branding::branding_status))
         .route(
             "/api/branding/logo",
-            get(api::branding::serve_logo)
-                .post(api::branding::upload_logo)
+            post(api::branding::upload_logo)
                 .delete(api::branding::remove_logo)
                 .layer(axum::extract::DefaultBodyLimit::max(
                     api::branding::MAX_LOGO_BYTES + 64 * 1024,
                 )),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            auth::require_admin,
+        ));
+
+    let app = public
+        .merge(admin_pages)
+        .merge(admin_api)
         .with_state(app_state);
 
     if let Some(setup) = tls_setup {
@@ -284,9 +318,13 @@ async fn main() -> anyhow::Result<()> {
                 Ok(http_listener) => {
                     let http_addr = http_listener.local_addr()?;
                     println!("  also serving plain HTTP on http://{http_addr} (TV displays)");
-                    let http_app = app.clone();
+                    let http_app = app
+                        .clone()
+                        .layer(auth::session_layer(session_store.clone(), false));
                     tokio::spawn(async move {
-                        if let Err(err) = axum::serve(http_listener, http_app).await {
+                        let service =
+                            http_app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+                        if let Err(err) = axum::serve(http_listener, service).await {
                             eprintln!("warning: HTTP listener stopped: {err}");
                         }
                     });
@@ -300,8 +338,9 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        let https_app = app.layer(auth::session_layer(session_store, true));
         axum_server::from_tcp_rustls(listener, setup.config)
-            .serve(app.into_make_service())
+            .serve(https_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
     } else {
         let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;
@@ -310,7 +349,12 @@ async fn main() -> anyhow::Result<()> {
         println!("poker-clock listening on http://{addr}  (db: {db_path})");
         println!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
         println!("  admin:          http://<this-machine>:{port}/admin");
-        axum::serve(listener, app).await?;
+        let http_app = app.layer(auth::session_layer(session_store, false));
+        axum::serve(
+            listener,
+            http_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
     }
     Ok(())
 }

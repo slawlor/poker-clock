@@ -729,7 +729,14 @@ fn admin_pin_gates_mutations() {
     );
     assert_eq!(status, 401);
 
-    // Wrong PIN rejected; right PIN sets the cookie and unlocks mutations.
+    // Old-style cookie (the PIN itself) no longer authenticates.
+    server.cookie = Some("admin_pin=4242".into());
+    let (status, _) = server.json("POST", "/api/players", Some(json!({ "name": "Ann" })));
+    assert_eq!(status, 401, "legacy admin_pin cookie rejected");
+    server.cookie = None;
+
+    // Wrong PIN rejected; right PIN issues a signed session token —
+    // the PIN itself must not appear in the cookie.
     let (status, _) = server.json("POST", "/admin/login", Some(json!({ "pin": "0000" })));
     assert_eq!(status, 401);
     let (status, headers, _) = server.raw(
@@ -739,14 +746,44 @@ fn admin_pin_gates_mutations() {
         "application/json",
     );
     assert_eq!(status, 200);
-    let cookie = headers["set-cookie"].split(';').next().unwrap().to_string();
-    assert!(cookie.starts_with("admin_pin="));
-    server.cookie = Some(cookie);
+    let set_cookie = headers["set-cookie"].clone();
+    assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+    assert!(set_cookie.contains("SameSite=Lax"), "{set_cookie}");
+    assert!(
+        !set_cookie.contains("Secure"),
+        "plain-HTTP login gets no Secure flag: {set_cookie}"
+    );
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+    assert!(cookie.starts_with("admin_session="), "{cookie}");
+    assert!(
+        cookie.len() > "admin_session=".len() + 16,
+        "opaque id: {cookie}"
+    );
+    assert_ne!(cookie, "admin_session=4242", "PIN not the cookie value");
+    server.cookie = Some(cookie.clone());
 
     let created = server.post("/api/players", json!({ "name": "Ann" }));
     assert_eq!(created["player"]["name"], "Ann");
     let (status, _, _) = server.raw("GET", "/admin", None, "text/html");
     assert_eq!(status, 200);
+
+    // Tampered token rejected.
+    let mut bad = cookie.clone();
+    bad.replace_range(bad.len() - 2..bad.len() - 1, "A");
+    if bad == cookie {
+        bad.replace_range(bad.len() - 2..bad.len() - 1, "B");
+    }
+    server.cookie = Some(bad);
+    let (status, _) = server.json("POST", "/api/players", Some(json!({ "name": "Ben" })));
+    assert_eq!(status, 401, "tampered token rejected");
+
+    // Logout flushes the session server-side: the same cookie no
+    // longer authenticates.
+    server.cookie = Some(cookie);
+    let (status, _, _) = server.raw("POST", "/admin/logout", None, "application/json");
+    assert_eq!(status, 200);
+    let (status, _) = server.json("POST", "/api/players", Some(json!({ "name": "Cat" })));
+    assert_eq!(status, 401, "flushed session rejected after logout");
 }
 
 #[test]
@@ -1004,8 +1041,21 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
 }
 
 /// HTTPS GET accepting the self-signed cert. Returns (status, body).
-#[allow(deprecated)] // ring provider helpers
 fn https_get(port: u16, path: &str) -> (u16, String) {
+    let (status, _, body) = https_request(port, "GET", path, None, None);
+    (status, body)
+}
+
+/// HTTPS request accepting the self-signed cert.
+/// Returns (status, lowercase headers, body).
+#[allow(deprecated)] // ring provider helpers
+fn https_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    cookie: Option<&str>,
+) -> (u16, HashMap<String, String>, String) {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = rustls::ClientConfig::builder()
@@ -1018,11 +1068,22 @@ fn https_get(port: u16, path: &str) -> (u16, String) {
     sock.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut stream = rustls::StreamOwned::new(conn, sock);
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(cookie) = cookie {
+        request.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    if let Some(body) = body {
+        stream.write_all(body).unwrap();
+    }
     let mut response = String::new();
     stream
         .read_to_string(&mut response)
@@ -1032,23 +1093,51 @@ fn https_get(port: u16, path: &str) -> (u16, String) {
         .nth(1)
         .and_then(|code| code.parse().ok())
         .expect("https status line");
-    let body = response
+    let (head, body) = response
         .split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_string())
+        .map(|(h, b)| (h.to_string(), b.to_string()))
         .unwrap_or_default();
-    (status, body)
+    let mut headers = HashMap::new();
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_lowercase(), value.trim().to_string());
+        }
+    }
+    (status, headers, body)
 }
 
 fn http_get(port: u16, path: &str) -> (u16, String) {
+    let (status, _, body) = http_request(port, "GET", path, None, None);
+    (status, body)
+}
+
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    cookie: Option<&str>,
+) -> (u16, HashMap<String, String>, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect http");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    if let Some(cookie) = cookie {
+        request.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    if let Some(body) = body {
+        stream.write_all(body).unwrap();
+    }
     let mut response = String::new();
     stream
         .read_to_string(&mut response)
@@ -1058,11 +1147,17 @@ fn http_get(port: u16, path: &str) -> (u16, String) {
         .nth(1)
         .and_then(|code| code.parse().ok())
         .expect("http status line");
-    let body = response
+    let (head, body) = response
         .split_once("\r\n\r\n")
-        .map(|(_, body)| body.to_string())
+        .map(|(h, b)| (h.to_string(), b.to_string()))
         .unwrap_or_default();
-    (status, body)
+    let mut headers = HashMap::new();
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_lowercase(), value.trim().to_string());
+        }
+    }
+    (status, headers, body)
 }
 
 fn free_port() -> u16 {
@@ -1152,5 +1247,74 @@ fn tls_self_signed_dual_publish_and_persistence() {
     assert_eq!(tls_status["generated"], false);
     drop(server);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn admin_session_cookie_secure_only_over_https() {
+    let dir = std::env::temp_dir().join(format!(
+        "poker-clock-auth-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir_arg = dir.to_string_lossy().into_owned();
+    let http_port = free_port();
+    let http_arg = http_port.to_string();
+    let server = spawn_tls(&[
+        "--tls-dir",
+        &dir_arg,
+        "--http-port",
+        &http_arg,
+        "--admin-pin",
+        "4242",
+    ]);
+
+    // Login over HTTPS: Secure session cookie, PIN not inside.
+    let (status, headers, _) = https_request(
+        server.https_port,
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        None,
+    );
+    assert_eq!(status, 200);
+    let set_cookie = &headers["set-cookie"];
+    assert!(set_cookie.starts_with("admin_session="), "{set_cookie}");
+    assert!(set_cookie.contains("Secure"), "{set_cookie}");
+    assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+    assert!(
+        !set_cookie.starts_with("admin_session=4242"),
+        "{set_cookie}"
+    );
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+
+    // The token itself is valid on either listener (a browser just
+    // won't send a Secure cookie over HTTP; admin on the TV port
+    // logs in separately and gets a non-Secure cookie).
+    let (status, _, _) = http_request(
+        http_port,
+        "POST",
+        "/api/players",
+        Some(br#"{"name":"Ann"}"#),
+        Some(&cookie),
+    );
+    assert_eq!(status, 200, "token valid on HTTP listener too");
+
+    let (status, headers, _) = http_request(
+        http_port,
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        None,
+    );
+    assert_eq!(status, 200);
+    let set_cookie = &headers["set-cookie"];
+    assert!(set_cookie.starts_with("admin_session="), "{set_cookie}");
+    assert!(!set_cookie.contains("Secure"), "{set_cookie}");
+
+    drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }

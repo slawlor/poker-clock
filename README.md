@@ -75,7 +75,16 @@ on the TV and drive from your phone.
   with the remainder to 1st place.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
-  handy on a home LAN.
+  handy on a home LAN. Login creates a server-side session
+  (tower-sessions, stored in the same SQLite database; 30-day
+  inactivity expiry, HttpOnly cookie, `Secure` when you log in over
+  HTTPS) — the PIN itself is never stored in the browser. Changing
+  the PIN signs every device out, and **Admin → Session → Log out**
+  ends a session server-side. This is LAN-grade auth for a single
+  shared PIN: no login rate limiting and no user accounts, by
+  design. A longer PIN (6+ digits, or a passphrase) is still a good
+  idea, and a public-internet deployment would want multi-tenant
+  auth instead.
 - **Club logo**: drag-and-drop a PNG, JPEG, WebP or SVG (up to 2 MiB,
   checked by content) onto the **Club branding** card on the dashboard
   (or **Admin → Club logo**). It shows on the clock display (both
@@ -263,9 +272,11 @@ everyone is on your tailnet.
 
 **Security note.** The plain-HTTP side is ordinary unauthenticated LAN
 traffic, exactly as before `--tls` existed. The admin PIN (if set)
-still gates mutations on both ports. On a trusted home LAN that's
-fine; if the HTTP port is reachable beyond it, set an admin PIN or
-disable HTTP with `--http-port 0`.
+still gates mutations on both ports; a session cookie issued over
+HTTPS is `Secure`, so it is never sent over the HTTP side — logging
+in on the HTTP port is a separate login with its own cookie. On a
+trusted home LAN that's fine; if the HTTP port is reachable beyond
+it, set an admin PIN or disable HTTP with `--http-port 0`.
 
 ## Data & backups
 
@@ -490,6 +501,7 @@ POST   /api/branding/logo              upload logo (raw image body, admin)
 DELETE /api/branding/logo              remove logo (admin)
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
+POST   /admin/logout                   clear the session cookie
 ```
 
 Export scopes are `all`, `players`, `profiles`, `seasons` and `tournaments`.
