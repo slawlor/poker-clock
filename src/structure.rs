@@ -3,6 +3,7 @@
 //! (the same heuristic as the estimated-finish clock), snapped to
 //! chip-friendly values.
 
+use crate::limits;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -89,25 +90,61 @@ fn snap(value: f64, unit: i64) -> i64 {
             best = candidate;
         }
     }
-    let mut snapped = best.round() as i64;
+    // Clamp before casting: an extreme f64 cast saturates to
+    // i64::MAX, and the unit rounding below must not overflow.
+    let mut snapped = best.round().clamp(1.0, limits::MAX_CHIPS as f64) as i64;
     if unit > 1 {
-        snapped = ((snapped + unit / 2) / unit * unit).max(unit);
+        let unit = i128::from(unit.min(limits::MAX_CHIPS));
+        snapped = (((i128::from(snapped) + unit / 2) / unit * unit)
+            .max(unit)
+            .min(i128::from(limits::MAX_CHIPS))) as i64;
     }
     snapped.max(1)
 }
 
-/// Next chip-friendly value strictly above `value`.
+/// Next chip-friendly value strictly above `value`. Provably
+/// terminating: bounded iterations, then a saturating step. (The old
+/// unbounded loop spun forever when snap() saturated at i64::MAX.)
 fn snap_above(value: i64, unit: i64) -> i64 {
     let mut candidate = snap(value as f64 * 1.15 + 1.0, unit);
-    while candidate <= value {
+    for _ in 0..64 {
+        if candidate > value {
+            return candidate;
+        }
         candidate = snap(candidate as f64 * 1.15 + 1.0, unit);
     }
-    candidate
+    value.saturating_add(unit.max(1))
 }
 
 pub fn generate(params: &GenerateParams) -> Result<Generated, String> {
-    if params.starting_stack < 100 {
-        return Err("Starting stack must be at least 100".into());
+    if !(100..=limits::MAX_CHIPS).contains(&params.starting_stack) {
+        return Err(format!(
+            "Starting stack must be between 100 and {}",
+            limits::MAX_CHIPS
+        ));
+    }
+    if params.starting_big_blind != 0
+        && !(1..=limits::MAX_CHIPS).contains(&params.starting_big_blind)
+    {
+        return Err(format!(
+            "Starting big blind must be between 1 and {} (or 0 to derive it)",
+            limits::MAX_CHIPS
+        ));
+    }
+    if params.chips.len() > limits::MAX_DENOMINATIONS
+        || params
+            .chips
+            .iter()
+            .any(|c| !(1..=limits::MAX_CHIPS).contains(c))
+    {
+        return Err(format!(
+            "Chip denominations must be at most {} values between 1 and {}",
+            limits::MAX_DENOMINATIONS,
+            limits::MAX_CHIPS
+        ));
+    }
+    if !(0..=200).contains(&params.ante_from_level) {
+        return Err("Ante-from level must be between 0 and 200".into());
     }
     if !(2..=10_000).contains(&params.entries) {
         return Err("Expected entries must be between 2 and 10,000".into());
@@ -121,8 +158,10 @@ pub fn generate(params: &GenerateParams) -> Result<Generated, String> {
     if !matches!(params.ante_style.as_str(), "none" | "bb" | "bb_from") {
         return Err("Ante style must be none, bb or bb_from".into());
     }
-    if params.break_every_levels < 0 || params.break_minutes < 0 {
-        return Err("Break settings cannot be negative".into());
+    if !(0..=60).contains(&params.break_every_levels)
+        || !(0..=24 * 60).contains(&params.break_minutes)
+    {
+        return Err("Breaks must be every 0–60 levels and at most 24 hours long".into());
     }
 
     let unit = params
@@ -191,7 +230,7 @@ pub fn generate(params: &GenerateParams) -> Result<Generated, String> {
             small_blind: sb,
             big_blind: bb,
             ante,
-            duration_secs: params.level_minutes * 60,
+            duration_secs: params.level_minutes.saturating_mul(60),
             is_break: false,
         });
         if params.break_every_levels > 0
@@ -202,7 +241,7 @@ pub fn generate(params: &GenerateParams) -> Result<Generated, String> {
                 small_blind: 0,
                 big_blind: 0,
                 ante: 0,
-                duration_secs: params.break_minutes * 60,
+                duration_secs: params.break_minutes.saturating_mul(60),
                 is_break: true,
             });
         }
@@ -219,7 +258,7 @@ pub fn generate(params: &GenerateParams) -> Result<Generated, String> {
         .map(|value| {
             let remove_after = play
                 .iter()
-                .position(|l| l.small_blind >= 4 * value)
+                .position(|l| i128::from(l.small_blind) >= 4 * i128::from(*value))
                 .map(|idx| idx as i64) // remove after the previous play level
                 .unwrap_or(0);
             ColourUp {
@@ -313,6 +352,50 @@ mod tests {
         // The level after removal has SB >= 100.
         let play = play(&g);
         assert!(play[up25.remove_after_level as usize].small_blind >= 100);
+    }
+
+    #[test]
+    fn extreme_inputs_rejected_not_hung() {
+        // Regression (C2): starting_big_blind = i64::MAX used to
+        // infinite-loop snap_above and hang a worker (and the clock).
+        for params in [
+            GenerateParams {
+                starting_big_blind: i64::MAX,
+                ..GenerateParams::default()
+            },
+            GenerateParams {
+                starting_stack: i64::MAX,
+                ..GenerateParams::default()
+            },
+            GenerateParams {
+                break_minutes: i64::MAX,
+                ..GenerateParams::default()
+            },
+            GenerateParams {
+                chips: vec![i64::MAX],
+                ..GenerateParams::default()
+            },
+            GenerateParams {
+                chips: vec![25; limits::MAX_DENOMINATIONS + 1],
+                ..GenerateParams::default()
+            },
+            GenerateParams {
+                break_every_levels: i64::MAX,
+                ..GenerateParams::default()
+            },
+        ] {
+            assert!(generate(&params).is_err(), "{params:?}");
+        }
+        // Boundary values still generate, with strictly rising blinds.
+        let g = generate(&GenerateParams {
+            starting_stack: limits::MAX_CHIPS,
+            starting_big_blind: limits::MAX_CHIPS / 1000,
+            chips: vec![limits::MAX_CHIPS],
+            break_minutes: 24 * 60,
+            ..GenerateParams::default()
+        })
+        .unwrap();
+        assert!(play(&g).windows(2).all(|w| w[1].big_blind > w[0].big_blind));
     }
 
     #[test]

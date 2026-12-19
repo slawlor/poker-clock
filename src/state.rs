@@ -1,43 +1,171 @@
 //! Server-authoritative clock engine and live tournament state.
 
 use crate::db::{self, Level, Tournament};
+use crate::limits;
 use crate::money;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast;
 
 pub type Db = Arc<Mutex<Connection>>;
 
+/// Poison-tolerant lock: a panic in one handler while holding the DB
+/// mutex must never brick every later request (and the clock engine).
+/// The connection itself is still usable after a handler panic; any
+/// open transaction is rolled back when its guard drops during unwind.
+pub fn lock_db(db: &Db) -> MutexGuard<'_, Connection> {
+    db.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// WebSocket ceilings: plenty for a room full of screens, bounded so a
+/// misbehaving client cannot exhaust tasks/file descriptors.
+pub const MAX_WS_TOTAL: usize = 256;
+pub const MAX_WS_PER_IP: usize = 32;
+pub const MAX_WS_PER_TOURNAMENT: usize = 64;
+
+#[derive(Default)]
+struct HubInner {
+    channels: HashMap<i64, broadcast::Sender<String>>,
+    revisions: HashMap<i64, u64>,
+    per_ip: HashMap<IpAddr, usize>,
+    total: usize,
+}
+
 /// Per-tournament broadcast channels for WebSocket subscribers (concurrent screens).
 #[derive(Default)]
 pub struct Hub {
-    channels: Mutex<HashMap<i64, broadcast::Sender<String>>>,
+    inner: Mutex<HubInner>,
+}
+
+/// RAII slot for one WebSocket connection; dropping it frees the
+/// per-IP/total budget and prunes the tournament channel if empty.
+pub struct WsGuard {
+    hub: Arc<Hub>,
+    ip: IpAddr,
+    tournament_id: i64,
+}
+
+impl Drop for WsGuard {
+    fn drop(&mut self) {
+        let mut inner = lock(&self.hub.inner);
+        inner.total = inner.total.saturating_sub(1);
+        if let Some(n) = inner.per_ip.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                inner.per_ip.remove(&self.ip);
+            }
+        }
+        prune(&mut inner, self.tournament_id);
+    }
+}
+
+fn prune(inner: &mut HubInner, tournament_id: i64) {
+    if inner
+        .channels
+        .get(&tournament_id)
+        .is_some_and(|tx| tx.receiver_count() == 0)
+    {
+        inner.channels.remove(&tournament_id);
+        inner.revisions.remove(&tournament_id);
+    }
 }
 
 impl Hub {
-    pub fn subscribe(&self, tournament_id: i64) -> broadcast::Receiver<String> {
-        let mut map = self.channels.lock().unwrap();
-        let tx = map
+    /// Subscribe only if the connection budgets allow it. Callers must
+    /// verify the tournament exists first, so probing bogus IDs cannot
+    /// leak channels.
+    pub fn try_subscribe(
+        self: &Arc<Self>,
+        tournament_id: i64,
+        ip: IpAddr,
+    ) -> Option<(broadcast::Receiver<String>, WsGuard)> {
+        let mut inner = lock(&self.inner);
+        prune(&mut inner, tournament_id);
+        let per_tournament = inner
+            .channels
+            .get(&tournament_id)
+            .map(|tx| tx.receiver_count())
+            .unwrap_or(0);
+        if inner.total >= MAX_WS_TOTAL
+            || inner.per_ip.get(&ip).copied().unwrap_or(0) >= MAX_WS_PER_IP
+            || per_tournament >= MAX_WS_PER_TOURNAMENT
+        {
+            return None;
+        }
+        let tx = inner
+            .channels
             .entry(tournament_id)
             .or_insert_with(|| broadcast::channel(64).0);
-        tx.subscribe()
+        let rx = tx.subscribe();
+        inner.total += 1;
+        *inner.per_ip.entry(ip).or_default() += 1;
+        Some((
+            rx,
+            WsGuard {
+                hub: Arc::clone(self),
+                ip,
+                tournament_id,
+            },
+        ))
+    }
+
+    /// Test subscribe without an IP budget identity.
+    #[cfg(test)]
+    pub fn subscribe(self: &Arc<Self>, tournament_id: i64) -> broadcast::Receiver<String> {
+        let (rx, guard) = self
+            .try_subscribe(tournament_id, IpAddr::from([127, 0, 0, 1]))
+            .expect("test subscribe within caps");
+        std::mem::forget(guard);
+        rx
     }
 
     pub fn publish(&self, tournament_id: i64, msg: String) {
-        let map = self.channels.lock().unwrap();
-        if let Some(tx) = map.get(&tournament_id) {
+        let mut inner = lock(&self.inner);
+        if let Some(tx) = inner.channels.get(&tournament_id) {
             let _ = tx.send(msg);
         }
+        prune(&mut inner, tournament_id);
+    }
+
+    /// Next monotonic revision for a tournament's broadcasts, so
+    /// clients can drop any out-of-order frame.
+    pub fn next_revision(&self, tournament_id: i64) -> u64 {
+        let mut inner = lock(&self.inner);
+        let rev = inner.revisions.entry(tournament_id).or_default();
+        *rev += 1;
+        *rev
     }
 
     pub fn has_subscribers(&self, tournament_id: i64) -> bool {
-        let map = self.channels.lock().unwrap();
-        map.get(&tournament_id)
-            .map(|tx| tx.receiver_count() > 0)
-            .unwrap_or(false)
+        let mut inner = lock(&self.inner);
+        prune(&mut inner, tournament_id);
+        inner
+            .channels
+            .get(&tournament_id)
+            .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    /// Tournaments with at least one watching screen.
+    pub fn subscribed_ids(&self) -> Vec<i64> {
+        let mut inner = lock(&self.inner);
+        let ids: Vec<i64> = inner.channels.keys().copied().collect();
+        for id in &ids {
+            prune(&mut inner, *id);
+        }
+        inner.channels.keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    pub fn channel_count(&self) -> usize {
+        lock(&self.inner).channels.len()
     }
 }
 
@@ -53,19 +181,54 @@ pub struct AppState {
     pub auth: Arc<crate::auth::AdminAuth>,
     /// Public TLS details when HTTPS is enabled (never key material).
     pub tls: Option<crate::tls::TlsInfo>,
+    /// Database file path when file-backed. Import/export open a
+    /// second connection to it so bulk work does not hold the global
+    /// DB mutex (WAL readers keep running). None = in-memory/tests.
+    pub db_path: Option<String>,
+    /// Global in-flight request budget (see main's request guard).
+    #[builder(default = Arc::new(tokio::sync::Semaphore::new(128)))]
+    pub request_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
-    /// Recompute a tournament's state and push it to all watching screens.
+    pub fn lock_db(&self) -> MutexGuard<'_, Connection> {
+        lock_db(&self.db)
+    }
+
+    /// Recompute a tournament's state and push it to all watching
+    /// screens. Publishing happens while still holding the DB lock
+    /// (publish never blocks), so two concurrent mutations cannot
+    /// deliver a stale state last; the revision stamp lets clients
+    /// drop out-of-order frames as a second line of defence.
     pub fn broadcast(&self, tournament_id: i64) {
-        let msg = {
-            let conn = self.db.lock().unwrap();
-            match tournament_state(&conn, tournament_id) {
-                Ok(Some(state)) => state.to_string(),
-                _ => return,
-            }
-        };
-        self.hub.publish(tournament_id, msg);
+        if !self.hub.has_subscribers(tournament_id) {
+            return;
+        }
+        let conn = self.lock_db();
+        if let Ok(Some(mut state)) = tournament_state(&conn, tournament_id) {
+            state["revision"] = json!(self.hub.next_revision(tournament_id));
+            self.hub.publish(tournament_id, state.to_string());
+        }
+    }
+
+    /// Broadcast to every tournament with watching screens (player,
+    /// profile, season and branding edits can affect any of them).
+    pub fn broadcast_watched(&self) {
+        for id in self.hub.subscribed_ids() {
+            self.broadcast(id);
+        }
+    }
+
+    /// Tell watching screens a tournament is gone, instead of leaving
+    /// its last frame up forever.
+    pub fn broadcast_gone(&self, tournament_id: i64) {
+        let msg = json!({
+            "error": "tournament deleted",
+            "deleted": true,
+            "id": tournament_id,
+            "revision": self.hub.next_revision(tournament_id),
+        });
+        self.hub.publish(tournament_id, msg.to_string());
     }
 }
 
@@ -124,10 +287,18 @@ pub struct Aggregates {
 }
 
 pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
-    let mut stmt = conn.prepare(
-        "SELECT kind, COUNT(*), COALESCE(SUM(amount_cents),0), COALESCE(SUM(chips),0) \
+    // Per-row clamps: caps at the input boundaries keep sums far from
+    // overflow, and a legacy/hand-edited corrupt row degrades to the
+    // cap instead of making SUM raise "integer overflow" on every
+    // list/state/dashboard endpoint.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT kind, COUNT(*), \
+                COALESCE(SUM(MIN(MAX(amount_cents,0),{amt})),0), \
+                COALESCE(SUM(MIN(MAX(chips,-{chips}),{chips})),0) \
          FROM entries WHERE tournament_id = ?1 GROUP BY kind",
-    )?;
+        amt = limits::MAX_AMOUNT_CENTS,
+        chips = limits::MAX_CHIPS,
+    ))?;
     let rows = stmt.query_map(params![tournament_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -157,8 +328,8 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
             "addon" => agg.addons = count,
             _ => {}
         }
-        agg.total_amount_cents += amount;
-        agg.total_chips += chips;
+        agg.total_amount_cents = agg.total_amount_cents.saturating_add(amount);
+        agg.total_chips = agg.total_chips.saturating_add(chips);
     }
     agg.players_remaining = conn.query_row(
         "SELECT COUNT(*) FROM results WHERE tournament_id = ?1 AND alive = 1",
@@ -177,7 +348,9 @@ impl Aggregates {
     /// Entries for payout/points purposes: buy-ins + re-entries +
     /// surrender-and-re-entries (each funds a fresh entry).
     pub fn entries(&self) -> i64 {
-        self.buyins + self.reentries + self.surrenders
+        self.buyins
+            .saturating_add(self.reentries)
+            .saturating_add(self.surrenders)
     }
 }
 
@@ -228,19 +401,33 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
     let agg = aggregates(conn, t.id)?;
     let now = db::now_secs();
 
+    // Project an expired running clock to where it should be, so
+    // displays and rebuy/re-entry windows are never stale between
+    // engine ticks (or while the engine is stalled). The engine (and
+    // clock/entry handlers) persist the same projection.
+    let (effective_level, effective_ends) = match (t.status.as_str(), t.level_ends_at) {
+        ("running", Some(ends)) if now >= ends => {
+            let (level, end) = advance_math(&levels, t.current_level, ends, now);
+            (level, Some(end))
+        }
+        _ => (t.current_level, t.level_ends_at),
+    };
     let current = levels
         .iter()
-        .find(|l| l.level_no == t.current_level)
+        .find(|l| l.level_no == effective_level)
         .or_else(|| levels.last());
-    let next = levels.iter().find(|l| l.level_no == t.current_level + 1);
+    let next = levels.iter().find(|l| l.level_no == effective_level + 1);
     // Next non-break level, for "blinds after the break" display.
     let next_play = levels
         .iter()
-        .find(|l| l.level_no > t.current_level && !l.is_break);
+        .find(|l| l.level_no > effective_level && !l.is_break);
 
     let seconds_remaining: i64 = match t.status.as_str() {
-        "running" => t.level_ends_at.map(|e| (e - now).max(0)).unwrap_or(0),
-        "paused" => t.paused_remaining_secs.unwrap_or(0),
+        "running" => effective_ends.map(|e| (e - now).max(0)).unwrap_or(0),
+        "paused" => t
+            .paused_remaining_secs
+            .unwrap_or(0)
+            .clamp(0, limits::MAX_LEVEL_DURATION_SECS),
         "scheduled" => current.map(|l| l.duration_secs).unwrap_or(0),
         _ => 0,
     };
@@ -253,7 +440,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
             .map(|i| play_nos[i])
             .unwrap_or(0)
     };
-    let play_level = current_play_level(&levels, t.current_level);
+    let play_level = current_play_level(&levels, effective_level);
 
     let (prize_pool, bounty_pool, promo_pool) = money::pools(
         agg.total_amount_cents,
@@ -283,7 +470,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         .filter(|p| p["alive"] == true && p["chip_count"].as_i64().unwrap_or(0) > 0)
         .map(|p| p["chip_count"].as_i64().unwrap_or(0))
         .collect();
-    let counted_chips: i64 = counted.iter().sum();
+    let counted_chips: i64 = counted.iter().fold(0i64, |acc, c| acc.saturating_add(*c));
     let counted_players = counted.len() as i64;
     let mystery = if t.settings.options.mystery {
         let draws = mystery_draws(conn, t.id)?;
@@ -314,9 +501,12 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "next_play_level": next_play.map(|l| level_json(l, play_no_of(l))),
         "current_play_level": play_level,
         "hand_for_hand": t.hand_for_hand != 0,
+        "clock_notice": if t.clock_notice.is_empty() { Value::Null } else { json!(t.clock_notice) },
+        "branding_updated_at": conn.query_row(
+            "SELECT COALESCE(MAX(updated_at),0) FROM branding", [], |r| r.get::<_,i64>(0))?,
         "h4h_hands": t.h4h_hands,
         "seconds_remaining": seconds_remaining,
-        "level_ends_at": t.level_ends_at,
+        "level_ends_at": effective_ends,
         "players_remaining": agg.players_remaining,
         "unique_players": agg.unique_players,
         "total_entries": agg.entries(),
@@ -351,110 +541,73 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
 }
 
 /// Per-player rows for a tournament: alive, entries, spent, bounties, result.
+/// One query (was 3 per player) — this runs under the global DB lock
+/// for every state/dashboard/broadcast computation.
 pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> {
-    let mut stmt = conn.prepare(
+    let sql = format!(
         "SELECT r.player_id, p.name, p.nickname, r.alive, r.finish_position, \
-                r.payout_cents, r.bounty_cents, r.points, r.eliminated_by_player_id,r.seat,r.head_cents, \
-                r.chip_count \
+                r.payout_cents, r.bounty_cents, r.points, r.eliminated_by_player_id, \
+                r.seat, r.head_cents, r.chip_count, \
+                COALESCE(e.entries_count,0), COALESCE(e.spent,0), \
+                COALESCE(e.reentries,0), COALESCE(e.rebuys,0), \
+                COALESCE(e.addons,0), COALESCE(e.surrenders,0), \
+                COALESCE(b.won_count,0), COALESCE(b.won_cents,0) \
          FROM results r JOIN players p ON p.id = r.player_id \
+         LEFT JOIN ( \
+            SELECT player_id, COUNT(*) AS entries_count, \
+                   SUM(MIN(MAX(amount_cents,0),{amt})) AS spent, \
+                   SUM(kind='reentry') AS reentries, SUM(kind='rebuy') AS rebuys, \
+                   SUM(kind='addon') AS addons, SUM(kind='surrender') AS surrenders \
+            FROM entries WHERE tournament_id = ?1 GROUP BY player_id \
+         ) e ON e.player_id = r.player_id \
+         LEFT JOIN ( \
+            SELECT hunter_player_id, COUNT(*) AS won_count, \
+                   SUM(MIN(MAX(amount_cents,0),{amt})) AS won_cents \
+            FROM bounty_events WHERE tournament_id = ?1 GROUP BY hunter_player_id \
+         ) b ON b.hunter_player_id = r.player_id \
          WHERE r.tournament_id = ?1 \
          ORDER BY r.alive DESC, r.finish_position ASC, p.name",
-    )?;
-    let base = stmt
-        .query_map(params![tournament_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, f64>(7)?,
-                r.get::<_, Option<i64>>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, i64>(10)?,
-                r.get::<_, i64>(11)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut out = Vec::new();
-    for (
-        pid,
-        name,
-        nickname,
-        alive,
-        finish,
-        payout,
-        bounty_won,
-        points,
-        elim_by,
-        seat,
-        head,
-        chip_count,
-    ) in base
-    {
-        let (entries_count, spent, reentries, rebuys, addons, surrenders): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(amount_cents),0), \
-                    COALESCE(SUM(kind='reentry'),0), COALESCE(SUM(kind='rebuy'),0), \
-                    COALESCE(SUM(kind='addon'),0), COALESCE(SUM(kind='surrender'),0) \
-             FROM entries WHERE tournament_id = ?1 AND player_id = ?2",
-            params![tournament_id, pid],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
-        )?;
-        let bounties_won_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM bounty_events WHERE tournament_id = ?1 AND hunter_player_id = ?2",
-            params![tournament_id, pid],
-            |r| r.get(0),
-        )?;
-        let bounties_live_cents: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(amount_cents),0) FROM bounty_events \
-             WHERE tournament_id = ?1 AND hunter_player_id = ?2",
-            params![tournament_id, pid],
-            |r| r.get(0),
-        )?;
-        out.push(json!({
-            "player_id": pid,
-            "seat":seat, "head_cents":head, "chip_count":chip_count,
-            "name": name,
-            "nickname": nickname,
-            "alive": alive != 0,
-            "finish_position": finish,
-            "payout_cents": payout,
+        amt = limits::MAX_AMOUNT_CENTS,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![tournament_id], |r| {
+        let bounty_won: i64 = r.get(6)?;
+        let bounties_live_cents: i64 = r.get(19)?;
+        Ok(json!({
+            "player_id": r.get::<_, i64>(0)?,
+            "name": r.get::<_, String>(1)?,
+            "nickname": r.get::<_, String>(2)?,
+            "alive": r.get::<_, i64>(3)? != 0,
+            "finish_position": r.get::<_, Option<i64>>(4)?,
+            "payout_cents": r.get::<_, i64>(5)?,
             "bounty_cents": bounty_won.max(bounties_live_cents),
-            "bounties_won": bounties_won_count,
-            "points": points,
-            "eliminated_by_player_id": elim_by,
-            "entries": entries_count,
-            "reentries": reentries,
-            "surrenders": surrenders,
-            "rebuys": rebuys,
-            "addons": addons,
-            "spent_cents": spent,
-        }));
-    }
-    Ok(out)
+            "points": r.get::<_, f64>(7)?,
+            "eliminated_by_player_id": r.get::<_, Option<i64>>(8)?,
+            "seat": r.get::<_, i64>(9)?,
+            "head_cents": r.get::<_, i64>(10)?,
+            "chip_count": r.get::<_, i64>(11)?,
+            "entries": r.get::<_, i64>(12)?,
+            "spent_cents": r.get::<_, i64>(13)?,
+            "reentries": r.get::<_, i64>(14)?,
+            "rebuys": r.get::<_, i64>(15)?,
+            "addons": r.get::<_, i64>(16)?,
+            "surrenders": r.get::<_, i64>(17)?,
+            "bounties_won": r.get::<_, i64>(18)?,
+        }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// Advance a running tournament past any expired levels. Returns true if the
 /// clock changed. Pure-ish: operates on the DB row; unit-tested via advance_math.
+///
+/// Downtime semantics (house rule, kept from the original design): if
+/// the clock is more than one level behind — server down, host asleep,
+/// wall-clock jump — it advances exactly one level and re-arms a full
+/// duration there, rather than skipping blinds/breaks the room never
+/// played. That used to happen silently; now it records a
+/// `clock_notice` (surfaced in state and the admin UI, cleared by any
+/// manual clock action) and logs it, so the admin can adjust.
 pub fn advance_clock(conn: &Connection, t: &Tournament, now: i64) -> Result<bool> {
     if t.status != "running" {
         return Ok(false);
@@ -467,18 +620,47 @@ pub fn advance_clock(conn: &Connection, t: &Tournament, now: i64) -> Result<bool
     }
     let levels = db::tournament_levels(conn, t.id)?;
     let (new_level, new_ends) = advance_math(&levels, t.current_level, ends_at, now);
-    conn.execute(
-        "UPDATE tournaments SET current_level = ?1, level_ends_at = ?2 WHERE id = ?3",
-        params![new_level, new_ends, t.id],
-    )?;
+    // Behind by more than the level we just advanced into means the
+    // snap path was taken (or the final level re-armed after a long
+    // absence): surface it instead of silently lagging the schedule.
+    let behind_secs = now.saturating_sub(ends_at);
+    let snapped = {
+        let next_duration = levels
+            .iter()
+            .find(|l| l.level_no == new_level)
+            .map(|l| l.duration_secs)
+            .unwrap_or(1200)
+            .clamp(1, limits::MAX_LEVEL_DURATION_SECS);
+        behind_secs >= next_duration
+    };
+    if snapped {
+        let notice = format!(
+            "Clock was behind by {} min (server down or asleep); resumed at level row {} \
+             with a full level. Adjust the clock if that is not what you want.",
+            behind_secs / 60,
+            new_level
+        );
+        eprintln!("tournament {}: {notice}", t.id);
+        conn.execute(
+            "UPDATE tournaments SET current_level = ?1, level_ends_at = ?2, \
+             clock_notice = ?3 WHERE id = ?4",
+            params![new_level, new_ends, notice, t.id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE tournaments SET current_level = ?1, level_ends_at = ?2 WHERE id = ?3",
+            params![new_level, new_ends, t.id],
+        )?;
+    }
     Ok(true)
 }
 
 /// Given the level structure and an expired level end, compute where the
 /// clock should be now. Carries the schedule forward level by level (no
 /// drift), but if we're more than one level behind (server was down), snap
-/// to now + current level duration. On the final level, the clock keeps
-/// running and re-arms for another duration at the same blinds.
+/// to now + current level duration (see advance_clock for the notice).
+/// On the final level, the clock keeps running and re-arms for another
+/// duration at the same blinds.
 pub fn advance_math(levels: &[Level], current_level: i64, ends_at: i64, now: i64) -> (i64, i64) {
     let max_level = levels
         .iter()
@@ -491,6 +673,7 @@ pub fn advance_math(levels: &[Level], current_level: i64, ends_at: i64, now: i64
             .find(|l| l.level_no == lvl)
             .map(|l| l.duration_secs)
             .unwrap_or(1200)
+            .clamp(1, limits::MAX_LEVEL_DURATION_SECS)
     };
 
     let mut level = current_level;
@@ -500,12 +683,12 @@ pub fn advance_math(levels: &[Level], current_level: i64, ends_at: i64, now: i64
         steps += 1;
         if steps > 1 {
             // Badly behind: snap to a fresh duration at the level we reached.
-            return (level, now + duration_of(level));
+            return (level, now.saturating_add(duration_of(level)));
         }
         if level < max_level {
-            level += 1;
+            level = level.saturating_add(1);
         }
-        end += duration_of(level);
+        end = end.saturating_add(duration_of(level));
     }
     (level, end)
 }
@@ -513,6 +696,9 @@ pub fn advance_math(levels: &[Level], current_level: i64, ends_at: i64, now: i64
 /// Background task: tick the clock, broadcast to watching screens.
 pub async fn run_engine(state: AppState) {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    // After a host suspend, do not replay every missed 250 ms tick
+    // (tokio's default Burst) into a DB-lock/CPU storm on wake.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_broadcast = 0i64;
     loop {
         tick.tick().await;
@@ -520,17 +706,17 @@ pub async fn run_engine(state: AppState) {
         let mut changed: Vec<i64> = Vec::new();
         let mut active: Vec<i64> = Vec::new();
         {
-            let conn = state.db.lock().unwrap();
-            if let Ok(tournaments) = db::list_tournaments(&conn) {
+            let conn = state.lock_db();
+            // Live tournaments only: finished history must not tax
+            // every 250 ms tick.
+            if let Ok(tournaments) = db::list_live_tournaments(&conn) {
                 for t in &tournaments {
-                    if t.status == "running" || t.status == "paused" {
-                        active.push(t.id);
-                        if t.status == "running" {
-                            match advance_clock(&conn, t, now) {
-                                Ok(true) => changed.push(t.id),
-                                Ok(false) => {}
-                                Err(e) => eprintln!("clock advance error: {e:#}"),
-                            }
+                    active.push(t.id);
+                    if t.status == "running" {
+                        match advance_clock(&conn, t, now) {
+                            Ok(true) => changed.push(t.id),
+                            Ok(false) => {}
+                            Err(e) => eprintln!("clock advance error: {e:#}"),
                         }
                     }
                 }
@@ -640,6 +826,114 @@ mod tests {
             play_level_numbers(&levels_with_breaks()),
             vec![1, 2, 3, 4, 4, 5, 6, 7, 7, 8]
         );
+    }
+
+    #[test]
+    fn poisoned_db_mutex_does_not_brick_locking_or_broadcast() {
+        // Regression (C1): a panic under the lock used to poison the
+        // mutex and every later lock().unwrap() panicked too.
+        let state = AppState::builder()
+            .db(db::open(":memory:").unwrap())
+            .build();
+        let db = state.db.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = db.lock().unwrap();
+            panic!("simulated handler panic under the DB lock");
+        })
+        .join();
+        assert!(state.db.is_poisoned());
+        let count: i64 = state
+            .lock_db()
+            .query_row("SELECT COUNT(*) FROM tournaments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        state.broadcast(1);
+    }
+
+    #[test]
+    fn hub_caps_and_prunes_channels() {
+        let hub = Arc::new(Hub::default());
+        let ip = IpAddr::from([10, 0, 0, 9]);
+        let mut held = Vec::new();
+        for _ in 0..MAX_WS_PER_IP {
+            held.push(hub.try_subscribe(7, ip).unwrap());
+        }
+        assert!(hub.try_subscribe(7, ip).is_none());
+        assert!(hub.has_subscribers(7));
+        drop(held);
+        hub.publish(7, "x".into());
+        assert_eq!(hub.channel_count(), 0);
+        assert!(!hub.has_subscribers(7));
+    }
+
+    #[test]
+    fn downtime_snap_sets_clock_notice_normal_advance_does_not() {
+        let conn = db::open(":memory:").unwrap();
+        conn.execute(
+            "INSERT INTO tournaments (name, status, current_level, level_ends_at, created_at) \
+             VALUES ('T','running',1,1200,0)",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        for n in 1..=5 {
+            conn.execute(
+                "INSERT INTO tournament_levels \
+                 (tournament_id, level_no, small_blind, big_blind, ante, duration_secs, is_break) \
+                 VALUES (?1,?2,100,200,0,1200,0)",
+                params![id, n],
+            )
+            .unwrap();
+        }
+        let t = db::get_tournament(&conn, id).unwrap().unwrap();
+        assert!(advance_clock(&conn, &t, 1205).unwrap());
+        let t = db::get_tournament(&conn, id).unwrap().unwrap();
+        assert_eq!((t.current_level, t.level_ends_at), (2, Some(2400)));
+        assert!(t.clock_notice.is_empty());
+        assert!(advance_clock(&conn, &t, 2400 + 3600).unwrap());
+        let t = db::get_tournament(&conn, id).unwrap().unwrap();
+        assert_eq!((t.current_level, t.level_ends_at), (3, Some(6000 + 1200)));
+        assert!(
+            t.clock_notice.contains("behind by 60 min"),
+            "{}",
+            t.clock_notice
+        );
+        conn.execute(
+            "UPDATE tournaments SET current_level=5, level_ends_at=10000, clock_notice='' \
+             WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        let t = db::get_tournament(&conn, id).unwrap().unwrap();
+        assert!(advance_clock(&conn, &t, 10000 + 7200).unwrap());
+        let t = db::get_tournament(&conn, id).unwrap().unwrap();
+        assert_eq!(t.current_level, 5);
+        assert!(!t.clock_notice.is_empty());
+    }
+
+    #[test]
+    fn aggregates_clamp_corrupt_rows_instead_of_overflowing() {
+        // Regression (C4, legacy data): two near-i64::MAX rows used
+        // to make SUM raise integer overflow on every endpoint.
+        let conn = db::open(":memory:").unwrap();
+        conn.execute(
+            "INSERT INTO tournaments (name, created_at) VALUES ('T',0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO players (name, created_at) VALUES ('A',0)", [])
+            .unwrap();
+        for _ in 0..2 {
+            conn.execute(
+                "INSERT INTO entries (tournament_id, player_id, kind, amount_cents, chips, created_at) \
+                 VALUES (1,1,'buyin',?1,?2,0)",
+                params![i64::MAX, 9_000_000_000_000_000_000i64],
+            )
+            .unwrap();
+        }
+        let agg = aggregates(&conn, 1).unwrap();
+        assert_eq!(agg.total_amount_cents, 2 * limits::MAX_AMOUNT_CENTS);
+        assert_eq!(agg.total_chips, 2 * limits::MAX_CHIPS);
     }
 
     #[test]

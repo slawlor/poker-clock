@@ -29,8 +29,10 @@ pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
     };
     // Allow comments/doctype before the root element, but require an
     // <svg root within the first kilobyte.
-    let head = &text[..text.len().min(1024)];
-    if head.contains("<svg") && (text.starts_with('<')) {
+    // Byte search, never a &str slice: byte 1024 may fall inside a
+    // multi-byte char in a crafted file, and slicing there panics.
+    let head = &text.as_bytes()[..text.len().min(1024)];
+    if head.windows(4).any(|w| w == b"<svg") && text.starts_with('<') {
         return Some("image/svg+xml");
     }
     None
@@ -66,7 +68,7 @@ pub fn set_logo(conn: &Connection, bytes: &[u8], content_type: &str) -> anyhow::
 }
 
 pub async fn branding_status(State(state): State<AppState>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     match get_logo(&conn).map_err(internal)? {
         Some((bytes, content_type, updated_at)) => Ok(Json(json!({
             "has_logo": true,
@@ -90,8 +92,11 @@ pub async fn upload_logo(State(state): State<AppState>, body: Bytes) -> ApiResul
     }
     let content_type =
         sniff_image(&body).ok_or_else(|| bad("That file is not a PNG, JPEG, WebP or SVG image"))?;
-    let conn = state.db.lock().unwrap();
-    let updated_at = set_logo(&conn, &body, content_type).map_err(internal)?;
+    let updated_at = {
+        let conn = state.lock_db();
+        set_logo(&conn, &body, content_type).map_err(internal)?
+    };
+    state.broadcast_watched();
     Ok(Json(json!({
         "has_logo": true,
         "content_type": content_type,
@@ -101,15 +106,18 @@ pub async fn upload_logo(State(state): State<AppState>, body: Bytes) -> ApiResul
 }
 
 pub async fn remove_logo(State(state): State<AppState>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
-    conn.execute("DELETE FROM branding WHERE id = 1", [])
-        .map_err(|e| internal(e.into()))?;
+    {
+        let conn = state.lock_db();
+        conn.execute("DELETE FROM branding WHERE id = 1", [])
+            .map_err(|e| internal(e.into()))?;
+    }
+    state.broadcast_watched();
     Ok(Json(json!({"has_logo": false})))
 }
 
 pub async fn serve_logo(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let logo = {
-        let conn = state.db.lock().unwrap();
+        let conn = state.lock_db();
         get_logo(&conn)
     };
     let (bytes, content_type, updated_at) = match logo {
@@ -224,7 +232,7 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
 /// look intentional in tabs and bookmarks.
 pub async fn favicon(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let has_logo = {
-        let conn = state.db.lock().unwrap();
+        let conn = state.lock_db();
         matches!(get_logo(&conn), Ok(Some(_)))
     };
     if has_logo {
@@ -274,6 +282,18 @@ mod tests {
         assert_eq!(sniff_image(b"#!/bin/sh\necho hi"), None);
         assert_eq!(sniff_image(b"<html><body>hi</body></html>"), None);
         assert_eq!(sniff_image(b""), None);
+    }
+
+    #[test]
+    fn sniff_svg_multibyte_char_at_head_boundary_does_not_panic() {
+        // Regression (C1): 'é' occupies bytes 1023..1025, so slicing
+        // the text at byte 1024 used to panic — under the DB lock
+        // during import, poisoning the mutex and bricking the server.
+        let svg = format!("<svg>{}é</svg>", "a".repeat(1018));
+        assert_eq!(svg.as_bytes()[1023], 0xC3);
+        assert_eq!(sniff_image(svg.as_bytes()), Some("image/svg+xml"));
+        let not_svg = format!("<html>{}é</html>", "a".repeat(1018));
+        assert_eq!(sniff_image(not_svg.as_bytes()), None);
     }
 
     #[test]

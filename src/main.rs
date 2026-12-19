@@ -6,6 +6,7 @@
 mod api;
 mod auth;
 mod db;
+mod limits;
 mod money;
 mod pages;
 mod state;
@@ -74,6 +75,58 @@ struct Args {
     http_port: u16,
 }
 
+/// Take the advisory single-instance lock next to the database file.
+fn acquire_instance_lock(database_path: &str) -> anyhow::Result<std::fs::File> {
+    let lock_path = format!("{database_path}.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.try_lock().map_err(|_| {
+        anyhow::anyhow!(
+            "another poker-clock instance is already using {database_path} \
+             (lock file {lock_path}); stop it first"
+        )
+    })?;
+    Ok(file)
+}
+
+/// Bound in-flight requests and handler time. Without this, slow or
+/// numerous clients could queue unboundedly behind the global DB
+/// mutex and starve the clock engine. Excess load gets a fast 503;
+/// handlers exceeding their budget get 408. (Partial-header
+/// slow-loris is bounded by hyper/axum-server defaults, not here;
+/// WebSocket sockets themselves are capped in pages.rs — the permit
+/// is only held for the upgrade request.)
+async fn request_guard(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Ok(_permit) = state.request_semaphore.clone().try_acquire_owned() else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({"error": "server busy; try again shortly"})),
+        )
+            .into_response();
+    };
+    let budget = match request.uri().path() {
+        "/api/data/import" => std::time::Duration::from_secs(300),
+        "/api/data/export" => std::time::Duration::from_secs(120),
+        _ => std::time::Duration::from_secs(60),
+    };
+    match tokio::time::timeout(budget, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            axum::Json(serde_json::json!({"error": "request timed out"})),
+        )
+            .into_response(),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -109,9 +162,23 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
+    // Single-instance guard: two processes on one DB file would run
+    // two clock engines with only per-process mutexes between them.
+    // The advisory lock is held for the life of the process and
+    // released by the OS on exit (including kill -9).
+    let _instance_lock = if args.ephemeral {
+        None
+    } else {
+        Some(acquire_instance_lock(&args.database_path)?)
+    };
     let conn = db::open(db_path)?;
     let app_state = AppState::builder()
         .db(conn)
+        .maybe_db_path(if args.ephemeral {
+            None
+        } else {
+            Some(args.database_path.clone())
+        })
         .auth(std::sync::Arc::new(auth::AdminAuth::new(
             args.admin_pin.filter(|pin| !pin.is_empty()),
         )))
@@ -126,6 +193,11 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tower_sessions_rusqlite_store::tokio_rusqlite::Connection::open(&args.database_path).await?
     };
+    // Same busy_timeout as the main connection: a session write
+    // colliding with an import/clock write must wait, not fail.
+    session_conn
+        .call_raw(|conn| conn.execute_batch("PRAGMA busy_timeout = 5000;"))
+        .await??;
     let session_store = tower_sessions_rusqlite_store::RusqliteStore::new(session_conn);
     session_store.migrate().await?;
     {
@@ -278,6 +350,10 @@ async fn main() -> anyhow::Result<()> {
     let app = public
         .merge(admin_pages)
         .merge(admin_api)
+        .layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            request_guard,
+        ))
         .with_state(app_state);
 
     if let Some(setup) = tls_setup {
