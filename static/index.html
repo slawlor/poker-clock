@@ -3,6 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <title>Poker Clock</title>
 <link rel="stylesheet" href="/static/app.css">
 <style>
@@ -51,6 +58,21 @@
   <p class="error" id="error"></p>
   <div id="live"></div>
 
+  <section class="card" id="install-card" style="display:none">
+    <div class="hero-top">
+      <div>
+        <h2 style="margin-top:0">Install the app</h2>
+        <p class="muted" id="install-text" style="margin:0">Add Poker Clock to
+          this device's home screen for a full-screen app window. The server
+          still runs on your network — this is just a nicer way in.</p>
+      </div>
+      <div class="hero-actions" style="margin-top:0">
+        <button id="install-button">Install app</button>
+        <button id="install-dismiss" aria-label="Dismiss install suggestion">Not now</button>
+      </div>
+    </div>
+  </section>
+
   <section class="card">
     <h2 style="margin-top:0">Quick start</h2>
     <div id="quick" class="muted">Loading…</div>
@@ -95,6 +117,51 @@
 <script>
 document.getElementById("nav").innerHTML = nav("Dashboard");
 let dashboardSeasonId = null;
+
+// Install suggestion: only when the browser offers a prompt (Android /
+// desktop Chrome) or on iOS, where it's a manual Share-sheet step.
+// Dismissal is remembered; never shown inside the installed app.
+(function installCard() {
+  const card = document.getElementById("install-card");
+  const button = document.getElementById("install-button");
+  const dismissed = () => {
+    try { return localStorage.getItem("pwa-install-dismissed") === "1"; }
+    catch (_) { return false; }
+  };
+  function refresh() {
+    if (isStandaloneApp() || dismissed()) { card.style.display = "none"; return; }
+    if (window.__installPrompt) {
+      button.style.display = "";
+      card.style.display = "";
+    } else if (isIosDevice()) {
+      button.style.display = "none";
+      document.getElementById("install-text").textContent =
+        "Add Poker Clock to this device's home screen: tap Share, then " +
+        "“Add to Home Screen”. The server still runs on your network — " +
+        "this is just a nicer way in.";
+      card.style.display = "";
+    } else {
+      card.style.display = "none";
+    }
+  }
+  button.addEventListener("click", async () => {
+    const prompt = window.__installPrompt;
+    if (!prompt) return;
+    prompt.prompt();
+    const choice = await prompt.userChoice.catch(() => null);
+    if (choice && choice.outcome === "accepted") {
+      window.__installPrompt = null;
+    }
+    refresh();
+  });
+  document.getElementById("install-dismiss").addEventListener("click", () => {
+    try { localStorage.setItem("pwa-install-dismissed", "1"); } catch (_) {}
+    refresh();
+  });
+  window.addEventListener("pwa-installable", refresh);
+  window.addEventListener("pwa-installed", refresh);
+  refresh();
+})();
 
 function emptyState(glyph, text, href, label) {
   return `<div class="empty"><span class="glyph">${glyph}</span><p>${text}</p>

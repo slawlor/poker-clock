@@ -46,6 +46,68 @@ pub async fn structure_js() -> Response {
         .into_response()
 }
 
+// ---------------------------------------------------------------------------
+// PWA: manifest, service worker, offline page, icons. The manifest icons
+// are a generic spade mark on purpose: install icons are captured by the
+// OS at install time, so pointing them at the uploaded club logo would
+// give stale or broken icons whenever the logo changes or is absent.
+// The in-app surfaces and favicon still follow the uploaded logo.
+// ---------------------------------------------------------------------------
+
+pub async fn manifest() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        include_str!("../static/manifest.webmanifest"),
+    )
+        .into_response()
+}
+
+pub async fn service_worker() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            // Never let an HTTP cache pin an old worker: browsers must
+            // revalidate so shell updates roll out on the next visit.
+            (header::CACHE_CONTROL, "no-cache"),
+            // Served from the root, so scope is already "/"; explicit
+            // anyway so the intent survives any future move.
+            (
+                axum::http::HeaderName::from_static("service-worker-allowed"),
+                "/",
+            ),
+        ],
+        include_str!("../static/sw.js"),
+    )
+        .into_response()
+}
+
+pub async fn offline() -> Html<&'static str> {
+    Html(include_str!("../static/offline.html"))
+}
+
+macro_rules! icon {
+    ($name:ident, $file:literal) => {
+        pub async fn $name() -> Response {
+            (
+                [
+                    (header::CONTENT_TYPE, "image/png"),
+                    (header::CACHE_CONTROL, "public, max-age=604800"),
+                ],
+                include_bytes!(concat!("../static/icons/", $file)).as_slice(),
+            )
+                .into_response()
+        }
+    };
+}
+
+icon!(icon_192, "icon-192.png");
+icon!(icon_512, "icon-512.png");
+icon!(icon_maskable_512, "icon-maskable-512.png");
+icon!(apple_touch_icon, "apple-touch-icon.png");
+
 /// Admin pages: redirect to the PIN login when a PIN is configured and the
 /// cookie is missing/wrong.
 macro_rules! admin_page {

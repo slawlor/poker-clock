@@ -177,6 +177,34 @@ command-line PIN to keep it out of process listings.
 No internet needed at runtime: the HTML/CSS/JS is embedded in the binary
 (vanilla JS, no CDN), so it works fine on an isolated LAN.
 
+### Install as an app (PWA)
+
+Poker Clock is an installable web app: phones and tablets can add it to
+the home screen and open it full-screen with its own icon, like a native
+app. The server still runs on your LAN host (laptop, Raspberry Pi,
+whatever runs the binary) — the installed app is just a client, and the
+device still needs to be on the same Wi-Fi as the server. If the server
+is unreachable, the app says so instead of showing a browser error.
+
+- **Android (Chrome):** open the dashboard and tap **Install app** when
+  the card appears, or use Chrome's ⋮ menu → **Install app** /
+  **Add to Home screen**.
+- **iPhone/iPad (Safari):** open the dashboard, tap **Share**, then
+  **Add to Home Screen**.
+
+One browser rule to know: the install prompt and the offline shell need
+a *secure context* — HTTPS, or `localhost` on the host machine itself.
+Over plain `http://192.168.…` on the LAN, Android Chrome won't offer the
+install prompt and the service worker won't register (everything else
+works exactly as before). iOS home-screen adds work over HTTP, just
+without the offline shell. If you want the full install experience on
+the LAN, put the server behind an HTTPS reverse proxy (Caddy, Tailscale
+Serve, or a locally-trusted certificate) and install from that address.
+
+The clock display also holds a screen wake lock where the browser
+supports it, so a tablet or TV stick showing the clock doesn't go to
+sleep mid-level.
+
 ## Data & backups
 
 ### Portable imports and exports

@@ -76,6 +76,20 @@ async fn main() -> anyhow::Result<()> {
         .route("/static/app.css", get(pages::app_css))
         .route("/static/app.js", get(pages::app_js))
         .route("/static/structure.js", get(pages::structure_js))
+        // PWA (installable web app; the server still runs on the LAN host)
+        .route("/manifest.webmanifest", get(pages::manifest))
+        .route("/sw.js", get(pages::service_worker))
+        .route("/offline.html", get(pages::offline))
+        .route("/static/icons/icon-192.png", get(pages::icon_192))
+        .route("/static/icons/icon-512.png", get(pages::icon_512))
+        .route(
+            "/static/icons/icon-maskable-512.png",
+            get(pages::icon_maskable_512),
+        )
+        .route(
+            "/static/icons/apple-touch-icon.png",
+            get(pages::apple_touch_icon),
+        )
         .route("/health", get(pages::health))
         .route("/favicon.ico", get(api::branding::favicon))
         // WebSocket clock feed

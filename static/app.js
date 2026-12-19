@@ -335,3 +335,46 @@ function previewClock() {
     ? "" : "Current time · " + clockTime(options, Date.now(), true);
   document.getElementById("preview-brand").textContent = options.brand || clockThemes[options.theme].name;
 }
+
+// ---------------------------------------------------------------------------
+// PWA: installable web app. The server still runs on the LAN host; the
+// installed app is just a client with its own icon and window. Service
+// workers and the install prompt need a secure context (HTTPS or
+// localhost) — over plain LAN HTTP this quietly does nothing, and the
+// pages work exactly as before.
+// ---------------------------------------------------------------------------
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {
+      /* not a secure context, or an old browser: carry on without it */
+    });
+  });
+}
+
+// Capture the install prompt wherever it fires; the dashboard decides
+// whether to offer the button.
+window.__installPrompt = null;
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  window.__installPrompt = event;
+  window.dispatchEvent(new Event("pwa-installable"));
+});
+window.addEventListener("appinstalled", () => {
+  window.__installPrompt = null;
+  window.dispatchEvent(new Event("pwa-installed"));
+});
+
+function isStandaloneApp() {
+  return (
+    window.matchMedia("(display-mode: standalone)").matches ||
+    window.navigator.standalone === true
+  );
+}
+
+function isIosDevice() {
+  return (
+    /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
