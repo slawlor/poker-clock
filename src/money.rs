@@ -3,7 +3,9 @@
 //! Conservation invariant: for any funded tournament, prize payouts sum
 //! to the prize pool, bounty payouts sum to the bounty pool (the winner
 //! collects any unclaimed fixed bounties; see finalize), and
-//! prize + bounty + promo equals the money collected from entries.
+//! prize + bounty + promo equals the money collected from entries,
+//! except in `removed` surrender mode, where surrendered heads leave
+//! play and the pools sum to collected minus the surrendered total.
 //! Every function here is total: hostile or legacy inputs (negative,
 //! non-finite, near-i64::MAX) saturate or fall back instead of panicking
 //! or wrapping, because a panic under the DB mutex bricks the server.
@@ -398,22 +400,41 @@ pub fn points_for(config: &Value, entries: i64, place: i64) -> f64 {
 /// Example: "$70+$25/$5 Bounty" — of each $100 entry, $70 is prize
 /// pool, $25 bounty, $5 Promotions Jackpot.
 ///
-/// The three pools always add up to the amount collected. The prize
-/// pool is deliberately not clamped at zero: config validation requires
-/// every entry (buy-in and re-entry/surrender alike) to fund its bounty
-/// and promo carve-out, so a negative prize pool can only come from a
-/// legacy/imported config. Surfacing it (and refusing to finalize)
-/// beats silently inventing bounty/promo money.
+/// `surrendered_bounty_cents` is the total head value given up by
+/// surrender-and-re-entries, disposed of per the tournament option:
+/// `PrizePool` moves it from the bounty pool to the prize pool,
+/// `Winner` leaves both pools untouched (the winner collects it as
+/// unclaimed at finalize), and `Removed` shrinks the bounty pool.
+///
+/// The prize pool is deliberately not clamped at zero: config validation
+/// requires every entry (buy-in and re-entry/surrender alike) to fund its
+/// bounty and promo carve-out, so a negative prize pool can only come
+/// from a legacy/imported config. Surfacing it (and refusing to
+/// finalize) beats silently inventing bounty/promo money.
 pub fn pools(
     total_entry_amount_cents: i64,
     buyins_and_reentries: i64,
     bounty_cents: i64,
     promo_cents: i64,
+    surrendered_bounty_cents: i64,
+    surrender_bounty: crate::db::SurrenderBounty,
 ) -> (i64, i64, i64) {
+    use crate::db::SurrenderBounty;
     let entries = buyins_and_reentries.max(0) as i128;
-    let bounty_pool = bounty_cents.max(0) as i128 * entries;
+    let surrendered = surrendered_bounty_cents.max(0) as i128;
+    let mut bounty_pool = bounty_cents.max(0) as i128 * entries;
     let promo_pool = promo_cents.max(0) as i128 * entries;
-    let prize_pool = total_entry_amount_cents as i128 - bounty_pool - promo_pool;
+    let mut prize_pool = total_entry_amount_cents as i128 - bounty_pool - promo_pool;
+    match surrender_bounty {
+        SurrenderBounty::PrizePool => {
+            prize_pool += surrendered;
+            bounty_pool -= surrendered;
+        }
+        SurrenderBounty::Winner => {}
+        SurrenderBounty::Removed => {
+            bounty_pool -= surrendered;
+        }
+    }
     (
         clamp_i64(prize_pool),
         clamp_i64(bounty_pool),
@@ -696,7 +717,14 @@ mod tests {
     #[test]
     fn money_math_never_overflows() {
         // B8: each of these panicked in debug / wrapped in release.
-        let (prize, bounty, promo) = pools(i64::MAX, 2, i64::MAX, i64::MAX);
+        let (prize, bounty, promo) = pools(
+            i64::MAX,
+            2,
+            i64::MAX,
+            i64::MAX,
+            0,
+            crate::db::SurrenderBounty::PrizePool,
+        );
         assert!(prize < 0 && bounty == i64::MAX && promo == i64::MAX);
         let payouts = compute_payouts(i64::MAX, &[65.0, 35.0]);
         assert_eq!(
@@ -776,7 +804,14 @@ mod tests {
             let per_entry = bounty + promo + rng.below(20_000) as i64;
             let extra = rng.below(100_000) as i64; // rebuys + add-ons
             let collected = funded * per_entry + extra;
-            let (prize, bounty_pool, promo_pool) = pools(collected, funded, bounty, promo);
+            let (prize, bounty_pool, promo_pool) = pools(
+                collected,
+                funded,
+                bounty,
+                promo,
+                0,
+                crate::db::SurrenderBounty::PrizePool,
+            );
             assert_eq!(prize + bounty_pool + promo_pool, collected, "case {case}");
             assert!(prize >= 0, "case {case}: funded entries, negative prize");
 
@@ -835,12 +870,20 @@ mod tests {
     #[test]
     fn pools_carve_out_bounty() {
         // 10 buy-ins at $120 with $25 bounty: pool $950, bounties $250.
-        let (prize, bounty, promo) = pools(120_000, 10, 2_500, 0);
+        let (prize, bounty, promo) = pools(
+            120_000,
+            10,
+            2_500,
+            0,
+            0,
+            crate::db::SurrenderBounty::PrizePool,
+        );
         assert_eq!(prize, 95_000);
         assert_eq!(bounty, 25_000);
         assert_eq!(promo, 0);
         // No bounty: everything is prize pool.
-        let (prize, bounty, promo) = pools(100_000, 10, 0, 0);
+        let (prize, bounty, promo) =
+            pools(100_000, 10, 0, 0, 0, crate::db::SurrenderBounty::PrizePool);
         assert_eq!(prize, 100_000);
         assert_eq!(bounty, 0);
         assert_eq!(promo, 0);
@@ -849,7 +892,8 @@ mod tests {
     #[test]
     fn pools_carve_out_promo() {
         // "$95/$5 Re-Entry": 8 × $100, $5 promo each.
-        let (prize, bounty, promo) = pools(80_000, 8, 0, 500);
+        let (prize, bounty, promo) =
+            pools(80_000, 8, 0, 500, 0, crate::db::SurrenderBounty::PrizePool);
         assert_eq!(prize, 76_000); // 8 × $95
         assert_eq!(bounty, 0);
         assert_eq!(promo, 4_000); // 8 × $5
@@ -858,16 +902,71 @@ mod tests {
     #[test]
     fn pools_carve_out_bounty_and_promo() {
         // "$70+$25/$5 Bounty": 8 × $100.
-        let (prize, bounty, promo) = pools(80_000, 8, 2_500, 500);
+        let (prize, bounty, promo) = pools(
+            80_000,
+            8,
+            2_500,
+            500,
+            0,
+            crate::db::SurrenderBounty::PrizePool,
+        );
         assert_eq!(prize, 56_000); // 8 × $70
         assert_eq!(bounty, 20_000); // 8 × $25
         assert_eq!(promo, 4_000); // 8 × $5
                                   // Re-entries pay bounty + promo again; a rebuy's money does not.
                                   // 8 buy-ins + 2 re-entries at $100, plus one $50 rebuy in the total.
-        let (prize, bounty, promo) = pools(105_000, 10, 2_500, 500);
+        let (prize, bounty, promo) = pools(
+            105_000,
+            10,
+            2_500,
+            500,
+            0,
+            crate::db::SurrenderBounty::PrizePool,
+        );
         assert_eq!(prize, 75_000); // 10 × $70 + $50 rebuy
         assert_eq!(bounty, 25_000);
         assert_eq!(promo, 5_000);
+    }
+
+    #[test]
+    fn pools_dispose_of_surrendered_bounties_by_mode() {
+        use crate::db::SurrenderBounty;
+        // 4 entries x $100, $25 bounty: base prize $300, bounty $100.
+        // One surrendered head worth $37.50 (grown progressive head).
+        let base = (40_000, 4, 2_500, 0, 3_750);
+        assert_eq!(
+            pools(
+                base.0,
+                base.1,
+                base.2,
+                base.3,
+                base.4,
+                SurrenderBounty::PrizePool
+            ),
+            (33_750, 6_250, 0)
+        );
+        assert_eq!(
+            pools(
+                base.0,
+                base.1,
+                base.2,
+                base.3,
+                base.4,
+                SurrenderBounty::Winner
+            ),
+            (30_000, 10_000, 0)
+        );
+        assert_eq!(
+            pools(
+                base.0,
+                base.1,
+                base.2,
+                base.3,
+                base.4,
+                SurrenderBounty::Removed
+            ),
+            (30_000, 6_250, 0)
+        );
     }
 
     #[test]

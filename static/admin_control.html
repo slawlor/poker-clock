@@ -314,8 +314,14 @@ function clock(action) { return act(() => post(`/api/tournaments/${id}/clock`, {
 function adjust(seconds) { return act(() => post(`/api/tournaments/${id}/clock`, { action: "adjust_seconds", seconds })); }
 function entry(playerId, kind) { return act(() => post(`/api/tournaments/${id}/entries`, { player_id: playerId, kind })); }
 function surrender(playerId, name) {
+  const disposition = {
+    prize_pool: "their current bounty is added to the prize pool",
+    winner: "their current bounty stays unclaimed for the winner",
+    removed: "their current bounty leaves play",
+  }[state.options.surrender_bounty || "prize_pool"];
   if (!confirm(name + " surrenders their current stack and re-enters fresh? " +
-      "This counts as a re-entry; a progressive bounty resets to its starting value.")) return;
+      "This counts as a re-entry; the bounty resets to its starting value and " +
+      disposition + ".")) return;
   entry(playerId, "surrender");
 }
 

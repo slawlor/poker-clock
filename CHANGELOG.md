@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Surrendered bounty disposition** is now configurable per profile /
+  tournament (`options.surrender_bounty`): `prize_pool` (default for
+  new tournaments — the surrendered head, grown value in progressive
+  games, is added to the pot), `winner` (unclaimed; the champion
+  collects it), or `removed` (leaves play; the bounty pool shrinks).
+  The surrendered amount is recorded on the entry, pool displays
+  update live, and finalize conserves money exactly in all three
+  modes. Tournaments created before this option are migrated to
+  preserve their previous behaviour (fixed → `winner`, progressive →
+  `removed`); older export files import with the `prize_pool` default
+  and surrendered heads backfilled at the standard bounty value
+  (progressive growth was not recorded in those files).
+
 ## v0.4.0 — 2026-12-19
 
 - mDNS/Bonjour name registration: the server advertises

@@ -281,6 +281,8 @@ pub struct Aggregates {
     pub rebuys: i64,
     pub addons: i64,
     pub total_amount_cents: i64,
+    /// Total bounty head value given up by surrender-and-re-entries.
+    pub surrendered_bounty_cents: i64,
     pub total_chips: i64,
     pub players_remaining: i64,
     pub unique_players: i64,
@@ -294,7 +296,8 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
     let mut stmt = conn.prepare(&format!(
         "SELECT kind, COUNT(*), \
                 COALESCE(SUM(MIN(MAX(amount_cents,0),{amt})),0), \
-                COALESCE(SUM(MIN(MAX(chips,-{chips}),{chips})),0) \
+                COALESCE(SUM(MIN(MAX(chips,-{chips}),{chips})),0), \
+                COALESCE(SUM(MIN(MAX(surrendered_bounty_cents,0),{amt}*1000)),0) \
          FROM entries WHERE tournament_id = ?1 GROUP BY kind",
         amt = limits::MAX_AMOUNT_CENTS,
         chips = limits::MAX_CHIPS,
@@ -305,6 +308,7 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
             r.get::<_, i64>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
         ))
     })?;
     let mut agg = Aggregates {
@@ -314,12 +318,13 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
         rebuys: 0,
         addons: 0,
         total_amount_cents: 0,
+        surrendered_bounty_cents: 0,
         total_chips: 0,
         players_remaining: 0,
         unique_players: 0,
     };
     for row in rows {
-        let (kind, count, amount, chips) = row?;
+        let (kind, count, amount, chips, surrendered_bounty) = row?;
         match kind.as_str() {
             "buyin" => agg.buyins = count,
             "reentry" => agg.reentries = count,
@@ -330,6 +335,11 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
         }
         // Saturating: a legacy/imported row must not panic under the lock.
         agg.total_amount_cents = agg.total_amount_cents.saturating_add(amount);
+        if kind == "surrender" {
+            agg.surrendered_bounty_cents = agg
+                .surrendered_bounty_cents
+                .saturating_add(surrendered_bounty);
+        }
         agg.total_chips = agg.total_chips.saturating_add(chips);
     }
     agg.players_remaining = conn.query_row(
@@ -448,6 +458,8 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         agg.entries(),
         t.settings.bounty_cents,
         t.settings.promo_cents,
+        agg.surrendered_bounty_cents,
+        t.settings.options.surrender_bounty,
     );
     let percents = money::payout_percents(
         &t.settings.payout_structure,
@@ -518,6 +530,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "buyins": agg.buyins,
         "reentries": agg.reentries,
         "surrenders": agg.surrenders,
+        "surrendered_bounty_cents": agg.surrendered_bounty_cents,
         "rebuys": agg.rebuys,
         "addons": agg.addons,
         "prize_pool_cents": prize_pool,
