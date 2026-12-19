@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.0 — 2026-12-19
 
 - Admin auth hardening, on standard axum tooling: sessions via
   tower-sessions with a SQLite-backed store in the same database

@@ -1,6 +1,6 @@
 [package]
 name = "poker-clock"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Poker tournament clock with players, seasons, points, bounties, rebuys and re-entries — single Rust binary, SQLite, web UI"
 license = "MIT"
