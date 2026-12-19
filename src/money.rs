@@ -125,16 +125,22 @@ pub fn points_for(config: &Value, entries: i64, place: i64) -> f64 {
     participation + earned
 }
 
-/// Prize pool and bounty pool from entry aggregates.
-/// Bounty portion is carved out of each buy-in / re-entry only.
+/// Prize pool, bounty pool and promo-jackpot total from entry aggregates.
+/// Bounty and promo portions are carved out of each buy-in / re-entry only
+/// (rebuys and add-ons contribute their full amount to the prize pool).
+/// GPB example: "$70+$25/$5 Bounty" — of each $100 entry, $70 is prize
+/// pool, $25 bounty, $5 Promotions Jackpot.
 pub fn pools(
     total_entry_amount_cents: i64,
     buyins_and_reentries: i64,
     bounty_cents: i64,
-) -> (i64, i64) {
-    let bounty_pool = bounty_cents.max(0) * buyins_and_reentries.max(0);
-    let prize_pool = (total_entry_amount_cents - bounty_pool).max(0);
-    (prize_pool, bounty_pool)
+    promo_cents: i64,
+) -> (i64, i64, i64) {
+    let entries = buyins_and_reentries.max(0);
+    let bounty_pool = bounty_cents.max(0) * entries;
+    let promo_pool = promo_cents.max(0) * entries;
+    let prize_pool = (total_entry_amount_cents - bounty_pool - promo_pool).max(0);
+    (prize_pool, bounty_pool, promo_pool)
 }
 
 #[cfg(test)]
@@ -231,12 +237,38 @@ mod tests {
     #[test]
     fn pools_carve_out_bounty() {
         // 10 buy-ins at $120 with $25 bounty: pool $950, bounties $250.
-        let (prize, bounty) = pools(120_000, 10, 2_500);
+        let (prize, bounty, promo) = pools(120_000, 10, 2_500, 0);
         assert_eq!(prize, 95_000);
         assert_eq!(bounty, 25_000);
+        assert_eq!(promo, 0);
         // No bounty: everything is prize pool.
-        let (prize, bounty) = pools(100_000, 10, 0);
+        let (prize, bounty, promo) = pools(100_000, 10, 0, 0);
         assert_eq!(prize, 100_000);
         assert_eq!(bounty, 0);
+        assert_eq!(promo, 0);
+    }
+
+    #[test]
+    fn pools_carve_out_promo() {
+        // GPB "$95/$5 Re-Entry": 8 × $100, $5 promo each.
+        let (prize, bounty, promo) = pools(80_000, 8, 0, 500);
+        assert_eq!(prize, 76_000); // 8 × $95
+        assert_eq!(bounty, 0);
+        assert_eq!(promo, 4_000); // 8 × $5
+    }
+
+    #[test]
+    fn pools_carve_out_bounty_and_promo() {
+        // GPB "$70+$25/$5 Bounty": 8 × $100.
+        let (prize, bounty, promo) = pools(80_000, 8, 2_500, 500);
+        assert_eq!(prize, 56_000); // 8 × $70
+        assert_eq!(bounty, 20_000); // 8 × $25
+        assert_eq!(promo, 4_000); // 8 × $5
+                                  // Re-entries pay bounty + promo again; a rebuy's money does not.
+                                  // 8 buy-ins + 2 re-entries at $100, plus one $50 rebuy in the total.
+        let (prize, bounty, promo) = pools(105_000, 10, 2_500, 500);
+        assert_eq!(prize, 75_000); // 10 × $70 + $50 rebuy
+        assert_eq!(bounty, 25_000);
+        assert_eq!(promo, 5_000);
     }
 }

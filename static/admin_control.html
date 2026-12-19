@@ -180,11 +180,12 @@ function render() {
   document.getElementById("subtitle").textContent =
     t.game + " · " + money(t.buyin_cents) + " buy-in · " + chips(t.starting_stack) + " stack" +
     (t.bounty_cents > 0 ? " · " + money(t.bounty_cents) + " bounty" : "") +
+    (t.promo_cents > 0 ? " · " + money(t.promo_cents) + " promo" : "") +
     (t.scheduled_at ? " · " + t.scheduled_at : "");
 
   const lvl = t.current_level;
   document.getElementById("c-level").textContent =
-    lvl ? (lvl.is_break ? "Break" : "Level " + lvl.level_no) : "—";
+    lvl ? (lvl.is_break ? "Break" : "Level " + lvl.play_level_no) : "—";
   document.getElementById("c-blinds").textContent = blindsText(lvl);
   document.getElementById("c-next").textContent = t.next_level
     ? "Next: " + (t.next_level.is_break ? "Break" : blindsText(t.next_level))
@@ -207,7 +208,8 @@ function render() {
     t.total_entries + (t.reentries ? " (" + t.reentries + " re)" : "") +
     (t.rebuys ? " +" + t.rebuys + " rb" : "") + (t.addons ? " +" + t.addons + " ao" : "");
   document.getElementById("s-pool").textContent = money(t.prize_pool_cents) +
-    (t.bounty_cents > 0 ? " + " + money(t.bounty_pool_cents) + " bounties" : "");
+    (t.bounty_cents > 0 ? " + " + money(t.bounty_pool_cents) + " bounties" : "") +
+    (t.promo_cents > 0 ? " + " + money(t.promo_pool_cents) + " promo" : "");
   document.getElementById("s-avg").textContent = chips(t.average_stack);
   document.getElementById("s-paid").textContent = t.places_paid;
 
@@ -251,7 +253,7 @@ function render() {
 
   document.getElementById("levels").innerHTML =
     `<table>${t.levels.map(l => `<tr${lvl && l.level_no === lvl.level_no ? ' style="color:var(--accent);font-weight:700"' : ""}>
-        <td>${l.is_break ? "☕" : "L" + l.level_no}</td>
+        <td>${l.is_break ? "☕" : "L" + l.play_level_no}</td>
         <td>${l.is_break ? "Break" : blindsText(l)}</td>
         <td class="num">${Math.round(l.duration_secs / 60)} min</td>
       </tr>`).join("")}</table>`;

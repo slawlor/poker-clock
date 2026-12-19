@@ -44,6 +44,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             buyin_cents INTEGER NOT NULL DEFAULT 10000,
             starting_stack INTEGER NOT NULL DEFAULT 20000,
             bounty_cents INTEGER NOT NULL DEFAULT 0,
+            promo_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_enabled INTEGER NOT NULL DEFAULT 0,
             rebuy_cost_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_chips INTEGER NOT NULL DEFAULT 0,
@@ -94,6 +95,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             buyin_cents INTEGER NOT NULL DEFAULT 0,
             starting_stack INTEGER NOT NULL DEFAULT 0,
             bounty_cents INTEGER NOT NULL DEFAULT 0,
+            promo_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_enabled INTEGER NOT NULL DEFAULT 0,
             rebuy_cost_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_chips INTEGER NOT NULL DEFAULT 0,
@@ -167,6 +169,24 @@ fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_plevels_profile ON profile_levels(profile_id);
         "#,
     )?;
+    // Columns added after the first release: add them to pre-existing DBs.
+    add_column_if_missing(conn, "profiles", "promo_cents")?;
+    add_column_if_missing(conn, "tournaments", "promo_cents")?;
+    Ok(())
+}
+
+/// `ALTER TABLE ... ADD COLUMN` guarded by a column-exists check, so opening
+/// a database created by an older version upgrades it in place.
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !names.iter().any(|n| n == column) {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+        ))?;
+    }
     Ok(())
 }
 
@@ -202,6 +222,9 @@ pub struct Settings {
     pub buyin_cents: i64,
     pub starting_stack: i64,
     pub bounty_cents: i64,
+    /// Portion of each buy-in / re-entry that goes to a promotions jackpot
+    /// instead of the prize pool (GPB: $5 of every buy-in). 0 = none.
+    pub promo_cents: i64,
     pub rebuy_enabled: bool,
     pub rebuy_cost_cents: i64,
     pub rebuy_chips: i64,
@@ -226,6 +249,7 @@ impl Default for Settings {
             buyin_cents: 10_000,
             starting_stack: 20_000,
             bounty_cents: 0,
+            promo_cents: 0,
             rebuy_enabled: false,
             rebuy_cost_cents: 0,
             rebuy_chips: 0,
@@ -260,6 +284,7 @@ impl Settings {
             buyin_cents: i("buyin_cents", d.buyin_cents),
             starting_stack: i("starting_stack", d.starting_stack),
             bounty_cents: i("bounty_cents", d.bounty_cents),
+            promo_cents: i("promo_cents", d.promo_cents),
             rebuy_enabled: b("rebuy_enabled", d.rebuy_enabled),
             rebuy_cost_cents: i("rebuy_cost_cents", d.rebuy_cost_cents),
             rebuy_chips: i("rebuy_chips", d.rebuy_chips),
@@ -323,7 +348,7 @@ pub struct Tournament {
 // Row readers
 // ---------------------------------------------------------------------------
 
-const SETTINGS_COLS: &str = "game, buyin_cents, starting_stack, bounty_cents, \
+const SETTINGS_COLS: &str = "game, buyin_cents, starting_stack, bounty_cents, promo_cents, \
     rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
     reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
     addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula";
@@ -335,21 +360,22 @@ fn settings_from_row(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<Set
         buyin_cents: row.get(offset + 1)?,
         starting_stack: row.get(offset + 2)?,
         bounty_cents: row.get(offset + 3)?,
-        rebuy_enabled: row.get::<_, i64>(offset + 4)? != 0,
-        rebuy_cost_cents: row.get(offset + 5)?,
-        rebuy_chips: row.get(offset + 6)?,
-        rebuy_max: row.get(offset + 7)?,
-        rebuy_until_level: row.get(offset + 8)?,
-        reentry_enabled: row.get::<_, i64>(offset + 9)? != 0,
-        reentry_cost_cents: row.get(offset + 10)?,
-        reentry_chips: row.get(offset + 11)?,
-        reentry_max: row.get(offset + 12)?,
-        reentry_until_level: row.get(offset + 13)?,
-        addon_enabled: row.get::<_, i64>(offset + 14)? != 0,
-        addon_cost_cents: row.get(offset + 15)?,
-        addon_chips: row.get(offset + 16)?,
-        payout_structure: parse(row.get(offset + 17)?),
-        points_formula: parse(row.get(offset + 18)?),
+        promo_cents: row.get(offset + 4)?,
+        rebuy_enabled: row.get::<_, i64>(offset + 5)? != 0,
+        rebuy_cost_cents: row.get(offset + 6)?,
+        rebuy_chips: row.get(offset + 7)?,
+        rebuy_max: row.get(offset + 8)?,
+        rebuy_until_level: row.get(offset + 9)?,
+        reentry_enabled: row.get::<_, i64>(offset + 10)? != 0,
+        reentry_cost_cents: row.get(offset + 11)?,
+        reentry_chips: row.get(offset + 12)?,
+        reentry_max: row.get(offset + 13)?,
+        reentry_until_level: row.get(offset + 14)?,
+        addon_enabled: row.get::<_, i64>(offset + 15)? != 0,
+        addon_cost_cents: row.get(offset + 16)?,
+        addon_chips: row.get(offset + 17)?,
+        payout_structure: parse(row.get(offset + 18)?),
+        points_formula: parse(row.get(offset + 19)?),
     })
 }
 
@@ -511,11 +537,11 @@ pub fn get_tournament(conn: &Connection, id: i64) -> Result<Option<Tournament>> 
             scheduled_at: r.get(4)?,
             status: r.get(5)?,
             settings: settings_from_row(r, 6)?,
-            current_level: r.get(25)?,
-            level_ends_at: r.get(26)?,
-            paused_remaining_secs: r.get(27)?,
-            created_at: r.get(28)?,
-            finished_at: r.get(29)?,
+            current_level: r.get(26)?,
+            level_ends_at: r.get(27)?,
+            paused_remaining_secs: r.get(28)?,
+            created_at: r.get(29)?,
+            finished_at: r.get(30)?,
         })),
         None => Ok(None),
     }
@@ -540,80 +566,67 @@ pub fn list_tournaments(conn: &Connection) -> Result<Vec<Tournament>> {
 }
 
 // ---------------------------------------------------------------------------
-// Seed data: home-game profiles, only when the DB is empty.
+// Seed data: GPB (Geoff's Poker Basement) tournament profiles, only when the
+// DB is empty.
+//
+// Formats are from Geoff's own documents (Sep 18, 2026 "Major Changes"
+// email, Nov 2 + Dec 1, 2026 emails, GPB newsletters/calendar): Saturday
+// tournaments twice monthly alternating bounty / non-bounty, one $100 and
+// one $120 per month, 4 of 24 yearly tournaments are PLO, September Main
+// Event $200. Every buy-in includes $5 to the Promotions Jackpot; all
+// tournaments are re-entry style (no rebuys, no add-ons), re-entry open
+// until the end of the first break (after level 7). 18-minute levels
+// starting at 50/100; first break 15 minutes after level 7.
+//
+// PLACEHOLDERS — not published in Geoff's documents, verify against his
+// actual clock before relying on them:
+//   * the exact blind progression steps below (only the 50/100 start,
+//     18-minute levels, and break after level 7 are confirmed),
+//   * ante size/start (BB ante from level 5 is a guess; Geoff uses antes
+//     in regular tournaments, size/start unpublished),
+//   * placement of the extra 5-minute breaks (after levels 4 and 11 here),
+//   * payout percentages (the auto table is generic).
 // ---------------------------------------------------------------------------
 
 /// (small_blind, big_blind, ante, duration_secs, is_break)
 type SeedLevel = (i64, i64, i64, i64, bool);
 
-fn nlhe_structure() -> Vec<SeedLevel> {
-    let lvl = |sb: i64, bb: i64, ante: i64| (sb, bb, ante, 20 * 60, false);
-    let brk = (0, 0, 0, 10 * 60, true);
+/// GPB blind structure: 18-minute levels from 50/100, BB ante from level 5
+/// (placeholder), extra 5-minute breaks after levels 4 and 11 (placeholder
+/// placement), 15-minute first break after level 7, 10-minute break after
+/// level 14. See the placeholder note above.
+fn gpb_structure() -> Vec<SeedLevel> {
+    let lvl = |sb: i64, bb: i64, ante: i64| (sb, bb, ante, 18 * 60, false);
+    let short_break = (0, 0, 0, 5 * 60, true);
     vec![
-        lvl(100, 200, 0),
-        lvl(200, 300, 0),
-        lvl(200, 400, 0),
-        lvl(300, 500, 0),
-        lvl(300, 600, 600),
-        lvl(400, 800, 800),
-        brk,
-        lvl(500, 1000, 1000),
-        lvl(600, 1200, 1200),
-        lvl(800, 1600, 1600),
-        lvl(1000, 2000, 2000),
-        lvl(1500, 2500, 2500),
-        lvl(1500, 3000, 3000),
-        brk,
-        lvl(2000, 4000, 4000),
-        lvl(3000, 5000, 5000),
-        lvl(3000, 6000, 6000),
-        lvl(4000, 8000, 8000),
-        lvl(5000, 10000, 10000),
-        lvl(6000, 12000, 12000),
-        brk,
-        lvl(8000, 16000, 16000),
-        lvl(10000, 20000, 20000),
-        lvl(15000, 25000, 25000),
-        lvl(15000, 30000, 30000),
-        lvl(20000, 40000, 40000),
-        lvl(25000, 50000, 50000),
-        lvl(30000, 60000, 60000),
-    ]
-}
-
-/// Pot-limit friendly: smaller blinds relative to stack, antes late.
-fn plo_structure() -> Vec<SeedLevel> {
-    let lvl = |sb: i64, bb: i64, ante: i64| (sb, bb, ante, 20 * 60, false);
-    let brk = (0, 0, 0, 10 * 60, true);
-    vec![
-        lvl(100, 200, 0),
-        lvl(100, 300, 0),
-        lvl(200, 400, 0),
-        lvl(200, 500, 0),
-        lvl(300, 600, 0),
-        lvl(400, 800, 0),
-        brk,
-        lvl(500, 1000, 0),
-        lvl(600, 1200, 0),
-        lvl(800, 1600, 0),
-        lvl(1000, 2000, 0),
-        lvl(1000, 2500, 0),
-        lvl(1500, 3000, 0),
-        brk,
-        lvl(2000, 4000, 0),
-        lvl(2500, 5000, 0),
-        lvl(3000, 6000, 0),
-        lvl(4000, 8000, 0),
-        lvl(5000, 10000, 0),
-        lvl(6000, 12000, 0),
-        brk,
-        lvl(8000, 16000, 0),
-        lvl(10000, 20000, 0),
-        lvl(15000, 25000, 0),
-        lvl(15000, 30000, 0),
-        lvl(20000, 40000, 0),
-        lvl(25000, 50000, 0),
-        lvl(30000, 60000, 0),
+        lvl(50, 100, 0),            // 1
+        lvl(100, 200, 0),           // 2
+        lvl(150, 300, 0),           // 3
+        lvl(200, 400, 0),           // 4
+        short_break,                // extra 5-min break (placeholder placement)
+        lvl(300, 600, 600),         // 5  (BB ante from here: placeholder)
+        lvl(400, 800, 800),         // 6
+        lvl(500, 1000, 1000),       // 7
+        (0, 0, 0, 15 * 60, true),   // first break, 15 min — re-entry closes after this
+        lvl(600, 1200, 1200),       // 8
+        lvl(800, 1600, 1600),       // 9
+        lvl(1000, 2000, 2000),      // 10
+        lvl(1500, 3000, 3000),      // 11
+        short_break,                // extra 5-min break (placeholder placement)
+        lvl(2000, 4000, 4000),      // 12
+        lvl(3000, 6000, 6000),      // 13
+        lvl(4000, 8000, 8000),      // 14
+        (0, 0, 0, 10 * 60, true),   // break, 10 min
+        lvl(5000, 10000, 10000),    // 15
+        lvl(6000, 12000, 12000),    // 16
+        lvl(8000, 16000, 16000),    // 17
+        lvl(10000, 20000, 20000),   // 18
+        lvl(15000, 30000, 30000),   // 19
+        lvl(20000, 40000, 40000),   // 20
+        lvl(25000, 50000, 50000),   // 21
+        lvl(30000, 60000, 60000),   // 22
+        lvl(40000, 80000, 80000),   // 23
+        lvl(50000, 100000, 100000), // 24
     ]
 }
 
@@ -626,10 +639,10 @@ fn insert_profile(
 ) -> Result<i64> {
     conn.execute(
         "INSERT INTO profiles (name, notes, game, buyin_cents, starting_stack, bounty_cents, \
-         rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
+         promo_cents, rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
          reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
          addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
         params![
             name,
             notes,
@@ -637,6 +650,7 @@ fn insert_profile(
             s.buyin_cents,
             s.starting_stack,
             s.bounty_cents,
+            s.promo_cents,
             s.rebuy_enabled as i64,
             s.rebuy_cost_cents,
             s.rebuy_chips,
@@ -671,63 +685,187 @@ fn seed(conn: &Connection) -> Result<()> {
         return Ok(());
     }
 
-    let base = Settings {
-        game: "NLHE".into(),
-        buyin_cents: 10_000,
-        starting_stack: 20_000,
+    // GPB common shape: $5 of every buy-in/re-entry to the Promotions
+    // Jackpot, re-entry (full buy-in, fresh stack, fresh bounty where
+    // applicable) open through level 7 / the first break, no rebuys or
+    // add-ons ever.
+    let gpb = |game: &str, buyin_cents: i64, bounty_cents: i64, stack: i64| Settings {
+        game: game.into(),
+        buyin_cents,
+        starting_stack: stack,
+        bounty_cents,
+        promo_cents: 500,
         reentry_enabled: true,
-        reentry_cost_cents: 10_000,
-        reentry_chips: 20_000,
-        reentry_max: 2,
-        reentry_until_level: 6,
+        reentry_cost_cents: buyin_cents,
+        reentry_chips: stack,
+        reentry_max: 0, // no cap stated by GPB; window closes after level 7
+        reentry_until_level: 7,
         ..Settings::default()
     };
+    let structure = gpb_structure();
 
     insert_profile(
         conn,
-        "Saturday NLHE",
-        "Saturday tournament. $100 buy-in, 20k stack, re-entry (max 2) through level 6, 20-minute levels, BB ante from level 5.",
-        &base,
-        &nlhe_structure(),
+        "GPB NLHE $100 Re-Entry",
+        "GPB Saturday tournament, \"$95/$5 Re-Entry\": $95 to the prize pool + $5 Promotions Jackpot. 25,000 stack, 18-min levels from 50/100, re-entry through level 7 (end of first break). No rebuys/add-ons.",
+        &gpb("NLHE", 10_000, 0, 25_000),
+        &structure,
     )?;
 
-    let bounty = Settings {
-        buyin_cents: 12_000,
-        bounty_cents: 2_500,
-        reentry_cost_cents: 12_000,
-        ..base.clone()
-    };
     insert_profile(
         conn,
-        "Saturday NLHE Bounty",
-        "Bounty week: $120 buy-in with a $25 bounty on every head. Re-entries carry a fresh bounty.",
-        &bounty,
-        &nlhe_structure(),
+        "GPB NLHE $120 Re-Entry",
+        "GPB Saturday tournament, \"$115/$5 Re-Entry\": $115 to the prize pool + $5 Promotions Jackpot. 30,000 stack, 18-min levels from 50/100, re-entry through level 7 (end of first break). No rebuys/add-ons.",
+        &gpb("NLHE", 12_000, 0, 30_000),
+        &structure,
     )?;
 
-    let plo = Settings {
-        game: "PLO".into(),
-        ..base.clone()
-    };
     insert_profile(
         conn,
-        "PLO Tournament",
-        "Pot-limit Omaha tournament. $100 buy-in, 20k stack, re-entry through level 6, 20-minute levels, no antes.",
-        &plo,
-        &plo_structure(),
+        "GPB NLHE $100 Bounty",
+        "GPB bounty Saturday, \"$70+$25/$5 Bounty\": $70 prize pool + $25 bounty + $5 Promotions Jackpot. 25,000 stack, re-entry through level 7 carries a fresh bounty. No rebuys/add-ons.",
+        &gpb("NLHE", 10_000, 2_500, 25_000),
+        &structure,
     )?;
 
+    insert_profile(
+        conn,
+        "GPB PLO $100 Re-Entry",
+        "GPB PLO tournament (4 of 24 yearly), \"$95/$5 PLO Re-Entry\": $95 prize pool + $5 Promotions Jackpot. 25,000 stack, 18-min levels, re-entry through level 7. No rebuys/add-ons.",
+        &gpb("PLO", 10_000, 0, 25_000),
+        &structure,
+    )?;
+
+    insert_profile(
+        conn,
+        "GPB PLO $120 Bounty",
+        "GPB PLO bounty tournament, \"$85+$30/$5 PLO Bounty\": $85 prize pool + $30 bounty + $5 Promotions Jackpot. 30,000 stack, re-entry through level 7 carries a fresh bounty. No rebuys/add-ons.",
+        &gpb("PLO", 12_000, 3_000, 30_000),
+        &structure,
+    )?;
+
+    insert_profile(
+        conn,
+        "GPB Main Event $200",
+        "GPB September Main Event: $200 buy-in ($5 to the Promotions Jackpot), 40,000 stack, 18-min levels from 50/100, re-entry through level 7. No rebuys/add-ons.",
+        &gpb("NLHE", 20_000, 0, 40_000),
+        &structure,
+    )?;
+
+    // Not a GPB format — kept because Drawmaha support was requested.
+    // Same structure/stacks as GPB $100, but no promo deduction.
     let drawmaha = Settings {
-        game: "Drawmaha".into(),
-        ..base.clone()
+        promo_cents: 0,
+        ..gpb("Drawmaha", 10_000, 0, 25_000)
     };
     insert_profile(
         conn,
-        "Drawmaha Tournament",
-        "Drawmaha tournament (Omaha + 2-7 triple draw split). $100 buy-in, 20k stack, re-entry through level 6, 20-minute levels.",
+        "Drawmaha $100",
+        "Drawmaha tournament (Omaha + 2-7 triple draw split). $100 buy-in, 25,000 stack, GPB-style 18-min structure, re-entry through level 7. No promo deduction, no rebuys/add-ons.",
         &drawmaha,
-        &plo_structure(),
+        &structure,
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_profiles_match_gpb_formats() {
+        let conn = open(":memory:").unwrap();
+        let profiles = list_profiles(&conn).unwrap();
+        let by_name = |name: &str| {
+            profiles
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing seed profile {name}"))
+        };
+
+        // (name, game, buyin, bounty, promo, stack)
+        let expected = [
+            ("GPB NLHE $100 Re-Entry", "NLHE", 10_000, 0, 500, 25_000),
+            ("GPB NLHE $120 Re-Entry", "NLHE", 12_000, 0, 500, 30_000),
+            ("GPB NLHE $100 Bounty", "NLHE", 10_000, 2_500, 500, 25_000),
+            ("GPB PLO $100 Re-Entry", "PLO", 10_000, 0, 500, 25_000),
+            ("GPB PLO $120 Bounty", "PLO", 12_000, 3_000, 500, 30_000),
+            ("GPB Main Event $200", "NLHE", 20_000, 0, 500, 40_000),
+            ("Drawmaha $100", "Drawmaha", 10_000, 0, 0, 25_000),
+        ];
+        assert_eq!(profiles.len(), expected.len());
+        for (name, game, buyin, bounty, promo, stack) in expected {
+            let p = by_name(name);
+            let s = &p.settings;
+            assert_eq!(s.game, game, "{name} game");
+            assert_eq!(s.buyin_cents, buyin, "{name} buyin");
+            assert_eq!(s.bounty_cents, bounty, "{name} bounty");
+            assert_eq!(s.promo_cents, promo, "{name} promo");
+            assert_eq!(s.starting_stack, stack, "{name} stack");
+            // GPB is re-entry only: full buy-in, fresh stack, through L7.
+            assert!(s.reentry_enabled, "{name} re-entry enabled");
+            assert_eq!(s.reentry_cost_cents, buyin, "{name} re-entry cost");
+            assert_eq!(s.reentry_chips, stack, "{name} re-entry chips");
+            assert_eq!(s.reentry_until_level, 7, "{name} re-entry window");
+            assert!(!s.rebuy_enabled, "{name} no rebuys");
+            assert!(!s.addon_enabled, "{name} no add-ons");
+        }
+    }
+
+    #[test]
+    fn gpb_structure_shape() {
+        let levels = gpb_structure();
+        let play: Vec<&SeedLevel> = levels.iter().filter(|l| !l.4).collect();
+        // 18-minute levels starting 50/100.
+        assert!(play.iter().all(|l| l.3 == 18 * 60));
+        assert_eq!((play[0].0, play[0].1), (50, 100));
+        // First real break: 15 minutes, immediately after play level 7.
+        let break_idx = levels
+            .iter()
+            .position(|l| l.4 && l.3 == 15 * 60)
+            .expect("15-min first break");
+        let play_before = levels[..break_idx].iter().filter(|l| !l.4).count();
+        assert_eq!(play_before, 7);
+        // Blinds strictly increase across play levels.
+        assert!(play.windows(2).all(|w| w[1].1 > w[0].1));
+    }
+
+    #[test]
+    fn migrate_adds_promo_cents_to_old_db() {
+        // Simulate a pre-promo database: profiles/tournaments without the
+        // promo_cents column, then run migrate().
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE profiles (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE tournaments (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             INSERT INTO profiles (name) VALUES ('old profile');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        for table in ["profiles", "tournaments"] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let names: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                names.iter().any(|n| n == "promo_cents"),
+                "{table} should gain promo_cents"
+            );
+        }
+        // Existing rows default to no promo deduction; migrate is idempotent.
+        let promo: i64 = conn
+            .query_row(
+                "SELECT promo_cents FROM profiles WHERE name='old profile'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(promo, 0);
+        migrate(&conn).unwrap();
+    }
 }

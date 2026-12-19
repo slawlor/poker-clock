@@ -62,15 +62,45 @@ impl AppState {
     }
 }
 
-fn level_json(l: &Level) -> Value {
+fn level_json(l: &Level, play_level_no: i64) -> Value {
     json!({
         "level_no": l.level_no,
+        // Play-level number (breaks don't count): the "Level N" players see,
+        // and what rebuy/re-entry "through level" windows refer to. For a
+        // break row this is the play level it follows.
+        "play_level_no": play_level_no,
         "small_blind": l.small_blind,
         "big_blind": l.big_blind,
         "ante": l.ante,
         "duration_secs": l.duration_secs,
         "is_break": l.is_break,
     })
+}
+
+/// Play-level number for each row of a structure, parallel to `levels`.
+/// Play rows count up from 1; a break row carries the number of the play
+/// level it follows (0 if the structure starts with a break).
+pub fn play_level_numbers(levels: &[Level]) -> Vec<i64> {
+    let mut n = 0;
+    levels
+        .iter()
+        .map(|l| {
+            if !l.is_break {
+                n += 1;
+            }
+            n
+        })
+        .collect()
+}
+
+/// The play level the clock is currently in (or, during a break, the play
+/// level that just finished). Re-entry "through level 7" therefore stays
+/// open through the break after level 7 and closes when level 8 starts.
+pub fn current_play_level(levels: &[Level], current_level: i64) -> i64 {
+    levels
+        .iter()
+        .filter(|l| l.level_no <= current_level && !l.is_break)
+        .count() as i64
 }
 
 /// Aggregate entry counts/amounts for a tournament.
@@ -140,8 +170,10 @@ impl Aggregates {
     }
 }
 
-fn window_open(enabled: bool, until_level: i64, current_level: i64) -> bool {
-    enabled && (until_level == 0 || current_level <= until_level)
+/// Is a rebuy/re-entry window open? `until_level` is a play level (breaks
+/// don't count); 0 means no limit.
+fn window_open(enabled: bool, until_level: i64, play_level: i64) -> bool {
+    enabled && (until_level == 0 || play_level <= until_level)
 }
 
 /// Full live state for a tournament — what clock screens render.
@@ -174,10 +206,21 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         _ => 0,
     };
 
-    let (prize_pool, bounty_pool) = money::pools(
+    let play_nos = play_level_numbers(&levels);
+    let play_no_of = |l: &Level| -> i64 {
+        levels
+            .iter()
+            .position(|x| x.level_no == l.level_no)
+            .map(|i| play_nos[i])
+            .unwrap_or(0)
+    };
+    let play_level = current_play_level(&levels, t.current_level);
+
+    let (prize_pool, bounty_pool, promo_pool) = money::pools(
         agg.total_amount_cents,
         agg.entries(),
         t.settings.bounty_cents,
+        t.settings.promo_cents,
     );
     let percents = money::payout_percents(&t.settings.payout_structure, agg.entries());
     let payout_amounts = money::compute_payouts(prize_pool, &percents);
@@ -204,9 +247,10 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "scheduled_at": t.scheduled_at,
         "season_id": t.season_id,
         "server_now": now,
-        "current_level": current.map(level_json),
-        "next_level": next.map(level_json),
-        "next_play_level": next_play.map(level_json),
+        "current_level": current.map(|l| level_json(l, play_no_of(l))),
+        "next_level": next.map(|l| level_json(l, play_no_of(l))),
+        "next_play_level": next_play.map(|l| level_json(l, play_no_of(l))),
+        "current_play_level": play_level,
         "seconds_remaining": seconds_remaining,
         "level_ends_at": t.level_ends_at,
         "players_remaining": agg.players_remaining,
@@ -219,16 +263,18 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "prize_pool_cents": prize_pool,
         "bounty_pool_cents": bounty_pool,
         "bounty_cents": t.settings.bounty_cents,
+        "promo_pool_cents": promo_pool,
+        "promo_cents": t.settings.promo_cents,
         "buyin_cents": t.settings.buyin_cents,
         "starting_stack": t.settings.starting_stack,
         "total_chips": agg.total_chips,
         "average_stack": average_stack,
         "payouts": payouts,
         "places_paid": payouts.len(),
-        "rebuy_open": window_open(t.settings.rebuy_enabled, t.settings.rebuy_until_level, t.current_level),
-        "reentry_open": window_open(t.settings.reentry_enabled, t.settings.reentry_until_level, t.current_level),
+        "rebuy_open": window_open(t.settings.rebuy_enabled, t.settings.rebuy_until_level, play_level),
+        "reentry_open": window_open(t.settings.reentry_enabled, t.settings.reentry_until_level, play_level),
         "addon_enabled": t.settings.addon_enabled,
-        "levels": levels.iter().map(level_json).collect::<Vec<_>>(),
+        "levels": levels.iter().zip(&play_nos).map(|(l, n)| level_json(l, *n)).collect::<Vec<_>>(),
         "players": players,
     }))
 }
@@ -447,5 +493,63 @@ mod tests {
         let (lvl, end) = advance_math(&levels(), 2, 2400, 2400);
         assert_eq!(lvl, 3);
         assert_eq!(end, 3600);
+    }
+
+    /// GPB-shaped structure: 5-min break after L4, 15-min break after L7.
+    /// Rows: 1-4 play, 5 break, 6-8 play (L5-L7), 9 break, 10 play (L8).
+    fn gpb_like_levels() -> Vec<Level> {
+        let play = |n: i64| Level {
+            level_no: n,
+            small_blind: 100,
+            big_blind: 200,
+            ante: 0,
+            duration_secs: 18 * 60,
+            is_break: false,
+        };
+        let brk = |n: i64, mins: i64| Level {
+            level_no: n,
+            small_blind: 0,
+            big_blind: 0,
+            ante: 0,
+            duration_secs: mins * 60,
+            is_break: true,
+        };
+        vec![
+            play(1),
+            play(2),
+            play(3),
+            play(4),
+            brk(5, 5),
+            play(6),
+            play(7),
+            play(8),
+            brk(9, 15),
+            play(10),
+        ]
+    }
+
+    #[test]
+    fn play_level_numbers_skip_breaks() {
+        assert_eq!(
+            play_level_numbers(&gpb_like_levels()),
+            vec![1, 2, 3, 4, 4, 5, 6, 7, 7, 8]
+        );
+    }
+
+    #[test]
+    fn reentry_window_uses_play_levels() {
+        let levels = gpb_like_levels();
+        // Through level 7: open during L7 (row 8) and the break after it
+        // (row 9), closed once L8 starts (row 10).
+        for row in [1, 5, 8, 9] {
+            assert!(
+                window_open(true, 7, current_play_level(&levels, row)),
+                "row {row} should be open"
+            );
+        }
+        assert!(!window_open(true, 7, current_play_level(&levels, 10)));
+        // Disabled / unlimited windows.
+        assert!(!window_open(false, 7, 1));
+        assert!(window_open(true, 0, 99));
     }
 }

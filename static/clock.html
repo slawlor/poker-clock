@@ -106,6 +106,7 @@
     <div class="stat"><div class="v" id="s-avg">—</div><div class="k">Average stack</div></div>
     <div class="stat"><div class="v" id="s-chips">—</div><div class="k">Chips in play</div></div>
     <div class="stat" id="s-bounty-wrap" style="display:none"><div class="v" id="s-bounty">—</div><div class="k">Bounty pool</div></div>
+    <div class="stat" id="s-promo-wrap" style="display:none"><div class="v" id="s-promo">—</div><div class="k">Promo jackpot</div></div>
   </div>
 </div>
 <div class="conn" id="conn"></div>
@@ -128,7 +129,7 @@ function render() {
 
   const lvl = t.current_level;
   document.getElementById("level").textContent =
-    lvl ? (lvl.is_break ? "Break" : "Level " + lvl.level_no) : "—";
+    lvl ? (lvl.is_break ? "Break" : "Level " + lvl.play_level_no) : "—";
 
   const breakNote = document.getElementById("break-note");
   const blindsEl = document.getElementById("blinds");
@@ -173,6 +174,14 @@ function render() {
       money(t.bounty_pool_cents) + " (" + money(t.bounty_cents) + " ea)";
   } else {
     bw.style.display = "none";
+  }
+  const pw = document.getElementById("s-promo-wrap");
+  if (t.promo_cents > 0) {
+    pw.style.display = "";
+    document.getElementById("s-promo").textContent =
+      money(t.promo_pool_cents) + " (" + money(t.promo_cents) + " ea)";
+  } else {
+    pw.style.display = "none";
   }
 
   document.querySelector("#payouts tbody").innerHTML = t.payouts.length

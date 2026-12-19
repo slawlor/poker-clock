@@ -23,6 +23,7 @@ document.getElementById("nav").innerHTML = nav("Profiles");
 function rulesSummary(p) {
   const bits = [];
   if (p.bounty_cents > 0) bits.push(money(p.bounty_cents) + " bounty");
+  if (p.promo_cents > 0) bits.push(money(p.promo_cents) + " promo");
   if (p.reentry_enabled) bits.push("re-entry " + money(p.reentry_cost_cents) +
     (p.reentry_max ? " ×" + p.reentry_max : "") +
     (p.reentry_until_level ? " thru L" + p.reentry_until_level : ""));

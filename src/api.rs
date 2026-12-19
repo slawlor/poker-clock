@@ -120,10 +120,11 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
                     )
                     .ok();
                 let agg = state::aggregates(&conn, t.id).map_err(internal)?;
-                let (prize_pool, _) = money::pools(
+                let (prize_pool, _, _) = money::pools(
                     agg.total_amount_cents,
                     agg.entries(),
                     t.settings.bounty_cents,
+                    t.settings.promo_cents,
                 );
                 recent.push(json!({
                     "id": t.id, "name": t.name, "game": t.settings.game,
@@ -392,17 +393,18 @@ fn write_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64
             let n = conn
                 .execute(
                     "UPDATE profiles SET name=?1, notes=?2, game=?3, buyin_cents=?4, starting_stack=?5, \
-                     bounty_cents=?6, rebuy_enabled=?7, rebuy_cost_cents=?8, rebuy_chips=?9, rebuy_max=?10, \
-                     rebuy_until_level=?11, reentry_enabled=?12, reentry_cost_cents=?13, reentry_chips=?14, \
-                     reentry_max=?15, reentry_until_level=?16, addon_enabled=?17, addon_cost_cents=?18, \
-                     addon_chips=?19, payout_structure=?20, points_formula=?21 WHERE id=?22",
+                     bounty_cents=?6, promo_cents=?7, rebuy_enabled=?8, rebuy_cost_cents=?9, rebuy_chips=?10, rebuy_max=?11, \
+                     rebuy_until_level=?12, reentry_enabled=?13, reentry_cost_cents=?14, reentry_chips=?15, \
+                     reentry_max=?16, reentry_until_level=?17, addon_enabled=?18, addon_cost_cents=?19, \
+                     addon_chips=?20, payout_structure=?21, points_formula=?22 WHERE id=?23",
                     params![
                         name, notes, s.game, s.buyin_cents, s.starting_stack, s.bounty_cents,
-                        s.rebuy_enabled as i64, s.rebuy_cost_cents, s.rebuy_chips, s.rebuy_max,
-                        s.rebuy_until_level, s.reentry_enabled as i64, s.reentry_cost_cents,
-                        s.reentry_chips, s.reentry_max, s.reentry_until_level,
-                        s.addon_enabled as i64, s.addon_cost_cents, s.addon_chips,
-                        s.payout_structure.to_string(), s.points_formula.to_string(), pid
+                        s.promo_cents, s.rebuy_enabled as i64, s.rebuy_cost_cents, s.rebuy_chips,
+                        s.rebuy_max, s.rebuy_until_level, s.reentry_enabled as i64,
+                        s.reentry_cost_cents, s.reentry_chips, s.reentry_max,
+                        s.reentry_until_level, s.addon_enabled as i64, s.addon_cost_cents,
+                        s.addon_chips, s.payout_structure.to_string(),
+                        s.points_formula.to_string(), pid
                     ],
                 )
                 .map_err(|e| internal(e.into()))?;
@@ -419,17 +421,18 @@ fn write_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64
         None => {
             conn.execute(
                 "INSERT INTO profiles (name, notes, game, buyin_cents, starting_stack, bounty_cents, \
-                 rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
+                 promo_cents, rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
                  reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
                  addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
                 params![
                     name, notes, s.game, s.buyin_cents, s.starting_stack, s.bounty_cents,
-                    s.rebuy_enabled as i64, s.rebuy_cost_cents, s.rebuy_chips, s.rebuy_max,
-                    s.rebuy_until_level, s.reentry_enabled as i64, s.reentry_cost_cents,
-                    s.reentry_chips, s.reentry_max, s.reentry_until_level,
-                    s.addon_enabled as i64, s.addon_cost_cents, s.addon_chips,
-                    s.payout_structure.to_string(), s.points_formula.to_string()
+                    s.promo_cents, s.rebuy_enabled as i64, s.rebuy_cost_cents, s.rebuy_chips,
+                    s.rebuy_max, s.rebuy_until_level, s.reentry_enabled as i64,
+                    s.reentry_cost_cents, s.reentry_chips, s.reentry_max,
+                    s.reentry_until_level, s.addon_enabled as i64, s.addon_cost_cents,
+                    s.addon_chips, s.payout_structure.to_string(),
+                    s.points_formula.to_string()
                 ],
             )
             .map_err(|e| internal(e.into()))?;
@@ -775,6 +778,7 @@ pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
             "season_id": t.season_id, "profile_id": t.profile_id,
             "buyin_cents": t.settings.buyin_cents,
             "bounty_cents": t.settings.bounty_cents,
+            "promo_cents": t.settings.promo_cents,
             "entries": agg.entries(),
             "players_remaining": agg.players_remaining,
         }));
@@ -827,18 +831,18 @@ pub async fn create_tournament(
 
     conn.execute(
         "INSERT INTO tournaments (profile_id, season_id, name, scheduled_at, status, game, \
-         buyin_cents, starting_stack, bounty_cents, rebuy_enabled, rebuy_cost_cents, rebuy_chips, \
-         rebuy_max, rebuy_until_level, reentry_enabled, reentry_cost_cents, reentry_chips, \
-         reentry_max, reentry_until_level, addon_enabled, addon_cost_cents, addon_chips, \
-         payout_structure, points_formula, current_level, created_at) \
-         VALUES (?1,?2,?3,?4,'scheduled',?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,1,?24)",
+         buyin_cents, starting_stack, bounty_cents, promo_cents, rebuy_enabled, rebuy_cost_cents, \
+         rebuy_chips, rebuy_max, rebuy_until_level, reentry_enabled, reentry_cost_cents, \
+         reentry_chips, reentry_max, reentry_until_level, addon_enabled, addon_cost_cents, \
+         addon_chips, payout_structure, points_formula, current_level, created_at) \
+         VALUES (?1,?2,?3,?4,'scheduled',?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,1,?25)",
         params![
             profile_id, season_id, name, scheduled_at, s.game, s.buyin_cents, s.starting_stack,
-            s.bounty_cents, s.rebuy_enabled as i64, s.rebuy_cost_cents, s.rebuy_chips,
-            s.rebuy_max, s.rebuy_until_level, s.reentry_enabled as i64, s.reentry_cost_cents,
-            s.reentry_chips, s.reentry_max, s.reentry_until_level, s.addon_enabled as i64,
-            s.addon_cost_cents, s.addon_chips, s.payout_structure.to_string(),
-            points_formula.to_string(), db::now_secs()
+            s.bounty_cents, s.promo_cents, s.rebuy_enabled as i64, s.rebuy_cost_cents,
+            s.rebuy_chips, s.rebuy_max, s.rebuy_until_level, s.reentry_enabled as i64,
+            s.reentry_cost_cents, s.reentry_chips, s.reentry_max, s.reentry_until_level,
+            s.addon_enabled as i64, s.addon_cost_cents, s.addon_chips,
+            s.payout_structure.to_string(), points_formula.to_string(), db::now_secs()
         ],
     )
     .map_err(|e| internal(e.into()))?;
@@ -1201,7 +1205,12 @@ pub async fn add_entry_endpoint(
             )
             .map_err(|e| internal(e.into()))
         };
-        let window = |until: i64| until == 0 || t.current_level <= until;
+        // "Through level N" counts play levels only (breaks don't count),
+        // so re-entry through level 7 stays open during the break after
+        // level 7 and closes when level 8 starts.
+        let levels = db::tournament_levels(&conn, id).map_err(internal)?;
+        let play_level = state::current_play_level(&levels, t.current_level);
+        let window = |until: i64| until == 0 || play_level <= until;
 
         match kind.as_str() {
             "rebuy" => {
@@ -1519,10 +1528,11 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
     if agg.unique_players == 0 {
         return Err(conflict("no players registered"));
     }
-    let (prize_pool, _) = money::pools(
+    let (prize_pool, _, _) = money::pools(
         agg.total_amount_cents,
         agg.entries(),
         t.settings.bounty_cents,
+        t.settings.promo_cents,
     );
     let percents = money::payout_percents(&t.settings.payout_structure, agg.entries());
     let payouts = money::compute_payouts(prize_pool, &percents);
