@@ -135,8 +135,9 @@ function updateCutoff(previous = Number(document.getElementById("registration").
 function updateSummary() {
   const total = levels.reduce((a, l) => a + l.duration_secs, 0);
   const play = levels.filter(l => !l.is_break).length;
+  const breaks = levels.length - play;
   document.getElementById("structure-summary").textContent =
-    play + " levels · " + (levels.length - play) + " breaks · " +
+    `${play} level${play === 1 ? "" : "s"} · ${breaks} break${breaks === 1 ? "" : "s"} · ` +
     Math.floor(total / 3600) + "h " + Math.floor(total % 3600 / 60) + "m" +
     (total % 60 ? " " + total % 60 + "s" : "");
 }

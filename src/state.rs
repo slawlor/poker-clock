@@ -512,9 +512,9 @@ mod tests {
         assert_eq!(end, 3600);
     }
 
-    /// GPB-shaped structure: 5-min break after L4, 15-min break after L7.
+    /// Example structure with 5-min break after L4, 15-min break after L7.
     /// Rows: 1-4 play, 5 break, 6-8 play (L5-L7), 9 break, 10 play (L8).
-    fn gpb_like_levels() -> Vec<Level> {
+    fn levels_with_breaks() -> Vec<Level> {
         let play = |n: i64| Level {
             level_no: n,
             small_blind: 100,
@@ -548,14 +548,14 @@ mod tests {
     #[test]
     fn play_level_numbers_skip_breaks() {
         assert_eq!(
-            play_level_numbers(&gpb_like_levels()),
+            play_level_numbers(&levels_with_breaks()),
             vec![1, 2, 3, 4, 4, 5, 6, 7, 7, 8]
         );
     }
 
     #[test]
     fn reentry_window_uses_play_levels() {
-        let levels = gpb_like_levels();
+        let levels = levels_with_breaks();
         // Through level 7: open during L7 (row 8) and the break after it
         // (row 9), closed once L8 starts (row 10).
         for row in [1, 5, 8, 9] {

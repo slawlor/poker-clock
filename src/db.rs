@@ -22,7 +22,13 @@ pub fn open(path: &str) -> Result<Connection> {
     migrate(&conn)?;
     let tx = conn.unchecked_transaction()?;
     seed(&tx)?;
-    upgrade_pot_limit_templates(&tx)?;
+    // Normalize legacy template names before matching their blind schedules.
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 2 {
+        update_template_labels(&tx)?;
+        upgrade_pot_limit_templates(&tx)?;
+        tx.pragma_update(None, "user_version", 2)?;
+    }
     tx.commit()?;
     Ok(conn)
 }
@@ -282,7 +288,7 @@ pub struct Settings {
     pub starting_stack: i64,
     pub bounty_cents: i64,
     /// Portion of each buy-in / re-entry that goes to a promotions jackpot
-    /// instead of the prize pool (GPB: $5 of every buy-in). 0 = none.
+    /// instead of the prize pool. 0 = none.
     pub promo_cents: i64,
     pub rebuy_enabled: bool,
     pub rebuy_cost_cents: i64,
@@ -597,36 +603,14 @@ pub fn list_tournaments(conn: &Connection) -> Result<Vec<Tournament>> {
 }
 
 // ---------------------------------------------------------------------------
-// Seed data: GPB (Geoff's Poker Basement) tournament profiles, only when the
-// DB is empty.
-//
-// Formats are from Geoff's own documents (Sep 18, 2026 "Major Changes"
-// email, Nov 2 + Dec 1, 2026 emails, GPB newsletters/calendar): Saturday
-// tournaments twice monthly alternating bounty / non-bounty, one $100 and
-// one $120 per month, 4 of 24 yearly tournaments are PLO, September Main
-// Event $200. Every buy-in includes $5 to the Promotions Jackpot; all
-// tournaments are re-entry style (no rebuys, no add-ons), re-entry open
-// until the end of the first break (after level 7). 18-minute levels
-// starting at 50/100; first break 15 minutes after level 7.
-//
-// PLACEHOLDERS — not published in Geoff's documents, verify against his
-// actual clock before relying on them:
-//   * the exact blind progression steps below (only the 50/100 start,
-//     18-minute levels, and break after level 7 are confirmed),
-//   * ante size/start (BB ante from level 5 is a guess; Geoff uses antes
-//     in regular tournaments, size/start unpublished),
-//   * placement of the extra 5-minute breaks (after levels 4 and 11 here),
-//   * payout percentages (the auto table is generic).
+// Built-in tournament templates
 // ---------------------------------------------------------------------------
 
 /// (small_blind, big_blind, ante, duration_secs, is_break)
 type SeedLevel = (i64, i64, i64, i64, bool);
 
-/// GPB blind structure: 18-minute levels from 50/100, BB ante from level 5
-/// (placeholder), extra 5-minute breaks after levels 4 and 11 (placeholder
-/// placement), 15-minute first break after level 7, 10-minute break after
-/// level 14. See the placeholder note above.
-fn gpb_structure() -> Vec<SeedLevel> {
+/// Standard 18-minute levels, with a big-blind ante from level 5.
+fn standard_structure() -> Vec<SeedLevel> {
     let lvl = |sb: i64, bb: i64, ante: i64| (sb, bb, ante, 18 * 60, false);
     let short_break = (0, 0, 0, 5 * 60, true);
     vec![
@@ -717,13 +701,12 @@ fn upgrade_pot_limit_templates(conn: &Connection) -> Result<()> {
     if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 1 {
         return Ok(());
     }
-    let original = gpb_structure();
+    let original = standard_structure();
     let profiles = list_profiles(conn)?;
     for p in &profiles {
         if !matches!(
             (p.name.as_str(), p.settings.game.as_str()),
-            ("GPB PLO $100 Re-Entry" | "GPB PLO $120 Bounty", "PLO")
-                | ("Drawmaha $100", "Drawmaha")
+            ("PLO $100 Re-Entry" | "PLO $120 Bounty", "PLO") | ("Drawmaha $100", "Drawmaha")
         ) {
             continue;
         }
@@ -751,7 +734,7 @@ fn upgrade_pot_limit_templates(conn: &Connection) -> Result<()> {
 }
 
 fn pot_limit_structure() -> Vec<SeedLevel> {
-    gpb_structure()
+    standard_structure()
         .into_iter()
         .map(|(_, bb, _, duration, is_break)| (bb, bb, 0, duration, is_break))
         .collect()
@@ -771,94 +754,113 @@ fn insert_plo5(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Name, game, buy-in cents, bounty cents, starting chips, description.
+const DEFAULT_PROFILES: &[(&str, &str, i64, i64, i64, &str)] = &[
+    (
+        "NLHE $100 Re-Entry",
+        "NLHE",
+        10_000,
+        0,
+        25_000,
+        "$95 to the prize pool and $5 to promotions per entry.",
+    ),
+    (
+        "NLHE $120 Re-Entry",
+        "NLHE",
+        12_000,
+        0,
+        30_000,
+        "$115 to the prize pool and $5 to promotions per entry.",
+    ),
+    (
+        "NLHE $100 Bounty",
+        "NLHE",
+        10_000,
+        2_500,
+        25_000,
+        "$70 to the prize pool, $25 bounty and $5 to promotions per entry.",
+    ),
+    (
+        "PLO $100 Re-Entry",
+        "PLO",
+        10_000,
+        0,
+        25_000,
+        "Pot-limit Omaha with equal blinds, no ante and $5 to promotions per entry.",
+    ),
+    (
+        "PLO $120 Bounty",
+        "PLO",
+        12_000,
+        3_000,
+        30_000,
+        "Pot-limit Omaha with equal blinds, no ante, a $30 bounty and $5 to promotions per entry.",
+    ),
+    (
+        "Main Event $200",
+        "NLHE",
+        20_000,
+        0,
+        40_000,
+        "Deep-stack hold’em with 40,000 chips and $5 to promotions per entry.",
+    ),
+    (
+        "Drawmaha $100",
+        "Drawmaha",
+        10_000,
+        0,
+        25_000,
+        "Split pot between Omaha and 2-7 triple draw. Equal blinds and no ante.",
+    ),
+];
+
+// Older built-ins shared a three-letter club prefix in the name and notes.
+// Match the stock metadata without changing tournament snapshots or schedules.
+fn update_template_labels(conn: &Connection) -> Result<()> {
+    for &(name, game, _, _, _, notes) in DEFAULT_PROFILES {
+        conn.execute(
+            "UPDATE profiles SET name=?1, notes=?2
+             WHERE game=?3 AND (
+                (name GLOB '[A-Z][A-Z][A-Z] ' || ?1
+                 AND substr(notes,1,4)=substr(name,1,4)
+                 AND notes LIKE '%Promotions Jackpot%No rebuys/add-ons.')
+                OR (name=?1 AND game='Drawmaha' AND notes LIKE
+                    'Drawmaha tournament (Omaha + 2-7 triple draw split). $100 buy-in, 25,000 stack, ___-style 18-min structure, re-entry through level 7. No promo deduction, no rebuys/add-ons.')
+             )",
+            params![name,notes,game],
+        )?;
+    }
+    Ok(())
+}
+
 fn seed(conn: &Connection) -> Result<()> {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM profiles", [], |r| r.get(0))?;
     if count > 0 {
         return Ok(());
     }
 
-    // GPB common shape: $5 of every buy-in/re-entry to the Promotions
-    // Jackpot, re-entry (full buy-in, fresh stack, fresh bounty where
-    // applicable) open through level 7 / the first break, no rebuys or
-    // add-ons ever.
-    let gpb = |game: &str, buyin_cents: i64, bounty_cents: i64, stack: i64| Settings {
-        game: game.into(),
-        buyin_cents,
-        starting_stack: stack,
-        bounty_cents,
-        promo_cents: 500,
-        reentry_enabled: true,
-        reentry_cost_cents: buyin_cents,
-        reentry_chips: stack,
-        reentry_max: 0, // no cap stated by GPB; window closes after level 7
-        reentry_until_level: 7,
-        ..Settings::default()
-    };
-    let structure = gpb_structure();
+    let standard = standard_structure();
     let pot_limit = pot_limit_structure();
-
-    insert_profile(
-        conn,
-        "GPB NLHE $100 Re-Entry",
-        "GPB Saturday tournament, \"$95/$5 Re-Entry\": $95 to the prize pool + $5 Promotions Jackpot. 25,000 stack, 18-min levels from 50/100, re-entry through level 7 (end of first break). No rebuys/add-ons.",
-        &gpb("NLHE", 10_000, 0, 25_000),
-        &structure,
-    )?;
-
-    insert_profile(
-        conn,
-        "GPB NLHE $120 Re-Entry",
-        "GPB Saturday tournament, \"$115/$5 Re-Entry\": $115 to the prize pool + $5 Promotions Jackpot. 30,000 stack, 18-min levels from 50/100, re-entry through level 7 (end of first break). No rebuys/add-ons.",
-        &gpb("NLHE", 12_000, 0, 30_000),
-        &structure,
-    )?;
-
-    insert_profile(
-        conn,
-        "GPB NLHE $100 Bounty",
-        "GPB bounty Saturday, \"$70+$25/$5 Bounty\": $70 prize pool + $25 bounty + $5 Promotions Jackpot. 25,000 stack, re-entry through level 7 carries a fresh bounty. No rebuys/add-ons.",
-        &gpb("NLHE", 10_000, 2_500, 25_000),
-        &structure,
-    )?;
-
-    insert_profile(
-        conn,
-        "GPB PLO $100 Re-Entry",
-        "GPB PLO tournament (4 of 24 yearly), \"$95/$5 PLO Re-Entry\": $95 prize pool + $5 Promotions Jackpot. 25,000 stack, 18-min levels, re-entry through level 7. No rebuys/add-ons.",
-        &gpb("PLO", 10_000, 0, 25_000),
-        &pot_limit,
-    )?;
-
-    insert_profile(
-        conn,
-        "GPB PLO $120 Bounty",
-        "GPB PLO bounty tournament, \"$85+$30/$5 PLO Bounty\": $85 prize pool + $30 bounty + $5 Promotions Jackpot. 30,000 stack, re-entry through level 7 carries a fresh bounty. No rebuys/add-ons.",
-        &gpb("PLO", 12_000, 3_000, 30_000),
-        &pot_limit,
-    )?;
-
-    insert_profile(
-        conn,
-        "GPB Main Event $200",
-        "GPB September Main Event: $200 buy-in ($5 to the Promotions Jackpot), 40,000 stack, 18-min levels from 50/100, re-entry through level 7. No rebuys/add-ons.",
-        &gpb("NLHE", 20_000, 0, 40_000),
-        &structure,
-    )?;
-
-    // Not a GPB format — kept because Drawmaha support was requested.
-    // Same structure/stacks as GPB $100, but no promo deduction.
-    let drawmaha = Settings {
-        promo_cents: 0,
-        ..gpb("Drawmaha", 10_000, 0, 25_000)
-    };
-    insert_profile(
-        conn,
-        "Drawmaha $100",
-        "Drawmaha tournament (Omaha + 2-7 triple draw split). $100 buy-in, 25,000 stack, GPB-style 18-min structure, re-entry through level 7. No promo deduction, no rebuys/add-ons.",
-        &drawmaha,
-        &pot_limit,
-    )?;
-
+    for &(name, game, price, bounty, stack, notes) in DEFAULT_PROFILES {
+        let settings = Settings {
+            game: game.into(),
+            buyin_cents: price,
+            starting_stack: stack,
+            bounty_cents: bounty,
+            promo_cents: if game == "Drawmaha" { 0 } else { 500 },
+            reentry_enabled: true,
+            reentry_cost_cents: price,
+            reentry_chips: stack,
+            reentry_until_level: 7,
+            ..Settings::default()
+        };
+        let levels = if game == "NLHE" {
+            &standard
+        } else {
+            &pot_limit
+        };
+        insert_profile(conn, name, notes, &settings, levels)?;
+    }
     insert_plo5(conn)
 }
 
@@ -867,7 +869,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seed_profiles_match_gpb_formats() {
+    fn seed_profiles_match_defaults() {
         let conn = open(":memory:").unwrap();
         let profiles = list_profiles(&conn).unwrap();
         let by_name = |name: &str| {
@@ -879,12 +881,12 @@ mod tests {
 
         // (name, game, buyin, bounty, promo, stack)
         let expected = [
-            ("GPB NLHE $100 Re-Entry", "NLHE", 10_000, 0, 500, 25_000),
-            ("GPB NLHE $120 Re-Entry", "NLHE", 12_000, 0, 500, 30_000),
-            ("GPB NLHE $100 Bounty", "NLHE", 10_000, 2_500, 500, 25_000),
-            ("GPB PLO $100 Re-Entry", "PLO", 10_000, 0, 500, 25_000),
-            ("GPB PLO $120 Bounty", "PLO", 12_000, 3_000, 500, 30_000),
-            ("GPB Main Event $200", "NLHE", 20_000, 0, 500, 40_000),
+            ("NLHE $100 Re-Entry", "NLHE", 10_000, 0, 500, 25_000),
+            ("NLHE $120 Re-Entry", "NLHE", 12_000, 0, 500, 30_000),
+            ("NLHE $100 Bounty", "NLHE", 10_000, 2_500, 500, 25_000),
+            ("PLO $100 Re-Entry", "PLO", 10_000, 0, 500, 25_000),
+            ("PLO $120 Bounty", "PLO", 12_000, 3_000, 500, 30_000),
+            ("Main Event $200", "NLHE", 20_000, 0, 500, 40_000),
             ("Drawmaha $100", "Drawmaha", 10_000, 0, 0, 25_000),
             ("PLO5 $100", "PLO5", 10_000, 0, 0, 25_000),
         ];
@@ -908,7 +910,7 @@ mod tests {
             assert_eq!(s.bounty_cents, bounty, "{name} bounty");
             assert_eq!(s.promo_cents, promo, "{name} promo");
             assert_eq!(s.starting_stack, stack, "{name} stack");
-            // GPB is re-entry only: full buy-in, fresh stack, through L7.
+            // Default re-entry rules: full buy-in, fresh stack, through L7.
             assert!(s.reentry_enabled, "{name} re-entry enabled");
             assert_eq!(s.reentry_cost_cents, buyin, "{name} re-entry cost");
             assert_eq!(s.reentry_chips, stack, "{name} re-entry chips");
@@ -919,6 +921,38 @@ mod tests {
     }
 
     #[test]
+    fn legacy_template_labels_preserve_custom_notes_and_levels() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let levels = standard_structure();
+        let settings = Settings::default();
+        let stock = insert_profile(
+            &conn,
+            "ABC NLHE $100 Re-Entry",
+            "ABC Saturday tournament, $5 Promotions Jackpot. No rebuys/add-ons.",
+            &settings,
+            &levels,
+        )
+        .unwrap();
+        let custom = insert_profile(
+            &conn,
+            "ABC NLHE $100 Bounty",
+            "My custom notes",
+            &settings,
+            &levels,
+        )
+        .unwrap();
+        update_template_labels(&conn).unwrap();
+        let profile = get_profile(&conn, stock).unwrap().unwrap();
+        assert_eq!(profile.name, "NLHE $100 Re-Entry");
+        assert_eq!(profile.notes, DEFAULT_PROFILES[0].5);
+        assert_eq!(profile.levels.len(), levels.len());
+        let unchanged = get_profile(&conn, custom).unwrap().unwrap();
+        assert_eq!(unchanged.name, "ABC NLHE $100 Bounty");
+        assert_eq!(unchanged.notes, "My custom notes");
+    }
+
+    #[test]
     fn upgrade_converts_only_original_schedules_once() {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
@@ -926,10 +960,10 @@ mod tests {
             game: "PLO".into(),
             ..Default::default()
         };
-        let mut levels = gpb_structure();
-        let stock = insert_profile(&conn, "GPB PLO $100 Re-Entry", "", &settings, &levels).unwrap();
+        let mut levels = standard_structure();
+        let stock = insert_profile(&conn, "PLO $100 Re-Entry", "", &settings, &levels).unwrap();
         levels[0].3 = 900;
-        let custom = insert_profile(&conn, "GPB PLO $120 Bounty", "", &settings, &levels).unwrap();
+        let custom = insert_profile(&conn, "PLO $120 Bounty", "", &settings, &levels).unwrap();
         upgrade_pot_limit_templates(&conn).unwrap();
         assert_eq!(profile_levels(&conn, stock).unwrap()[0].small_blind, 100);
         assert_eq!(profile_levels(&conn, custom).unwrap()[0].small_blind, 50);
@@ -938,8 +972,8 @@ mod tests {
     }
 
     #[test]
-    fn gpb_structure_shape() {
-        let levels = gpb_structure();
+    fn standard_structure_shape() {
+        let levels = standard_structure();
         let play: Vec<&SeedLevel> = levels.iter().filter(|l| !l.4).collect();
         // 18-minute levels starting 50/100.
         assert!(play.iter().all(|l| l.3 == 18 * 60));

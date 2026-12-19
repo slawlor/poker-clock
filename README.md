@@ -6,9 +6,9 @@ re-entries / add-ons / bounties, computes payouts, and keeps season-long
 points standings — all in one SQLite file, served as a web UI you can put
 on the TV and drive from your phone.
 
-Tournaments only (no cash-game features). The seed profiles match the
-GPB (Geoff's Poker Basement) Saturday formats — see
-[GPB formats](#gpb-formats) below.
+![Live tournament clock showing blinds, registration and break countdowns, payouts and player bounties](docs/screenshots/clock.png)
+
+[Get started](#running) · [Tournament setup](#tournament-setup-and-late-registration) · [Import and export](#portable-imports-and-exports)
 
 ## Features
 
@@ -41,72 +41,6 @@ GPB (Geoff's Poker Basement) Saturday formats — see
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
   handy on a home LAN.
-
-Seeded on first run (profiles only, no players): the GPB formats below,
-plus **Drawmaha $100** and **PLO5 $100** profiles.
-
-## GPB formats
-
-The seed profiles match Geoff's Poker Basement (GPB), per Geoff's own
-documents (Sep 18, 2026 "Major Changes" email, Nov 2 + Dec 1, 2026
-emails, GPB newsletters/calendar):
-
-- Saturday tournaments twice monthly, alternating bounty / non-bounty;
-  one $100 and one $120 per month; 4 of 24 yearly tournaments are PLO;
-  September Main Event is $200.
-- **Every buy-in includes $5 to the Promotions Jackpot**, deducted from
-  the prize pool. Geoff's notation: `"$95/$5 Re-Entry"` = $100 total
-  ($95 prize + $5 promo); `"$70+$25/$5 Bounty"` = $100 ($70 prize + $25
-  bounty + $5 promo); `"$85+$30/$5 PLO Bounty"` = $120; `"$115/$5
-  Re-Entry"` = $120. The app models this as `promo_cents` on the profile,
-  carved out of every buy-in and re-entry, with the running promo total
-  shown on the clock and in the control room.
-- Starting stacks: $100 tournaments 25,000; $120 tournaments 30,000;
-  Main Event 40,000.
-- All tournaments are re-entry style — **no rebuys, no add-ons, ever**.
-  Re-entry (full buy-in, fresh stack, fresh bounty in bounty events) is
-  open until the end of the first break. "Through level N" windows count
-  play levels only (breaks don't count), so re-entry through level 7
-  stays open during the break after level 7 and closes when level 8
-  starts.
-- 18-minute NLHE blind levels starting at 50/100 (12 → 20 min in October 2026,
-  then 18 from November; confirmed as the new normal in December). First
-  break after level 7, 15 minutes; extra 5-minute breaks are inserted
-  between the "real" breaks. Antes are used in regular tournaments.
-
-Seeded profiles: **GPB NLHE $100 Re-Entry**, **GPB NLHE $120 Re-Entry**,
-**GPB NLHE $100 Bounty** ($25 bounty), **GPB PLO $100 Re-Entry**,
-**GPB PLO $120 Bounty** ($30 bounty), **GPB Main Event $200**, and
-**Drawmaha $100** and **PLO5 $100** (both without a promo deduction).
-
-The PLO, PLO5 and Drawmaha templates use **equal blinds and no ante**.
-They start at 100/100 and keep the same big-blind progression and breaks
-as NLHE. The first startup upgrades unchanged stock PLO and Drawmaha
-schedules and adds PLO5. Custom schedules and tournament snapshots stay
-intact. In the profile editor, choosing a pot-limit game applies this rule.
-You can also apply it manually under **Blind structure**.
-
-### Placeholders — unverified against Geoff's actual clock
-
-Geoff's documents don't publish these, so the seeds use reasonable
-stand-ins. Verify and edit the profiles once the real numbers are known:
-
-- **Blind progression steps** beyond the confirmed 50/100 start (the seed
-  uses 50/100, 100/200, 150/300, 200/400, 300/600, 400/800, 500/1000,
-  break, 600/1200, …, 50000/100000).
-- **NLHE ante size and start level** (seed: big-blind ante from level 5).
-- **Placement of the extra 5-minute breaks** (seed: after levels 4
-  and 11).
-- **Payout percentages** (seed: the generic auto table, ~top 15% paid).
-
-### Not yet modelled
-
-- **Christmas Tournament** ($100 = $37 prize + $24 progressive bounty +
-  $24 Twelve Hands promo + $10 Three Kings promo + $5 Promotions
-  Jackpot; 25,000 chips; re-entry before the first break plus
-  surrender-and-re-enter at the break; mandatory straddle; no antes).
-  Progressive bounties are available separately.
-- **"$35+$80/$5 Eight Bounties"** ($120 special format).
 
 ## Running
 
@@ -179,12 +113,13 @@ Optional columns are `nickname,email,notes,active,created_at`. Use true or
 false for active and Unix seconds for creation time. The Data page offers
 a blank CSV. CSV transfers roster information only.
 
+![Import preview showing new and matching records before saving](docs/screenshots/import-preview.png)
+
 ### SQLite backup
 
 Everything lives in the single SQLite file at `DATABASE_PATH`. Back it up
 by copying the file (stop the server first, or use
-`sqlite3 poker-clock.db ".backup backup.db"`). Delete the file to start
-fresh — schema and seed profiles are recreated on startup. Databases from
+`sqlite3 poker-clock.db ".backup backup.db"`). Databases from
 older versions are upgraded in place on startup (new columns are added
 with defaults; existing profiles/tournaments keep working, with a $0
 promo portion until edited).
@@ -207,7 +142,12 @@ the clock can reopen registration. The final level repeats until the event
 ends, so choosing that level keeps registration open until the end.
 Re-entry and rebuy windows are independent.
 
+![Tournament setup with a late registration cutoff, equal pot-limit blinds and a scheduled break](docs/screenshots/tournament-setup.png)
+
 ## Running the room
+
+![Control room with live clock controls, player registration and two balanced tables](docs/screenshots/control-room.png)
+
 
 - **Check in** and **Waitlist** track arrivals without taking money or
   adding chips. Buy in from either list before registration closes. The
@@ -311,7 +251,7 @@ Single Rust binary ([axum](https://github.com/tokio-rs/axum) + tokio,
 [rusqlite](https://github.com/rusqlite/rusqlite) with bundled SQLite):
 
 - `src/main.rs` — config, routes, startup
-- `src/db.rs` — schema/migrations, row types, seed profiles
+- `src/db.rs` — SQLite schema, migrations and row types
 - `src/state.rs` — server-authoritative clock engine (250 ms tick,
   drift-free level advance), live state computation, WebSocket broadcast hub
 - `src/money.rs` — payout tables, pool math, points formulas (unit-tested)

@@ -128,7 +128,7 @@ pub fn points_for(config: &Value, entries: i64, place: i64) -> f64 {
 /// Prize pool, bounty pool and promo-jackpot total from entry aggregates.
 /// Bounty and promo portions are carved out of each buy-in / re-entry only
 /// (rebuys and add-ons contribute their full amount to the prize pool).
-/// GPB example: "$70+$25/$5 Bounty" — of each $100 entry, $70 is prize
+/// Example: "$70+$25/$5 Bounty" — of each $100 entry, $70 is prize
 /// pool, $25 bounty, $5 Promotions Jackpot.
 pub fn pools(
     total_entry_amount_cents: i64,
@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn pools_carve_out_promo() {
-        // GPB "$95/$5 Re-Entry": 8 × $100, $5 promo each.
+        // "$95/$5 Re-Entry": 8 × $100, $5 promo each.
         let (prize, bounty, promo) = pools(80_000, 8, 0, 500);
         assert_eq!(prize, 76_000); // 8 × $95
         assert_eq!(bounty, 0);
@@ -259,7 +259,7 @@ mod tests {
 
     #[test]
     fn pools_carve_out_bounty_and_promo() {
-        // GPB "$70+$25/$5 Bounty": 8 × $100.
+        // "$70+$25/$5 Bounty": 8 × $100.
         let (prize, bounty, promo) = pools(80_000, 8, 2_500, 500);
         assert_eq!(prize, 56_000); // 8 × $70
         assert_eq!(bounty, 20_000); // 8 × $25

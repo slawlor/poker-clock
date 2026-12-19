@@ -199,7 +199,7 @@ async function transfer(apply) {
       <table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th></tr>
       ${Object.entries(categories).map(([key,title])=>`<tr><td>${title}</td><td class="num">${report[key].added}</td><td class="num">${report[key].matched}</td></tr>`).join("")}</table>
       <p>${report.entries} entries · ${report.results} results · ${report.bounties} knockouts · ${report.arrivals} arrivals</p>
-      ${report.paused ? `<p>${report.paused} running clock(s) restored paused.</p>` : ""}
+      ${report.paused ? `<p>${report.paused} running clock${report.paused === 1 ? "" : "s"} ${apply ? "imported" : "will import"} paused.</p>` : ""}
       <p class="muted">Identical roster details, templates and seasons are reused. Changed details create separate records.</p>
       ${report.skipped.length ? `<p>Skipped tournaments with matching names, dates and creation times, including any later changes: ${report.skipped.map(esc).join(", ")}</p>` : ""}
       ${!apply && !added ? "<p>Nothing new to import.</p>" : ""}`;
