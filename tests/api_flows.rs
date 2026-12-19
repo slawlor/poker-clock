@@ -792,3 +792,113 @@ fn season_standings_best_n() {
     assert!(csv.starts_with("rank,player,points,events,wins,top3,cashes,spent,won,net\n"));
     assert_eq!(csv.lines().count(), 4);
 }
+
+#[test]
+fn pwa_manifest_service_worker_and_icons_are_served() {
+    let server = Server::start(None);
+
+    // Manifest: parses, carries the installability fields, and every
+    // icon it names actually exists at the promised size.
+    let (status, headers, body) =
+        server.raw("GET", "/manifest.webmanifest", None, "application/json");
+    assert_eq!(status, 200);
+    assert!(
+        headers["content-type"].contains("application/manifest+json"),
+        "manifest content type: {}",
+        headers["content-type"]
+    );
+    let manifest: Value = serde_json::from_slice(&body).expect("manifest is JSON");
+    assert_eq!(manifest["name"], "Poker Clock");
+    assert_eq!(manifest["short_name"], "Poker Clock");
+    assert_eq!(manifest["start_url"], "/");
+    assert_eq!(manifest["scope"], "/");
+    assert_eq!(manifest["display"], "standalone");
+    assert_eq!(manifest["orientation"], "any");
+    assert_eq!(manifest["theme_color"], "#0d1117");
+    assert_eq!(manifest["background_color"], "#0d1117");
+    let icons = manifest["icons"].as_array().expect("manifest icons");
+    let mut purposes = Vec::new();
+    for icon in icons {
+        let src = icon["src"].as_str().expect("icon src");
+        let sizes = icon["sizes"].as_str().expect("icon sizes");
+        purposes.push(icon["purpose"].as_str().unwrap_or("any").to_string());
+        let (status, headers, body) = server.raw("GET", src, None, "image/png");
+        assert_eq!(status, 200, "GET {src}");
+        assert_eq!(headers["content-type"], "image/png", "GET {src}");
+        assert!(
+            headers["cache-control"].contains("max-age="),
+            "icon cache header: {}",
+            headers["cache-control"]
+        );
+        // PNG signature + IHDR dimensions match the manifest claim.
+        assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n", "GET {src} is a PNG");
+        let width = u32::from_be_bytes(body[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(body[20..24].try_into().unwrap());
+        assert_eq!(format!("{width}x{height}"), sizes, "GET {src} size");
+    }
+    assert!(purposes.iter().any(|p| p == "maskable"), "maskable icon");
+    assert!(
+        icons.iter().any(|i| i["sizes"] == "192x192")
+            && icons.iter().any(|i| i["sizes"] == "512x512"),
+        "192 and 512 icons for installability"
+    );
+
+    // Apple touch icon (iOS ignores the manifest for home-screen adds).
+    let (status, headers, body) = server.raw(
+        "GET",
+        "/static/icons/apple-touch-icon.png",
+        None,
+        "image/png",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(headers["content-type"], "image/png");
+    let width = u32::from_be_bytes(body[16..20].try_into().unwrap());
+    assert_eq!(width, 180);
+
+    // Service worker: root scope, never HTTP-cached, and it must not
+    // cache live data.
+    let (status, headers, body) = server.raw("GET", "/sw.js", None, "text/javascript");
+    assert_eq!(status, 200);
+    assert!(
+        headers["content-type"].contains("javascript"),
+        "sw content type: {}",
+        headers["content-type"]
+    );
+    assert_eq!(headers["cache-control"], "no-cache");
+    assert_eq!(headers["service-worker-allowed"], "/");
+    let sw = String::from_utf8(body).unwrap();
+    assert!(
+        sw.contains("addEventListener(\"fetch\""),
+        "sw fetch handler"
+    );
+    assert!(sw.contains("\"/api/\""), "sw excludes the API from caching");
+    assert!(sw.contains("/offline.html"), "sw knows the offline page");
+
+    // Offline fallback page.
+    let (status, _, body) = server.raw("GET", "/offline.html", None, "text/html");
+    assert_eq!(status, 200);
+    let offline = String::from_utf8(body).unwrap();
+    assert!(
+        offline.contains("same Wi-Fi"),
+        "offline page explains itself"
+    );
+
+    // Pages link the manifest and carry the install meta tags; the
+    // clock keeps the display awake.
+    let (status, _, body) = server.raw("GET", "/", None, "text/html");
+    assert_eq!(status, 200);
+    let dashboard = String::from_utf8(body).unwrap();
+    assert!(dashboard.contains(r#"<link rel="manifest" href="/manifest.webmanifest">"#));
+    assert!(dashboard.contains("theme-color"));
+    assert!(dashboard.contains("apple-touch-icon"));
+    assert!(
+        dashboard.contains("install-card"),
+        "dashboard install offer"
+    );
+
+    let (status, _, body) = server.raw("GET", "/clock/1", None, "text/html");
+    assert_eq!(status, 200);
+    let clock = String::from_utf8(body).unwrap();
+    assert!(clock.contains("manifest.webmanifest"));
+    assert!(clock.contains("wakeLock"), "clock keeps the screen awake");
+}

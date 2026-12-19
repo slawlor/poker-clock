@@ -3,6 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <title>Tournament Clock</title>
 <link rel="icon" href="/favicon.ico">
 <style>
@@ -636,6 +643,24 @@ function updatePanels(t) {
   }
   showPanel(t);
 }
+
+// Keep the display awake: a TV/tablet clock that sleeps mid-level is
+// worse than useless. Wake Lock needs a secure context (HTTPS or
+// localhost) and a visible page; where unsupported this is a no-op.
+// The lock is released by the OS whenever the page is hidden, so
+// re-acquire on return. On by default — there is no per-tournament
+// setting for it, since a sleeping clock is never what the host wants.
+let wakeLock = null;
+async function keepAwake() {
+  if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+  } catch (_) { /* denied or unsupported: carry on */ }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") keepAwake();
+});
+keepAwake();
 
 // A user gesture unlocks audio on this display only.
 let audio, sound = false, previousRow, previousSeconds;

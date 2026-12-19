@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Installable web app (PWA): web app manifest with spade icons
+  (including maskable and Apple touch icons), service worker with an
+  offline fallback page, and a dismissible install offer on the
+  dashboard (with iOS Share-sheet guidance). The server still runs on
+  the LAN host; API and WebSocket traffic is never cached. Note the
+  browser secure-context rule: the install prompt and offline shell
+  need HTTPS or localhost, while iOS home-screen adds work over plain
+  LAN HTTP.
+- Clock display holds a screen wake lock where supported, so tablets
+  and TV sticks showing the clock don't sleep mid-level.
+
 ## v0.2.0 — 2026-12-19
 
 ### Features
