@@ -56,6 +56,12 @@ on the TV and drive from your phone.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
   handy on a home LAN.
+- **Club logo**: upload a PNG, JPEG, WebP or SVG (up to 2 MiB, checked by
+  content) under **Admin → Club logo**. It shows on the clock display,
+  dashboard and admin header, is stored in the database (survives
+  restarts and the Docker volume), and travels in all-data JSON exports.
+  Replace or remove it from the same card; no logo means the plain
+  wordmark, as before.
 
 ## Running
 
@@ -366,6 +372,10 @@ POST   /api/tournaments/:id/chip_counts {counts: [{player_id, chips}]}
 GET    /api/tournaments/:id/deal       ICM / chip-chop / even proposal
 POST   /api/tournaments/:id/deal/apply {method: icm|chip_chop|even}
 POST   /api/structure/generate         {starting_stack, entries, ...} → levels
+GET    /api/branding                   logo status
+GET    /api/branding/logo              logo image (ETag/cache headers)
+POST   /api/branding/logo              upload logo (raw image body, admin)
+DELETE /api/branding/logo              remove logo (admin)
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
 ```

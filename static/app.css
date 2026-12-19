@@ -26,6 +26,8 @@ header.top {
   padding: 0.7rem 1.2rem; background: var(--panel); border-bottom: 1px solid var(--border);
 }
 header.top .brand { font-weight: 700; font-size: 1.15rem; color: var(--text); }
+.brand-logo { height: 1.6rem; width: auto; max-width: 8rem; object-fit: contain;
+  vertical-align: middle; margin-right: 0.5rem; }
 header.top nav { display: flex; gap: 1rem; flex-wrap: wrap; }
 header.top nav a { color: var(--muted); }
 header.top nav a:hover { color: var(--text); text-decoration: none; }

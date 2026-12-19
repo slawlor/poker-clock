@@ -1,5 +1,6 @@
 //! JSON API + admin auth. Admin HTML pages drive these endpoints via fetch.
 
+pub mod branding;
 mod desk;
 pub mod transfer;
 use crate::db::{self, Settings};
@@ -2837,6 +2838,62 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn logo_upload_serve_remove_and_rejection() {
+        let app = app();
+        let png = axum::body::Bytes::from_static(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0,
+        ]);
+        // Nothing set yet.
+        let response = branding::serve_logo(State(app.clone()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // Non-images are rejected by content, whatever they claim to be.
+        assert!(branding::upload_logo(
+            State(app.clone()),
+            HeaderMap::new(),
+            axum::body::Bytes::from_static(b"#!/bin/sh\necho pwned"),
+        )
+        .await
+        .is_err());
+        // Oversize is rejected with a clear error.
+        let big = axum::body::Bytes::from(vec![0u8; branding::MAX_LOGO_BYTES + 1]);
+        assert!(
+            branding::upload_logo(State(app.clone()), HeaderMap::new(), big)
+                .await
+                .is_err()
+        );
+        let Json(uploaded) =
+            branding::upload_logo(State(app.clone()), HeaderMap::new(), png.clone())
+                .await
+                .unwrap();
+        assert_eq!(uploaded["content_type"], "image/png");
+        let response = branding::serve_logo(State(app.clone()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+        let etag = response.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let response = branding::serve_logo(State(app.clone()), headers).await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        // Replace with SVG, then remove.
+        let Json(replaced) = branding::upload_logo(
+            State(app.clone()),
+            HeaderMap::new(),
+            axum::body::Bytes::from_static(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replaced["content_type"], "image/svg+xml");
+        let Json(_) = branding::remove_logo(State(app.clone()), HeaderMap::new())
+            .await
+            .unwrap();
+        let response = branding::serve_logo(State(app.clone()), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

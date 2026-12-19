@@ -156,6 +156,16 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tournaments/{id}/deal", get(api::get_deal))
         .route("/api/tournaments/{id}/deal/apply", post(api::apply_deal))
         .route("/api/structure/generate", post(api::generate_structure))
+        .route("/api/branding", get(api::branding::branding_status))
+        .route(
+            "/api/branding/logo",
+            get(api::branding::serve_logo)
+                .post(api::branding::upload_logo)
+                .delete(api::branding::remove_logo)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    api::branding::MAX_LOGO_BYTES + 64 * 1024,
+                )),
+        )
         .with_state(app_state);
 
     let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;

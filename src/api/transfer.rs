@@ -17,6 +17,16 @@ struct Archive {
     seasons: Vec<db::Season>,
     profiles: Vec<db::Profile>,
     tournaments: Vec<Event>,
+    /// Club logo, included in "all data" exports. Absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branding: Option<BrandingExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrandingExport {
+    content_type: String,
+    data_base64: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +92,7 @@ fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError>
         profiles: vec![],
         seasons: vec![],
         tournaments: vec![],
+        branding: None,
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -147,6 +158,14 @@ fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError>
                     || (matches!(scope, "all" | "seasons" | "season") && selected(p.id))
             })
             .collect();
+    }
+    if scope == "all" {
+        if let Some((bytes, content_type, _)) = super::branding::get_logo(conn).map_err(internal)? {
+            data.branding = Some(BrandingExport {
+                content_type,
+                data_base64: super::branding::base64_encode(&bytes),
+            });
+        }
     }
     if id.is_some()
         && data.players.is_empty()
@@ -411,6 +430,7 @@ fn import_data(conn: &Connection, mut data: Archive, apply: bool) -> Result<Repo
         && data.profiles.is_empty()
         && data.seasons.is_empty()
         && data.tournaments.is_empty()
+        && data.branding.is_none()
     {
         return Err(bad("The file contains no records"));
     }
@@ -466,6 +486,17 @@ fn import_data(conn: &Connection, mut data: Archive, apply: bool) -> Result<Repo
         report.bounties += event.bounty_events.len();
         report.arrivals += event.arrivals.len();
         event.restore(&tx, data.exported_at, &players, &profiles, &seasons)?;
+    }
+    if let Some(branding) = &data.branding {
+        let bytes = super::branding::base64_decode(&branding.data_base64)
+            .ok_or_else(|| bad("Logo in file is not valid base64"))?;
+        if bytes.len() > super::branding::MAX_LOGO_BYTES {
+            return Err(bad("Logo in file is larger than 2 MiB"));
+        }
+        // Trust the content, not the file's claimed type.
+        let content_type = super::branding::sniff_image(&bytes)
+            .ok_or_else(|| bad("Logo in file is not a PNG, JPEG, WebP or SVG image"))?;
+        super::branding::set_logo(&tx, &bytes, content_type).map_err(internal)?;
     }
     if apply {
         tx.commit()?;

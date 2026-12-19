@@ -199,6 +199,15 @@ fn migrate(conn: &Connection) -> Result<()> {
             UNIQUE(tournament_id, player_id)
         );
 
+        -- Single-row club branding. The logo lives in the database so it
+        -- survives restarts and rides along in the Docker volume.
+        CREATE TABLE IF NOT EXISTS branding (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            logo BLOB NOT NULL,
+            content_type TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_entries_tournament ON entries(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);

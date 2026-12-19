@@ -97,7 +97,8 @@ function nav(active) {
     ["/admin", "Admin"],
   ];
   return `<header class="top">
-    <a class="brand" href="/">♠️ Poker Clock</a>
+    <a class="brand" href="/"><img class="brand-logo" src="/api/branding/logo" alt=""
+      onerror="this.remove()">♠️ Poker Clock</a>
     <nav>${links.map(([href, label]) =>
       `<a href="${href}"${label === active ? ' style="color:var(--text);font-weight:700"' : ""}>${label}</a>`
     ).join("")}</nav>
