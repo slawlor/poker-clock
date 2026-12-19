@@ -283,8 +283,13 @@ fn merge<T: Serialize>(
 ) -> Result<IdMap, ApiError> {
     fn key<T: Serialize>(record: &T) -> (i64, String) {
         let mut value = json!(record);
-        let fields = value.as_object_mut().unwrap();
-        let id = fields.remove("id").unwrap().as_i64().unwrap();
+        let fields = value
+            .as_object_mut()
+            .expect("records serialize to JSON objects");
+        let id = fields
+            .remove("id")
+            .and_then(|id| id.as_i64())
+            .expect("records serialize with an integer id");
         // CSV rosters may omit creation times.
         fields.remove("created_at");
         (id, value.to_string())
@@ -454,7 +459,10 @@ impl Event {
                 }
                 for r in &self.results {
                     let prize = if r.finish_position == Some(1) {
-                        *pool.keys().next().unwrap()
+                        pool.keys()
+                            .next()
+                            .copied()
+                            .ok_or_else(|| bad("Invalid mystery payout"))?
                     } else {
                         0
                     };

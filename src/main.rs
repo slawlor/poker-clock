@@ -468,7 +468,8 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         let https_app = app.layer(auth::session_layer(session_store, true));
-        axum_server::from_tcp_rustls(listener, setup.config)
+        // axum-server 0.9: from_tcp_rustls is fallible (socket options).
+        axum_server::from_tcp_rustls(listener, setup.config)?
             .serve(https_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
     } else {

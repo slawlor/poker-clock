@@ -196,7 +196,9 @@ pub(super) fn balance(conn: &Connection, id: i64, size: usize, draw: bool) -> ru
         let table = &mut tables[i];
         let target = n / count + usize::from(rank < n % count);
         while table.len() > target {
-            moving.push(table.pop().unwrap().0);
+            if let Some((pid, _seat)) = table.pop() {
+                moving.push(pid);
+            }
         }
         let empty =
             (i * size + 1..=(i + 1) * size).filter(|seat| !table.iter().any(|(_, s)| s == seat));

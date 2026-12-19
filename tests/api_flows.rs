@@ -1543,3 +1543,324 @@ fn player_contact_details_require_admin_and_csrf_guard_blocks_cross_origin() {
     let (status, _) = server.json("POST", "/admin/logout", Some(json!({})));
     assert_eq!(status, 200, "logout still works after refused CSRF");
 }
+
+// ---------------------------------------------------------------------------
+// WebSocket live feed
+//
+// The client is hand-rolled over TcpStream like the HTTP harness
+// above, so the suite still needs no extra dependencies: an HTTP
+// Upgrade handshake, then RFC 6455 frame parsing (server frames are
+// unmasked; client frames must be masked).
+// ---------------------------------------------------------------------------
+
+enum WsFrame {
+    Text(Value),
+    Pong(Vec<u8>),
+    Close,
+}
+
+struct WsClient {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl WsClient {
+    fn connect(port: u16, tournament_id: i64) -> WsClient {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let request = format!(
+            "GET /ws/tournaments/{tournament_id} HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        // Read the 101 response headers, keeping any frame bytes that
+        // arrived in the same packet.
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => panic!("server closed during ws handshake"),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    panic!("timed out during ws handshake")
+                }
+                Err(e) => panic!("ws handshake read: {e}"),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "ws upgrade refused: {head}"
+        );
+        WsClient {
+            stream,
+            buf: buf.split_off(header_end),
+        }
+    }
+
+    /// Next complete frame, or None if none arrives within `wait`.
+    /// Continuation frames are reassembled; a clean EOF reads as Close.
+    fn recv(&mut self, wait: Duration) -> Option<WsFrame> {
+        let deadline = std::time::Instant::now() + wait;
+        let mut assembled: Vec<u8> = Vec::new();
+        let mut assembled_opcode = 0u8;
+        loop {
+            if let Some((fin, opcode, payload, consumed)) = parse_frame(&self.buf) {
+                self.buf.drain(..consumed);
+                if opcode == 9 {
+                    // Server keepalive ping (browsers pong automatically).
+                    self.send(0x0a, &payload);
+                    continue;
+                }
+                if opcode == 0 {
+                    assembled.extend_from_slice(&payload);
+                    if fin {
+                        return Some(frame_from(assembled_opcode, assembled));
+                    }
+                    continue;
+                }
+                if !fin {
+                    assembled_opcode = opcode;
+                    assembled = payload;
+                    continue;
+                }
+                return Some(frame_from(opcode, payload));
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            let mut chunk = [0u8; 8192];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Some(WsFrame::Close),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => panic!("ws read: {e}"),
+            }
+        }
+    }
+
+    /// Read text frames until one satisfies `pred` (the running-clock
+    /// heartbeat means intermediate frames are expected).
+    fn read_state_until(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for ws state: {what}"
+            );
+            match self.recv(Duration::from_millis(500)) {
+                Some(WsFrame::Text(state)) if pred(&state) => return state,
+                Some(WsFrame::Text(_)) | Some(WsFrame::Pong(_)) | None => {}
+                Some(WsFrame::Close) => panic!("ws closed while waiting for: {what}"),
+            }
+        }
+    }
+
+    fn send(&mut self, opcode: u8, payload: &[u8]) {
+        // Client frames must be masked (RFC 6455 §5.3).
+        let mask = [0x5au8, 0xa5, 0x12, 0x34];
+        let mut frame = vec![0x80 | opcode];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        self.stream.write_all(&frame).unwrap();
+    }
+}
+
+fn frame_from(opcode: u8, payload: Vec<u8>) -> WsFrame {
+    match opcode {
+        1 => WsFrame::Text(
+            serde_json::from_slice(&payload)
+                .unwrap_or_else(|_| panic!("ws text frame is not JSON")),
+        ),
+        8 => WsFrame::Close,
+        10 => WsFrame::Pong(payload),
+        other => panic!("unexpected ws opcode {other}"),
+    }
+}
+
+/// Parse one frame from the front of `buf`; None means "need more bytes".
+fn parse_frame(buf: &[u8]) -> Option<(bool, u8, Vec<u8>, usize)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let fin = buf[0] & 0x80 != 0;
+    let opcode = buf[0] & 0x0f;
+    let masked = buf[1] & 0x80 != 0;
+    let mut len = (buf[1] & 0x7f) as usize;
+    let mut offset = 2;
+    if len == 126 {
+        if buf.len() < offset + 2 {
+            return None;
+        }
+        len = u16::from_be_bytes([buf[offset], buf[offset + 1]]) as usize;
+        offset += 2;
+    } else if len == 127 {
+        if buf.len() < offset + 8 {
+            return None;
+        }
+        len = u64::from_be_bytes(buf[offset..offset + 8].try_into().unwrap()) as usize;
+        offset += 8;
+    }
+    let mask = if masked {
+        if buf.len() < offset + 4 {
+            return None;
+        }
+        let mask: [u8; 4] = buf[offset..offset + 4].try_into().unwrap();
+        offset += 4;
+        Some(mask)
+    } else {
+        None
+    };
+    if buf.len() < offset + len {
+        return None;
+    }
+    let mut payload = buf[offset..offset + len].to_vec();
+    if let Some(mask) = mask {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    Some((fin, opcode, payload, offset + len))
+}
+
+#[test]
+fn websocket_pushes_initial_state_and_broadcasts_mutations() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+    let created = server.post(
+        "/api/tournaments",
+        json!({
+            "profile_id": server.profile_id("NLHE $100 Bounty"),
+            "name": "WS test",
+        }),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in &players {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({ "player_id": player_id }),
+        );
+    }
+
+    // Two screens connect: each immediately gets the full state.
+    let mut screen_a = WsClient::connect(server.port, tid);
+    let mut screen_b = WsClient::connect(server.port, tid);
+    for screen in [&mut screen_a, &mut screen_b] {
+        let initial = screen.read_state_until("initial state", |_| true);
+        assert_eq!(initial["status"], "scheduled");
+        assert_eq!(initial["players_remaining"], 2);
+    }
+
+    // A clock mutation over HTTP is broadcast to both screens.
+    server.clock(tid, json!({ "action": "start" }));
+    for screen in [&mut screen_a, &mut screen_b] {
+        screen.read_state_until("running after start", |s| s["status"] == "running");
+    }
+
+    // So is a bust.
+    server.bust(tid, ben, ann);
+    for screen in [&mut screen_a, &mut screen_b] {
+        let state = screen.read_state_until("one player left", |s| s["players_remaining"] == 1);
+        assert_eq!(state["status"], "running");
+    }
+
+    // Ping is answered with a pong carrying the same payload, and a
+    // stray client text message is ignored rather than fatal.
+    screen_a.send(9, b"keepalive");
+    screen_a.send(1, b"clients do not send commands");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "no pong received");
+        match screen_a.recv(Duration::from_millis(500)) {
+            Some(WsFrame::Pong(payload)) => {
+                assert_eq!(payload, b"keepalive");
+                break;
+            }
+            Some(WsFrame::Text(_)) | None => {}
+            Some(WsFrame::Close) => panic!("ws closed before pong"),
+        }
+    }
+
+    // Disconnecting one screen (close frame, then drop) must not
+    // disturb the hub: the other screen still gets the next mutation.
+    screen_a.send(8, &[]);
+    drop(screen_a);
+    server.clock(tid, json!({ "action": "pause" }));
+    screen_b.read_state_until("paused after peer disconnect", |s| s["status"] == "paused");
+    assert_eq!(
+        server.raw("GET", "/health", None, "application/json").0,
+        200
+    );
+}
+
+#[test]
+fn websocket_unknown_tournament_errors_and_closes() {
+    let server = Server::start(None);
+    let mut screen = WsClient::connect(server.port, 999_999);
+    match screen.recv(Duration::from_secs(5)) {
+        Some(WsFrame::Text(state)) => {
+            assert_eq!(state["error"], "tournament not found");
+        }
+        _ => panic!("expected an error frame for an unknown tournament"),
+    }
+    match screen.recv(Duration::from_secs(5)) {
+        Some(WsFrame::Close) => {}
+        _ => panic!("expected the server to close after the error frame"),
+    }
+}
+
+#[test]
+fn websocket_broadcasts_are_isolated_per_tournament() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let mut tids = Vec::new();
+    for name in ["WS A", "WS B"] {
+        let created = server.post(
+            "/api/tournaments",
+            json!({
+                "profile_id": server.profile_id("NLHE $100 Bounty"),
+                "name": name,
+            }),
+        );
+        tids.push(created["tournament"]["id"].as_i64().unwrap());
+    }
+    let (tid_a, tid_b) = (tids[0], tids[1]);
+
+    // Scheduled tournaments have no heartbeat, so silence is exact:
+    // a mutation on A must not leak to B's screen.
+    let mut screen_b = WsClient::connect(server.port, tid_b);
+    screen_b.read_state_until("initial B state", |_| true);
+    server.post(
+        &format!("/api/tournaments/{tid_a}/register"),
+        json!({ "player_id": players[0] }),
+    );
+    assert!(
+        screen_b.recv(Duration::from_millis(500)).is_none(),
+        "tournament A mutation leaked to tournament B screen"
+    );
+
+    server.post(
+        &format!("/api/tournaments/{tid_b}/register"),
+        json!({ "player_id": players[1] }),
+    );
+    let state = screen_b.read_state_until("B registration", |s| s["players_remaining"] == 1);
+    assert_eq!(state["status"], "scheduled");
+}

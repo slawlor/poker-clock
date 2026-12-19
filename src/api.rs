@@ -467,7 +467,10 @@ fn tournament_structure(
 ) -> Result<(Settings, Vec<db::Level>), ApiError> {
     // Overlay only supplied settings. All other values inherit the profile.
     let mut settings = json!(defaults);
-    for (key, value) in settings.as_object_mut().unwrap() {
+    for (key, value) in settings
+        .as_object_mut()
+        .expect("Settings serializes to a JSON object")
+    {
         if let Some(v) = body.get(key) {
             *value = v.clone();
         }
@@ -2157,7 +2160,7 @@ pub async fn bust_player(
                         ticket -= copies;
                         ticket < 0
                     })
-                    .unwrap()
+                    .ok_or_else(|| conflict("No mystery prizes remain"))?
                     .0;
                 (prize, 0)
             } else if t.settings.options.progressive {
@@ -2526,7 +2529,11 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
         if remaining != 1 {
             return Err(conflict("Expected one final mystery prize"));
         }
-        let final_envelope = *pool.keys().next().unwrap();
+        let final_envelope = pool
+            .keys()
+            .next()
+            .copied()
+            .ok_or_else(|| conflict("Expected one final mystery prize"))?;
         let total = bounty_won.entry(winner).or_default();
         *total = total
             .checked_add(final_envelope)
@@ -2534,7 +2541,11 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
     } else if t.settings.options.progressive {
         // Winner collects their own head. Surrendered heads left play
         // by design, so the bounty total may be under the pool.
-        let head = results.iter().find(|r| r.0 == winner).unwrap().3;
+        let head = results
+            .iter()
+            .find(|r| r.0 == winner)
+            .map(|r| r.3)
+            .ok_or_else(|| conflict("winner is not registered"))?;
         if head < 0 {
             return Err(conflict("winner's bounty head is negative"));
         }
@@ -2554,7 +2565,7 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
 
     // All validation passed; write the locked results.
     for (player_id, place, deal_payout, _head) in &results {
-        let place = place.unwrap();
+        let place = place.ok_or_else(|| conflict("finish positions are incomplete"))?;
         let payout = payout_of(place, *deal_payout);
         let bounty = bounty_won.get(player_id).copied().unwrap_or(0);
         let points = money::points_for(&t.settings.points_formula, agg.entries(), place);
@@ -2764,7 +2775,11 @@ pub async fn apply_deal(
                 proposal["total_chips"], proposal["chips_in_play"]
             )));
         }
-        let mut rows: Vec<&Value> = proposal["players"].as_array().unwrap().iter().collect();
+        let mut rows: Vec<&Value> = proposal["players"]
+            .as_array()
+            .expect("deal_proposal builds a players array")
+            .iter()
+            .collect();
         rows.sort_by(|a, b| {
             b["chips"]
                 .as_i64()
