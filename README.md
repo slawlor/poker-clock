@@ -70,9 +70,15 @@ on the TV and drive from your phone.
   points and optional "best N results count". Tie-breakers: wins, top-3
   finishes, total won.
 - **Money math**: prize pool carves the bounty and promo portions out of
-  buy-ins and re-entries (rebuys/add-ons count in full); auto payout table
-  (~top 15% paid) or custom percentages; payouts rounded to whole dollars
-  with the remainder to 1st place.
+  buy-ins and re-entries (rebuys/add-ons count in full), so a re-entry
+  must cost at least the bounty + promo it funds; auto payout table
+  (~top 15% paid) or custom percentages, with paid places capped at the
+  number of unique players so re-entries can't create places nobody can
+  finish in; payouts rounded to whole dollars with the remainder to 1st
+  place. In fixed-bounty games the winner collects their own bounty plus
+  any unclaimed heads (no-hunter busts, manual finishes), so the bounty
+  pool always pays out in full. Finalize refuses to run unless finish
+  positions are exactly 1st..last and payouts add up to the pool.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
   handy on a home LAN. Login creates a server-side session
@@ -426,7 +432,11 @@ Re-entry and rebuy windows are independent.
   & finalize** sets finish positions by chip count and locks the chosen
   payouts. With progressive or mystery bounties the calculator is a
   guide only — unsettled heads/envelopes can't be split cleanly, so
-  applying is refused. ICM is exact up to 12 players.
+  applying is refused. ICM is exact up to 12 players. If the recorded
+  counts don't add up to the chips in play, the calculator warns and
+  applying needs an explicit confirmation — stale counts expire when
+  chips move (a hunter's count clears on a bust, rebuys/add-ons add to a
+  recorded count).
 - **Blind structure calculator**: **Generate structure…** in the blind
   structure editor builds levels from starting stack, expected entries,
   level length, an optional target duration, starting big blind, ante

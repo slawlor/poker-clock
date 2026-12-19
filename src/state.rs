@@ -328,6 +328,7 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
             "addon" => agg.addons = count,
             _ => {}
         }
+        // Saturating: a legacy/imported row must not panic under the lock.
         agg.total_amount_cents = agg.total_amount_cents.saturating_add(amount);
         agg.total_chips = agg.total_chips.saturating_add(chips);
     }
@@ -448,7 +449,11 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         t.settings.bounty_cents,
         t.settings.promo_cents,
     );
-    let percents = money::payout_percents(&t.settings.payout_structure, agg.entries());
+    let percents = money::payout_percents(
+        &t.settings.payout_structure,
+        agg.entries(),
+        agg.unique_players,
+    );
     let payout_amounts = money::compute_payouts(prize_pool, &percents);
     let payouts: Vec<Value> = payout_amounts
         .iter()
@@ -572,6 +577,9 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![tournament_id], |r| {
         let bounty_won: i64 = r.get(6)?;
+        // Legacy infinite points would serialize as null; show 0.
+        let points: f64 = r.get(7)?;
+        let points = if points.is_finite() { points } else { 0.0 };
         let bounties_live_cents: i64 = r.get(19)?;
         Ok(json!({
             "player_id": r.get::<_, i64>(0)?,
@@ -581,7 +589,7 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
             "finish_position": r.get::<_, Option<i64>>(4)?,
             "payout_cents": r.get::<_, i64>(5)?,
             "bounty_cents": bounty_won.max(bounties_live_cents),
-            "points": r.get::<_, f64>(7)?,
+            "points": points,
             "eliminated_by_player_id": r.get::<_, Option<i64>>(8)?,
             "seat": r.get::<_, i64>(9)?,
             "head_cents": r.get::<_, i64>(10)?,

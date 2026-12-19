@@ -1,7 +1,127 @@
 //! Prize-pool, payout and points math. Pure functions, unit-tested.
+//!
+//! Conservation invariant: for any funded tournament, prize payouts sum
+//! to the prize pool, bounty payouts sum to the bounty pool (the winner
+//! collects any unclaimed fixed bounties; see finalize), and
+//! prize + bounty + promo equals the money collected from entries.
+//! Every function here is total: hostile or legacy inputs (negative,
+//! non-finite, near-i64::MAX) saturate or fall back instead of panicking
+//! or wrapping, because a panic under the DB mutex bricks the server.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+// Input caps live in limits.rs (single source of truth, shared with
+// the API/import boundaries); this module only enforces config shape.
+use crate::limits;
+
+fn clamp_i64(v: i128) -> i64 {
+    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+fn check_number(v: &Value, what: &str, max: f64) -> Result<f64, String> {
+    match v.as_f64() {
+        Some(x) if x.is_finite() && (0.0..=max).contains(&x) => Ok(x),
+        _ => Err(format!("{what} must be a number between 0 and {max}")),
+    }
+}
+
+/// Validate a payout-structure config at write time (profile, tournament,
+/// import). Runtime math additionally sanitizes, so a legacy row that
+/// predates validation still cannot produce negative payouts.
+///
+/// Strictest merged rules: no unknown fields; custom percents are
+/// finite, 0-100 each, 1..=MAX_PAYOUT_PLACES of them, summing to
+/// (0, 100] (a smaller sum is normalized up by the payout math).
+/// A percents list is validated whenever present, even in auto mode,
+/// so poison cannot sit dormant until the mode flips.
+pub fn validate_payout_structure(config: &Value) -> Result<(), String> {
+    let obj = config
+        .as_object()
+        .ok_or("payout structure must be an object")?;
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "mode" | "percents"))
+    {
+        return Err("payout_structure has unknown fields".into());
+    }
+    let mode = match obj.get("mode") {
+        None => "auto",
+        Some(Value::String(mode)) if matches!(mode.as_str(), "auto" | "custom") => mode.as_str(),
+        _ => return Err("payout mode must be \"auto\" or \"custom\"".into()),
+    };
+    match obj.get("percents") {
+        None if mode == "custom" => Err("custom payout structure needs a percents list".into()),
+        None => Ok(()),
+        Some(percents) => {
+            let percents = percents
+                .as_array()
+                .ok_or("custom percents must be a list of numbers")?;
+            if percents.is_empty() || percents.len() > limits::MAX_PAYOUT_PLACES {
+                return Err(format!(
+                    "custom percents must list 1 to {} places",
+                    limits::MAX_PAYOUT_PLACES
+                ));
+            }
+            let mut sum = 0.0;
+            for percent in percents {
+                sum += check_number(percent, "each payout percent", 100.0)?;
+            }
+            if sum <= 0.0 || sum > 100.0 + 1e-9 {
+                return Err("payout percentages must add up to more than 0 and at most 100".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validate a points-formula config at write time (profile, season,
+/// tournament snapshot, import). No unknown fields; all parameters
+/// finite and non-negative (decay included, so worse finishes never
+/// earn more); a points table is 1..=MAX_POINTS_PLACES entries and is
+/// validated whenever present.
+pub fn validate_points_formula(config: &Value) -> Result<(), String> {
+    let obj = config
+        .as_object()
+        .ok_or("points formula must be an object")?;
+    if obj.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "type" | "participation" | "base" | "points" | "first" | "decay"
+        )
+    }) {
+        return Err("points_formula has unknown fields".into());
+    }
+    let kind = match obj.get("type") {
+        None => "sqrt",
+        Some(Value::String(t)) => t.as_str(),
+        _ => return Err("points formula type must be a string".into()),
+    };
+    if !matches!(kind, "sqrt" | "inverse" | "table" | "linear") {
+        return Err("points formula type must be sqrt, inverse, table or linear".into());
+    }
+    for key in ["participation", "base", "first", "decay"] {
+        if let Some(v) = obj.get(key) {
+            check_number(v, &format!("points {key}"), limits::MAX_POINTS)?;
+        }
+    }
+    if kind == "table" || obj.contains_key("points") {
+        let points = obj
+            .get("points")
+            .and_then(|p| p.as_array())
+            .ok_or("table points formula needs a points list")?;
+        if points.is_empty() || points.len() > limits::MAX_POINTS_PLACES {
+            return Err(format!(
+                "points table must list 1 to {} places",
+                limits::MAX_POINTS_PLACES
+            ));
+        }
+        for p in points {
+            check_number(p, "each points table entry", limits::MAX_POINTS)?;
+        }
+    }
+    Ok(())
+}
 
 /// Rebuild the undrawn envelopes from funded entries and the knockout ledger.
 /// Only unclaimed standard envelopes may be combined into new prize sets.
@@ -30,7 +150,7 @@ pub fn mystery_pool(
         return Err("Use different positive mystery prizes averaging the bounty per entry");
     }
     let invalid = "Draws do not match the funded mystery pool";
-    if paid.len() as i64 > entries {
+    if entries < 0 || paid.len() as i64 > entries {
         return Err(invalid);
     }
     let standard_paid = paid.iter().filter(|&&p| p == base).count() as i64;
@@ -70,8 +190,11 @@ pub fn auto_payout_percents(entries: i64) -> Vec<f64> {
         ],
         _ => {
             // Large field: pay top 15%, weights decaying as 1/sqrt(place),
-            // with a winner's premium. Normalized to 100.
-            let places = ((entries as f64) * 0.15).ceil() as usize;
+            // with a winner's premium. Normalized to 100. Places are
+            // capped so a hostile entries count cannot force a huge
+            // allocation; payout_percents truncates to the field anyway.
+            let places =
+                (((entries as f64) * 0.15).ceil() as usize).min(limits::MAX_AUTO_PAYOUT_PLACES);
             let mut weights: Vec<f64> = (1..=places).map(|p| 1.0 / (p as f64).sqrt()).collect();
             weights[0] *= 1.6;
             if places > 1 {
@@ -83,50 +206,125 @@ pub fn auto_payout_percents(entries: i64) -> Vec<f64> {
     }
 }
 
-/// Percents to use for a tournament given its payout-structure JSON config
-/// and the number of entries (buy-ins + re-entries).
-pub fn payout_percents(config: &Value, entries: i64) -> Vec<f64> {
+/// Truncate to `cap` places and renormalize to 100. None when the
+/// truncated list has no positive weight (nothing to renormalize).
+fn capped_percents(percents: &[f64], cap: usize) -> Option<Vec<f64>> {
+    let mut p: Vec<f64> = percents.iter().take(cap).copied().collect();
+    let sum: f64 = p.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return None;
+    }
+    for x in p.iter_mut() {
+        *x = *x / sum * 100.0;
+    }
+    Some(p)
+}
+
+/// Percents to use for a tournament given its payout-structure JSON
+/// config, the number of entries (buy-ins + re-entries + surrenders,
+/// which sizes the auto table) and the number of unique players.
+/// Paid places are capped at the unique field: with heavy re-entry the
+/// entries-sized table would otherwise pay places nobody can finish in
+/// and that money would vanish at finalize. Truncated tables are
+/// renormalized so the full pool is always paid. Invalid legacy configs
+/// (negative / non-finite / non-numeric percents) fall back to auto.
+pub fn payout_percents(config: &Value, entries: i64, unique_players: i64) -> Vec<f64> {
+    let cap = entries.min(unique_players).max(1) as usize;
     let mode = config
         .get("mode")
         .and_then(|m| m.as_str())
         .unwrap_or("auto");
     if mode == "custom" {
         if let Some(arr) = config.get("percents").and_then(|p| p.as_array()) {
-            let percents: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
-            if !percents.is_empty() {
-                // Never pay more places than there are entries.
-                let n = percents.len().min(entries.max(1) as usize);
-                let mut p: Vec<f64> = percents.into_iter().take(n).collect();
-                let sum: f64 = p.iter().sum();
-                if sum > 0.0 {
-                    for x in p.iter_mut() {
-                        *x = *x / sum * 100.0;
-                    }
+            let percents: Option<Vec<f64>> = arr
+                .iter()
+                .map(|v| v.as_f64().filter(|x| x.is_finite() && *x >= 0.0))
+                .collect();
+            if let Some(percents) = percents.filter(|p| !p.is_empty()) {
+                if let Some(p) = capped_percents(&percents, cap) {
+                    return p;
                 }
-                return p;
             }
         }
     }
-    auto_payout_percents(entries)
+    capped_percents(&auto_payout_percents(entries), cap).unwrap_or_else(|| vec![100.0])
 }
 
-/// Split `prize_pool_cents` into payouts by place. Each payout is rounded to
-/// the nearest dollar; any rounding remainder goes to 1st place so the sum
-/// always equals the prize pool exactly.
+/// Exact cent split of `total` by non-negative weights, largest
+/// remainder first. Always sums to `total`, never negative. Used when
+/// dollar rounding would drive a place negative (tiny pools, skewed
+/// tables) and to round deal equities that do not sum to the total.
+fn largest_remainder_split(total: i64, weights: &[f64]) -> Vec<i64> {
+    if total <= 0 || weights.is_empty() {
+        return vec![0; weights.len()];
+    }
+    let clean: Vec<f64> = weights
+        .iter()
+        .map(|w| if w.is_finite() && *w > 0.0 { *w } else { 0.0 })
+        .collect();
+    let max = clean.iter().copied().fold(0.0f64, f64::max);
+    if max <= 0.0 {
+        let mut out = vec![0; weights.len()];
+        out[0] = total;
+        return out;
+    }
+    // Scale weights to integers so the split is exact in i128.
+    let scaled: Vec<i128> = clean
+        .iter()
+        .map(|w| (w / max * 1e9).round() as i128)
+        .collect();
+    let scale_total: i128 = scaled.iter().sum();
+    let total128 = total as i128;
+    let mut out: Vec<i128> = scaled.iter().map(|s| total128 * s / scale_total).collect();
+    let mut remainders: Vec<(i128, usize)> = scaled
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (total128 * s % scale_total, i))
+        .collect();
+    // Largest fractional remainder first; earlier place wins ties.
+    remainders.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut left = total128 - out.iter().sum::<i128>();
+    for &(_, i) in &remainders {
+        if left <= 0 {
+            break;
+        }
+        out[i] += 1;
+        left -= 1;
+    }
+    out.into_iter().map(clamp_i64).collect()
+}
+
+/// Split `prize_pool_cents` into payouts by place. Each payout is rounded
+/// to the nearest dollar; any rounding remainder goes to 1st place so
+/// the sum always equals the prize pool exactly. If dollar rounding
+/// would make a payout negative (small pool, skewed table), falls back
+/// to an exact cent split. Non-finite/negative percents count as zero.
 pub fn compute_payouts(prize_pool_cents: i64, percents: &[f64]) -> Vec<i64> {
     if prize_pool_cents <= 0 || percents.is_empty() {
         return vec![0; percents.len()];
     }
-    let mut payouts: Vec<i64> = percents
+    let clean: Vec<f64> = percents
+        .iter()
+        .map(|p| if p.is_finite() && *p > 0.0 { *p } else { 0.0 })
+        .collect();
+    let sum: f64 = clean.iter().sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return largest_remainder_split(prize_pool_cents, &clean);
+    }
+    let pool = prize_pool_cents as i128;
+    let mut payouts: Vec<i128> = clean
         .iter()
         .map(|p| {
-            let raw = prize_pool_cents as f64 * p / 100.0;
-            (raw / 100.0).round() as i64 * 100
+            let raw = prize_pool_cents as f64 * p / sum;
+            ((raw / 100.0).round() as i128 * 100).clamp(0, pool)
         })
         .collect();
-    let diff = prize_pool_cents - payouts.iter().sum::<i64>();
+    let diff = pool - payouts.iter().sum::<i128>();
     payouts[0] += diff;
-    payouts
+    if payouts.iter().any(|p| *p < 0) {
+        return largest_remainder_split(prize_pool_cents, &clean);
+    }
+    payouts.into_iter().map(clamp_i64).collect()
 }
 
 /// Points for a finish, per the JSON formula config.
@@ -143,34 +341,52 @@ pub fn points_for(config: &Value, entries: i64, place: i64) -> f64 {
     if entries <= 0 || place <= 0 {
         return 0.0;
     }
-    let participation = config
-        .get("participation")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
+    // Legacy configs that predate write-time validation are clamped, so
+    // points are always finite and non-negative: an infinite value in
+    // SQLite would serialize as JSON null and poison the standings.
+    let param = |key: &str, default: f64| -> f64 {
+        match config.get(key) {
+            None => default,
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .map(|x| x.clamp(0.0, limits::MAX_POINTS))
+                .unwrap_or(0.0),
+        }
+    };
+    let participation = param("participation", 0.0);
     let kind = config
         .get("type")
         .and_then(|t| t.as_str())
         .unwrap_or("sqrt");
     let earned = match kind {
-        "inverse" => (entries - place + 1).max(0) as f64,
+        "inverse" => entries.saturating_sub(place).saturating_add(1).max(0) as f64,
         "table" => config
             .get("points")
             .and_then(|p| p.as_array())
             .and_then(|arr| arr.get((place - 1) as usize))
             .and_then(|v| v.as_f64())
+            .filter(|x| x.is_finite())
+            .map(|x| x.clamp(0.0, limits::MAX_POINTS))
             .unwrap_or(0.0),
         "linear" => {
-            let first = config.get("first").and_then(|v| v.as_f64()).unwrap_or(50.0);
-            let decay = config.get("decay").and_then(|v| v.as_f64()).unwrap_or(5.0);
+            let first = param("first", 50.0);
+            let decay = param("decay", 5.0);
             (first - decay * (place - 1) as f64).max(0.0)
         }
         _ => {
-            // "sqrt" and anything unrecognized
-            let base = config.get("base").and_then(|v| v.as_f64()).unwrap_or(10.0);
+            // "sqrt" and anything unrecognized (validation rejects
+            // unknown types on write; this is the legacy fallback)
+            let base = param("base", 10.0);
             (base * ((entries as f64) / (place as f64)).sqrt()).round()
         }
     };
-    participation + earned
+    let total = participation + earned;
+    if total.is_finite() {
+        total.clamp(0.0, 1e12)
+    } else {
+        0.0
+    }
 }
 
 /// Prize pool, bounty pool and promo-jackpot total from entry aggregates.
@@ -178,17 +394,28 @@ pub fn points_for(config: &Value, entries: i64, place: i64) -> f64 {
 /// (rebuys and add-ons contribute their full amount to the prize pool).
 /// Example: "$70+$25/$5 Bounty" — of each $100 entry, $70 is prize
 /// pool, $25 bounty, $5 Promotions Jackpot.
+///
+/// The three pools always add up to the amount collected. The prize
+/// pool is deliberately not clamped at zero: config validation requires
+/// every entry (buy-in and re-entry/surrender alike) to fund its bounty
+/// and promo carve-out, so a negative prize pool can only come from a
+/// legacy/imported config. Surfacing it (and refusing to finalize)
+/// beats silently inventing bounty/promo money.
 pub fn pools(
     total_entry_amount_cents: i64,
     buyins_and_reentries: i64,
     bounty_cents: i64,
     promo_cents: i64,
 ) -> (i64, i64, i64) {
-    let entries = buyins_and_reentries.max(0);
-    let bounty_pool = bounty_cents.max(0) * entries;
-    let promo_pool = promo_cents.max(0) * entries;
-    let prize_pool = (total_entry_amount_cents - bounty_pool - promo_pool).max(0);
-    (prize_pool, bounty_pool, promo_pool)
+    let entries = buyins_and_reentries.max(0) as i128;
+    let bounty_pool = bounty_cents.max(0) as i128 * entries;
+    let promo_pool = promo_cents.max(0) as i128 * entries;
+    let prize_pool = total_entry_amount_cents as i128 - bounty_pool - promo_pool;
+    (
+        clamp_i64(prize_pool),
+        clamp_i64(bounty_pool),
+        clamp_i64(promo_pool),
+    )
 }
 
 /// Independent Chip Model (Malmuth–Harville) equities in cents, as
@@ -200,10 +427,15 @@ pub fn pools(
 /// for fewer stacks. Returns None for empty/zero stacks or >12 players.
 pub fn icm_equities(stacks: &[i64], payouts_cents: &[i64]) -> Option<Vec<f64>> {
     let n = stacks.len();
-    if n == 0 || n > 12 || stacks.iter().any(|s| *s < 0) || stacks.iter().sum::<i64>() <= 0 {
+    // i128 sum: two near-i64::MAX stacks must not overflow.
+    if n == 0
+        || n > 12
+        || stacks.iter().any(|s| *s < 0)
+        || stacks.iter().map(|s| *s as i128).sum::<i128>() <= 0
+    {
         return None;
     }
-    let payout = |place: usize| payouts_cents.get(place).copied().unwrap_or(0) as f64;
+    let payout = |place: usize| payouts_cents.get(place).copied().unwrap_or(0).max(0) as f64;
     // memo[mask] = equities for the players in `mask`, competing for the
     // next place = n - popcount(mask) (0-based).
     let mut memo: std::collections::HashMap<u32, Vec<f64>> = std::collections::HashMap::new();
@@ -223,10 +455,10 @@ pub fn icm_equities(stacks: &[i64], payouts_cents: &[i64]) -> Option<Vec<f64>> {
         if remaining.len() == 1 {
             equities[remaining[0]] = payout(place);
         } else {
-            let total: i64 = remaining.iter().map(|i| stacks[*i]).sum();
+            let total: f64 = remaining.iter().map(|i| stacks[*i] as f64).sum();
             for &i in &remaining {
-                let p_first = if total > 0 {
-                    stacks[i] as f64 / total as f64
+                let p_first = if total > 0.0 {
+                    stacks[i] as f64 / total
                 } else {
                     1.0 / remaining.len() as f64
                 };
@@ -253,14 +485,22 @@ pub fn round_equities(equities: &[f64], total_cents: i64) -> Vec<i64> {
     if equities.is_empty() {
         return Vec::new();
     }
-    let unit = if total_cents % 100 == 0 { 100 } else { 1 };
-    let mut rounded: Vec<i64> = equities
+    if total_cents <= 0 {
+        return vec![0; equities.len()];
+    }
+    let clean: Vec<f64> = equities
         .iter()
-        .map(|e| (e / unit as f64).round() as i64 * unit)
+        .map(|e| if e.is_finite() && *e > 0.0 { *e } else { 0.0 })
         .collect();
-    let diff = total_cents - rounded.iter().sum::<i64>();
+    let unit: i128 = if total_cents % 100 == 0 { 100 } else { 1 };
+    let total = total_cents as i128;
+    let mut rounded: Vec<i128> = clean
+        .iter()
+        .map(|e| ((e / unit as f64).round() as i128 * unit).clamp(0, total))
+        .collect();
+    let diff = total - rounded.iter().sum::<i128>();
     if diff != 0 {
-        let biggest = equities
+        let biggest = clean
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
@@ -268,7 +508,11 @@ pub fn round_equities(equities: &[f64], total_cents: i64) -> Vec<i64> {
             .unwrap_or(0);
         rounded[biggest] += diff;
     }
-    rounded
+    if rounded.iter().any(|r| *r < 0) {
+        // Equities did not sum to the total; split proportionally.
+        return largest_remainder_split(total_cents, &clean);
+    }
+    rounded.into_iter().map(clamp_i64).collect()
 }
 
 #[cfg(test)]
@@ -343,14 +587,213 @@ mod tests {
     #[test]
     fn custom_percents_normalized_and_capped() {
         let cfg = json!({"mode":"custom","percents":[50,30,20]});
-        assert_eq!(payout_percents(&cfg, 10), vec![50.0, 30.0, 20.0]);
+        assert_eq!(payout_percents(&cfg, 10, 10), vec![50.0, 30.0, 20.0]);
         // Only 2 entries: pay 2 places, renormalized.
-        let p = payout_percents(&cfg, 2);
+        let p = payout_percents(&cfg, 2, 2);
         assert_eq!(p.len(), 2);
         assert!((p.iter().sum::<f64>() - 100.0).abs() < 0.001);
         // Non-100 sums are normalized.
         let cfg2 = json!({"mode":"custom","percents":[2,1,1]});
-        assert_eq!(payout_percents(&cfg2, 10), vec![50.0, 25.0, 25.0]);
+        assert_eq!(payout_percents(&cfg2, 10, 10), vec![50.0, 25.0, 25.0]);
+    }
+
+    #[test]
+    fn payout_places_capped_by_unique_players() {
+        // B1: 20 entries but 2 unique players — auto table pays 2 places.
+        let auto = json!({"mode":"auto"});
+        let p = payout_percents(&auto, 20, 2);
+        assert_eq!(p.len(), 2);
+        assert!((p.iter().sum::<f64>() - 100.0).abs() < 0.001);
+        assert_eq!(compute_payouts(190_000, &p).iter().sum::<i64>(), 190_000);
+        // Custom table longer than the unique field truncates + renormalizes.
+        let cfg = json!({"mode":"custom","percents":[40,30,15,10,5]});
+        let p = payout_percents(&cfg, 10, 3);
+        assert_eq!(p.len(), 3);
+        assert!((p.iter().sum::<f64>() - 100.0).abs() < 0.001);
+        // No players yet still shows a winner-take-all placeholder.
+        assert_eq!(payout_percents(&auto, 0, 0), vec![100.0]);
+        // Invalid legacy percents fall back to auto instead of paying
+        // negative money.
+        for bad in [
+            json!({"mode":"custom","percents":[-50,-50]}),
+            json!({"mode":"custom","percents":[0,0]}),
+            json!({"mode":"custom","percents":["50",30,20]}),
+            json!({"mode":"custom","percents":[]}),
+            json!({"mode":"typo","percents":[50,50]}),
+        ] {
+            let p = payout_percents(&bad, 4, 4);
+            assert!(p.iter().all(|x| x.is_finite() && *x >= 0.0), "{bad}: {p:?}");
+            assert!(
+                (p.iter().sum::<f64>() - 100.0).abs() < 0.001,
+                "{bad}: {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_payout_and_points_configs() {
+        // B7: every one of these used to be accepted silently.
+        for bad in [
+            json!({"mode":"custom","percents":[-50,-50]}),
+            json!({"mode":"custom","percents":[0,0]}),
+            json!({"mode":"custom","percents":["50",30,20]}),
+            json!({"mode":"custom","percents":[]}),
+            json!({"mode":"custom"}),
+            json!({"mode":"typo"}),
+            json!({"mode":42}),
+            json!([50, 50]),
+            json!({"mode":"custom","percents":[1e308, 1.0]}),
+        ] {
+            assert!(validate_payout_structure(&bad).is_err(), "{bad}");
+        }
+        for good in [
+            json!({"mode":"auto"}),
+            json!({}),
+            json!({"mode":"custom","percents":[65,35]}),
+            json!({"mode":"custom","percents":[100]}),
+            json!({"mode":"custom","percents":[50.5,49.5]}),
+        ] {
+            assert!(validate_payout_structure(&good).is_ok(), "{good}");
+        }
+        for bad in [
+            json!({"type":"table","points":[-100,50],"participation":-5}),
+            json!({"type":"linear","first":50,"decay":-5}),
+            json!({"type":"sqrt","base":1.5e308}),
+            json!({"type":"sqrt","base":"10"}),
+            json!({"type":"nope"}),
+            json!({"type":"table","points":[]}),
+            json!({"type":"table"}),
+            json!({"participation":-1}),
+        ] {
+            assert!(validate_points_formula(&bad).is_err(), "{bad}");
+        }
+        for good in [
+            json!({"type":"sqrt","base":10,"participation":1}),
+            json!({"type":"inverse","participation":1}),
+            json!({"type":"table","points":[100,70,50],"participation":1}),
+            json!({"type":"linear","first":50,"decay":5,"participation":1}),
+            json!({}),
+        ] {
+            assert!(validate_points_formula(&good).is_ok(), "{good}");
+        }
+        // Runtime sanitization for legacy rows: never negative/infinite.
+        assert_eq!(
+            points_for(
+                &json!({"type":"table","points":[-100,50],"participation":-5}),
+                4,
+                1
+            ),
+            0.0
+        );
+        assert!(points_for(&json!({"type":"sqrt","base":1.5e308}), 4, 1).is_finite());
+        let linear = json!({"type":"linear","first":50,"decay":-5,"participation":0});
+        assert!(points_for(&linear, 10, 4) <= points_for(&linear, 10, 1));
+    }
+
+    #[test]
+    fn money_math_never_overflows() {
+        // B8: each of these panicked in debug / wrapped in release.
+        let (prize, bounty, promo) = pools(i64::MAX, 2, i64::MAX, i64::MAX);
+        assert!(prize < 0 && bounty == i64::MAX && promo == i64::MAX);
+        let payouts = compute_payouts(i64::MAX, &[65.0, 35.0]);
+        assert_eq!(
+            payouts.iter().map(|p| *p as i128).sum::<i128>(),
+            i64::MAX as i128
+        );
+        assert!(payouts.iter().all(|p| *p >= 0));
+        assert_eq!(compute_payouts(20_000, &[-50.0, -50.0]), vec![20_000, 0]);
+        assert!(icm_equities(&[i64::MAX, i64::MAX], &[10_000, 0]).is_some());
+        let rounded = round_equities(&[f64::INFINITY, f64::NAN], 10_000);
+        assert_eq!(rounded.iter().sum::<i64>(), 10_000);
+        assert!(auto_payout_percents(i64::MAX).len() <= limits::MAX_AUTO_PAYOUT_PLACES);
+        assert!(points_for(&json!({"type":"inverse"}), i64::MAX, 1).is_finite());
+    }
+
+    #[test]
+    fn payouts_never_negative_on_small_skewed_pools() {
+        // B10 shape: dollar rounding used to pay [-47, 100, 100].
+        let payouts = compute_payouts(153, &[1.0, 49.5, 49.5]);
+        assert_eq!(payouts.iter().sum::<i64>(), 153);
+        assert!(payouts.iter().all(|p| *p >= 0), "{payouts:?}");
+    }
+
+    /// Deterministic RNG for property-style tests (no new dev-deps).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn property_payouts_and_pools_conserve() {
+        let mut rng = Rng(0x5eed_1234_5678_9abc);
+        for case in 0..2000 {
+            // Random field: unique <= entries, random table shape.
+            let unique = 1 + rng.below(60) as i64;
+            let entries = unique + rng.below(120) as i64;
+            let pool = rng.below(2_000_000) as i64;
+            let cfg = if rng.below(2) == 0 {
+                json!({"mode":"auto"})
+            } else {
+                let places = 1 + rng.below(20);
+                let percents: Vec<f64> = (0..places)
+                    .map(|_| rng.below(6000) as f64 / 100.0)
+                    .collect();
+                json!({"mode":"custom","percents":percents})
+            };
+            let percents = payout_percents(&cfg, entries, unique);
+            assert!(
+                percents.len() as i64 <= unique,
+                "case {case}: {} places for {unique} players",
+                percents.len()
+            );
+            let payouts = compute_payouts(pool, &percents);
+            assert_eq!(
+                payouts.iter().sum::<i64>(),
+                pool.max(0),
+                "case {case}: pool {pool} percents {percents:?}"
+            );
+            assert!(payouts.iter().all(|p| *p >= 0), "case {case}: {payouts:?}");
+
+            // Random funded entries: buy-in/re-entry each cover the
+            // bounty+promo carve-out; rebuys/add-ons add prize money.
+            let bounty = rng.below(5000) as i64;
+            let promo = rng.below(1000) as i64;
+            let funded = 1 + rng.below(50) as i64;
+            let per_entry = bounty + promo + rng.below(20_000) as i64;
+            let extra = rng.below(100_000) as i64; // rebuys + add-ons
+            let collected = funded * per_entry + extra;
+            let (prize, bounty_pool, promo_pool) = pools(collected, funded, bounty, promo);
+            assert_eq!(prize + bounty_pool + promo_pool, collected, "case {case}");
+            assert!(prize >= 0, "case {case}: funded entries, negative prize");
+
+            // Random ICM stacks: rounded equities conserve the total.
+            let n = 2 + rng.below(8) as usize;
+            let stacks: Vec<i64> = (0..n).map(|_| 1 + rng.below(200_000) as i64).collect();
+            let table = compute_payouts(
+                pool,
+                &payout_percents(&json!({"mode":"auto"}), n as i64, n as i64),
+            );
+            if let Some(eq) = icm_equities(&stacks, &table) {
+                let rounded = round_equities(&eq, table.iter().sum());
+                assert_eq!(
+                    rounded.iter().sum::<i64>(),
+                    table.iter().sum::<i64>(),
+                    "case {case}: ICM rounding"
+                );
+                assert!(rounded.iter().all(|r| *r >= 0), "case {case}");
+            }
+        }
     }
 
     #[test]

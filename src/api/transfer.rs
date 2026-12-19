@@ -555,7 +555,7 @@ fn validate_archive(data: &Archive) -> Result<Option<(Vec<u8>, &'static str)>, A
         if season.id <= 0
             || !season_ids.insert(season.id)
             || season.name.trim().is_empty()
-            || !(0..=10_000).contains(&season.best_n_results)
+            || !(0..=limits::MAX_BEST_N_RESULTS).contains(&season.best_n_results)
         {
             return Err(bad("Invalid or duplicate season in file"));
         }
@@ -563,7 +563,7 @@ fn validate_archive(data: &Archive) -> Result<Option<(Vec<u8>, &'static str)>, A
         check_len(&season.starts_on, limits::MAX_DATE_CHARS, "Season start")?;
         check_len(&season.ends_on, limits::MAX_DATE_CHARS, "Season end")?;
         if let Some(formula) = &season.points_formula {
-            validate_points_formula(formula)?;
+            money::validate_points_formula(formula).map_err(bad)?;
         }
     }
     let mut tournament_ids = HashSet::new();

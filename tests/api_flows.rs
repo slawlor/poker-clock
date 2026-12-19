@@ -337,13 +337,14 @@ fn standard_bounty_tournament_lifecycle() {
         .iter()
         .map(|p| cents(&p["bounty_cents"]))
         .sum();
-    // Every head is paid except the winner's own.
-    assert_eq!(bounties, 22_500 - 2_500);
+    // The whole bounty pool pays out: the winner also collects their
+    // own head, so no bounty money is left unaccounted.
+    assert_eq!(bounties, 22_500);
     let winner = player(&state, ann);
     assert_eq!(winner["finish_position"], 1);
     assert_eq!(cents(&winner["payout_cents"]), 31_500);
     assert_eq!(winner["bounties_won"], 8);
-    assert_eq!(cents(&winner["bounty_cents"]), 20_000);
+    assert_eq!(cents(&winner["bounty_cents"]), 22_500);
     assert_eq!(winner["points"].as_f64().unwrap(), 31.0);
     assert!(player(&state, players[1])["points"].as_f64().unwrap() < 31.0);
 
@@ -364,7 +365,7 @@ fn standard_bounty_tournament_lifecycle() {
     );
     assert_eq!(
         lines.next().unwrap(),
-        "1,Ann,1,100.00,315.00,8,200.00,31,415.00"
+        "1,Ann,1,100.00,315.00,8,225.00,31,440.00"
     );
     assert_eq!(csv.lines().count(), 9, "header + 8 players");
 
@@ -374,7 +375,7 @@ fn standard_bounty_tournament_lifecycle() {
     assert_eq!(top["name"], "Ann");
     assert_eq!(top["wins"], 1);
     assert_eq!(top["points"].as_f64().unwrap(), 31.0);
-    assert_eq!(cents(&top["net_cents"]), 41_500);
+    assert_eq!(cents(&top["net_cents"]), 44_000);
 }
 
 #[test]

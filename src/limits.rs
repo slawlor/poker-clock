@@ -33,6 +33,13 @@ pub const MAX_DENOMINATIONS: usize = 64;
 pub const MAX_MYSTERY_PRIZES: usize = 1_000;
 /// Places in a custom payout table.
 pub const MAX_PAYOUT_PLACES: usize = 100;
+/// Places in a points table.
+pub const MAX_POINTS_PLACES: usize = 100;
+/// Places the auto payout table may generate for a huge field
+/// (runtime math only; custom tables are capped tighter above).
+pub const MAX_AUTO_PAYOUT_PLACES: usize = 1_000;
+/// Season "best N results" ceiling.
+pub const MAX_BEST_N_RESULTS: i64 = 10_000;
 /// Hands counted in one hand-for-hand stretch.
 pub const MAX_H4H_HANDS: i64 = 1_000_000;
 /// Points values (formula inputs and recorded results).
