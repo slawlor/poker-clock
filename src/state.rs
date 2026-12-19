@@ -109,6 +109,7 @@ pub fn current_play_level(levels: &[Level], current_level: i64) -> i64 {
 pub struct Aggregates {
     pub buyins: i64,
     pub reentries: i64,
+    pub surrenders: i64,
     pub rebuys: i64,
     pub addons: i64,
     pub total_amount_cents: i64,
@@ -133,6 +134,7 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
     let mut agg = Aggregates {
         buyins: 0,
         reentries: 0,
+        surrenders: 0,
         rebuys: 0,
         addons: 0,
         total_amount_cents: 0,
@@ -145,6 +147,7 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
         match kind.as_str() {
             "buyin" => agg.buyins = count,
             "reentry" => agg.reentries = count,
+            "surrender" => agg.surrenders = count,
             "rebuy" => agg.rebuys = count,
             "addon" => agg.addons = count,
             _ => {}
@@ -166,9 +169,10 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
 }
 
 impl Aggregates {
-    /// Entries for payout/points purposes: buy-ins + re-entries.
+    /// Entries for payout/points purposes: buy-ins + re-entries +
+    /// surrender-and-re-entries (each funds a fresh entry).
     pub fn entries(&self) -> i64 {
-        self.buyins + self.reentries
+        self.buyins + self.reentries + self.surrenders
     }
 }
 
@@ -305,6 +309,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "total_entries": agg.entries(),
         "buyins": agg.buyins,
         "reentries": agg.reentries,
+        "surrenders": agg.surrenders,
         "rebuys": agg.rebuys,
         "addons": agg.addons,
         "prize_pool_cents": prize_pool,
@@ -360,15 +365,30 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
     for (pid, name, nickname, alive, finish, payout, bounty_won, points, elim_by, seat, head) in
         base
     {
-        let (entries_count, spent, reentries, rebuys, addons): (i64, i64, i64, i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(amount_cents),0), \
-                        COALESCE(SUM(kind='reentry'),0), COALESCE(SUM(kind='rebuy'),0), \
-                        COALESCE(SUM(kind='addon'),0) \
-                 FROM entries WHERE tournament_id = ?1 AND player_id = ?2",
-                params![tournament_id, pid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )?;
+        let (entries_count, spent, reentries, rebuys, addons, surrenders): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(amount_cents),0), \
+                    COALESCE(SUM(kind='reentry'),0), COALESCE(SUM(kind='rebuy'),0), \
+                    COALESCE(SUM(kind='addon'),0), COALESCE(SUM(kind='surrender'),0) \
+             FROM entries WHERE tournament_id = ?1 AND player_id = ?2",
+            params![tournament_id, pid],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
         let bounties_won_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM bounty_events WHERE tournament_id = ?1 AND hunter_player_id = ?2",
             params![tournament_id, pid],
@@ -394,6 +414,7 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
             "eliminated_by_player_id": elim_by,
             "entries": entries_count,
             "reentries": reentries,
+            "surrenders": surrenders,
             "rebuys": rebuys,
             "addons": addons,
             "spent_cents": spent,

@@ -187,6 +187,11 @@ async function act(fn) {
 function clock(action) { return act(() => post(`/api/tournaments/${id}/clock`, { action })); }
 function adjust(seconds) { return act(() => post(`/api/tournaments/${id}/clock`, { action: "adjust_seconds", seconds })); }
 function entry(playerId, kind) { return act(() => post(`/api/tournaments/${id}/entries`, { player_id: playerId, kind })); }
+function surrender(playerId, name) {
+  if (!confirm(name + " surrenders their current stack and re-enters fresh? " +
+      "This counts as a re-entry; a progressive bounty resets to its starting value.")) return;
+  entry(playerId, "surrender");
+}
 function undoBust() { return act(() => post(`/api/tournaments/${id}/undo_bust`)); }
 
 function finalize() {
@@ -439,7 +444,7 @@ function render() {
               ${seatText(t,p)} ${p.alive && t.options.progressive ? " · " + money(p.head_cents) + " bounty" : ""}
               ${p.alive ? "" : '<span class="badge">out</span>'}</td>
           <td class="num">${p.finish_position || "—"}</td>
-          <td class="num">${p.entries}${p.reentries ? " (" + p.reentries + " re)" : ""}${p.rebuys ? " +" + p.rebuys + " rb" : ""}${p.addons ? " +ao" : ""}</td>
+          <td class="num">${p.entries}${p.reentries ? " (" + p.reentries + " re)" : ""}${p.surrenders ? " (" + p.surrenders + " surr)" : ""}${p.rebuys ? " +" + p.rebuys + " rb" : ""}${p.addons ? " +ao" : ""}</td>
           <td class="num">${money(p.spent_cents)}</td>
           <td class="num">${p.bounties_won ? "🎯×" + p.bounties_won + " " + money(p.bounty_cents) : "—"}</td>
           ${finished
@@ -448,6 +453,7 @@ function render() {
                 ${p.alive && t.rebuy_open ? `<button class="small" onclick="entry(${p.player_id},'rebuy')">Rebuy</button>` : ""}
                 ${p.alive && t.addon_enabled && !p.addons ? `<button class="small" onclick="entry(${p.player_id},'addon')">Add-on</button>` : ""}
                 ${!p.alive && t.reentry_open ? `<button class="small primary" onclick="entry(${p.player_id},'reentry')">Re-enter</button>` : ""}
+                ${p.alive && t.reentry_open && !t.mystery ? `<button class="small" title="Surrender stack and re-enter fresh" onclick="surrender(${p.player_id}, ${esc(JSON.stringify(p.name))})">Surrender + re-enter</button>` : ""}
                 ${p.alive ? `<button class="small danger" onclick="openBust(${p.player_id})">Bust</button>` : ""}
                 ${t.options.progressive || t.mystery ? "" : `<button class="small" title="Set finish position" onclick="setFinish(${p.player_id}, ${p.finish_position || "null"})">✎</button>`}
               </td>`}

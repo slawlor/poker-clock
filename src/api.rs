@@ -280,7 +280,7 @@ pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) ->
                     (SELECT COALESCE(SUM(amount_cents),0) FROM entries e \
                      WHERE e.tournament_id = t.id AND e.player_id = ?1) AS spent, \
                     (SELECT COUNT(*) FROM entries e \
-                     WHERE e.tournament_id = t.id AND e.player_id = ?1 AND e.kind IN ('buyin','reentry')) AS entries \
+                     WHERE e.tournament_id = t.id AND e.player_id = ?1 AND e.kind IN ('buyin','reentry','surrender')) AS entries \
              FROM results r JOIN tournaments t ON t.id = r.tournament_id \
              WHERE r.player_id = ?1 ORDER BY t.scheduled_at DESC, t.id DESC",
         )
@@ -1503,7 +1503,9 @@ pub async fn add_entry_endpoint(
                 if !window(s.reentry_until_level) {
                     return Err(conflict("re-entry period is over"));
                 }
-                if s.reentry_max > 0 && count_kind("reentry")? >= s.reentry_max {
+                if s.reentry_max > 0
+                    && count_kind("reentry")? + count_kind("surrender")? >= s.reentry_max
+                {
                     return Err(conflict("player has used all their re-entries"));
                 }
                 add_entry(
@@ -1524,6 +1526,51 @@ pub async fn add_entry_endpoint(
                     "UPDATE results SET alive=1, finish_position=NULL, eliminated_by_player_id=NULL, busted_at=NULL \
                      WHERE tournament_id=?1 AND player_id=?2",
                     params![id, player_id],
+                )
+                .map_err(|e| internal(e.into()))?;
+            }
+            "surrender" => {
+                // Surrender-and-re-enter: a live player gives up their
+                // stack (typically at the first break) and buys a fresh
+                // entry. Counts as a re-entry for the cap, pools and
+                // points. The old stack leaves play: the entry records
+                // the net chip change, assuming the surrendered stack
+                // was a starting stack (recorded chip counts refine
+                // this). A progressive bounty resets to the starting
+                // head value; the surrendered head value leaves play
+                // with the old stack.
+                if !s.reentry_enabled {
+                    return Err(conflict("re-entries are not enabled in this tournament"));
+                }
+                if !alive {
+                    return Err(conflict(
+                        "player is busted; use re-entry instead of surrender",
+                    ));
+                }
+                if s.options.mystery {
+                    return Err(conflict(
+                        "surrender is not available in mystery bounty tournaments",
+                    ));
+                }
+                if !window(s.reentry_until_level) {
+                    return Err(conflict("re-entry period is over"));
+                }
+                if s.reentry_max > 0
+                    && count_kind("reentry")? + count_kind("surrender")? >= s.reentry_max
+                {
+                    return Err(conflict("player has used all their re-entries"));
+                }
+                add_entry(
+                    &conn,
+                    id,
+                    player_id,
+                    "surrender",
+                    s.reentry_cost_cents,
+                    s.reentry_chips - s.starting_stack,
+                )?;
+                conn.execute(
+                    "UPDATE results SET head_cents=?1 WHERE tournament_id=?2 AND player_id=?3",
+                    params![s.bounty_cents, id, player_id],
                 )
                 .map_err(|e| internal(e.into()))?;
             }
@@ -2183,6 +2230,58 @@ mod tests {
                 .sum::<i64>(),
             5 * 2501
         );
+    }
+
+    #[tokio::test]
+    async fn christmas_surrender_reentry_resets_bounty_and_pools() {
+        let app = app();
+        let christmas = {
+            let conn = app.db.lock().unwrap();
+            db::list_profiles(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.name == "Christmas Progressive Bounty")
+                .expect("christmas seed profile")
+                .id
+        };
+        let id = create(&app, json!({"profile_id": christmas})).await;
+        for name in ["A", "B", "C"] {
+            let _ = register(&app, id, name).await.unwrap();
+        }
+        // B busts C: B's head grows from $24 to $36.
+        let after_bust = bust(&app, id, 3, 2).await;
+        assert_eq!(after_bust["players"][1]["head_cents"], 3600);
+        assert_eq!(after_bust["prize_pool_cents"], 3 * 3700);
+        assert_eq!(after_bust["promo_pool_cents"], 3 * 3900);
+        // B surrenders the grown stack/bounty and re-enters fresh.
+        let Json(after) = add_entry_endpoint(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"player_id":2,"kind":"surrender"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after["players"][1]["head_cents"], 2400);
+        assert_eq!(after["players"][1]["alive"], true);
+        assert_eq!(after["players"][1]["surrenders"], 1);
+        assert_eq!(after["players"][1]["spent_cents"], 20000);
+        assert_eq!(after["total_entries"], 4);
+        assert_eq!(after["surrenders"], 1);
+        // Each entry funds $37 prize + $39 promos; chips unchanged
+        // (fresh 25k replaces an assumed 25k surrendered stack).
+        assert_eq!(after["prize_pool_cents"], 4 * 3700);
+        assert_eq!(after["promo_pool_cents"], 4 * 3900);
+        assert_eq!(after["total_chips"], 3 * 25000);
+        // Busted players cannot surrender.
+        assert!(add_entry_endpoint(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"player_id":3,"kind":"surrender"})),
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]

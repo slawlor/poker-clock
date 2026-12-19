@@ -29,6 +29,19 @@ pub fn open(path: &str) -> Result<Connection> {
         upgrade_pot_limit_templates(&tx)?;
         tx.pragma_update(None, "user_version", 2)?;
     }
+    if version < 3 {
+        // Existing databases get the Christmas profile once; deleting it
+        // afterwards sticks because the version moves past 3.
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM profiles WHERE name='Christmas Progressive Bounty'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            insert_christmas(&tx)?;
+        }
+        tx.pragma_update(None, "user_version", 3)?;
+    }
     tx.commit()?;
     Ok(conn)
 }
@@ -695,8 +708,8 @@ fn insert_profile(
         "INSERT INTO profiles (name, notes, game, buyin_cents, starting_stack, bounty_cents, \
          promo_cents, rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
          reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
-         addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+         addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
         params![
             name,
             notes,
@@ -721,6 +734,7 @@ fn insert_profile(
             s.payout_structure.to_string(),
             s.points_formula.to_string(),
             s.registration_until_level,
+            serde_json::to_string(&s.options).unwrap_or_else(|_| "{}".into()),
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -777,6 +791,44 @@ fn pot_limit_structure() -> Vec<SeedLevel> {
         .into_iter()
         .map(|(_, bb, _, duration, is_break)| (bb, bb, 0, duration, is_break))
         .collect()
+}
+
+/// Holiday special: $100 = $37 prize pool + $24 progressive bounty +
+/// $24 Twelve Hands + $10 Three Kings + $5 promotions. The three promo
+/// slices ride in promo_cents ($39); only the $37 reaches the prize pool.
+/// No antes; surrender-and-re-enter at the first break.
+fn insert_christmas(conn: &Connection) -> Result<()> {
+    let settings = Settings::builder()
+        .game("NLHE")
+        .buyin_cents(10_000)
+        .starting_stack(25_000)
+        .bounty_cents(2_400)
+        .promo_cents(3_900)
+        .reentry_enabled(true)
+        .reentry_cost_cents(10_000)
+        .reentry_chips(25_000)
+        .reentry_until_level(7)
+        .options(Options {
+            progressive: true,
+            ..Options::default()
+        })
+        .build();
+    let no_antes: Vec<SeedLevel> = standard_structure()
+        .into_iter()
+        .map(|(sb, bb, _, dur, is_break)| (sb, bb, 0, dur, is_break))
+        .collect();
+    insert_profile(
+        conn,
+        "Christmas Progressive Bounty",
+        "$100 buy-in: $37 to the prize pool, $24 progressive bounty, $24 Twelve Hands, \
+         $10 Three Kings and $5 to promotions per entry. 25,000 stack, 18-minute levels, \
+         no antes. Re-entry before the first break ends; at the break a player may \
+         surrender their stack and re-enter fresh. Gift chip and mandatory straddle \
+         are house rules and are not modelled.",
+        &settings,
+        &no_antes,
+    )?;
+    Ok(())
 }
 
 fn insert_plo5(conn: &Connection) -> Result<()> {
@@ -898,7 +950,8 @@ fn seed(conn: &Connection) -> Result<()> {
         };
         insert_profile(conn, name, notes, &settings, levels)?;
     }
-    insert_plo5(conn)
+    insert_plo5(conn)?;
+    insert_christmas(conn)
 }
 
 #[cfg(test)]
@@ -926,6 +979,15 @@ mod tests {
             ("Main Event $200", "NLHE", 20_000, 0, 500, 40_000),
             ("Drawmaha $100", "Drawmaha", 10_000, 0, 0, 25_000),
             ("PLO5 $100", "PLO5", 10_000, 0, 0, 25_000),
+            // $37 prize + $24 PKO bounty + $39 promos (24+10+5) = $100.
+            (
+                "Christmas Progressive Bounty",
+                "NLHE",
+                10_000,
+                2_400,
+                3_900,
+                25_000,
+            ),
         ];
         assert_eq!(profiles.len(), expected.len());
         for (name, game, buyin, bounty, promo, stack) in expected {
@@ -938,6 +1000,10 @@ mod tests {
                     .filter(|l| !l.is_break)
                     .all(|l| l.small_blind == l.big_blind && l.ante == 0));
                 assert_eq!(p.levels[0].small_blind, 100);
+            } else if name == "Christmas Progressive Bounty" {
+                assert_eq!(p.levels[0].small_blind, 50);
+                assert!(p.levels.iter().all(|l| l.ante == 0), "no antes");
+                assert!(s.options.progressive, "progressive bounty");
             } else {
                 assert_eq!(p.levels[0].small_blind, 50);
                 assert!(p.levels.iter().any(|l| l.ante > 0));

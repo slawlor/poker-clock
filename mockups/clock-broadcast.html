@@ -15,8 +15,10 @@ background:repeating-linear-gradient(115deg,transparent 0 140px,rgba(255,255,255
 /* scorebug top bar */
 .bug{display:flex;align-items:stretch;z-index:2;border-bottom:1px solid var(--line);background:rgba(0,0,0,.35)}
 .bug .brand{background:var(--gold);color:#141414;font-weight:900;letter-spacing:.14em;
-padding:.7em 1.1em;font-size:clamp(10px,1.15vw,16px);display:flex;align-items:center;
+padding:.55em 1.2em .55em .8em;font-size:clamp(10px,1.15vw,16px);display:flex;align-items:center;gap:.6em;
 clip-path:polygon(0 0,100% 0,calc(100% - 14px) 100%,0 100%)}
+.bug .brand .logo{width:1.9em;height:1.9em;border-radius:22%;background:#141414;color:var(--gold);
+display:grid;place-items:center;font-size:1.15em;flex:none}
 .bug .title{padding:.55em 1.2em .55em 1.6em}
 .bug .title b{font-size:clamp(14px,1.7vw,24px);display:block;line-height:1.1}
 .bug .title small{color:var(--muted);font-size:clamp(9px,.95vw,13px);letter-spacing:.16em;font-weight:700}
@@ -87,7 +89,7 @@ padding:5px 10px;font-size:11px;cursor:pointer}
 </style></head><body>
 <div class="stage">
   <div class="bug">
-    <div class="brand">♠ POKER CLOCK</div>
+    <div class="brand"><span class="logo" title="Your club logo (uploaded)">♠</span>YOUR CLUB</div>
     <div class="title"><b>Saturday Bounty</b><small>NLHE · $100 BUY-IN · $25 BOUNTY</small></div>
     <div class="spacer"></div>
     <div class="meta">

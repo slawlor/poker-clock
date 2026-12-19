@@ -205,7 +205,7 @@ function render() {
 
   document.getElementById("s-players").textContent = t.players_remaining;
   document.getElementById("s-entries").textContent =
-    t.total_entries + (t.reentries ? " (" + t.reentries + " re)" : "");
+    t.total_entries + ((t.reentries + (t.surrenders || 0)) ? " (" + (t.reentries + (t.surrenders || 0)) + " re)" : "");
   document.getElementById("s-pool").textContent = money(t.prize_pool_cents);
   document.getElementById("s-avg").textContent = chips(t.average_stack);
   document.getElementById("s-chips").textContent = chips(t.total_chips);

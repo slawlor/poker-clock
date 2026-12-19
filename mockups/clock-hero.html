@@ -16,6 +16,10 @@ background:radial-gradient(60% 45% at 50% 42%,rgba(245,197,66,.07),transparent 7
 /* top bar */
 .top{display:flex;justify-content:space-between;align-items:flex-start;z-index:2}
 .club{font-size:clamp(9px,1.05vw,15px);letter-spacing:.34em;color:var(--gold);font-weight:700}
+.brandrow{display:flex;align-items:center;gap:14px}
+.logo{width:clamp(38px,4.2vw,60px);height:clamp(38px,4.2vw,60px);border-radius:22%;flex:none;
+background:linear-gradient(145deg,#f5c542,#e09a1f);color:#171205;display:grid;place-items:center;
+font-size:clamp(22px,2.6vw,36px);font-weight:900;box-shadow:0 6px 20px rgba(245,197,66,.3)}
 h1{font-size:clamp(17px,2.5vw,36px);font-weight:800;letter-spacing:-.01em;margin-top:2px}
 h1 span{color:var(--muted);font-weight:600}
 .topright{display:flex;align-items:center;gap:10px}
@@ -79,7 +83,8 @@ padding:5px 10px;font-size:11px;cursor:pointer}
 </style></head><body>
 <div class="stage">
   <div class="top">
-    <div><div class="club">POKER CLOCK</div><h1>Saturday Bounty <span>NLHE</span></h1></div>
+    <div class="brandrow"><div class="logo" title="Your club logo (uploaded)">♠</div>
+      <div><div class="club">YOUR CLUB</div><h1>Saturday Bounty <span>NLHE</span></h1></div></div>
     <div class="topright">
       <div class="wallclock"><small>CURRENT TIME</small><b id="wall">21:47:03</b></div>
       <div class="pill" id="statePill">RUNNING</div>

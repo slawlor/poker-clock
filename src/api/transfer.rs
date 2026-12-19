@@ -311,10 +311,14 @@ impl Event {
         };
         let mut buyins = HashSet::new();
         for e in &mut self.entries {
-            if !matches!(e.kind.as_str(), "buyin" | "reentry" | "addon" | "rebuy")
-                || (e.kind == "buyin" && !buyins.insert(e.player_id))
+            if !matches!(
+                e.kind.as_str(),
+                "buyin" | "reentry" | "addon" | "rebuy" | "surrender"
+            ) || (e.kind == "buyin" && !buyins.insert(e.player_id))
                 || e.amount_cents < 0
-                || e.chips < 0
+                // Surrender entries record the net chip change, which
+                // can be negative when the fresh stack is smaller.
+                || (e.chips < 0 && e.kind != "surrender")
             {
                 return Err(bad("Invalid entry or duplicate buy-in"));
             }

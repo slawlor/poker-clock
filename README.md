@@ -28,6 +28,20 @@ on the TV and drive from your phone.
   through which level), blind structure editor with breaks, payout
   structure, points formula. Duplicate and tweak. Editing a profile never
   changes a tournament already created from it (settings are snapshotted).
+  Seeded templates include the regular $100/$120 re-entry and bounty
+  formats plus **Christmas Progressive Bounty**: $100 = $37 prize pool +
+  $24 progressive bounty + $24 Twelve Hands + $10 Three Kings + $5
+  promotions (the $39 of promo slices ride in the promo portion), 25,000
+  stack, 18-minute levels, no antes.
+- **Surrender-and-re-enter**: while the re-entry window is open, a live
+  player's **Surrender + re-enter** button in the control room gives up
+  their stack and buys a fresh entry — handy at the first break of the
+  Christmas format. It counts as a re-entry for the per-player cap,
+  pools and points; a progressive bounty resets to its starting head
+  value and the surrendered head value leaves play. Chips in play assume
+  the surrendered stack was a starting stack unless a chip count was
+  recorded for the player. Not available in mystery bounty tournaments
+  (it would strand an envelope).
 - **Players**: roster with nickname/email/notes; each player gets a public
   stats page (events, wins, cashes, points, bounties, net, full history).
 - **Seasons**: series of tournaments with points standings. Points formulas:
