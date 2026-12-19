@@ -362,7 +362,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/tournaments/{id}/deal", get(api::get_deal))
         .route("/api/branding", get(api::branding::branding_status))
-        .route("/api/branding/logo", get(api::branding::serve_logo));
+        .route("/api/branding/logo", get(api::branding::serve_logo))
+        // Custom event sounds: clock screens are public, so serving
+        // is too; listing/uploading/deleting is admin-only below.
+        .route("/api/sounds/{id}", get(api::sounds::serve));
 
     // Login/logout: public routes, but the POSTs are CSRF-guarded
     // like every other mutation.
@@ -380,6 +383,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/profiles/new", get(pages::admin_profile_edit))
         .route("/admin/profiles/{id}", get(pages::admin_profile_edit))
         .route("/admin/seasons", get(pages::admin_seasons))
+        .route("/admin/sounds", get(pages::admin_sounds))
         .route("/admin/tournaments", get(pages::admin_tournaments))
         .route("/admin/tournaments/{id}", get(pages::admin_control))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -442,6 +446,13 @@ async fn main() -> anyhow::Result<()> {
                     api::branding::MAX_LOGO_BYTES + 64 * 1024,
                 )),
         )
+        .route(
+            "/api/sounds",
+            get(api::sounds::list).post(api::sounds::upload).layer(
+                axum::extract::DefaultBodyLimit::max(api::sounds::MAX_SOUND_BYTES + 64 * 1024),
+            ),
+        )
+        .route("/api/sounds/{id}", delete(api::sounds::delete))
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             auth::require_admin,

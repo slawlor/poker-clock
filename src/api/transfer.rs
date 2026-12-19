@@ -20,6 +20,22 @@ struct Archive {
     /// Club logo, included in "all data" exports. Absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branding: Option<BrandingExport>,
+    /// Custom sounds referenced by the exported profiles/tournaments
+    /// (the whole library in "all data" exports), so event
+    /// assignments survive the trip. Absent in older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sounds: Vec<SoundExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SoundExport {
+    id: i64,
+    name: String,
+    content_type: String,
+    data_base64: String,
+    #[serde(default)]
+    created_at: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,25 +105,42 @@ pub struct Selection {
 
 #[cfg(test)]
 fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError> {
-    let (mut data, logo) = archive_snapshot(conn, selection)?;
-    if let Some((bytes, content_type)) = logo {
-        data.branding = Some(BrandingExport {
-            content_type,
-            data_base64: super::branding::base64_encode(&bytes),
-        });
-    }
-    Ok(data)
+    Ok(archive_snapshot(conn, selection)?.into_archive())
 }
 
-type RawLogo = Option<(Vec<u8>, String)>;
+/// Snapshot rows under the caller's lock/connection; the logo and
+/// sounds are returned raw so base64 encoding (and JSON
+/// serialization by the caller) happen after the lock is released.
+struct Snapshot {
+    data: Archive,
+    logo: Option<(Vec<u8>, String)>,
+    sounds: Vec<super::sounds::SoundRow>,
+}
 
-/// Snapshot rows under the caller's lock/connection; the logo is
-/// returned raw so base64 encoding (and JSON serialization by the
-/// caller) happen after the lock is released.
-fn archive_snapshot(
-    conn: &Connection,
-    selection: Selection,
-) -> Result<(Archive, RawLogo), ApiError> {
+impl Snapshot {
+    fn into_archive(mut self) -> Archive {
+        if let Some((bytes, content_type)) = self.logo {
+            self.data.branding = Some(BrandingExport {
+                content_type,
+                data_base64: super::branding::base64_encode(&bytes),
+            });
+        }
+        self.data.sounds = self
+            .sounds
+            .into_iter()
+            .map(|sound| SoundExport {
+                id: sound.id,
+                name: sound.name,
+                content_type: sound.content_type,
+                data_base64: super::branding::base64_encode(&sound.data),
+                created_at: sound.created_at,
+            })
+            .collect();
+        self.data
+    }
+}
+
+fn archive_snapshot(conn: &Connection, selection: Selection) -> Result<Snapshot, ApiError> {
     let mut data = Archive {
         format: FORMAT.into(),
         version: VERSION,
@@ -117,6 +150,7 @@ fn archive_snapshot(
         seasons: vec![],
         tournaments: vec![],
         branding: None,
+        sounds: vec![],
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -198,7 +232,29 @@ fn archive_snapshot(
     {
         return Err(not_found("Export selection no longer exists"));
     }
-    Ok((data, logo))
+    // Sounds: the whole library for "all", otherwise just the ones
+    // the exported profiles/tournaments assign to events, so their
+    // assignments resolve on the importing install.
+    let referenced: HashSet<i64> = data
+        .profiles
+        .iter()
+        .flat_map(|p| p.settings.options.sounds.assigned_ids())
+        .chain(
+            data.tournaments
+                .iter()
+                .flat_map(|e| e.tournament.settings.options.sounds.assigned_ids()),
+        )
+        .collect();
+    let sounds = if scope == "all" || !referenced.is_empty() {
+        super::sounds::list_sounds(conn)
+            .map_err(internal)?
+            .into_iter()
+            .filter(|s| scope == "all" || referenced.contains(&s.id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Snapshot { data, logo, sounds })
 }
 
 /// A second connection to the same database file, for bulk
@@ -229,7 +285,7 @@ pub async fn export(
     // the duration of a large export.
     let job_state = state.clone();
     let data = tokio::task::spawn_blocking(move || -> Result<Archive, ApiError> {
-        let (mut data, logo) = match &job_state.db_path {
+        let snapshot = match &job_state.db_path {
             Some(path) => {
                 let conn = second_connection(path)?;
                 conn.execute_batch("BEGIN")
@@ -240,13 +296,7 @@ pub async fn export(
             }
             None => archive_snapshot(&job_state.lock_db(), selection)?,
         };
-        if let Some((bytes, content_type)) = logo {
-            data.branding = Some(BrandingExport {
-                content_type,
-                data_base64: super::branding::base64_encode(&bytes),
-            });
-        }
-        Ok(data)
+        Ok(snapshot.into_archive())
     })
     .await
     .map_err(|e| internal(e.into()))??;
@@ -505,6 +555,7 @@ struct Report {
     profiles: Counts,
     seasons: Counts,
     tournaments: Counts,
+    sounds: Counts,
     paused: usize,
     entries: usize,
     results: usize,
@@ -519,15 +570,30 @@ struct Report {
     added_tournament_ids: Vec<i64>,
 }
 
+/// Decoded, sniffed archive payloads that travel as base64.
+struct Validated {
+    branding: Option<(Vec<u8>, &'static str)>,
+    sounds: Vec<DecodedSound>,
+}
+
+struct DecodedSound {
+    id: i64,
+    name: String,
+    content_type: &'static str,
+    data: Vec<u8>,
+    created_at: i64,
+}
+
 /// Validate an archive completely *before* any database lock or
 /// transaction: counts, string lengths, magnitude caps, clock-state
 /// invariants, duplicate positions, entry caps, references, and the
-/// branding logo (decode + sniff). Returns the decoded logo.
+/// branding logo / sounds (decode + sniff). Returns the decoded
+/// logo and sounds.
 ///
 /// This is the feeder fix for C4/C11: imported rows must satisfy the
 /// same invariants the live code maintains, or state the rest of the
 /// code assumes impossible gets in.
-fn validate_archive(data: &Archive) -> Result<Option<(Vec<u8>, &'static str)>, ApiError> {
+fn validate_archive(data: &Archive) -> Result<Validated, ApiError> {
     if data.format != FORMAT || data.version != VERSION {
         return Err(bad(
             "Unsupported file. Choose a Poker Clock version 1 export.",
@@ -538,6 +604,7 @@ fn validate_archive(data: &Archive) -> Result<Option<(Vec<u8>, &'static str)>, A
         && data.seasons.is_empty()
         && data.tournaments.is_empty()
         && data.branding.is_none()
+        && data.sounds.is_empty()
     {
         return Err(bad("The file contains no records"));
     }
@@ -546,6 +613,7 @@ fn validate_archive(data: &Archive) -> Result<Option<(Vec<u8>, &'static str)>, A
         || data.profiles.len() > limits::MAX_IMPORT_PROFILES
         || data.seasons.len() > limits::MAX_IMPORT_SEASONS
         || data.tournaments.len() > limits::MAX_IMPORT_TOURNAMENTS
+        || data.sounds.len() > limits::MAX_SOUNDS
     {
         return Err(bad("The file contains too many records"));
     }
@@ -596,8 +664,8 @@ fn validate_archive(data: &Archive) -> Result<Option<(Vec<u8>, &'static str)>, A
             return Err(bad("Duplicate or invalid tournament ID"));
         }
     }
-    match &data.branding {
-        None => Ok(None),
+    let branding = match &data.branding {
+        None => None,
         Some(branding) => {
             let bytes = super::branding::base64_decode(&branding.data_base64)
                 .ok_or_else(|| bad("Logo in file is not valid base64"))?;
@@ -607,9 +675,67 @@ fn validate_archive(data: &Archive) -> Result<Option<(Vec<u8>, &'static str)>, A
             // Trust the content, not the file's claimed type.
             let content_type = super::branding::sniff_image(&bytes)
                 .ok_or_else(|| bad("Logo in file is not a PNG, JPEG, WebP or SVG image"))?;
-            Ok(Some((bytes, content_type)))
+            Some((bytes, content_type))
+        }
+    };
+    // Sounds: same caps and sniffing as a direct upload, plus every
+    // event assignment in the file must reference a sound in the
+    // file (exports always include the referenced ones), so an
+    // assignment can never silently land on an unrelated local sound.
+    let mut sound_ids = HashSet::new();
+    let mut sounds = Vec::new();
+    let mut total_bytes = 0usize;
+    for sound in &data.sounds {
+        if sound.id <= 0 || !sound_ids.insert(sound.id) || sound.name.trim().is_empty() {
+            return Err(bad("Invalid or duplicate sound in file"));
+        }
+        check_len(&sound.name, limits::MAX_SOUND_NAME_CHARS, "Sound name")?;
+        if !limits::timestamp_ok(sound.created_at) {
+            return Err(bad("Invalid sound in file"));
+        }
+        let bytes = super::branding::base64_decode(&sound.data_base64)
+            .ok_or_else(|| bad("Sound in file is not valid base64"))?;
+        if bytes.len() > super::sounds::MAX_SOUND_BYTES {
+            return Err(bad(format!(
+                "Sound “{}” in file is larger than {} MiB",
+                sound.name,
+                super::sounds::MAX_SOUND_BYTES / (1024 * 1024)
+            )));
+        }
+        total_bytes += bytes.len();
+        if total_bytes > limits::MAX_SOUND_LIBRARY_BYTES {
+            return Err(bad("Sounds in file exceed the library size limit"));
+        }
+        let content_type = super::sounds::sniff_audio(&bytes).ok_or_else(|| {
+            bad(format!(
+                "Sound “{}” in file is not an MP3, WAV, Ogg or M4A audio file",
+                sound.name
+            ))
+        })?;
+        sounds.push(DecodedSound {
+            id: sound.id,
+            name: sound.name.trim().to_string(),
+            content_type,
+            data: bytes,
+            created_at: sound.created_at,
+        });
+    }
+    let referenced = data
+        .profiles
+        .iter()
+        .flat_map(|p| p.settings.options.sounds.assigned_ids())
+        .chain(
+            data.tournaments
+                .iter()
+                .flat_map(|e| e.tournament.settings.options.sounds.assigned_ids()),
+        );
+    for id in referenced {
+        if !sound_ids.contains(&id) {
+            return Err(bad("A profile or tournament in the file assigns a sound \
+                 that is not included in the file"));
         }
     }
+    Ok(Validated { branding, sounds })
 }
 
 fn validate_event(
@@ -788,8 +914,71 @@ fn validate_event(
 
 #[cfg(test)]
 fn import_data(conn: &Connection, data: Archive, apply: bool) -> Result<Report, ApiError> {
-    let branding = validate_archive(&data)?;
-    import_validated(conn, data, apply, branding)
+    let validated = validate_archive(&data)?;
+    import_validated(conn, data, apply, validated)
+}
+
+/// Merge sounds by audio content (type + bytes), consuming each
+/// local match once like the other record merges. Matching on
+/// content rather than name means re-importing the same file
+/// reuses the copy already in the library, even if an earlier
+/// import renamed it to resolve a name collision. A name collision
+/// with different audio gets an " (imported)" suffix rather than
+/// overwriting or failing. Returns file-ID → local-ID.
+fn merge_sounds(
+    conn: &Connection,
+    incoming: &[DecodedSound],
+    counts: &mut Counts,
+) -> Result<IdMap, ApiError> {
+    let mut local = super::sounds::list_sounds(conn).map_err(internal)?;
+    let mut ids = HashMap::new();
+    for sound in incoming {
+        if let Some(pos) = local
+            .iter()
+            .position(|l| l.content_type == sound.content_type && l.data == sound.data)
+        {
+            counts.matched += 1;
+            ids.insert(sound.id, local.swap_remove(pos).id);
+            continue;
+        }
+        counts.added += 1;
+        let mut name = sound.name.clone();
+        if local.iter().any(|l| l.name.eq_ignore_ascii_case(&name)) {
+            let mut n = 1;
+            loop {
+                let suffix = if n == 1 {
+                    " (imported)".to_string()
+                } else {
+                    format!(" (imported {n})")
+                };
+                let keep = limits::MAX_SOUND_NAME_CHARS.saturating_sub(suffix.chars().count());
+                name = format!(
+                    "{}{suffix}",
+                    sound.name.chars().take(keep).collect::<String>()
+                );
+                if !local.iter().any(|l| l.name.eq_ignore_ascii_case(&name)) {
+                    break;
+                }
+                n += 1;
+            }
+        }
+        let created_at = if sound.created_at > 0 {
+            sound.created_at
+        } else {
+            db::now_secs()
+        };
+        let id =
+            super::sounds::insert_sound(conn, &name, sound.content_type, &sound.data, created_at)?;
+        local.push(super::sounds::SoundRow {
+            id,
+            name,
+            content_type: sound.content_type.to_string(),
+            data: sound.data.clone(),
+            created_at,
+        });
+        ids.insert(sound.id, id);
+    }
+    Ok(ids)
 }
 
 /// Merge/insert an already-validated archive in one transaction
@@ -798,13 +987,28 @@ fn import_validated(
     conn: &Connection,
     mut data: Archive,
     apply: bool,
-    branding: Option<(Vec<u8>, &'static str)>,
+    validated: Validated,
 ) -> Result<Report, ApiError> {
+    let Validated { branding, sounds } = validated;
     let tx = conn.unchecked_transaction()?;
     let mut report = Report {
         branding: branding.is_some(),
         ..Report::default()
     };
+    // Sounds first: profile/tournament assignments are remapped to
+    // local IDs before those records merge (content matching and
+    // the save-path existence check both see local IDs).
+    let sound_ids = merge_sounds(&tx, &sounds, &mut report.sounds)?;
+    for profile in &mut data.profiles {
+        if !profile.settings.options.sounds.remap(&sound_ids) {
+            return Err(bad("Unresolved sound reference in file"));
+        }
+    }
+    for event in &mut data.tournaments {
+        if !event.tournament.settings.options.sounds.remap(&sound_ids) {
+            return Err(bad("Unresolved sound reference in file"));
+        }
+    }
     let players = merge(
         &data.players,
         db::list_players(&tx, true).map_err(internal)?,
@@ -898,13 +1102,13 @@ pub async fn import(
     let report = tokio::task::spawn_blocking(move || -> Result<Report, ApiError> {
         let data: Archive = serde_json::from_slice(&body)
             .map_err(|e| bad(format!("Invalid Poker Clock file: {e}")))?;
-        let branding = validate_archive(&data)?;
+        let validated = validate_archive(&data)?;
         match &job_state.db_path {
             Some(path) => {
                 let conn = second_connection(path)?;
-                import_validated(&conn, data, apply, branding)
+                import_validated(&conn, data, apply, validated)
             }
-            None => import_validated(&job_state.lock_db(), data, apply, branding),
+            None => import_validated(&job_state.lock_db(), data, apply, validated),
         }
     })
     .await
@@ -913,7 +1117,7 @@ pub async fn import(
         for id in &report.added_tournament_ids {
             state.broadcast(*id);
         }
-        if report.branding {
+        if report.branding || report.sounds.added > 0 {
             state.broadcast_watched();
         }
     }
@@ -1050,6 +1254,127 @@ mod tests {
         let mut bogus = value.clone();
         bogus["tournaments"][0]["tournament"]["options"]["surrender_bounty"] = json!("house");
         assert!(serde_json::from_value::<Archive>(bogus).is_err());
+    }
+
+    #[tokio::test]
+    async fn sounds_round_trip_with_id_remapping_and_old_exports() {
+        let from = app();
+        let mp3 = super::sounds::tests::mp3();
+        let sound_id = {
+            let db = from.lock_db();
+            super::sounds::insert_sound(&db, "Air horn", "audio/mpeg", &mp3, 100).unwrap()
+        };
+        let _ = create_tournament(
+            State(from.clone()),
+            Json(json!({"profile_id":1,"options":{
+                "sounds":{"level_change":sound_id,"winner":sound_id},
+                "sound_voice_mode":"sound_only"}})),
+        )
+        .await
+        .unwrap();
+        // Tournament-scoped export carries the referenced sound.
+        let bytes = file(&from, "tournaments", Some(1));
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["sounds"].as_array().unwrap().len(), 1);
+        assert_eq!(value["sounds"][0]["name"], "Air horn");
+
+        // Destination already has a different sound with the same
+        // name (and the same local ID): the import must remap the
+        // assignment to the imported copy, renamed, not collide.
+        let dest = app();
+        let other = {
+            let db = dest.lock_db();
+            let mut different = mp3.clone();
+            different.push(7);
+            super::sounds::insert_sound(&db, "Air horn", "audio/mpeg", &different, 100).unwrap()
+        };
+        assert_eq!(other, sound_id);
+        let report = import_data(&dest.lock_db(), read(&bytes), true).unwrap();
+        assert_eq!(report.sounds.added, 1);
+        assert_eq!(report.sounds.matched, 0);
+        let t = db::get_tournament(&dest.lock_db(), 1).unwrap().unwrap();
+        let assigned = t.settings.options.sounds.level_change.unwrap();
+        assert_ne!(assigned, other, "assignment remapped to imported sound");
+        assert_eq!(t.settings.options.sounds.winner, Some(assigned));
+        assert_eq!(
+            t.settings.options.sound_voice_mode,
+            db::SoundVoiceMode::SoundOnly
+        );
+        let imported = super::sounds::get_sound(&dest.lock_db(), assigned)
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported.name, "Air horn (imported)");
+        assert_eq!(imported.data, mp3);
+        // Re-import matches by content instead of duplicating.
+        let report = import_data(&dest.lock_db(), read(&bytes), true).unwrap();
+        assert_eq!(report.sounds.added, 0);
+        assert_eq!(report.sounds.matched, 1);
+        assert_eq!(
+            super::sounds::list_sounds(&dest.lock_db()).unwrap().len(),
+            2
+        );
+
+        // Older export (no sounds field, no assignments) imports fine.
+        let mut old = value.clone();
+        old.as_object_mut().unwrap().remove("sounds");
+        for profile in old["profiles"].as_array_mut().unwrap() {
+            profile["options"].as_object_mut().unwrap().remove("sounds");
+            profile["options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sound_voice_mode");
+        }
+        let event = &mut old["tournaments"][0];
+        event["tournament"]["options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sounds");
+        event["tournament"]["options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sound_voice_mode");
+        let fresh = app();
+        import_data(
+            &fresh.lock_db(),
+            read(&serde_json::to_vec(&old).unwrap()),
+            true,
+        )
+        .unwrap();
+        let t = db::get_tournament(&fresh.lock_db(), 1).unwrap().unwrap();
+        assert_eq!(t.settings.options.sounds, db::SoundAssignments::default());
+
+        // A sound that is not audio, and an assignment referencing a
+        // sound missing from the file, are both rejected.
+        let mut bogus = value.clone();
+        bogus["sounds"][0]["data_base64"] =
+            json!(super::branding::base64_encode(b"#!/bin/sh\necho pwned"));
+        assert!(import_data(
+            &app().lock_db(),
+            read(&serde_json::to_vec(&bogus).unwrap()),
+            true
+        )
+        .is_err());
+        let mut missing = value.clone();
+        missing["sounds"] = json!([]);
+        assert!(import_data(
+            &app().lock_db(),
+            read(&serde_json::to_vec(&missing).unwrap()),
+            true
+        )
+        .is_err());
+        // Oversize sound in file is rejected before decoding pools.
+        let mut huge = value;
+        huge["sounds"][0]["data_base64"] = json!(super::branding::base64_encode(&vec![
+            0u8;
+            super::sounds::MAX_SOUND_BYTES
+                + 1
+        ]));
+        assert!(import_data(
+            &app().lock_db(),
+            read(&serde_json::to_vec(&huge).unwrap()),
+            true
+        )
+        .is_err());
     }
 
     #[tokio::test]

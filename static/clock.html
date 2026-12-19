@@ -663,9 +663,9 @@ document.addEventListener("visibilitychange", () => {
 keepAwake();
 
 // A user gesture unlocks audio on this display only.
-let audio, sound = false, previousRow, previousSeconds;
+let audio, sound = false, previousSeconds;
 function tone(hz, length) {
-  if (!sound) return;
+  if (!sound || !audio) return;
   const oscillator = audio.createOscillator(), gain = audio.createGain();
   oscillator.frequency.value = hz;
   oscillator.connect(gain).connect(audio.destination);
@@ -673,6 +673,62 @@ function tone(hz, length) {
   gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + length);
   oscillator.start();
   oscillator.stop(audio.currentTime + length);
+}
+
+// Custom event sounds (Admin → Sounds, assigned per profile /
+// tournament). Assigned files are preloaded when the clock state
+// arrives so playback has no network delay at the trigger moment.
+// A custom sound replaces the built-in tone for its event; whether
+// voice still speaks is the tournament's sound_voice_mode. If the
+// file fails to load/decode, the tone plays instead.
+const customAudio = new Map();   // sound id -> preloaded element
+const playingCustom = new Map(); // event -> element now playing
+function assignedSound(event) {
+  return state?.options?.sounds?.[event] ?? null;
+}
+function preloadCustomSounds() {
+  for (const id of Object.values(state?.options?.sounds || {})) {
+    if (id && !customAudio.has(id)) {
+      const el = new Audio("/api/sounds/" + id);
+      el.preload = "auto";
+      el.load();
+      customAudio.set(id, el);
+    }
+  }
+}
+function playCustom(event, id, fallbackTone) {
+  const prev = playingCustom.get(event);
+  if (prev) { prev.pause(); prev.currentTime = 0; }
+  let base = customAudio.get(id);
+  if (!base) {
+    base = new Audio("/api/sounds/" + id);
+    customAudio.set(id, base);
+  }
+  // Clone so two events sharing one sound don't cut each other off;
+  // the same event restarting (final countdown) stops its previous.
+  const player = base.cloneNode();
+  playingCustom.set(event, player);
+  let fellBack = false;
+  const fallback = () => {
+    if (!fellBack) {
+      fellBack = true;
+      if (fallbackTone) tone(fallbackTone[0], fallbackTone[1]);
+    }
+  };
+  player.addEventListener("error", fallback);
+  player.play().catch(fallback);
+}
+// One trigger point for tones, custom sounds and speech. Sound and
+// Voice remain separate per-screen opt-ins: custom sounds and tones
+// need Sound on, speech needs Voice on.
+function fireEvent(event, { toneSpec = null, speech = "" } = {}) {
+  const id = event ? assignedSound(event) : null;
+  const customPlays = !!(id && sound);
+  if (customPlays) playCustom(event, id, toneSpec);
+  else if (toneSpec) tone(toneSpec[0], toneSpec[1]);
+  const suppressVoice = customPlays &&
+    state?.options?.sound_voice_mode === "sound_only";
+  if (speech && !suppressVoice) speak(speech);
 }
 function soundButtons() {
   return [document.getElementById("sound"), document.getElementById("bug-sound")];
@@ -686,14 +742,21 @@ async function toggleSound() {
     await audio.resume();
     sound = !sound;
     soundButtons().forEach(b => b.textContent = sound ? "Sound on" : "Sound off");
-    tone(660, .3);
+    if (sound) {
+      preloadCustomSounds();
+      // Preview what a level change will sound like on this screen.
+      fireEvent("level_change", { toneSpec: [660, .3] });
+    } else {
+      for (const player of playingCustom.values()) player.pause();
+      playingCustom.clear();
+    }
   } catch { soundButtons().forEach(b => b.textContent = "Audio unavailable"); }
 }
 // Spoken announcements via the browser's speech synthesis — no audio
 // files, works offline. Like sound, each screen opts in with one tap
 // (browsers require a user gesture). The tournament option
 // voice_announcements just highlights the button so the host remembers.
-let voice = false, voicePrev = null;
+let voice = false, eventPrev = null;
 function speak(text) {
   if (!voice || !("speechSynthesis" in window)) return;
   const utterance = new SpeechSynthesisUtterance(text);
@@ -725,12 +788,15 @@ function toggleVoice() {
     b.classList.remove("wanted");
   });
   if (voice) {
-    voicePrev = null; // re-baseline so enabling doesn't replay transitions
     speak("Voice announcements on. " + (state ? levelSpeech(state.current_level) : ""));
   } else {
     speechSynthesis.cancel();
   }
 }
+// Transition detection for tones, custom sounds and speech. Runs
+// regardless of the per-screen Sound/Voice opt-ins (fireEvent and
+// speak gate playback), with the first state as a silent baseline
+// so loading a clock mid-tournament replays nothing.
 function announce(t) {
   if (!voice && t.options.voice_announcements) {
     voiceButtons().forEach(b => {
@@ -738,58 +804,79 @@ function announce(t) {
       b.classList.add("wanted");
     });
   }
+  preloadCustomSounds();
   const snap = {
     status: t.status,
     level_no: t.current_level?.level_no,
+    is_break: !!t.current_level?.is_break,
     hand_for_hand: t.hand_for_hand,
     reentry_open: t.reentry_open,
     registration_open: t.registration_open,
     players: t.players_remaining,
     places_paid: t.places_paid,
   };
-  const prev = voicePrev;
-  voicePrev = snap;
-  if (!voice || !prev) return;
+  const prev = eventPrev;
+  eventPrev = snap;
+  if (!prev) return;
   const live = ["running", "paused"].includes(t.status);
+  // The old row-change tone only sounded while running; a level
+  // advanced while paused speaks (if Voice is on) but stays silent.
+  const levelTone = t.status === "running" ? [880, 1.2] : null;
   if (prev.status === "scheduled" && t.status === "running") {
-    speak("Shuffle up and deal. " + levelSpeech(t.current_level));
+    fireEvent(snap.is_break ? "break_start" : "level_change", {
+      toneSpec: levelTone,
+      speech: "Shuffle up and deal. " + levelSpeech(t.current_level),
+    });
   } else if (live && snap.level_no !== prev.level_no) {
-    speak(levelSpeech(t.current_level));
+    fireEvent(
+      snap.is_break ? "break_start" : prev.is_break ? "break_end" : "level_change",
+      { toneSpec: levelTone, speech: levelSpeech(t.current_level) });
   }
   if (!prev.hand_for_hand && t.hand_for_hand) {
-    speak("Hand for hand. The clock is paused.");
+    fireEvent("hand_for_hand", { speech: "Hand for hand. The clock is paused." });
   } else if (prev.hand_for_hand && !t.hand_for_hand && live) {
     speak("Hand for hand is over. " + levelSpeech(t.current_level));
   }
-  if (live && prev.reentry_open && !t.reentry_open) {
-    speak("Re-entries are now closed.");
-  }
-  if (live && prev.registration_open && !t.registration_open) {
-    speak("Registration is now closed.");
+  if (live && ((prev.reentry_open && !t.reentry_open) ||
+               (prev.registration_open && !t.registration_open))) {
+    const closed = [];
+    if (prev.registration_open && !t.registration_open) closed.push("Registration is now closed.");
+    if (prev.reentry_open && !t.reentry_open) closed.push("Re-entries are now closed.");
+    fireEvent("registration_closing", { speech: closed.join(" ") });
   }
   if (live && snap.players < prev.players && snap.places_paid > 0) {
     if (snap.players === 2) {
-      speak("Heads up." + (snap.places_paid >= 2 ? " In the money." : ""));
+      fireEvent("heads_up", {
+        speech: "Heads up." + (snap.places_paid >= 2 ? " In the money." : ""),
+      });
     } else if (snap.players === snap.places_paid + 1) {
-      speak("On the bubble. " + snap.players + " players remain, " +
-        snap.places_paid + " places paid.");
+      fireEvent("bubble", {
+        speech: "On the bubble. " + snap.players + " players remain, " +
+          snap.places_paid + " places paid.",
+      });
     } else if (snap.players === snap.places_paid) {
-      speak("In the money. " + snap.players + " players remain.");
+      fireEvent("in_the_money", {
+        speech: "In the money. " + snap.players + " players remain.",
+      });
     }
   }
   if (prev.status !== "finished" && t.status === "finished") {
     const winner = t.players.find(p => p.finish_position === 1);
-    speak("Tournament complete." + (winner ? " Winner: " + winner.name + "." : ""));
+    fireEvent("winner", {
+      speech: "Tournament complete." + (winner ? " Winner: " + winner.name + "." : ""),
+    });
   }
 }
 
 function clockCues(seconds) {
-  const row = state.current_level?.level_no;
-  if (state.status === "running" && previousRow !== undefined) {
-    if (row !== previousRow) tone(880, 1.2);
-    else if (seconds < previousSeconds && [60,10,5,4,3,2,1].includes(seconds)) tone(440,.25);
+  if (state.status === "running" && previousSeconds !== undefined &&
+      seconds < previousSeconds) {
+    if (seconds === 60) {
+      fireEvent("warning_60", { toneSpec: [440, .25] });
+    } else if ([10, 5, 4, 3, 2, 1].includes(seconds)) {
+      fireEvent("warning_10", { toneSpec: [440, .25] });
+    }
   }
-  previousRow = row;
   previousSeconds = seconds;
 }
 

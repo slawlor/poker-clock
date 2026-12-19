@@ -720,6 +720,141 @@ fn logo_upload_serve_replace_remove_and_export_import() {
 }
 
 #[test]
+fn custom_sounds_upload_assign_serve_export_delete_and_auth() {
+    // Minimal MP3: ID3 tag + frame header + padding.
+    let mut mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+    mp3.extend([0xFF, 0xFB, 0x90, 0x00]);
+    mp3.resize(512, 0);
+
+    let mut server = Server::start(Some("4242"));
+    // Library listing and mutations are admin-only; serving is
+    // public because clock screens are.
+    let (status, _, _) = server.raw("GET", "/api/sounds", None, "application/json");
+    assert_eq!(status, 401, "sound list requires admin");
+    let (status, _, _) = server.raw(
+        "POST",
+        "/api/sounds?name=Air%20horn",
+        Some(&mp3),
+        "audio/mpeg",
+    );
+    assert_eq!(status, 401, "sound upload requires admin");
+    let (status, _, _) = server.raw("DELETE", "/api/sounds/1", None, "application/json");
+    assert_eq!(status, 401, "sound delete requires admin");
+    let (status, headers, _) = server.raw("GET", "/admin/sounds", None, "text/html");
+    assert_eq!(status, 303, "sounds page redirects to login");
+    assert!(headers["location"].ends_with("/admin/login"));
+
+    // Log in and upload.
+    let (status, headers, _) = server.raw(
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    server.cookie = Some(headers["set-cookie"].split(';').next().unwrap().to_string());
+    let (status, _, body) = server.raw(
+        "POST",
+        "/api/sounds?name=Air%20horn",
+        Some(&mp3),
+        "audio/mpeg",
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let uploaded: Value = serde_json::from_slice(&body).unwrap();
+    let sound_id = uploaded["sound"]["id"].as_i64().unwrap();
+    assert_eq!(uploaded["sound"]["content_type"], "audio/mpeg");
+    // Claimed type does not save a non-audio file.
+    let (status, _, _) = server.raw(
+        "POST",
+        "/api/sounds?name=Fake",
+        Some(b"not audio at all"),
+        "audio/mpeg",
+    );
+    assert_eq!(status, 400, "sniffing rejects non-audio");
+    let list = server.get("/api/sounds");
+    assert_eq!(list["sounds"].as_array().unwrap().len(), 1);
+    assert_eq!(list["sounds"][0]["name"], "Air horn");
+
+    // Assign it and confirm the clock state carries the assignment.
+    let created = server.post(
+        "/api/tournaments",
+        json!({ "profile_id": 1, "options": {
+            "sounds": { "level_change": sound_id, "winner": sound_id },
+            "sound_voice_mode": "sound_only" } }),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    let state = server.state(tid);
+    assert_eq!(state["options"]["sounds"]["level_change"], sound_id);
+    assert_eq!(state["options"]["sound_voice_mode"], "sound_only");
+
+    // Public serving with range support, no cookie needed.
+    server.cookie = None;
+    let (status, headers, body) = server.raw(
+        "GET",
+        &format!("/api/sounds/{sound_id}"),
+        None,
+        "audio/mpeg",
+    );
+    assert_eq!(status, 200, "sound serving is public");
+    assert_eq!(headers["content-type"], "audio/mpeg");
+    assert_eq!(headers["accept-ranges"], "bytes");
+    assert_eq!(body, mp3);
+    let (status, headers, body) = server.raw_headers(
+        "GET",
+        &format!("/api/sounds/{sound_id}"),
+        None,
+        "audio/mpeg",
+        &[("Range", "bytes=100-199")],
+    );
+    assert_eq!(status, 206);
+    assert_eq!(headers["content-range"], "bytes 100-199/512");
+    assert_eq!(body, mp3[100..200]);
+
+    // Export carries the referenced sound; delete unassigns it.
+    let (status, headers, _) = server.raw(
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    server.cookie = Some(headers["set-cookie"].split(';').next().unwrap().to_string());
+    let export = server.get(&format!("/api/data/export?scope=tournaments&id={tid}"));
+    assert_eq!(export["sounds"].as_array().unwrap().len(), 1);
+    assert_eq!(export["sounds"][0]["name"], "Air horn");
+    let (status, _, body) = server.raw(
+        "DELETE",
+        &format!("/api/sounds/{sound_id}"),
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let deleted: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(deleted["unassigned"], 2);
+    assert_eq!(
+        server.state(tid)["options"]["sounds"]["level_change"],
+        Value::Null
+    );
+    let (status, _, _) = server.raw(
+        "GET",
+        &format!("/api/sounds/{sound_id}"),
+        None,
+        "audio/mpeg",
+    );
+    assert_eq!(status, 404);
+    // Importing the export restores the sound to the library
+    // (the tournament itself matches and is skipped, so its
+    // unassigned state stands; assignment remapping on a fresh
+    // install is covered by the transfer unit tests).
+    let (status, report) = server.json("POST", "/api/data/import?apply=true", Some(export));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["sounds"]["added"], 1);
+    let list = server.get("/api/sounds");
+    assert_eq!(list["sounds"].as_array().unwrap().len(), 1);
+    assert_eq!(list["sounds"][0]["name"], "Air horn");
+}
+
+#[test]
 fn structure_calculator_saves_as_profile() {
     let server = Server::start(None);
     let generated = server.post(

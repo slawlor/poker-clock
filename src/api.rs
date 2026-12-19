@@ -4,6 +4,7 @@
 
 pub mod branding;
 mod desk;
+pub mod sounds;
 pub mod transfer;
 use crate::db::{self, Settings};
 use crate::limits;
@@ -480,13 +481,38 @@ fn tournament_structure(
     // A partial options overlay inherits the surrender disposition
     // from the defaults (profile / existing tournament) instead of
     // silently resetting a legacy tournament to the new default.
+    // Sound assignments inherit the same way, per event: an omitted
+    // event keeps the default assignment, an explicit null clears it.
     if let Some(options) = body.get("options").and_then(Value::as_object) {
-        if !options.contains_key("surrender_bounty") {
-            if let Some(target) = settings.get_mut("options").and_then(Value::as_object_mut) {
+        if let Some(target) = settings.get_mut("options").and_then(Value::as_object_mut) {
+            if !options.contains_key("surrender_bounty") {
                 target.insert(
                     "surrender_bounty".into(),
                     json!(defaults.options.surrender_bounty),
                 );
+            }
+            if !options.contains_key("sound_voice_mode") {
+                target.insert(
+                    "sound_voice_mode".into(),
+                    json!(defaults.options.sound_voice_mode),
+                );
+            }
+            match options.get("sounds") {
+                None => {
+                    target.insert("sounds".into(), json!(defaults.options.sounds));
+                }
+                Some(Value::Object(assigned)) => {
+                    let inherited = json!(defaults.options.sounds);
+                    let mut merged = assigned.clone();
+                    for event in db::SOUND_EVENTS {
+                        if !merged.contains_key(event) {
+                            merged.insert(event.into(), inherited[event].clone());
+                        }
+                    }
+                    target.insert("sounds".into(), Value::Object(merged));
+                }
+                // Present but not an object: leave it for serde to reject.
+                Some(_) => {}
             }
         }
     }
@@ -620,6 +646,12 @@ fn tournament_structure(
     if !(0.5..=2.0).contains(&options.voice_rate) {
         return Err(bad("Voice rate must be between 0.5 and 2.0"));
     }
+    // Existence in the library is checked by the save paths that
+    // have a connection (sounds::validate_assignments); here just
+    // reject nonsense IDs so imports are bounded too.
+    if options.sounds.assigned_ids().iter().any(|id| *id <= 0) {
+        return Err(bad("Invalid sound assignment"));
+    }
     if !(3..=120).contains(&options.panel_interval_secs) {
         return Err(bad("Panel interval must be between 3 and 120 seconds"));
     }
@@ -666,6 +698,7 @@ fn save_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
         .to_string();
     check_len(&notes, limits::MAX_NOTES_CHARS, "Profile notes")?;
     let (s, levels) = tournament_structure(body, Settings::default(), Vec::new())?;
+    sounds::validate_assignments(conn, &s.options)?;
     let profile_id = match id {
         Some(pid) => {
             let n = conn
@@ -1279,6 +1312,7 @@ pub async fn create_tournament(
     check_len(&name, limits::MAX_NAME_CHARS, "Tournament name")?;
     check_len(&scheduled_at, limits::MAX_SCHEDULED_CHARS, "Scheduled time")?;
     let (mut s, levels) = tournament_structure(&body, profile.settings, profile.levels)?;
+    sounds::validate_assignments(&conn, &s.options)?;
     // Season formula may override the profile's; validate the result.
     let guard = conn;
     let conn = guard
@@ -3535,6 +3569,157 @@ mod tests {
         let Json(_) = branding::remove_logo(State(app.clone())).await.unwrap();
         let response = branding::serve_logo(State(app.clone()), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn sound_upload_serve_assign_and_delete_unassigns() {
+        let app = app();
+        let mp3 = axum::body::Bytes::from(sounds::tests::mp3());
+        let upload = |name: &str, body: axum::body::Bytes| {
+            sounds::upload(
+                State(app.clone()),
+                Query(sounds::UploadQuery {
+                    name: Some(name.to_string()),
+                }),
+                body,
+            )
+        };
+        // Non-audio and oversize are rejected by content/size.
+        assert!(upload(
+            "Script",
+            axum::body::Bytes::from_static(b"#!/bin/sh\necho pwned")
+        )
+        .await
+        .is_err());
+        let big = axum::body::Bytes::from(vec![0u8; sounds::MAX_SOUND_BYTES + 1]);
+        assert!(upload("Big", big).await.is_err());
+        assert!(upload("  ", mp3.clone()).await.is_err());
+
+        let Json(uploaded) = upload("Air horn", mp3.clone()).await.unwrap();
+        let sound_id = uploaded["sound"]["id"].as_i64().unwrap();
+        assert_eq!(uploaded["sound"]["content_type"], "audio/mpeg");
+        // Duplicate names (case-insensitive) are refused.
+        assert!(upload("air horn", mp3.clone()).await.is_err());
+        let Json(list) = sounds::list(State(app.clone())).await.unwrap();
+        assert_eq!(list["sounds"].as_array().unwrap().len(), 1);
+        assert_eq!(list["sounds"][0]["name"], "Air horn");
+
+        // Serving: content type, ETag revalidation, byte ranges.
+        let response = sounds::serve(State(app.clone()), Path(sound_id), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/mpeg");
+        assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+        let etag = response.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let response = sounds::serve(State(app.clone()), Path(sound_id), headers).await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=10-19".parse().unwrap());
+        let response = sounds::serve(State(app.clone()), Path(sound_id), headers).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes 10-19/{}", mp3.len())
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], &mp3[10..20]);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, "bytes=999999-".parse().unwrap());
+        let response = sounds::serve(State(app.clone()), Path(sound_id), headers).await;
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        let response = sounds::serve(State(app.clone()), Path(9999), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // Assign to events on a tournament; partial overlays inherit
+        // the rest, explicit null clears, unknown IDs are rejected.
+        let id = create(
+            &app,
+            json!({"profile_id":1, "options":{
+                "sounds":{"level_change":sound_id, "winner":sound_id},
+                "sound_voice_mode":"sound_only"}}),
+        )
+        .await;
+        let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(state["options"]["sounds"]["level_change"], sound_id);
+        assert_eq!(state["options"]["sounds"]["winner"], sound_id);
+        assert_eq!(state["options"]["sounds"]["bubble"], Value::Null);
+        assert_eq!(state["options"]["sound_voice_mode"], "sound_only");
+        assert!(create_tournament(
+            State(app.clone()),
+            Json(json!({"profile_id":1, "options":{"sounds":{"bubble":9999}}})),
+        )
+        .await
+        .is_err());
+        assert!(create_tournament(
+            State(app.clone()),
+            Json(json!({"profile_id":1, "options":{"sounds":{"nope":sound_id}}})),
+        )
+        .await
+        .is_err());
+
+        // Deleting unassigns everywhere and the file stops serving.
+        let Json(deleted) = sounds::delete(State(app.clone()), Path(sound_id))
+            .await
+            .unwrap();
+        assert_eq!(deleted["unassigned"], 2);
+        let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(state["options"]["sounds"]["level_change"], Value::Null);
+        assert_eq!(state["options"]["sounds"]["winner"], Value::Null);
+        let response = sounds::serve(State(app.clone()), Path(sound_id), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(sounds::delete(State(app.clone()), Path(sound_id))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn sound_assignments_inherit_from_profile_and_partial_overlay() {
+        let app = app();
+        let Json(uploaded) = sounds::upload(
+            State(app.clone()),
+            Query(sounds::UploadQuery {
+                name: Some("Chime".into()),
+            }),
+            axum::body::Bytes::from(sounds::tests::mp3()),
+        )
+        .await
+        .unwrap();
+        let sound_id = uploaded["sound"]["id"].as_i64().unwrap();
+        // Profile carries the assignment; tournaments snapshot it.
+        let Json(profile) = create_profile(
+            State(app.clone()),
+            Json(json!({"name":"Sounds","levels":[
+                {"small_blind":50,"big_blind":100,"duration_secs":1200}],
+                "options":{"sounds":{"break_start":sound_id}}})),
+        )
+        .await
+        .unwrap();
+        let profile_id = profile["profile"]["id"].as_i64().unwrap();
+        let id = create(&app, json!({"profile_id":profile_id})).await;
+        let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(state["options"]["sounds"]["break_start"], sound_id);
+        // A partial options overlay keeps inherited assignments;
+        // an explicit null clears just that event.
+        let id = create(
+            &app,
+            json!({"profile_id":profile_id, "options":{"voice_announcements":true}}),
+        )
+        .await;
+        let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(state["options"]["sounds"]["break_start"], sound_id);
+        let id = create(
+            &app,
+            json!({"profile_id":profile_id, "options":{"sounds":{"break_start":null}}}),
+        )
+        .await;
+        let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(state["options"]["sounds"]["break_start"], Value::Null);
     }
 
     #[tokio::test]

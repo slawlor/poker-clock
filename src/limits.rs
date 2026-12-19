@@ -52,6 +52,13 @@ pub const MAX_IMPORT_PROFILES: usize = 1_000;
 pub const MAX_IMPORT_SEASONS: usize = 1_000;
 pub const MAX_IMPORT_TOURNAMENTS: usize = 5_000;
 
+// Custom sound library ceilings. The total keeps an all-data export
+// (base64 inflates by 4/3) comfortably inside the 64 MiB import cap.
+pub const MAX_SOUND_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_SOUNDS: usize = 64;
+pub const MAX_SOUND_LIBRARY_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_SOUND_NAME_CHARS: usize = 100;
+
 // String ceilings, in characters.
 pub const MAX_NAME_CHARS: usize = 200;
 pub const MAX_EMAIL_CHARS: usize = 320;

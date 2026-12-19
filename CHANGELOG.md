@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **Custom sounds per clock event.** Upload audio clips under
+  Admin → Sounds (MP3/WAV/Ogg/M4A by content sniffing, 5 MiB each,
+  64 sounds / 24 MiB library cap, stored as database blobs like the
+  club logo) and assign them in a profile or during tournament setup
+  to level change, break start/end, 60s and 10s/countdown warnings,
+  registration/re-entry closing, bubble, in the money, heads-up,
+  hand-for-hand and winner. A custom sound replaces the built-in
+  tone for its event on Sound-enabled clock screens, is preloaded
+  for delay-free playback, and falls back to the tone if it fails to
+  decode. `options.sound_voice_mode` controls whether voice
+  announcements still speak alongside (`both`, default) or the
+  custom sound plays alone (`sound_only`, for recorded
+  announcements). Sounds travel in exports — referenced sounds with
+  profile/tournament exports, the whole library in all-data exports
+  — with IDs remapped on import; older exports import unchanged.
+  Deleting a sound unassigns it everywhere.
+
 ## v0.5.0 — 2026-12-19
 
 - **Surrendered bounty disposition** is now configurable per profile /
