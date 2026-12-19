@@ -157,8 +157,9 @@ pub fn aggregates(conn: &Connection, tournament_id: i64) -> Result<Aggregates> {
             "addon" => agg.addons = count,
             _ => {}
         }
-        agg.total_amount_cents += amount;
-        agg.total_chips += chips;
+        // Saturating: a legacy/imported row must not panic under the lock.
+        agg.total_amount_cents = agg.total_amount_cents.saturating_add(amount);
+        agg.total_chips = agg.total_chips.saturating_add(chips);
     }
     agg.players_remaining = conn.query_row(
         "SELECT COUNT(*) FROM results WHERE tournament_id = ?1 AND alive = 1",
@@ -177,7 +178,9 @@ impl Aggregates {
     /// Entries for payout/points purposes: buy-ins + re-entries +
     /// surrender-and-re-entries (each funds a fresh entry).
     pub fn entries(&self) -> i64 {
-        self.buyins + self.reentries + self.surrenders
+        self.buyins
+            .saturating_add(self.reentries)
+            .saturating_add(self.surrenders)
     }
 }
 
@@ -261,7 +264,11 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         t.settings.bounty_cents,
         t.settings.promo_cents,
     );
-    let percents = money::payout_percents(&t.settings.payout_structure, agg.entries());
+    let percents = money::payout_percents(
+        &t.settings.payout_structure,
+        agg.entries(),
+        agg.unique_players,
+    );
     let payout_amounts = money::compute_payouts(prize_pool, &percents);
     let payouts: Vec<Value> = payout_amounts
         .iter()
@@ -283,7 +290,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         .filter(|p| p["alive"] == true && p["chip_count"].as_i64().unwrap_or(0) > 0)
         .map(|p| p["chip_count"].as_i64().unwrap_or(0))
         .collect();
-    let counted_chips: i64 = counted.iter().sum();
+    let counted_chips: i64 = counted.iter().fold(0i64, |a, c| a.saturating_add(*c));
     let counted_players = counted.len() as i64;
     let mystery = if t.settings.options.mystery {
         let draws = mystery_draws(conn, t.id)?;
@@ -440,7 +447,8 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
             "payout_cents": payout,
             "bounty_cents": bounty_won.max(bounties_live_cents),
             "bounties_won": bounties_won_count,
-            "points": points,
+            // Legacy infinite points would serialize as null; show 0.
+            "points": if points.is_finite() { points } else { 0.0 },
             "eliminated_by_player_id": elim_by,
             "entries": entries_count,
             "reentries": reentries,

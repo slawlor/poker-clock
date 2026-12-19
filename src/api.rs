@@ -411,30 +411,47 @@ fn tournament_structure(
         }
     }
     let s: Settings = serde_json::from_value(settings).map_err(|e| bad(e.to_string()))?;
-    if [
+    // Amounts and stacks are capped, not just non-negative: an extra
+    // few zeros typed into a money field must be a 400, not an i64
+    // overflow that panics under the DB mutex (debug) or wraps pools
+    // negative (release). Comparisons are ordered so no subtraction
+    // can overflow before the caps are established.
+    let amounts_ok = [
         s.buyin_cents,
-        s.starting_stack,
         s.promo_cents,
         s.bounty_cents,
         s.reentry_cost_cents,
-        s.reentry_chips,
-        s.reentry_max,
-        s.reentry_until_level,
         s.rebuy_cost_cents,
-        s.rebuy_chips,
-        s.rebuy_max,
-        s.rebuy_until_level,
         s.addon_cost_cents,
+    ]
+    .iter()
+    .all(|&v| (0..=money::MAX_AMOUNT_CENTS).contains(&v));
+    let stacks_ok = [
+        s.starting_stack,
+        s.reentry_chips,
+        s.rebuy_chips,
         s.addon_chips,
     ]
     .iter()
-    .any(|&v| v < 0)
+    .all(|&v| (0..=money::MAX_CHIPS).contains(&v));
+    let limits_ok = [s.reentry_max, s.rebuy_max]
+        .iter()
+        .all(|&v| (0..=100_000).contains(&v))
+        && [s.reentry_until_level, s.rebuy_until_level]
+            .iter()
+            .all(|&v| (0..=100_000).contains(&v));
+    if !amounts_ok
+        || !stacks_ok
+        || !limits_ok
+        || s.bounty_cents > s.buyin_cents
         || s.promo_cents > s.buyin_cents - s.bounty_cents
     {
         return Err(bad(
             "Check amounts, stacks and limits. Bounty and promo must fit within the buy-in.",
         ));
     }
+    money::validate_payout_structure(&s.payout_structure).map_err(bad)?;
+    money::validate_points_formula(&s.points_formula).map_err(bad)?;
     let mut levels = match body.get("levels") {
         Some(value) => serde_json::from_value(value.clone())
             .map_err(|e| bad(format!("Invalid levels: {e}")))?,
@@ -452,7 +469,13 @@ fn tournament_structure(
             l.ante = 0;
         } else {
             play_count += 1;
-            if l.small_blind < 0 || l.big_blind <= 0 || l.big_blind < l.small_blind || l.ante < 0 {
+            if l.small_blind < 0
+                || l.big_blind <= 0
+                || l.big_blind < l.small_blind
+                || l.ante < 0
+                || l.big_blind > money::MAX_CHIPS
+                || l.ante > money::MAX_CHIPS
+            {
                 return Err(bad(format!("Check blinds and ante at level {play_count}")));
             }
         }
@@ -468,13 +491,30 @@ fn tournament_structure(
         if options.progressive {
             return Err(bad("Choose either mystery or progressive bounties"));
         }
+        if options.mystery_prizes_cents.len() > 1000
+            || options
+                .mystery_prizes_cents
+                .iter()
+                .any(|&p| p > money::MAX_AMOUNT_CENTS)
+        {
+            return Err(bad("Check the mystery prize list"));
+        }
         money::mystery_pool(s.bounty_cents, &options.mystery_prizes_cents, 0, &[]).map_err(bad)?;
     }
-    if (options.progressive || options.mystery)
-        && (s.bounty_cents == 0
-            || (s.reentry_enabled && s.reentry_cost_cents < s.bounty_cents + s.promo_cents))
-    {
+    if (options.progressive || options.mystery) && s.bounty_cents == 0 {
         return Err(bad("Knockouts need a funded bounty on each entry"));
+    }
+    // Every funded entry carves out bounty + promo, so a re-entry (and
+    // surrender, same price) must at least cover that carve-out for
+    // every bounty type — a discounted/free re-entry would otherwise
+    // drain the prize pool or invent bounty/promo money. Rebuys and
+    // add-ons need no floor: they contribute in full to the prize pool.
+    let carve_out = s.bounty_cents + s.promo_cents;
+    if s.reentry_enabled && carve_out > 0 && s.reentry_cost_cents < carve_out {
+        return Err(bad(format!(
+            "Re-entry must cost at least the bounty + promo it funds ({carve_out} cents); \
+             a cheaper re-entry would create bounty/promo money"
+        )));
     }
     if !matches!(options.seats_per_table, 0 | 2..=12) {
         return Err(bad("Choose 2–12 seats per table or turn seating off"));
@@ -489,6 +529,7 @@ fn tournament_structure(
     let mut values = std::collections::HashSet::new();
     for chip in &options.chips {
         if chip.value <= 0
+            || chip.value > money::MAX_CHIPS
             || !values.insert(chip.value)
             || chip.color.trim().is_empty()
             || chip.color.len() > 40
@@ -660,12 +701,18 @@ fn write_season(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
         .to_string();
     let points_formula = match body.get("points_formula") {
         Some(Value::Null) | None => None,
-        Some(v) => Some(v.to_string()),
+        Some(v) => {
+            money::validate_points_formula(v).map_err(bad)?;
+            Some(v.to_string())
+        }
     };
-    let best_n = body
-        .get("best_n_results")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let best_n = match body.get("best_n_results") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (0..=100_000).contains(n))
+            .ok_or_else(|| bad("best_n_results must be zero or more"))?,
+    };
     match id {
         Some(sid) => {
             let n = conn
@@ -778,7 +825,8 @@ pub fn season_standings_excluding(
         let a = by_player.entry(pid).or_default();
         a.name = name;
         a.nickname = nickname;
-        a.points_list.push(points);
+        a.points_list
+            .push(if points.is_finite() { points } else { 0.0 });
         a.events += 1;
         if finish == Some(1) {
             a.wins += 1;
@@ -789,8 +837,8 @@ pub fn season_standings_excluding(
         if payout > 0 {
             a.cashes += 1;
         }
-        a.spent += spent;
-        a.won += payout + bounty;
+        a.spent = a.spent.saturating_add(spent);
+        a.won = a.won.saturating_add(payout.saturating_add(bounty));
     }
 
     let mut standings: Vec<Value> = by_player
@@ -815,7 +863,7 @@ pub fn season_standings_excluding(
                 "cashes": a.cashes,
                 "spent_cents": a.spent,
                 "won_cents": a.won,
-                "net_cents": a.won - a.spent,
+                "net_cents": a.won.saturating_sub(a.spent),
             })
         })
         .collect();
@@ -885,7 +933,8 @@ fn csv_field(value: &str) -> String {
 /// Cents as a plain decimal for spreadsheets: 12345 -> "123.45".
 fn csv_money(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
-    let abs = cents.abs();
+    // unsigned_abs: i64::MIN has no positive counterpart.
+    let abs = cents.unsigned_abs();
     format!("{sign}{}.{:02}", abs / 100, abs % 100)
 }
 
@@ -953,7 +1002,7 @@ pub fn results_csv(conn: &Connection, tournament_id: i64) -> anyhow::Result<Opti
             p["bounties_won"].as_i64().unwrap_or(0),
             csv_money(bounty),
             p["points"].as_f64().unwrap_or(0.0),
-            csv_money(prize + bounty - spent),
+            csv_money(prize.saturating_add(bounty).saturating_sub(spent)),
         ));
     }
     Ok(Some(out))
@@ -1081,6 +1130,8 @@ pub async fn create_tournament(
             .unwrap_or_else(|| s.points_formula.clone()),
         None => s.points_formula.clone(),
     };
+    // A legacy season formula must not snapshot poison into the tournament.
+    money::validate_points_formula(&s.points_formula).map_err(bad)?;
 
     let tid = insert_tournament(&conn)
         .profile_id(profile_id)
@@ -1393,6 +1444,37 @@ fn ensure_playable(t: &db::Tournament) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A recorded chip count stays accurate across a rebuy/add-on by
+/// adding the known chips; unrecorded (0) stays unrecorded.
+fn refresh_chip_count(
+    conn: &Connection,
+    tournament_id: i64,
+    player_id: i64,
+    added_chips: i64,
+) -> Result<(), ApiError> {
+    conn.execute(
+        "UPDATE results SET chip_count=MIN(chip_count+?1, ?2)          WHERE tournament_id=?3 AND player_id=?4 AND chip_count>0",
+        params![added_chips, money::MAX_CHIPS, tournament_id, player_id],
+    )
+    .map_err(|e| internal(e.into()))?;
+    Ok(())
+}
+
+/// Any change to the field, the money or the finish order invalidates a
+/// previously recorded deal split. Deal-apply is transactional now, so
+/// a persisted deal on an unfinished tournament can only be legacy or
+/// imported — clearing it here (and validating the sum at finalize)
+/// keeps it from ever paying out on top of the table.
+fn clear_deal(conn: &Connection, tournament_id: i64) -> Result<(), ApiError> {
+    conn.execute(
+        "UPDATE results SET deal_payout_cents=-1 \
+         WHERE tournament_id=?1 AND deal_payout_cents>=0",
+        params![tournament_id],
+    )
+    .map_err(|e| internal(e.into()))?;
+    Ok(())
+}
+
 fn add_entry(
     conn: &Connection,
     tournament_id: i64,
@@ -1497,6 +1579,7 @@ pub async fn register_player(
         ensure_playable(&t)?;
 
         ensure_registration(&conn, &t)?;
+        clear_deal(&conn, id)?;
         let player_id = resolve_player(&conn, id, &body)?;
         conn.execute(
             "DELETE FROM arrivals WHERE tournament_id=?1 AND player_id=?2",
@@ -1559,6 +1642,7 @@ pub async fn add_entry_endpoint(
             Some(a) => a != 0,
             None => return Err(bad("player is not registered in this tournament")),
         };
+        clear_deal(&conn, id)?;
         let count_kind = |kind: &str| -> Result<i64, ApiError> {
             conn.query_row(
                 "SELECT COUNT(*) FROM entries WHERE tournament_id = ?1 AND player_id = ?2 AND kind = ?3",
@@ -1596,6 +1680,7 @@ pub async fn add_entry_endpoint(
                     s.rebuy_cost_cents,
                     s.rebuy_chips,
                 )?;
+                refresh_chip_count(&conn, id, player_id, s.rebuy_chips)?;
             }
             "reentry" => {
                 if !s.reentry_enabled {
@@ -1688,7 +1773,7 @@ pub async fn add_entry_endpoint(
                     player_id,
                     "surrender",
                     s.reentry_cost_cents,
-                    s.reentry_chips - surrendered,
+                    s.reentry_chips.saturating_sub(surrendered),
                 )?;
                 conn.execute(
                     "UPDATE results SET head_cents=?1, chip_count=?2 \
@@ -1715,6 +1800,7 @@ pub async fn add_entry_endpoint(
                     s.addon_cost_cents,
                     s.addon_chips,
                 )?;
+                refresh_chip_count(&conn, id, player_id, s.addon_chips)?;
             }
             _ => return Err(bad(format!("unknown entry kind: {kind}"))),
         }
@@ -1791,19 +1877,30 @@ pub async fn bust_player(
             ));
         }
 
+        clear_deal(&conn, id)?;
         conn.execute(
             "UPDATE results SET alive=0, seat=0, chip_count=0, finish_position=?1, eliminated_by_player_id=?2, busted_at=?3, bust_order=(SELECT COALESCE(MAX(bust_order),0)+1 FROM results WHERE tournament_id=?4) \
              WHERE tournament_id=?4 AND player_id=?5",
             params![alive_count, hunter, db::now_secs(), id, player_id],
         )
         .map_err(|e| internal(e.into()))?;
+        // The hunter's stack just grew by the victim's chips; any
+        // recorded count for them is stale and must be re-recorded
+        // before a deal can use it.
+        if let Some(h) = hunter {
+            conn.execute(
+                "UPDATE results SET chip_count=0 WHERE tournament_id=?1 AND player_id=?2",
+                params![id, h],
+            )
+            .map_err(|e| internal(e.into()))?;
+        }
 
         if let Some(h) = hunter.filter(|_| t.settings.bounty_cents > 0) {
             let (cash, carry) = if t.settings.options.mystery {
                 let entries = state::aggregates(&conn, id).map_err(internal)?.entries();
                 let draws = state::mystery_draws(&conn, id)?;
                 let pool = state::remaining_prizes(&t, entries, &draws).map_err(conflict)?;
-                let count = pool.values().sum::<i64>();
+                let count: i64 = pool.values().fold(0i64, |a, c| a.saturating_add(*c));
                 if count == 0 {
                     return Err(conflict("No mystery prizes remain"));
                 }
@@ -1827,7 +1924,20 @@ pub async fn bust_player(
             } else {
                 (t.settings.bounty_cents, 0)
             };
-            conn.execute("UPDATE results SET head_cents=head_cents+?1 WHERE tournament_id=?2 AND player_id=?3",params![carry,id,h])?;
+            if carry != 0 {
+                let hunter_head: i64 = conn.query_row(
+                    "SELECT head_cents FROM results WHERE tournament_id=?1 AND player_id=?2",
+                    params![id, h],
+                    |r| r.get(0),
+                )?;
+                let new_head = hunter_head
+                    .checked_add(carry)
+                    .ok_or_else(|| conflict("bounty head value is too large"))?;
+                conn.execute(
+                    "UPDATE results SET head_cents=?1 WHERE tournament_id=?2 AND player_id=?3",
+                    params![new_head, id, h],
+                )?;
+            }
             conn.execute("INSERT INTO bounty_events (tournament_id,hunter_player_id,victim_player_id,amount_cents,carried_cents,created_at) VALUES (?1,?2,?3,?4,?5,?6)",params![id,h,player_id,cash,carry,db::now_secs()])?;
         }
         desk::balance(&conn, id, t.settings.options.seats_per_table, false)?;
@@ -1857,6 +1967,65 @@ pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
             )
             .ok();
         let victim = victim.ok_or_else(|| conflict("no bust to undo"))?;
+        clear_deal(&conn, id)?;
+
+        // Validate the progressive unwind before writing anything. The
+        // carried bounty sits on the hunter's head; if the hunter has
+        // since surrendered or re-entered, their head was reset to the
+        // starting value and the carry already left play — subtracting
+        // it again would underfund every future bounty. A reset head
+        // is exactly bounty_cents, so head < bounty + carry proves the
+        // carry is gone. (If the hunter busted someone else since, the
+        // last-event check below blocks the undo instead.)
+        let mut progressive_unwind: Option<(i64, i64)> = None;
+        if t.settings.options.progressive {
+            let event: Option<(i64, i64, i64)> = conn
+                .query_row(
+                    "SELECT victim_player_id,hunter_player_id,carried_cents \
+                     FROM bounty_events WHERE tournament_id=?1 ORDER BY id DESC LIMIT 1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            let (last, hunter, carry) =
+                event.ok_or_else(|| conflict("Cannot undo: no bounty event to unwind"))?;
+            if last != victim {
+                return Err(conflict("Cannot undo across a progressive re-entry"));
+            }
+            let (hunter_alive, hunter_head): (i64, i64) = conn.query_row(
+                "SELECT alive, head_cents FROM results \
+                 WHERE tournament_id=?1 AND player_id=?2",
+                params![id, hunter],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if hunter_alive == 0
+                || carry < 0
+                || hunter_head < t.settings.bounty_cents.saturating_add(carry)
+            {
+                return Err(conflict(
+                    "Cannot undo across a progressive surrender or re-entry",
+                ));
+            }
+            progressive_unwind = Some((hunter, carry));
+        }
+        // The hunter's recorded chip count (if any) is stale once the
+        // victim's chips move back; the victim's count stays 0.
+        let hunter: Option<i64> = conn
+            .query_row(
+                "SELECT eliminated_by_player_id FROM results \
+                 WHERE tournament_id=?1 AND player_id=?2",
+                params![id, victim],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        if let Some(h) = hunter {
+            conn.execute(
+                "UPDATE results SET chip_count=0 WHERE tournament_id=?1 AND player_id=?2",
+                params![id, h],
+            )
+            .map_err(|e| internal(e.into()))?;
+        }
 
         conn.execute(
             "UPDATE results SET alive=1, finish_position=NULL, eliminated_by_player_id=NULL, busted_at=NULL \
@@ -1864,12 +2033,12 @@ pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
             params![id, victim],
         )
         .map_err(|e| internal(e.into()))?;
-        if t.settings.options.progressive {
-            let (last,hunter,carry):(i64,i64,i64)=conn.query_row("SELECT victim_player_id,hunter_player_id,carried_cents FROM bounty_events WHERE tournament_id=?1 ORDER BY id DESC LIMIT 1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            if last != victim {
-                return Err(conflict("Cannot undo across a progressive re-entry"));
-            }
-            conn.execute("UPDATE results SET head_cents=head_cents-?1 WHERE tournament_id=?2 AND player_id=?3",params![carry,id,hunter])?;
+        if let Some((hunter, carry)) = progressive_unwind {
+            conn.execute(
+                "UPDATE results SET head_cents=head_cents-?1 \
+                 WHERE tournament_id=?2 AND player_id=?3",
+                params![carry, id, hunter],
+            )?;
         }
         // Remove the bounty event from that bust, if any.
         conn.execute(
@@ -1912,6 +2081,19 @@ pub async fn set_finish(
         if t.settings.options.progressive || t.settings.options.mystery {
             return Err(conflict("Record each knockout to settle bounties"));
         }
+        // Positions are bounded by the unique field; an out-of-range
+        // place (99th of 3) would skip paid places at finalize.
+        let unique: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM results WHERE tournament_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if position > unique {
+            return Err(bad(format!(
+                "position must be between 1 and {unique} (the number of players)"
+            )));
+        }
+        clear_deal(&conn, id)?;
         let n = conn
             .execute(
                 "UPDATE results SET finish_position=?1, alive=0, seat=0 WHERE tournament_id=?2 AND player_id=?3",
@@ -1931,21 +2113,53 @@ pub async fn set_finish(
 /// Compute payouts/bounties/points and lock the tournament as finished.
 /// If exactly one player is still alive without a position, they're the winner.
 /// If several remain unpositioned, the admin must assign positions first.
+///
+/// Everything is validated and computed before any row is written, and
+/// the caller owns the transaction: a rejected finalize (or deal-apply)
+/// leaves the tournament exactly as it was. Conservation is asserted,
+/// not assumed: prize payouts sum to the prize pool, and bounty
+/// payouts sum to the bounty pool except for progressive surrendered
+/// heads, which leave play by design.
 fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError> {
-    let conn = conn.unchecked_transaction()?;
-    let unpositioned: Vec<i64> = {
+    let tx = conn.unchecked_transaction()?;
+    finalize_in_tx(&tx, t)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError> {
+    let agg = state::aggregates(conn, t.id).map_err(internal)?;
+    if agg.unique_players == 0 {
+        return Err(conflict("no players registered"));
+    }
+    // (player_id, finish_position, deal_payout_cents, head_cents)
+    let mut results: Vec<(i64, Option<i64>, i64, i64)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT player_id FROM results \
-                 WHERE tournament_id = ?1 AND finish_position IS NULL",
+                "SELECT player_id, finish_position, deal_payout_cents, head_cents \
+                 FROM results WHERE tournament_id = ?1",
             )
             .map_err(|e| internal(e.into()))?;
         let rows = stmt
-            .query_map(params![t.id], |r| r.get::<_, i64>(0))
+            .query_map(params![t.id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
             .map_err(|e| internal(e.into()))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| internal(e.into()))?
     };
+
+    let unpositioned: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.1.is_none())
+        .map(|(i, _)| i)
+        .collect();
     if unpositioned.len() > 1 && (t.settings.options.mystery || t.settings.options.progressive) {
         return Err(conflict("Record each knockout until one player remains"));
     }
@@ -1957,131 +2171,164 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
     }
     if unpositioned.len() == 1 {
         // Winner: best unclaimed position (normally 1st).
-        let taken: Vec<i64> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT finish_position FROM results \
-                     WHERE tournament_id = ?1 AND finish_position IS NOT NULL",
-                )
-                .map_err(|e| internal(e.into()))?;
-            let rows = stmt
-                .query_map(params![t.id], |r| r.get::<_, i64>(0))
-                .map_err(|e| internal(e.into()))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| internal(e.into()))?
-        };
+        let taken: Vec<i64> = results.iter().filter_map(|r| r.1).collect();
         let mut pos = 1;
         while taken.contains(&pos) {
             pos += 1;
         }
-        conn.execute(
-            "UPDATE results SET finish_position=?1, alive=0 WHERE tournament_id=?2 AND player_id=?3",
-            params![pos, t.id, unpositioned[0]],
-        )
-        .map_err(|e| internal(e.into()))?;
+        results[unpositioned[0]].1 = Some(pos);
     }
 
-    // Check for duplicate positions.
-    let dupes: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM (SELECT finish_position FROM results \
-             WHERE tournament_id = ?1 GROUP BY finish_position HAVING COUNT(*) > 1)",
-            params![t.id],
-            |r| r.get(0),
-        )
-        .map_err(|e| internal(e.into()))?;
-    if dupes > 0 {
+    // Positions must be exactly 1..=unique_players: duplicates and gaps
+    // both strand paid places (and award points for places that do not
+    // exist), so reject before writing anything.
+    let mut places: Vec<i64> = results.iter().filter_map(|r| r.1).collect();
+    places.sort_unstable();
+    if places.windows(2).any(|w| w[0] == w[1]) {
         return Err(conflict(
             "duplicate finish positions; fix them before finalizing",
         ));
     }
-
-    let agg = state::aggregates(&conn, t.id).map_err(internal)?;
-    if agg.unique_players == 0 {
-        return Err(conflict("no players registered"));
+    if places != (1..=agg.unique_players).collect::<Vec<_>>() {
+        return Err(conflict(format!(
+            "finish positions must be exactly 1 to {} with no gaps; fix them before finalizing",
+            agg.unique_players
+        )));
     }
-    let (prize_pool, _, _) = money::pools(
+
+    let (prize_pool, bounty_pool, _promo_pool) = money::pools(
         agg.total_amount_cents,
         agg.entries(),
         t.settings.bounty_cents,
         t.settings.promo_cents,
     );
-    let percents = money::payout_percents(&t.settings.payout_structure, agg.entries());
-    let payouts = money::compute_payouts(prize_pool, &percents);
+    if prize_pool < 0 {
+        return Err(conflict(
+            "prize pool is negative: bounty + promo carve-outs exceed the money \
+             collected (check the re-entry cost); refusing to invent money",
+        ));
+    }
+    let percents = money::payout_percents(
+        &t.settings.payout_structure,
+        agg.entries(),
+        agg.unique_players,
+    );
+    let table = money::compute_payouts(prize_pool, &percents);
 
-    let results: Vec<(i64, i64, i64)> = {
+    // A recorded deal overrides the table for its players, but only a
+    // deal that still adds up: recipients must hold the top places
+    // contiguously and deal + table payouts must equal the pool. A
+    // stale deal (legacy/imported, or positions changed since) is a
+    // conflict the admin can clear by re-setting a finish position,
+    // never a second payout on top of the table.
+    let deal_places: Vec<i64> = results
+        .iter()
+        .filter(|r| r.2 >= 0)
+        .map(|r| r.1.unwrap())
+        .collect();
+    if !deal_places.is_empty() {
+        let mut sorted = deal_places.clone();
+        sorted.sort_unstable();
+        if sorted != (1..=deal_places.len() as i64).collect::<Vec<_>>() {
+            return Err(conflict(
+                "recorded deal payouts do not cover the top places; \
+                 re-set a finish position to clear the deal, then finalize",
+            ));
+        }
+    }
+    let payout_of = |place: i64, deal_payout: i64| -> i64 {
+        if deal_payout >= 0 {
+            deal_payout
+        } else {
+            table.get((place - 1) as usize).copied().unwrap_or(0)
+        }
+    };
+    let total_payout: i128 = results
+        .iter()
+        .map(|r| payout_of(r.1.unwrap(), r.2) as i128)
+        .sum();
+    if total_payout != prize_pool as i128 {
+        return Err(conflict(format!(
+            "payouts add up to {total_payout} but the prize pool is {prize_pool}; \
+             re-set a finish position to clear any stale deal, then finalize"
+        )));
+    }
+
+    // Bounty accounting. Events are what hunters already collected.
+    let mut bounty_won: std::collections::HashMap<i64, i64> = {
         let mut stmt = conn
             .prepare(
-                "SELECT player_id, finish_position, deal_payout_cents \
-                 FROM results WHERE tournament_id = ?1",
+                "SELECT hunter_player_id, COALESCE(SUM(amount_cents),0) \
+                 FROM bounty_events WHERE tournament_id = ?1 GROUP BY hunter_player_id",
             )
             .map_err(|e| internal(e.into()))?;
         let rows = stmt
             .query_map(params![t.id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             })
             .map_err(|e| internal(e.into()))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
+        rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
             .map_err(|e| internal(e.into()))?
     };
-
-    let final_envelope = if t.settings.options.mystery {
-        let draws = state::mystery_draws(&conn, t.id)?;
+    let events_total: i128 = bounty_won.values().map(|v| *v as i128).sum();
+    if events_total < 0 || events_total > bounty_pool as i128 {
+        return Err(conflict(
+            "recorded bounty payouts exceed the bounty pool; refusing to invent money",
+        ));
+    }
+    let winner = results.iter().find(|r| r.1 == Some(1)).unwrap().0;
+    if t.settings.options.mystery {
+        let draws = state::mystery_draws(conn, t.id)?;
         let pool = state::remaining_prizes(t, agg.entries(), &draws).map_err(conflict)?;
-        if pool.values().sum::<i64>() != 1 {
+        let remaining: i64 = pool.values().fold(0i64, |a, c| a.saturating_add(*c));
+        if remaining != 1 {
             return Err(conflict("Expected one final mystery prize"));
         }
-        *pool.keys().next().unwrap()
-    } else {
-        0
-    };
-    for (player_id, place, deal_payout) in results {
-        // An applied deal overrides the payout table for that player.
-        let payout = if deal_payout >= 0 {
-            deal_payout
-        } else {
-            payouts.get((place - 1) as usize).copied().unwrap_or(0)
-        };
-        let bounty_won: i64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(amount_cents),0) FROM bounty_events \
-                 WHERE tournament_id = ?1 AND hunter_player_id = ?2",
-                params![t.id, player_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| internal(e.into()))?;
-        let bounty_won = if t.settings.options.mystery && place == 1 {
-            bounty_won + final_envelope
-        } else if t.settings.options.progressive && place == 1 {
-            bounty_won
-                + conn.query_row(
-                    "SELECT head_cents FROM results WHERE tournament_id=?1 AND player_id=?2",
-                    params![t.id, player_id],
-                    |r| r.get::<_, i64>(0),
-                )?
-        } else {
-            bounty_won
-        };
+        let final_envelope = *pool.keys().next().unwrap();
+        let total = bounty_won.entry(winner).or_default();
+        *total = total
+            .checked_add(final_envelope)
+            .ok_or_else(|| conflict("bounty total is too large"))?;
+    } else if t.settings.options.progressive {
+        // Winner collects their own head. Surrendered heads left play
+        // by design, so the bounty total may be under the pool.
+        let head = results.iter().find(|r| r.0 == winner).unwrap().3;
+        if head < 0 {
+            return Err(conflict("winner's bounty head is negative"));
+        }
+        let total = bounty_won.entry(winner).or_default();
+        *total = total
+            .checked_add(head)
+            .ok_or_else(|| conflict("bounty total is too large"))?;
+    } else if t.settings.bounty_cents > 0 {
+        // Fixed bounty: the winner collects their own head plus any
+        // unclaimed heads (no-hunter busts, manual finishes, surrendered
+        // stacks), so the displayed bounty pool always pays out in full
+        // instead of the house silently keeping the last head.
+        let unclaimed = bounty_pool as i128 - events_total;
+        let total = bounty_won.entry(winner).or_default();
+        *total = (*total as i128 + unclaimed) as i64;
+    }
+
+    // All validation passed; write the locked results.
+    for (player_id, place, deal_payout, _head) in &results {
+        let place = place.unwrap();
+        let payout = payout_of(place, *deal_payout);
+        let bounty = bounty_won.get(player_id).copied().unwrap_or(0);
         let points = money::points_for(&t.settings.points_formula, agg.entries(), place);
         conn.execute(
-            "UPDATE results SET payout_cents=?1, bounty_cents=?2, points=?3, alive=0 \
-             WHERE tournament_id=?4 AND player_id=?5",
-            params![payout, bounty_won, points, t.id, player_id],
+            "UPDATE results SET finish_position=?1, payout_cents=?2, bounty_cents=?3, \
+             points=?4, alive=0 WHERE tournament_id=?5 AND player_id=?6",
+            params![place, payout, bounty, points, t.id, player_id],
         )
         .map_err(|e| internal(e.into()))?;
     }
-
     conn.execute(
         "UPDATE tournaments SET status='finished', level_ends_at=NULL, \
          paused_remaining_secs=NULL, hand_for_hand=0, finished_at=?1 WHERE id=?2",
         params![db::now_secs(), t.id],
     )
     .map_err(|e| internal(e.into()))?;
-    conn.commit()?;
     Ok(())
 }
 
@@ -2113,8 +2360,8 @@ pub async fn set_chip_counts(
             let chips = entry
                 .get("chips")
                 .and_then(|v| v.as_i64())
-                .filter(|c| *c >= 0)
-                .ok_or_else(|| bad("chips must be zero or more"))?;
+                .filter(|c| (0..=money::MAX_CHIPS).contains(c))
+                .ok_or_else(|| bad("chips must be between zero and the maximum stack"))?;
             let updated = conn
                 .execute(
                     "UPDATE results SET chip_count=?1 \
@@ -2163,18 +2410,27 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
         t.settings.bounty_cents,
         t.settings.promo_cents,
     );
-    let percents = money::payout_percents(&t.settings.payout_structure, agg.entries());
+    if prize_pool < 0 {
+        return Err(conflict(
+            "prize pool is negative: bounty + promo carve-outs exceed the money collected",
+        ));
+    }
+    let percents = money::payout_percents(
+        &t.settings.payout_structure,
+        agg.entries(),
+        agg.unique_players,
+    );
     let table = money::compute_payouts(prize_pool, &percents);
     // Places already paid out to busted players are gone; the remaining
     // players split the top `alive` prizes.
     let remaining: Vec<i64> = (0..alive.len())
         .map(|i| table.get(i).copied().unwrap_or(0))
         .collect();
-    let remaining_pool: i64 = remaining.iter().sum();
+    let remaining_pool: i64 = remaining.iter().fold(0i64, |a, c| a.saturating_add(*c));
     let icm = money::icm_equities(&stacks, &remaining).ok_or_else(|| {
         conflict("ICM is exact up to 12 players; record counts at the final table")
     })?;
-    let total_chips: i64 = stacks.iter().sum();
+    let total_chips: i64 = stacks.iter().fold(0i64, |a, c| a.saturating_add(*c));
     let chip_chop: Vec<f64> = stacks
         .iter()
         .map(|s| remaining_pool as f64 * *s as f64 / total_chips as f64)
@@ -2200,7 +2456,12 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
     Ok(json!({
         "remaining_pool_cents": remaining_pool,
         "remaining_payouts_cents": remaining,
+        // Counted chips vs chips actually in play: a mismatch means the
+        // counts are stale or mistyped, and applying needs an explicit
+        // override (see apply_deal).
         "total_chips": total_chips,
+        "chips_in_play": agg.total_chips,
+        "chip_count_mismatch": total_chips != agg.total_chips,
         "players": rows,
         "bounties_excluded": t.settings.bounty_cents > 0,
         "can_apply": !t.settings.options.progressive && !t.settings.options.mystery,
@@ -2236,8 +2497,13 @@ pub async fn apply_deal(
         _ => return Err(bad("method must be icm, chip_chop or even")),
     };
     {
+        // One transaction for deal writes + finalize: any rejection
+        // (duplicate positions, stale counts, conservation) rolls the
+        // whole apply back instead of stranding deal payouts that a
+        // later finalize would pay on top of the table.
         let conn = state.db.lock().unwrap();
-        let t = db::get_tournament(&conn, id)
+        let tx = conn.unchecked_transaction()?;
+        let t = db::get_tournament(&tx, id)
             .map_err(internal)?
             .ok_or_else(|| not_found("tournament not found"))?;
         ensure_playable(&t)?;
@@ -2247,7 +2513,16 @@ pub async fn apply_deal(
                  the calculator is a guide only",
             ));
         }
-        let proposal = deal_proposal(&conn, &t)?;
+        let proposal = deal_proposal(&tx, &t)?;
+        if proposal["chip_count_mismatch"] == true
+            && body.get("confirm_chip_mismatch").and_then(|v| v.as_bool()) != Some(true)
+        {
+            return Err(conflict(format!(
+                "chip counts add up to {} but {} chips are in play; \
+                 re-record the counts, or confirm the mismatch to apply anyway",
+                proposal["total_chips"], proposal["chips_in_play"]
+            )));
+        }
         let mut rows: Vec<&Value> = proposal["players"].as_array().unwrap().iter().collect();
         rows.sort_by(|a, b| {
             b["chips"]
@@ -2261,8 +2536,22 @@ pub async fn apply_deal(
                         .cmp(b["name"].as_str().unwrap_or(""))
                 })
         });
+        // Validate before writing: players already out must hold places
+        // below the deal places, or finalize would see duplicates/gaps.
+        let alive_count = rows.len() as i64;
+        let clash: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM results WHERE tournament_id=?1 AND alive=0 \
+             AND (finish_position IS NULL OR finish_position<=?2)",
+            params![id, alive_count],
+            |r| r.get(0),
+        )?;
+        if clash > 0 {
+            return Err(conflict(
+                "duplicate finish positions; fix them before applying a deal",
+            ));
+        }
         for (i, row) in rows.iter().enumerate() {
-            conn.execute(
+            tx.execute(
                 "UPDATE results SET finish_position=?1, deal_payout_cents=?2, alive=0, seat=0 \
                  WHERE tournament_id=?3 AND player_id=?4",
                 params![
@@ -2274,7 +2563,8 @@ pub async fn apply_deal(
             )
             .map_err(|e| internal(e.into()))?;
         }
-        finalize_tournament(&conn, &t)?;
+        finalize_in_tx(&tx, &t)?;
+        tx.commit()?;
     }
     state.broadcast(id);
     get_state(State(state), Path(id)).await
