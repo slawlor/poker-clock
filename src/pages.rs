@@ -1,11 +1,10 @@
 //! HTML pages (embedded at compile time) and the clock WebSocket.
 
-use crate::api;
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
 
 macro_rules! page {
     ($name:ident, $file:literal) => {
@@ -108,16 +107,12 @@ icon!(icon_512, "icon-512.png");
 icon!(icon_maskable_512, "icon-maskable-512.png");
 icon!(apple_touch_icon, "apple-touch-icon.png");
 
-/// Admin pages: redirect to the PIN login when a PIN is configured and the
-/// cookie is missing/wrong.
+/// Admin pages. Access is gated by the require_admin_page middleware
+/// in main (redirect to /admin/login without a session).
 macro_rules! admin_page {
     ($name:ident, $file:literal) => {
-        pub async fn $name(State(state): State<AppState>, headers: HeaderMap) -> Response {
-            if api::is_admin(&state, &headers) {
-                Html(include_str!(concat!("../static/", $file))).into_response()
-            } else {
-                Redirect::to("/admin/login").into_response()
-            }
+        pub async fn $name() -> Response {
+            Html(include_str!(concat!("../static/", $file))).into_response()
         }
     };
 }

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Admin auth hardening, on standard axum tooling: sessions via
+  tower-sessions with a SQLite-backed store in the same database
+  file, replacing the old cookie that stored the PIN itself. The
+  `admin_session` cookie carries only an opaque session ID
+  (HttpOnly, SameSite=Lax, 30-day inactivity expiry, `Secure` when
+  issued over HTTPS). Existing logins are signed out once and must
+  log in again. PIN comparison is constant-time, sessions survive
+  restarts, changing the PIN invalidates all sessions, and
+  Admin → Session adds a Log out button that flushes the session
+  server-side. Login rate limiting and multi-tenant accounts are
+  deliberately deferred — this remains single-PIN LAN auth.
+
 - Built-in HTTPS (`--tls`): self-signed certificate generated on
   first run and persisted (stable fingerprint, SANs for localhost /
   hostname / LAN IPs), or bring your own with

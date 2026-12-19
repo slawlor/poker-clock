@@ -1,12 +1,7 @@
 //! Tournament desk operations and table balancing.
 use super::*;
 
-pub async fn arrivals(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn arrivals(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let mut stmt = conn.prepare(
         "SELECT p.id, p.name, a.waiting FROM arrivals a JOIN players p ON p.id=a.player_id
@@ -26,11 +21,9 @@ pub async fn arrivals(
 
 pub async fn desk_action(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     {
         let mut conn = state.db.lock().unwrap();
         let tx = conn.transaction()?;
@@ -180,7 +173,9 @@ pub(super) fn balance(conn: &Connection, id: i64, size: usize, draw: bool) -> ru
         "SELECT player_id,seat FROM results WHERE tournament_id=?1 AND alive=1 ORDER BY random()",
     )?;
     let players = stmt
-        .query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?)))?
+        .query_map([id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as usize))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let n = players.len();
     if n == 0 {
@@ -213,7 +208,7 @@ pub(super) fn balance(conn: &Connection, id: i64, size: usize, draw: bool) -> ru
     for (pid, seat) in moving.into_iter().zip(vacancies) {
         conn.execute(
             "UPDATE results SET seat=?1 WHERE tournament_id=?2 AND player_id=?3",
-            params![seat, id, pid],
+            params![seat as i64, id, pid],
         )?;
     }
     Ok(())

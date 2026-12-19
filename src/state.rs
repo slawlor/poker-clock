@@ -47,7 +47,10 @@ pub struct AppState {
     pub db: Db,
     #[builder(default)]
     pub hub: Arc<Hub>,
-    pub admin_pin: Option<String>,
+    /// Admin PIN auth (see auth.rs). Defaults to no PIN; main sets
+    /// the configured one.
+    #[builder(default = Arc::new(crate::auth::AdminAuth::new(None)))]
+    pub auth: Arc<crate::auth::AdminAuth>,
     /// Public TLS details when HTTPS is enabled (never key material).
     pub tls: Option<crate::tls::TlsInfo>,
 }

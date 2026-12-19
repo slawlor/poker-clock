@@ -8,7 +8,7 @@ license = "MIT"
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
@@ -22,6 +22,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = "0.13"
 sha2 = "0.10"
 time = "0.3"
+tower-sessions = "0.15"
+tower-sessions-rusqlite-store = "0.15"
 
 [dev-dependencies]
 serde_json = "1"

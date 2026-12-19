@@ -1,4 +1,6 @@
-//! JSON API + admin auth. Admin HTML pages drive these endpoints via fetch.
+//! JSON API. Admin HTML pages drive these endpoints via fetch.
+//! Mutating/admin routes are gated by the auth middleware in main
+//! (see auth.rs); handlers here assume the caller is authorized.
 
 pub mod branding;
 mod desk;
@@ -47,63 +49,6 @@ fn internal(e: anyhow::Error) -> ApiError {
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
 
-// ---------------------------------------------------------------------------
-// Admin PIN auth (LAN-grade; only active when ADMIN_PIN is set)
-// ---------------------------------------------------------------------------
-
-pub fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {
-    match &state.admin_pin {
-        None => true,
-        Some(pin) => headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .map(|cookies| {
-                cookies.split(';').any(|c| {
-                    let c = c.trim();
-                    c.strip_prefix("admin_pin=")
-                        .map(|v| v == pin.as_str())
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false),
-    }
-}
-
-fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    if is_admin(state, headers) {
-        Ok(())
-    } else {
-        Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "admin PIN required".into(),
-        ))
-    }
-}
-
-#[derive(Deserialize)]
-pub struct LoginBody {
-    pin: String,
-}
-
-pub async fn login(
-    State(state): State<AppState>,
-    Json(body): Json<LoginBody>,
-) -> Result<Response, ApiError> {
-    match &state.admin_pin {
-        None => Ok(Json(json!({"ok": true, "pin_required": false})).into_response()),
-        Some(pin) if *pin == body.pin => {
-            let cookie = format!(
-                "admin_pin={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000",
-                body.pin
-            );
-            Ok(([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response())
-        }
-        Some(_) => Err(ApiError(StatusCode::UNAUTHORIZED, "wrong PIN".into())),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Dashboard
 // ---------------------------------------------------------------------------
 
 pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
@@ -252,12 +197,7 @@ fn player_fields(body: &Value) -> (String, String, String, String, bool) {
     )
 }
 
-pub async fn create_player(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
     let (name, nickname, email, notes, active) = player_fields(&body);
     if name.is_empty() {
         return Err(bad("name is required"));
@@ -283,11 +223,9 @@ pub async fn get_player(State(state): State<AppState>, Path(id): Path<i64>) -> A
 
 pub async fn update_player(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let (name, nickname, email, notes, active) = player_fields(&body);
     if name.is_empty() {
         return Err(bad("name is required"));
@@ -306,12 +244,7 @@ pub async fn update_player(
     Ok(Json(json!({"player": player})))
 }
 
-pub async fn delete_player(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn delete_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     // Deactivate rather than delete: history must survive.
     let n = conn
@@ -654,12 +587,7 @@ fn save_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
     Ok(profile_id)
 }
 
-pub async fn create_profile(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn create_profile(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let id = write_profile(&conn, None, &body)?;
     let profile = db::get_profile(&conn, id).map_err(internal)?;
@@ -668,23 +596,16 @@ pub async fn create_profile(
 
 pub async fn update_profile(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let conn = state.db.lock().unwrap();
     write_profile(&conn, Some(id), &body)?;
     let profile = db::get_profile(&conn, id).map_err(internal)?;
     Ok(Json(json!({"profile": profile})))
 }
 
-pub async fn duplicate_profile(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn duplicate_profile(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let profile = db::get_profile(&conn, id)
         .map_err(internal)?
@@ -696,12 +617,7 @@ pub async fn duplicate_profile(
     Ok(Json(json!({"profile": profile})))
 }
 
-pub async fn delete_profile(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn delete_profile(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let n = conn
         .execute("DELETE FROM profiles WHERE id = ?1", params![id])
@@ -774,12 +690,7 @@ fn write_season(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
     }
 }
 
-pub async fn create_season(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn create_season(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let id = write_season(&conn, None, &body)?;
     let season = db::get_season(&conn, id).map_err(internal)?;
@@ -788,23 +699,16 @@ pub async fn create_season(
 
 pub async fn update_season(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let conn = state.db.lock().unwrap();
     write_season(&conn, Some(id), &body)?;
     let season = db::get_season(&conn, id).map_err(internal)?;
     Ok(Json(json!({"season": season})))
 }
 
-pub async fn delete_season(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn delete_season(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let n = conn
         .execute("DELETE FROM seasons WHERE id = ?1", params![id])
@@ -1136,10 +1040,8 @@ pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
 
 pub async fn create_tournament(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let profile_id = body
         .get("profile_id")
         .and_then(|v| v.as_i64())
@@ -1253,12 +1155,7 @@ pub async fn get_state(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
     }
 }
 
-pub async fn delete_tournament(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn delete_tournament(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let t = db::get_tournament(&conn, id)
         .map_err(internal)?
@@ -1295,11 +1192,9 @@ fn max_level(conn: &Connection, tournament_id: i64) -> i64 {
 
 pub async fn clock_control(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let action = body
         .get("action")
         .and_then(|v| v.as_str())
@@ -1590,11 +1485,9 @@ fn resolve_player(conn: &Connection, id: i64, body: &Value) -> Result<i64, ApiEr
 
 pub async fn register_player(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     {
         let mut db = state.db.lock().unwrap();
         let conn = db.transaction()?;
@@ -1633,11 +1526,9 @@ pub async fn register_player(
 
 pub async fn add_entry_endpoint(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let player_id = body
         .get("player_id")
         .and_then(|v| v.as_i64())
@@ -1836,11 +1727,9 @@ pub async fn add_entry_endpoint(
 
 pub async fn bust_player(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let player_id = body
         .get("player_id")
         .and_then(|v| v.as_i64())
@@ -1948,12 +1837,7 @@ pub async fn bust_player(
     get_state(State(state), Path(id)).await
 }
 
-pub async fn undo_bust(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     {
         let mut db = state.db.lock().unwrap();
         let conn = db.transaction()?;
@@ -2004,11 +1888,9 @@ pub async fn undo_bust(
 
 pub async fn set_finish(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let player_id = body
         .get("player_id")
         .and_then(|v| v.as_i64())
@@ -2209,11 +2091,9 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
 
 pub async fn set_chip_counts(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     {
         let mut db = state.db.lock().unwrap();
         let conn = db.transaction()?;
@@ -2341,11 +2221,9 @@ pub async fn get_deal(State(state): State<AppState>, Path(id): Path<i64>) -> Api
 /// calculator as a guide and play it out or settle bounties by hand.
 pub async fn apply_deal(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_admin(&state, &headers)?;
     let method = body
         .get("method")
         .and_then(|v| v.as_str())
@@ -2402,24 +2280,14 @@ pub async fn apply_deal(
     get_state(State(state), Path(id)).await
 }
 
-pub async fn generate_structure(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(params): Json<structure::GenerateParams>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn generate_structure(Json(params): Json<structure::GenerateParams>) -> ApiResult {
     let generated = structure::generate(&params).map_err(bad)?;
     Ok(Json(
         serde_json::to_value(generated).map_err(|e| internal(e.into()))?,
     ))
 }
 
-pub async fn finalize(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> ApiResult {
-    require_admin(&state, &headers)?;
+pub async fn finalize(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     {
         let conn = state.db.lock().unwrap();
         let t = db::get_tournament(&conn, id)
@@ -2443,32 +2311,21 @@ mod tests {
     }
 
     async fn create(app: &AppState, body: Value) -> i64 {
-        let Json(result) = create_tournament(State(app.clone()), HeaderMap::new(), Json(body))
+        let Json(result) = create_tournament(State(app.clone()), Json(body))
             .await
             .unwrap();
         result["tournament"]["id"].as_i64().unwrap()
     }
 
     async fn control(app: &AppState, id: i64, action: &str) -> Value {
-        clock_control(
-            State(app.clone()),
-            HeaderMap::new(),
-            Path(id),
-            Json(json!({"action":action})),
-        )
-        .await
-        .unwrap()
-        .0
+        clock_control(State(app.clone()), Path(id), Json(json!({"action":action})))
+            .await
+            .unwrap()
+            .0
     }
 
     async fn register(app: &AppState, id: i64, name: &str) -> ApiResult {
-        register_player(
-            State(app.clone()),
-            HeaderMap::new(),
-            Path(id),
-            Json(json!({"name":name})),
-        )
-        .await
+        register_player(State(app.clone()), Path(id), Json(json!({"name":name}))).await
     }
 
     #[tokio::test]
@@ -2544,13 +2401,12 @@ mod tests {
     }
 
     async fn desk(app: &AppState, id: i64, body: Value) -> ApiResult {
-        desk_action(State(app.clone()), HeaderMap::new(), Path(id), Json(body)).await
+        desk_action(State(app.clone()), Path(id), Json(body)).await
     }
 
     async fn bust(app: &AppState, id: i64, victim: i64, hunter: i64) -> Value {
         bust_player(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"player_id":victim,"eliminated_by_player_id":hunter})),
         )
@@ -2572,22 +2428,17 @@ mod tests {
         for name in ["A", "B", "C", "D"] {
             let _ = register(&app, id, name).await.unwrap();
         }
-        assert!(bust_player(
-            State(app.clone()),
-            HeaderMap::new(),
-            Path(id),
-            Json(json!({"player_id":4}))
-        )
-        .await
-        .is_err());
+        assert!(
+            bust_player(State(app.clone()), Path(id), Json(json!({"player_id":4})))
+                .await
+                .is_err()
+        );
         let first = bust(&app, id, 4, 1).await;
         assert_eq!(
             first["mystery"]["last"]["amount_cents"],
             first["players"][0]["bounty_cents"]
         );
-        let Json(undo) = undo_bust(State(app.clone()), HeaderMap::new(), Path(id))
-            .await
-            .unwrap();
+        let Json(undo) = undo_bust(State(app.clone()), Path(id)).await.unwrap();
         assert_eq!(
             undo["mystery"]["remaining"],
             json!({"1000":2,"2000":1,"6000":1})
@@ -2596,7 +2447,6 @@ mod tests {
         bust(&app, id, 4, 1).await;
         let _ = add_entry_endpoint(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"player_id":4,"kind":"reentry"})),
         )
@@ -2652,25 +2502,20 @@ mod tests {
         let first = bust(&app, id, 3, 2).await;
         assert_eq!(first["players"][1]["head_cents"], 3752);
         assert_eq!(first["players"][1]["bounty_cents"], 1250);
-        let Json(undo) = undo_bust(State(app.clone()), HeaderMap::new(), Path(id))
-            .await
-            .unwrap();
+        let Json(undo) = undo_bust(State(app.clone()), Path(id)).await.unwrap();
         assert_eq!(undo["players"][1]["head_cents"], 2501);
         assert_eq!(undo["players"][1]["bounty_cents"], 0);
         bust(&app, id, 3, 2).await;
         bust(&app, id, 2, 1).await;
         let Json(back) = add_entry_endpoint(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"player_id":2,"kind":"reentry"})),
         )
         .await
         .unwrap();
         assert_eq!(back["players"][1]["head_cents"], 2501);
-        assert!(undo_bust(State(app.clone()), HeaderMap::new(), Path(id))
-            .await
-            .is_err());
+        assert!(undo_bust(State(app.clone()), Path(id)).await.is_err());
         let _ = register(&app, id, "D").await.unwrap();
         bust(&app, id, 4, 2).await;
         bust(&app, id, 2, 1).await;
@@ -2711,7 +2556,6 @@ mod tests {
         // B surrenders the grown stack/bounty and re-enters fresh.
         let Json(after) = add_entry_endpoint(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"player_id":2,"kind":"surrender"})),
         )
@@ -2731,7 +2575,6 @@ mod tests {
         // Busted players cannot surrender.
         assert!(add_entry_endpoint(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"player_id":3,"kind":"surrender"})),
         )
@@ -2749,13 +2592,9 @@ mod tests {
         assert_eq!(csv_money(0), "0.00");
 
         let app = app();
-        let Json(season) = create_season(
-            State(app.clone()),
-            HeaderMap::new(),
-            Json(json!({"name":"Winter"})),
-        )
-        .await
-        .unwrap();
+        let Json(season) = create_season(State(app.clone()), Json(json!({"name":"Winter"})))
+            .await
+            .unwrap();
         let season_id = season["season"]["id"].as_i64().unwrap();
         let id = create(
             &app,
@@ -2817,7 +2656,6 @@ mod tests {
         assert!(get_deal(State(app.clone()), Path(id)).await.is_err());
         let Json(state) = set_chip_counts(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"counts":[
                 {"player_id":1,"chips":40000},
@@ -2852,14 +2690,9 @@ mod tests {
         assert!(a["even_cents"].as_i64().unwrap() < a["icm_cents"].as_i64().unwrap());
         assert_eq!(deal["can_apply"], true);
         // Apply ICM: positions by chips, payouts from the deal.
-        let Json(done) = apply_deal(
-            State(app.clone()),
-            HeaderMap::new(),
-            Path(id),
-            Json(json!({"method":"icm"})),
-        )
-        .await
-        .unwrap();
+        let Json(done) = apply_deal(State(app.clone()), Path(id), Json(json!({"method":"icm"})))
+            .await
+            .unwrap();
         assert_eq!(done["status"], "finished");
         let players = done["players"].as_array().unwrap();
         assert_eq!(players[0]["name"], "A");
@@ -2884,7 +2717,6 @@ mod tests {
         }
         let _ = set_chip_counts(
             State(app.clone()),
-            HeaderMap::new(),
             Path(pko),
             Json(json!({"counts":[
                 {"player_id":5,"chips":30000},
@@ -2896,14 +2728,11 @@ mod tests {
         let Json(deal) = get_deal(State(app.clone()), Path(pko)).await.unwrap();
         assert_eq!(deal["can_apply"], false);
         assert_eq!(deal["bounties_excluded"], true);
-        assert!(apply_deal(
-            State(app.clone()),
-            HeaderMap::new(),
-            Path(pko),
-            Json(json!({"method":"icm"})),
-        )
-        .await
-        .is_err());
+        assert!(
+            apply_deal(State(app.clone()), Path(pko), Json(json!({"method":"icm"})),)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2918,22 +2747,18 @@ mod tests {
         // Non-images are rejected by content, whatever they claim to be.
         assert!(branding::upload_logo(
             State(app.clone()),
-            HeaderMap::new(),
             axum::body::Bytes::from_static(b"#!/bin/sh\necho pwned"),
         )
         .await
         .is_err());
         // Oversize is rejected with a clear error.
         let big = axum::body::Bytes::from(vec![0u8; branding::MAX_LOGO_BYTES + 1]);
-        assert!(
-            branding::upload_logo(State(app.clone()), HeaderMap::new(), big)
-                .await
-                .is_err()
-        );
-        let Json(uploaded) =
-            branding::upload_logo(State(app.clone()), HeaderMap::new(), png.clone())
-                .await
-                .unwrap();
+        assert!(branding::upload_logo(State(app.clone()), big)
+            .await
+            .is_err());
+        let Json(uploaded) = branding::upload_logo(State(app.clone()), png.clone())
+            .await
+            .unwrap();
         assert_eq!(uploaded["content_type"], "image/png");
         let response = branding::serve_logo(State(app.clone()), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2949,15 +2774,12 @@ mod tests {
         // Replace with SVG, then remove.
         let Json(replaced) = branding::upload_logo(
             State(app.clone()),
-            HeaderMap::new(),
             axum::body::Bytes::from_static(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
         )
         .await
         .unwrap();
         assert_eq!(replaced["content_type"], "image/svg+xml");
-        let Json(_) = branding::remove_logo(State(app.clone()), HeaderMap::new())
-            .await
-            .unwrap();
+        let Json(_) = branding::remove_logo(State(app.clone())).await.unwrap();
         let response = branding::serve_logo(State(app.clone()), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -2974,16 +2796,12 @@ mod tests {
         let _ = desk(&app, id, json!({"action":"checkin","player_id":1}))
             .await
             .unwrap();
-        let Json(list) = arrivals(State(app.clone()), HeaderMap::new(), Path(id))
-            .await
-            .unwrap();
+        let Json(list) = arrivals(State(app.clone()), Path(id)).await.unwrap();
         assert_eq!(list["arrivals"][0]["waiting"], false);
         for name in ["A", "B", "C", "D", "E", "F", "G"] {
             let _ = register(&app, id, name).await.unwrap();
         }
-        let Json(list) = arrivals(State(app.clone()), HeaderMap::new(), Path(id))
-            .await
-            .unwrap();
+        let Json(list) = arrivals(State(app.clone()), Path(id)).await.unwrap();
         assert_eq!(list["arrivals"], json!([]));
         let Json(draw) = desk(&app, id, json!({"action":"draw","size":3}))
             .await
@@ -3054,7 +2872,6 @@ mod tests {
         // Out-of-range rate is rejected.
         assert!(create_tournament(
             State(app.clone()),
-            HeaderMap::new(),
             Json(json!({"profile_id":1,"options":{"voice_rate":3.0}})),
         )
         .await
@@ -3064,7 +2881,6 @@ mod tests {
         assert_eq!(state["options"]["panel_interval_secs"], 10);
         assert!(create_tournament(
             State(app.clone()),
-            HeaderMap::new(),
             Json(json!({"profile_id":1,"options":{"panel_interval_secs":2}})),
         )
         .await
@@ -3078,7 +2894,6 @@ mod tests {
         // Cannot enable before the clock starts.
         assert!(clock_control(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"action":"hand_for_hand_on"}))
         )
@@ -3096,7 +2911,6 @@ mod tests {
         // without moving the timer.
         assert!(clock_control(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"action":"resume"}))
         )
@@ -3119,7 +2933,6 @@ mod tests {
         // next_hand outside the mode is an error.
         assert!(clock_control(
             State(app.clone()),
-            HeaderMap::new(),
             Path(id),
             Json(json!({"action":"next_hand"}))
         )
