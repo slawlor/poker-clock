@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- Robustness hardening (audit Area C): a crafted import/logo can no
+  longer panic or poison the database lock; the structure generator
+  rejects extreme parameters instead of hanging; amounts, stacks,
+  blinds, durations, counts and string lengths are capped at every
+  API/import boundary (see `src/limits.rs` — amounts up to $100M,
+  stacks/blinds up to 1B chips, levels up to 7 days / 200 rows);
+  import validation rejects impossible clock/result/entry state.
+- Import/export run on a second database connection (file-backed
+  installs) so large previews no longer freeze the clock or other
+  requests. `busy_timeout` is set on all connections, SQLite
+  `synchronous=FULL`, and a second instance on the same database
+  file is refused via an advisory lock file (`<db>.lock`).
+- Downtime clock snap is surfaced: state carries `clock_notice`
+  (admin UI banner, dismissible; any manual clock action also
+  clears a pre-existing notice) instead of silently lagging.
+  Clock actions no longer reset the timer at the first/final level
+  or during hand-for-hand, and entry windows use the projected
+  level between engine ticks.
+- WebSocket feed: tournament existence is checked before
+  subscribing, connections are capped (256 total / 32 per IP /
+  64 per tournament), frames are size-limited, dead sockets are
+  reaped by ping/idle timeout, broadcasts carry a monotonic
+  `revision`, and delete/import/branding/player/profile/season
+  edits now reach watching screens. Requests are bounded by a
+  concurrency limit (128, excess gets 503) and timeouts
+  (60 s; 120 s export; 300 s import).
+
 ## v0.3.0 — 2026-12-19
 
 - Admin auth hardening, on standard axum tooling: sessions via
