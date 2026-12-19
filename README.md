@@ -34,6 +34,8 @@ on the TV and drive from your phone.
   tournament, one-tap quick-start cards for every profile (buy-in split
   shown up front), upcoming tournaments, season standings with movement
   arrows, recent results, and the club branding card.
+
+  ![Dashboard with the Happening now hero for the live tournament and quick-start profile cards](docs/screenshots/dashboard.png)
 - **Control room** (`/admin/tournaments/<id>`): start/pause/resume, skip
   levels, adjust time, hand-for-hand bubble mode, register players (or
   quick-add by name), record rebuys / re-entries / add-ons, bust players
@@ -212,6 +214,15 @@ app. The server still runs on your LAN host (laptop, Raspberry Pi,
 whatever runs the binary) — the installed app is just a client, and the
 device still needs to be on the same Wi-Fi as the server. If the server
 is unreachable, the app says so instead of showing a browser error.
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/dashboard-mobile.png" width="220" alt="Phone dashboard with the Happening now card and the Install the app suggestion"></td>
+    <td><img src="docs/screenshots/control-room-mobile.png" width="220" alt="Phone control room with pinned clock header, summary chips and bottom thumb bar"></td>
+    <td><img src="docs/screenshots/bust-sheet-mobile.png" width="220" alt="Bust-out bottom sheet asking who busted the player, for the bounty"></td>
+    <td><img src="docs/screenshots/clock-mobile.png" width="220" alt="Tournament clock on a phone, showing level, blinds, players left and prize pool"></td>
+  </tr>
+</table>
 
 - **Android (Chrome):** open the dashboard and tap **Install app** when
   the card appears, or use Chrome's ⋮ menu → **Install app** /
