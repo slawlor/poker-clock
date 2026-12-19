@@ -296,6 +296,8 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "next_level": next.map(|l| level_json(l, play_no_of(l))),
         "next_play_level": next_play.map(|l| level_json(l, play_no_of(l))),
         "current_play_level": play_level,
+        "hand_for_hand": t.hand_for_hand != 0,
+        "h4h_hands": t.h4h_hands,
         "seconds_remaining": seconds_remaining,
         "level_ends_at": t.level_ends_at,
         "players_remaining": agg.players_remaining,

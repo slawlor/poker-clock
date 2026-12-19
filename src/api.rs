@@ -1099,7 +1099,68 @@ pub async fn clock_control(
         }
 
         match action.as_str() {
+            "hand_for_hand_on" => {
+                // Bubble mode: freeze the level timer while every table
+                // plays the same hand. The clock stays paused for the whole
+                // mode; "next_hand" just counts completed hands. Turning
+                // the mode off resumes the clock if it was running when the
+                // mode was turned on (hand_for_hand = 1), and leaves it
+                // paused if it was already paused (hand_for_hand = 2).
+                if t.hand_for_hand != 0 {
+                    return Err(conflict("hand-for-hand is already on"));
+                }
+                match t.status.as_str() {
+                    "running" => {
+                        let remaining = t.level_ends_at.map(|e| (e - now).max(0)).unwrap_or(0);
+                        conn.execute(
+                            "UPDATE tournaments SET status='paused', paused_remaining_secs=?1, \
+                             level_ends_at=NULL, hand_for_hand=1, h4h_hands=0 WHERE id=?2",
+                            params![remaining, id],
+                        )
+                    }
+                    "paused" => conn.execute(
+                        "UPDATE tournaments SET hand_for_hand=2, h4h_hands=0 WHERE id=?1",
+                        params![id],
+                    ),
+                    _ => return Err(conflict("start the clock before hand-for-hand")),
+                }
+                .map_err(|e| internal(e.into()))?;
+            }
+            "hand_for_hand_off" => {
+                if t.hand_for_hand == 0 {
+                    return Err(conflict("hand-for-hand is not on"));
+                }
+                if t.hand_for_hand == 1 && t.status == "paused" {
+                    let remaining = t
+                        .paused_remaining_secs
+                        .unwrap_or_else(|| level_duration(&conn, id, t.current_level));
+                    conn.execute(
+                        "UPDATE tournaments SET status='running', level_ends_at=?1, \
+                         paused_remaining_secs=NULL, hand_for_hand=0 WHERE id=?2",
+                        params![now + remaining, id],
+                    )
+                } else {
+                    conn.execute(
+                        "UPDATE tournaments SET hand_for_hand=0 WHERE id=?1",
+                        params![id],
+                    )
+                }
+                .map_err(|e| internal(e.into()))?;
+            }
+            "next_hand" => {
+                if t.hand_for_hand == 0 {
+                    return Err(conflict("hand-for-hand is not on"));
+                }
+                conn.execute(
+                    "UPDATE tournaments SET h4h_hands=h4h_hands+1 WHERE id=?1",
+                    params![id],
+                )
+                .map_err(|e| internal(e.into()))?;
+            }
             "start" => {
+                if t.hand_for_hand != 0 {
+                    return Err(conflict("turn off hand-for-hand to resume the clock"));
+                }
                 if t.status == "running" {
                     return Err(conflict("clock already running"));
                 }
@@ -1124,6 +1185,9 @@ pub async fn clock_control(
                 .map_err(|e| internal(e.into()))?;
             }
             "resume" => {
+                if t.hand_for_hand != 0 {
+                    return Err(conflict("turn off hand-for-hand to resume the clock"));
+                }
                 if t.status != "paused" {
                     return Err(conflict("clock is not paused"));
                 }
@@ -1189,7 +1253,7 @@ pub async fn clock_control(
             }
             "cancel" => {
                 conn.execute(
-                    "UPDATE tournaments SET status='cancelled', level_ends_at=NULL WHERE id=?1",
+                    "UPDATE tournaments SET status='cancelled', level_ends_at=NULL, hand_for_hand=0 WHERE id=?1",
                     params![id],
                 )
                 .map_err(|e| internal(e.into()))?;
@@ -1837,7 +1901,7 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
 
     conn.execute(
         "UPDATE tournaments SET status='finished', level_ends_at=NULL, \
-         paused_remaining_secs=NULL, finished_at=?1 WHERE id=?2",
+         paused_remaining_secs=NULL, hand_for_hand=0, finished_at=?1 WHERE id=?2",
         params![db::now_secs(), t.id],
     )
     .map_err(|e| internal(e.into()))?;
@@ -2188,6 +2252,62 @@ mod tests {
         assert!(desk(&app, id, body.clone()).await.is_err());
         control(&app, id, "next_level").await;
         assert!(desk(&app, id, body).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hand_for_hand_freezes_and_resumes_clock() {
+        let app = app();
+        let id = create(&app, json!({"profile_id":1})).await;
+        // Cannot enable before the clock starts.
+        assert!(clock_control(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"action":"hand_for_hand_on"}))
+        )
+        .await
+        .is_err());
+        let start = control(&app, id, "start").await;
+        assert_eq!(start["hand_for_hand"], false);
+        let on = control(&app, id, "hand_for_hand_on").await;
+        assert_eq!(on["hand_for_hand"], true);
+        assert_eq!(on["status"], "paused");
+        assert_eq!(on["h4h_hands"], 0);
+        let remaining = on["seconds_remaining"].as_i64().unwrap();
+        assert!(remaining > 0 && remaining <= 18 * 60);
+        // Resume is blocked while the mode is on; next_hand counts hands
+        // without moving the timer.
+        assert!(clock_control(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"action":"resume"}))
+        )
+        .await
+        .is_err());
+        let hand = control(&app, id, "next_hand").await;
+        assert_eq!(hand["h4h_hands"], 1);
+        assert_eq!(hand["seconds_remaining"], remaining);
+        // Turning it off resumes because the clock was running.
+        let off = control(&app, id, "hand_for_hand_off").await;
+        assert_eq!(off["hand_for_hand"], false);
+        assert_eq!(off["status"], "running");
+        assert!(off["level_ends_at"].as_i64().unwrap() > db::now_secs());
+        // Enabled while manually paused: turning off stays paused.
+        control(&app, id, "pause").await;
+        let on2 = control(&app, id, "hand_for_hand_on").await;
+        assert_eq!(on2["h4h_hands"], 0);
+        let off2 = control(&app, id, "hand_for_hand_off").await;
+        assert_eq!(off2["status"], "paused");
+        // next_hand outside the mode is an error.
+        assert!(clock_control(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"action":"next_hand"}))
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]

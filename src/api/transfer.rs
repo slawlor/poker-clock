@@ -275,8 +275,8 @@ impl Event {
             .levels(&levels)
             .created_at(t.created_at)
             .call()?;
-        conn.execute("UPDATE tournaments SET status=?1,current_level=?2,paused_remaining_secs=?3,finished_at=?4 WHERE id=?5",
-            params![t.status,t.current_level,t.paused_remaining_secs,t.finished_at,tid])?;
+        conn.execute("UPDATE tournaments SET status=?1,current_level=?2,paused_remaining_secs=?3,finished_at=?4,hand_for_hand=?5,h4h_hands=?6 WHERE id=?7",
+            params![t.status,t.current_level,t.paused_remaining_secs,t.finished_at,t.hand_for_hand,t.h4h_hands,tid])?;
         let mut registered = HashSet::new();
         let mut seats = HashSet::new();
         let mut places = HashSet::new();

@@ -57,7 +57,11 @@
       <button onclick="adjust(60)" data-show="running paused">+1 min</button>
       <button onclick="adjust(-10)" data-show="running paused">−10s</button>
       <button onclick="adjust(10)" data-show="running paused">+10s</button>
+      <button id="h4h-on" onclick="clock('hand_for_hand_on')" data-show="running paused">🤚 Hand for hand</button>
+      <button id="h4h-next" class="primary" onclick="clock('next_hand')" style="display:none">Next hand</button>
+      <button id="h4h-off" onclick="clock('hand_for_hand_off')" style="display:none">End hand-for-hand</button>
     </div>
+    <p id="h4h-note" class="muted" style="display:none;margin-bottom:0"></p>
     <div class="stat-row" style="margin-top:1.1rem">
       <div class="stat"><div class="v" id="s-left">—</div><div class="k">Players left</div></div>
       <div class="stat"><div class="v" id="s-entries">—</div><div class="k">Entries</div></div>
@@ -345,12 +349,36 @@ function render() {
     ? "Next: " + (t.next_level.is_break ? "Break" : blindsText(t.next_level))
     : "Final level";
   const statusEl = document.getElementById("c-status");
-  statusEl.textContent = t.status;
-  statusEl.className = "badge " + t.status;
+  statusEl.textContent = t.hand_for_hand ? "hand for hand" : t.status;
+  statusEl.className = "badge " + (t.hand_for_hand ? "paused" : t.status);
 
   document.querySelectorAll("#clock-controls button").forEach(b => {
     b.style.display = (b.dataset.show || "").split(" ").includes(t.status) ? "" : "none";
   });
+  // Hand-for-hand overrides the normal pause/resume affordances: the
+  // timer stays frozen until the mode is turned off.
+  const h4hOn = document.getElementById("h4h-on");
+  const h4hNext = document.getElementById("h4h-next");
+  const h4hOff = document.getElementById("h4h-off");
+  const h4hNote = document.getElementById("h4h-note");
+  h4hOn.style.display = !t.hand_for_hand && ["running", "paused"].includes(t.status) ? "" : "none";
+  h4hNext.style.display = t.hand_for_hand ? "" : "none";
+  h4hNext.textContent = "Next hand (" + (t.h4h_hands + 1) + ")";
+  h4hOff.style.display = t.hand_for_hand ? "" : "none";
+  h4hNote.style.display = t.hand_for_hand ? "" : "none";
+  if (t.hand_for_hand) {
+    h4hNote.textContent = "🤚 Hand for hand — clock paused, " + t.h4h_hands +
+      " hand" + (t.h4h_hands === 1 ? "" : "s") + " completed. " +
+      "Press Next hand as each hand finishes; ending the mode resumes the clock if it was running.";
+    document.querySelectorAll('#clock-controls button[data-show]').forEach(b => {
+      if (b.id !== "h4h-on") {
+        const action = b.getAttribute("onclick") || "";
+        if (action.includes("'resume'") || action.includes("'pause'") || action.includes("'start'")) {
+          b.style.display = "none";
+        }
+      }
+    });
+  }
   const live = t.status !== "finished" && t.status !== "cancelled";
   document.getElementById("appearance-button").hidden = !live;
   document.getElementById("finish-toggle").style.display = live ? "" : "none";

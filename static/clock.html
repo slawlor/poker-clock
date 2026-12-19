@@ -48,6 +48,12 @@
   .next { font-size: clamp(1.1rem, 2.2vw, 1.7rem); color: var(--muted); margin-top: 2.2vh; }
   .next b { color: var(--text); }
   .break-note { font-size: clamp(1.4rem, 3vw, 2.4rem); color: var(--warn); font-weight: 700; }
+  .h4h-banner {
+    font-size: clamp(1.6rem, 4vw, 3rem); font-weight: 800; letter-spacing: 0.1em;
+    text-transform: uppercase; color: #0d1117; background: var(--warn);
+    border-radius: 12px; padding: 0.3rem 1.4rem; margin-bottom: 1vh;
+  }
+  .status.handforhand { color: var(--warn); border-color: var(--warn); }
   .side {
     position: absolute; right: 0; width: 340px; top: 0; bottom: 0;
     background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
@@ -101,6 +107,7 @@
   </div>
   <div class="mid">
     <div class="main">
+      <div class="h4h-banner" id="h4h-banner" style="display:none">🤚 Hand for hand</div>
       <div class="level" id="level">Level —</div>
       <div class="countdown" id="countdown">--:--</div>
       <div id="break-note" class="break-note" style="display:none"></div>
@@ -147,8 +154,15 @@ function render() {
   document.getElementById("tname").innerHTML =
     esc(t.name) + ' <span class="game">' + esc(t.game) + "</span>";
   const statusEl = document.getElementById("status");
-  statusEl.textContent = t.status;
-  statusEl.className = "status " + t.status;
+  statusEl.textContent = t.hand_for_hand ? "Hand for hand" : t.status;
+  statusEl.className = "status " + (t.hand_for_hand ? "handforhand" : t.status);
+  const h4h = document.getElementById("h4h-banner");
+  h4h.style.display = t.hand_for_hand ? "" : "none";
+  if (t.hand_for_hand) {
+    h4h.textContent = "🤚 Hand for hand" +
+      (t.h4h_hands ? " · hand " + (t.h4h_hands + 1) : "") +
+      " · clock paused";
+  }
 
   const lvl = t.current_level;
   document.getElementById("level").textContent =

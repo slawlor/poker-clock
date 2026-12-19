@@ -124,6 +124,10 @@ fn migrate(conn: &Connection) -> Result<()> {
             current_level INTEGER NOT NULL DEFAULT 1,
             level_ends_at INTEGER,
             paused_remaining_secs INTEGER,
+            -- Hand-for-hand bubble mode: 0 = off, 1 = on (resume clock when
+            -- turned off), 2 = on (was already paused; stay paused).
+            hand_for_hand INTEGER NOT NULL DEFAULT 0,
+            h4h_hands INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
             finished_at INTEGER
         );
@@ -197,6 +201,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     add_column_if_missing(conn, "bounty_events", "carried_cents")?;
     add_column_if_missing(conn, "tournaments", "arrival_revision")?;
+    add_column_if_missing(conn, "tournaments", "hand_for_hand")?;
+    add_column_if_missing(conn, "tournaments", "h4h_hands")?;
     conn.execute_batch("CREATE TRIGGER IF NOT EXISTS arrival_insert AFTER INSERT ON arrivals BEGIN
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=NEW.tournament_id; END;
         CREATE TRIGGER IF NOT EXISTS arrival_update AFTER UPDATE ON arrivals BEGIN
@@ -359,6 +365,13 @@ pub struct Tournament {
     pub current_level: i64,
     pub level_ends_at: Option<i64>,
     pub paused_remaining_secs: Option<i64>,
+    /// Hand-for-hand mode: 0 = off, 1 = on (clock resumes when turned
+    /// off), 2 = on (clock was already paused; stays paused).
+    #[serde(default)]
+    pub hand_for_hand: i64,
+    /// Hands completed since hand-for-hand was turned on.
+    #[serde(default)]
+    pub h4h_hands: i64,
     pub created_at: i64,
     pub finished_at: Option<i64>,
 }
@@ -550,7 +563,8 @@ pub fn list_seasons(conn: &Connection) -> Result<Vec<Season>> {
 pub fn get_tournament(conn: &Connection, id: i64) -> Result<Option<Tournament>> {
     let sql = format!(
         "SELECT id, profile_id, season_id, name, scheduled_at, status, {SETTINGS_COLS}, \
-         current_level, level_ends_at, paused_remaining_secs, created_at, finished_at \
+         current_level, level_ends_at, paused_remaining_secs, created_at, finished_at, \
+         hand_for_hand, h4h_hands \
          FROM tournaments WHERE id = ?1"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -569,6 +583,8 @@ pub fn get_tournament(conn: &Connection, id: i64) -> Result<Option<Tournament>> 
             paused_remaining_secs: r.get(30)?,
             created_at: r.get(31)?,
             finished_at: r.get(32)?,
+            hand_for_hand: r.get(33)?,
+            h4h_hands: r.get(34)?,
         })),
         None => Ok(None),
     }

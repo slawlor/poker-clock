@@ -1,5 +1,8 @@
 //! Poker tournament clock: single binary, SQLite, web UI + WebSocket clock.
 
+// The live-state json! literal in state.rs outgrew the default limit.
+#![recursion_limit = "256"]
+
 mod api;
 mod db;
 mod money;

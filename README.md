@@ -17,10 +17,11 @@ on the TV and drive from your phone.
   break state. Open it on as many screens as you like — every screen stays
   in sync over WebSocket, server-authoritative, auto-reconnecting.
 - **Control room** (`/admin/tournaments/<id>`): start/pause/resume, skip
-  levels, adjust time, register players (or quick-add by name), record
-  rebuys / re-entries / add-ons, bust players (with "who busted them" for
-  bounties), undo a bust, set finish positions manually for chops, and
-  finalize to lock payouts, bounties and points.
+  levels, adjust time, hand-for-hand bubble mode, register players (or
+  quick-add by name), record rebuys / re-entries / add-ons, bust players
+  (with "who busted them" for bounties), undo a bust, set finish
+  positions manually for chops, and finalize to lock payouts, bounties
+  and points.
 - **Profiles**: reusable tournament templates — game (NLHE, PLO, Drawmaha,
   Omaha Hi-Lo, Mixed…), buy-in, starting stack, bounty portion, promo
   portion, rebuy / re-entry / add-on rules (cost, chips, max per player,
@@ -196,6 +197,14 @@ Re-entry and rebuy windows are independent.
 ![Control room with live clock controls, player registration and two balanced tables](docs/screenshots/control-room.png)
 
 
+- **Hand-for-hand** (bubble play): **🤚 Hand for hand** in the control
+  room freezes the level timer and puts a HAND FOR HAND banner on every
+  clock screen. Press **Next hand** as each hand finishes (the screens
+  show the hand count); the timer does not move during the mode.
+  **End hand-for-hand** resumes the clock from where it froze if it was
+  running when the mode started, or leaves it paused if it was already
+  paused. Resume/start are blocked while the mode is on so the timer
+  can't restart by accident.
 - **Check in** and **Waitlist** track arrivals without taking money or
   adding chips. Buy in from either list before registration closes. The
   waitlist shows arrival order and the host chooses whom to admit.
@@ -282,7 +291,8 @@ GET    /api/tournaments/:id            DELETE /api/tournaments/:id
 GET    /api/tournaments/:id/state
 POST   /api/tournaments/:id/clock      {action: start|pause|resume|next_level|
                                         prev_level|set_level|adjust_seconds|
-                                        finish|cancel, level?, seconds?}
+                                        hand_for_hand_on|hand_for_hand_off|
+                                        next_hand|finish|cancel, level?, seconds?}
 GET    /api/data/export?scope=all      admin JSON download
 POST   /api/data/import?apply=false    admin JSON preview (true to save)
 GET    /api/tournaments/:id/desk       admin check-in and waitlist
