@@ -405,7 +405,10 @@ fn tournament_structure(
 ) -> Result<(Settings, Vec<db::Level>), ApiError> {
     // Overlay only supplied settings. All other values inherit the profile.
     let mut settings = json!(defaults);
-    for (key, value) in settings.as_object_mut().unwrap() {
+    for (key, value) in settings
+        .as_object_mut()
+        .expect("Settings serializes to a JSON object")
+    {
         if let Some(v) = body.get(key) {
             *value = v.clone();
         }
@@ -1814,7 +1817,7 @@ pub async fn bust_player(
                         ticket -= copies;
                         ticket < 0
                     })
-                    .unwrap()
+                    .ok_or_else(|| conflict("No mystery prizes remain"))?
                     .0;
                 (prize, 0)
             } else if t.settings.options.progressive {
@@ -2035,7 +2038,10 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
         if pool.values().sum::<i64>() != 1 {
             return Err(conflict("Expected one final mystery prize"));
         }
-        *pool.keys().next().unwrap()
+        pool.keys()
+            .next()
+            .copied()
+            .ok_or_else(|| conflict("Expected one final mystery prize"))?
     } else {
         0
     };
@@ -2248,7 +2254,11 @@ pub async fn apply_deal(
             ));
         }
         let proposal = deal_proposal(&conn, &t)?;
-        let mut rows: Vec<&Value> = proposal["players"].as_array().unwrap().iter().collect();
+        let mut rows: Vec<&Value> = proposal["players"]
+            .as_array()
+            .expect("deal_proposal builds a players array")
+            .iter()
+            .collect();
         rows.sort_by(|a, b| {
             b["chips"]
                 .as_i64()
