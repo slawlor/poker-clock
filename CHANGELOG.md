@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.0 — 2026-12-19
 
 - **Custom sounds per clock event, with a per-event sound mode.**
   Upload audio clips under Admin → Sounds (MP3/WAV/Ogg/M4A by content
