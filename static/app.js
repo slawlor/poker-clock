@@ -110,6 +110,7 @@ function nav(active) {
     ["/admin/players", "Players"],
     ["/admin/profiles", "Profiles"],
     ["/admin/seasons", "Seasons"],
+    ["/admin/sounds", "Sounds"],
     ["/admin/data", "Data"],
     ["/admin", "Admin"],
   ];

@@ -89,6 +89,23 @@ document.getElementById("structure-editor").innerHTML = `
     <button class="small" type="button" onclick="addChip()">+ Denomination</button>
   </details>
   <details class="card">
+    <summary>Custom sounds</summary>
+    <p class="muted" style="margin-top:1rem">Assign an uploaded sound to a clock
+      event and it replaces the built-in tone for that event on screens with
+      Sound enabled (each screen taps Sound once). Manage the library under
+      <a href="/admin/sounds">Admin → Sounds</a>. Short clips work best —
+      the 10-second warning repeats through the final countdown.</p>
+    <div id="sound-assignments" class="form-grid"></div>
+    <div class="field">
+      <label for="sound-voice-mode">Voice announcements when a custom sound plays</label>
+      <select id="sound-voice-mode">
+        <option value="both">Speak as well (sound replaces only the tone)</option>
+        <option value="sound_only">Custom sound only (for recorded announcements)</option>
+      </select>
+    </div>
+    <p class="muted" id="sound-library-status"></p>
+  </details>
+  <details class="card">
     <summary>Blind structure · <span class="muted" id="structure-summary"></span></summary>
     <div class="row" style="margin:1rem 0">
       <label for="all-minutes">Minutes per play level</label>
@@ -142,6 +159,67 @@ document.getElementById("structure-editor").innerHTML = `
   </details>`;
 
 let levels = [];
+
+// Custom sound assignments. The library loads async; assignments
+// from loadStructure are kept in pendingSoundAssignments and applied
+// to the selects whenever they (re)render, so a slow library fetch
+// can never silently clear a profile's assignments on save.
+const SOUND_EVENTS = [
+  ["level_change", "Level change"],
+  ["break_start", "Break starts"],
+  ["break_end", "Break ends / play resumes"],
+  ["warning_60", "Warning · 60 seconds left"],
+  ["warning_10", "Warning · 10 seconds + final countdown"],
+  ["registration_closing", "Registration / re-entry closes"],
+  ["bubble", "On the bubble"],
+  ["in_the_money", "In the money"],
+  ["heads_up", "Heads-up"],
+  ["hand_for_hand", "Hand-for-hand starts"],
+  ["winner", "Winner / tournament complete"],
+];
+let soundLibrary = null; // null until /api/sounds answers
+let pendingSoundAssignments = {};
+
+function renderSoundAssignments() {
+  const wrap = document.getElementById("sound-assignments");
+  if (!wrap) return;
+  wrap.innerHTML = SOUND_EVENTS.map(([event, label]) => {
+    const assigned = pendingSoundAssignments[event] ?? "";
+    const options = [`<option value="">Default tone / voice</option>`]
+      .concat((soundLibrary || []).map(s =>
+        `<option value="${s.id}"${String(s.id) === String(assigned) ? " selected" : ""}>${esc(s.name)}</option>`));
+    if (assigned && soundLibrary && !soundLibrary.some(s => String(s.id) === String(assigned))) {
+      options.push(`<option value="${assigned}" selected>(missing sound #${assigned})</option>`);
+    }
+    return `<div class="field">
+      <label for="sound-${event}">${label}</label>
+      <div class="row" style="flex-wrap:nowrap">
+        <select id="sound-${event}" onchange="pendingSoundAssignments['${event}'] = this.value ? Number(this.value) : null">${options.join("")}</select>
+        <button type="button" class="small" aria-label="Preview ${label} sound"
+          onclick="previewSound('${event}')">▶</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function previewSound(event) {
+  const id = pendingSoundAssignments[event];
+  if (!id) return;
+  new Audio("/api/sounds/" + id).play().catch(() => {});
+}
+
+api("/api/sounds").then(d => {
+  soundLibrary = d.sounds;
+  renderSoundAssignments();
+  const status = document.getElementById("sound-library-status");
+  if (status && !d.sounds.length) {
+    status.textContent = "The library is empty — upload a sound under Admin → Sounds first.";
+  }
+}).catch(() => {
+  const status = document.getElementById("sound-library-status");
+  if (status) status.textContent = "Could not load the sound library; assignments are unchanged.";
+});
+renderSoundAssignments();
 
 async function generateStructure() {
   const num = id => Number(document.getElementById(id).value) || 0;
@@ -310,6 +388,9 @@ function loadStructure(p) {
   if (rate.value === "") rate.value = "1";
   check("panels-enabled", options.panels_enabled !== false);
   set("panel-interval", options.panel_interval_secs || 10);
+  pendingSoundAssignments = { ...(options.sounds || {}) };
+  set("sound-voice-mode", options.sound_voice_mode || "both");
+  renderSoundAssignments();
   loadAppearance(options);
   set("seat-size", options.seats_per_table || 0);
   document.getElementById("chip-rows").innerHTML = "";
@@ -355,6 +436,9 @@ function structureValues() {
       hide_finish: !on("show-finish"),
       voice_announcements: on("voice-announcements"),
       voice_rate: parseFloat(val("voice-rate")) || 1,
+      sounds: Object.fromEntries(SOUND_EVENTS.map(([event]) =>
+        [event, pendingSoundAssignments[event] ?? null])),
+      sound_voice_mode: val("sound-voice-mode") || "both",
       panels_enabled: on("panels-enabled"),
       panel_interval_secs: Math.min(120, Math.max(3, num("panel-interval") || 10)),
       chips: Array.from(document.getElementById("chip-rows").children, row => {

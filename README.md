@@ -390,7 +390,8 @@ Open **Admin → Import & export** (`/admin/data`). Choose **All data** for a
 versioned Poker Clock JSON file, or export a roster, template, season
 settings, tournament or season with tournament history. Tournament files
 include linked players, seasons, templates, level snapshots, entries,
-results, bounty history, seats, check-ins and waitlists. Standings are
+results, bounty history, seats, check-ins, waitlists and any custom
+sounds they assign (all-data exports carry the whole sound library). Standings are
 computed from the imported results. Treat files as private because they
 include player emails and notes. The admin PIN stays outside the file.
 
@@ -520,6 +521,21 @@ Re-entry and rebuy windows are independent.
   control room to highlight the button on every screen as a reminder;
   each screen still needs one tap (browser autoplay rules). Speech rate
   (0.5–2.0×) is set with the profile.
+- **Custom sounds**: upload short audio clips under **Admin → Sounds**
+  (MP3, WAV, Ogg or M4A, up to 5 MiB each, 64 sounds / 24 MiB total;
+  files are identified by content, not extension) and assign them to
+  clock events in a profile or during setup under **Custom sounds**:
+  level change, break start/end, 60-second and 10-second/countdown
+  warnings, registration/re-entry closing, bubble, in the money,
+  heads-up, hand-for-hand and winner. A custom sound replaces the
+  built-in tone for its event on screens with Sound enabled, and is
+  preloaded so it plays without network delay; if it fails to decode,
+  the tone plays instead. Voice announcements still speak alongside
+  by default — set **Voice announcements when a custom sound plays**
+  to *Custom sound only* for recorded announcements. Sounds are
+  stored in the database, travel in exports (referenced sounds with
+  profile/tournament exports, the whole library in all-data exports),
+  and deleting one unassigns it from every profile and tournament.
 - **Rotating info panels**: the clock's side panel cycles through
   payouts, players (with chip counts when recorded), bounty leaders
   (bounty tournaments) and tournament info (players left, bubble
@@ -616,6 +632,10 @@ GET    /api/branding                   logo status
 GET    /api/branding/logo              logo image (ETag/cache headers)
 POST   /api/branding/logo              upload logo (raw image body, admin)
 DELETE /api/branding/logo              remove logo (admin)
+GET    /api/sounds                     sound library list (admin)
+POST   /api/sounds?name=Air%20horn     upload sound (raw audio body, admin)
+GET    /api/sounds/:id                 sound audio (ETag/range, public for clocks)
+DELETE /api/sounds/:id                 delete + unassign everywhere (admin)
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
 POST   /admin/logout                   clear the session cookie

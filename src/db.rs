@@ -256,6 +256,20 @@ fn migrate(conn: &Connection) -> Result<()> {
             updated_at INTEGER NOT NULL
         );
 
+        -- Custom event sounds for the clock display. Like the logo,
+        -- the audio lives in the database so it survives restarts,
+        -- rides in the Docker volume and travels in exports.
+        -- Profiles/tournaments reference rows by ID from their
+        -- options JSON (options.sounds); deleting a sound unassigns
+        -- it everywhere (see api::sounds::delete_sound).
+        CREATE TABLE IF NOT EXISTS sounds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            data BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_entries_tournament ON entries(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);
@@ -365,6 +379,107 @@ pub enum SurrenderBounty {
     Removed,
 }
 
+/// Clock events a custom sound can be assigned to. The keys match
+/// the trigger points in static/clock.html: level/break transitions,
+/// countdown warnings, and the spoken-announcement moments.
+pub const SOUND_EVENTS: [&str; 11] = [
+    "level_change",
+    "break_start",
+    "break_end",
+    "warning_60",
+    "warning_10",
+    "registration_closing",
+    "bubble",
+    "in_the_money",
+    "heads_up",
+    "hand_for_hand",
+    "winner",
+];
+
+/// Per-event custom sound assignments: sound-library IDs, or None
+/// for the built-in tone / voice behaviour.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoundAssignments {
+    pub level_change: Option<i64>,
+    pub break_start: Option<i64>,
+    pub break_end: Option<i64>,
+    pub warning_60: Option<i64>,
+    pub warning_10: Option<i64>,
+    pub registration_closing: Option<i64>,
+    pub bubble: Option<i64>,
+    pub in_the_money: Option<i64>,
+    pub heads_up: Option<i64>,
+    pub hand_for_hand: Option<i64>,
+    pub winner: Option<i64>,
+}
+
+impl SoundAssignments {
+    pub fn iter(&self) -> [(&'static str, Option<i64>); 11] {
+        [
+            ("level_change", self.level_change),
+            ("break_start", self.break_start),
+            ("break_end", self.break_end),
+            ("warning_60", self.warning_60),
+            ("warning_10", self.warning_10),
+            ("registration_closing", self.registration_closing),
+            ("bubble", self.bubble),
+            ("in_the_money", self.in_the_money),
+            ("heads_up", self.heads_up),
+            ("hand_for_hand", self.hand_for_hand),
+            ("winner", self.winner),
+        ]
+    }
+
+    fn slot(&mut self, event: &str) -> Option<&mut Option<i64>> {
+        Some(match event {
+            "level_change" => &mut self.level_change,
+            "break_start" => &mut self.break_start,
+            "break_end" => &mut self.break_end,
+            "warning_60" => &mut self.warning_60,
+            "warning_10" => &mut self.warning_10,
+            "registration_closing" => &mut self.registration_closing,
+            "bubble" => &mut self.bubble,
+            "in_the_money" => &mut self.in_the_money,
+            "heads_up" => &mut self.heads_up,
+            "hand_for_hand" => &mut self.hand_for_hand,
+            "winner" => &mut self.winner,
+            _ => return None,
+        })
+    }
+
+    pub fn assigned_ids(&self) -> Vec<i64> {
+        self.iter().into_iter().filter_map(|(_, id)| id).collect()
+    }
+
+    /// Rewrite every assignment through an ID map (import). Returns
+    /// false if an assigned ID is missing from the map.
+    pub fn remap(&mut self, map: &std::collections::HashMap<i64, i64>) -> bool {
+        for (event, id) in self.iter() {
+            if let Some(old) = id {
+                match map.get(&old) {
+                    Some(new) => *self.slot(event).expect("known event") = Some(*new),
+                    None => return false,
+                }
+            }
+        }
+        true
+    }
+}
+
+/// What happens to the spoken announcement for an event that has a
+/// custom sound assigned (and the screen has Sound enabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundVoiceMode {
+    /// Custom sound replaces the tone; voice still speaks.
+    #[default]
+    Both,
+    /// Custom sound only; the spoken announcement is suppressed
+    /// for events with a custom sound (for recorded announcements).
+    SoundOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -398,6 +513,12 @@ pub struct Options {
     /// Default speech rate for announcements (0.5–2.0).
     #[serde(default = "default_voice_rate")]
     pub voice_rate: f64,
+    /// Custom sounds per clock event (sound-library IDs).
+    #[serde(default)]
+    pub sounds: SoundAssignments,
+    /// Whether voice still speaks for events with a custom sound.
+    #[serde(default)]
+    pub sound_voice_mode: SoundVoiceMode,
     /// Rotate the clock side panel (payouts / players / bounty leaders /
     /// tournament info) instead of showing payouts + players statically.
     #[serde(default = "default_true")]
@@ -440,6 +561,8 @@ impl Default for Options {
             chips: Vec::new(),
             voice_announcements: false,
             voice_rate: default_voice_rate(),
+            sounds: SoundAssignments::default(),
+            sound_voice_mode: SoundVoiceMode::Both,
             panels_enabled: true,
             panel_interval_secs: default_panel_interval(),
         }

@@ -74,12 +74,12 @@
 const el = id => document.getElementById(id);
 el("nav").innerHTML = nav("Data");
 const descriptions = {
-  all:"All players, seasons, templates and tournaments, including entries, payouts, points, knockouts, seats, check-ins and waitlists.",
+  all:"All players, seasons, templates and tournaments, including entries, payouts, points, knockouts, seats, check-ins, waitlists, the club logo and the custom sound library.",
   players:"Roster details only. Tournament history travels with tournament records.",
-  profiles:"Reusable templates with blind schedules, breaks, buy-ins, payouts, chip colours and display settings.",
+  profiles:"Reusable templates with blind schedules, breaks, buy-ins, payouts, chip colours, display settings and any custom sounds they assign.",
   seasons:"Season dates, scoring rules and best-result limits. For standings, export a season with tournament records.",
   season:"The selected season, all its tournaments and their linked templates and players. Standings rebuild from finalized results.",
-  tournaments:"Each tournament includes its full history, schedule, linked season, template and participating or waiting players.",
+  tournaments:"Each tournament includes its full history, schedule, linked season, template, participating or waiting players and any custom sounds it assigns.",
   csv:"A spreadsheet containing the full roster, including inactive players."
 };
 
@@ -151,7 +151,7 @@ async function transfer(apply) {
       pending = /\.csv$/i.test(file.name) ? JSON.stringify(parseCSV(text)) : text;
     }
     const report = await api("/api/data/import?apply="+apply,{method:"POST",body:pending});
-    const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments"};
+    const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds"};
     const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
     el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>
       <table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th></tr>
