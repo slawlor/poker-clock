@@ -77,12 +77,35 @@ impl Server {
         body: Option<&[u8]>,
         content_type: &str,
     ) -> (u16, HashMap<String, String>, Vec<u8>) {
+        self.raw_headers(method, path, body, content_type, &[])
+    }
+
+    /// Raw HTTP request with extra headers (a `Host` entry overrides
+    /// the default). Returns (status, headers, body bytes).
+    fn raw_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_type: &str,
+        extra: &[(&str, &str)],
+    ) -> (u16, HashMap<String, String>, Vec<u8>) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
+        let host = extra
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+            .map(|(_, value)| *value)
+            .unwrap_or("127.0.0.1");
         let mut request =
-            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+            format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+        for (name, value) in extra {
+            if !name.eq_ignore_ascii_case("host") {
+                request.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
         if let Some(cookie) = &self.cookie {
             request.push_str(&format!("Cookie: {cookie}\r\n"));
         }
@@ -974,6 +997,7 @@ fn spawn_tls(extra_args: &[&str]) -> TlsServer {
         "TLS_KEY",
         "TLS_DIR",
         "HTTP_PORT",
+        "HTTP_ADMIN",
     ] {
         command.env_remove(key);
     }
@@ -1251,7 +1275,7 @@ fn tls_self_signed_dual_publish_and_persistence() {
 }
 
 #[test]
-fn admin_session_cookie_secure_only_over_https() {
+fn http_listener_is_public_only_unless_http_admin() {
     let dir = std::env::temp_dir().join(format!(
         "poker-clock-auth-test-{}-{}",
         std::process::id(),
@@ -1291,9 +1315,23 @@ fn admin_session_cookie_secure_only_over_https() {
     );
     let cookie = set_cookie.split(';').next().unwrap().to_string();
 
-    // The token itself is valid on either listener (a browser just
-    // won't send a Secure cookie over HTTP; admin on the TV port
-    // logs in separately and gets a non-Secure cookie).
+    // A6: the plain-HTTP TV listener is public/read-only by default.
+    // Public pages still work there...
+    let (status, body) = http_get(http_port, "/health");
+    assert_eq!((status, body.trim()), (200, "ok"));
+    let (status, _) = http_get(http_port, "/api/dashboard");
+    assert_eq!(status, 200, "public API on HTTP listener");
+    // ...but login, admin pages and mutations are refused, even with
+    // a valid HTTPS session cookie presented in cleartext.
+    let (status, _, body) = http_request(
+        http_port,
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        None,
+    );
+    assert_eq!(status, 403, "no PIN login over HTTP: {body}");
+    assert!(body.contains("HTTPS-only"), "{body}");
     let (status, _, _) = http_request(
         http_port,
         "POST",
@@ -1301,8 +1339,35 @@ fn admin_session_cookie_secure_only_over_https() {
         Some(br#"{"name":"Ann"}"#),
         Some(&cookie),
     );
-    assert_eq!(status, 200, "token valid on HTTP listener too");
+    assert_eq!(status, 403, "no mutations over HTTP, cookie or not");
+    let (status, _) = http_get(http_port, "/admin");
+    assert_eq!(status, 403, "no admin pages over HTTP");
+    let (status, _, _) = http_request(http_port, "GET", "/api/data/export", None, Some(&cookie));
+    assert_eq!(status, 403, "no admin export over HTTP");
+    // The same cookie still works where it belongs: HTTPS.
+    let (status, _, _) = https_request(
+        server.https_port,
+        "POST",
+        "/api/players",
+        Some(br#"{"name":"Ann"}"#),
+        Some(&cookie),
+    );
+    assert_eq!(status, 200, "admin mutation over HTTPS");
+    drop(server);
 
+    // --http-admin is the explicit opt-in to the old behaviour:
+    // full admin over plain HTTP, non-Secure cookie and all.
+    let http_port = free_port();
+    let http_arg = http_port.to_string();
+    let server = spawn_tls(&[
+        "--tls-dir",
+        &dir_arg,
+        "--http-port",
+        &http_arg,
+        "--admin-pin",
+        "4242",
+        "--http-admin",
+    ]);
     let (status, headers, _) = http_request(
         http_port,
         "POST",
@@ -1310,10 +1375,19 @@ fn admin_session_cookie_secure_only_over_https() {
         Some(br#"{"pin":"4242"}"#),
         None,
     );
-    assert_eq!(status, 200);
+    assert_eq!(status, 200, "HTTP login with --http-admin");
     let set_cookie = &headers["set-cookie"];
     assert!(set_cookie.starts_with("admin_session="), "{set_cookie}");
     assert!(!set_cookie.contains("Secure"), "{set_cookie}");
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+    let (status, _, _) = http_request(
+        http_port,
+        "POST",
+        "/api/players",
+        Some(br#"{"name":"Ben"}"#),
+        Some(&cookie),
+    );
+    assert_eq!(status, 200, "HTTP mutation with --http-admin");
 
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1368,4 +1442,113 @@ fn cert_download_never_serves_private_key_from_combined_bundle() {
     }
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn player_contact_details_require_admin_and_csrf_guard_blocks_cross_origin() {
+    // A3: player emails/notes were public to the whole LAN.
+    // A5: mutations relied on SameSite=Lax alone.
+    let mut server = Server::start(Some("4242"));
+    let (status, headers, _) = server.raw(
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let cookie = headers["set-cookie"]
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    server.cookie = Some(cookie.clone());
+    let created = server.post(
+        "/api/players",
+        json!({
+            "name": "Alice",
+            "nickname": "Al",
+            "email": "alice@example.com",
+            "notes": "private note: owes $20",
+        }),
+    );
+    let alice = created["player"]["id"].as_i64().unwrap();
+    assert_eq!(created["player"]["email"], "alice@example.com");
+
+    // Unauthenticated: identity only, on every public player surface.
+    server.cookie = None;
+    for path in [
+        "/api/players".to_string(),
+        "/api/players?all=1".to_string(),
+        format!("/api/players/{alice}"),
+        format!("/api/players/{alice}/stats"),
+    ] {
+        let (status, _, body) = server.raw("GET", &path, None, "application/json");
+        assert_eq!(status, 200, "{path}");
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("Alice"), "{path}: {body}");
+        assert!(!body.contains("alice@example.com"), "{path} leaked email");
+        assert!(!body.contains("private note"), "{path} leaked notes");
+        assert!(!body.contains("\"email\""), "{path}: {body}");
+        assert!(!body.contains("\"notes\""), "{path}: {body}");
+    }
+    // The admin session still sees the full record (admin UI + CSV).
+    server.cookie = Some(cookie);
+    let players = server.get("/api/players?all=1");
+    let alice_row = players["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == alice)
+        .unwrap();
+    assert_eq!(alice_row["email"], "alice@example.com");
+    assert_eq!(alice_row["notes"], "private note: owes $20");
+
+    // CSRF: a cross-origin simple request riding the cookie is
+    // refused even for body-less mutations (duplicate, logout)...
+    let host = format!("127.0.0.1:{}", server.port);
+    for extra in [
+        vec![
+            ("Host", host.as_str()),
+            ("Origin", "https://evil.example"),
+        ],
+        // Same host, different port = same-site attacker service.
+        vec![
+            ("Host", host.as_str()),
+            ("Origin", "http://127.0.0.1:9999"),
+        ],
+        vec![("Host", host.as_str()), ("Sec-Fetch-Site", "cross-site")],
+        vec![("Host", host.as_str()), ("Sec-Fetch-Site", "same-site")],
+    ] {
+        let (status, _, _) = server.raw_headers(
+            "POST",
+            "/api/profiles/1/duplicate",
+            Some(b""),
+            "application/x-www-form-urlencoded",
+            &extra,
+        );
+        assert_eq!(status, 403, "cross-origin duplicate refused: {extra:?}");
+    }
+    let (status, _, _) = server.raw_headers(
+        "POST",
+        "/admin/logout",
+        Some(b""),
+        "application/x-www-form-urlencoded",
+        &[("Origin", "https://evil.example")],
+    );
+    assert_eq!(status, 403, "cross-origin logout refused");
+    // ...while same-origin browser requests and header-less API
+    // clients (curl/scripts) keep working.
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let (status, _, _) = server.raw_headers(
+        "POST",
+        "/api/profiles/1/duplicate",
+        Some(b"{}"),
+        "application/json",
+        &[("Host", host.as_str()), ("Origin", origin.as_str())],
+    );
+    assert_eq!(status, 200, "same-origin duplicate allowed");
+    let (status, _) = server.json("POST", "/api/profiles/1/duplicate", Some(json!({})));
+    assert_eq!(status, 200, "no-Origin API client allowed");
+    let (status, _) = server.json("POST", "/admin/logout", Some(json!({})));
+    assert_eq!(status, 200, "logout still works after refused CSRF");
 }

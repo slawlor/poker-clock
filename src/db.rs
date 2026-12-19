@@ -13,7 +13,41 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Tighten the database file (and its WAL/SHM/journal sidecars) to
+/// owner-only on Unix. The file holds player emails/notes and live
+/// admin session IDs, so world-readable (the umask default) is too
+/// broad. Best-effort: a filesystem that refuses chmod still serves.
+pub fn tighten_permissions(path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::set_permissions(
+                format!("{path}{suffix}"),
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 pub fn open(path: &str) -> Result<Connection> {
+    if path != ":memory:" {
+        // Create a new database owner-only from the start rather
+        // than chmod-ing after SQLite has written to it, and tighten
+        // a pre-existing world-readable file before opening it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path);
+        }
+        tighten_permissions(path);
+    }
     let conn = Connection::open(path)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -43,6 +77,10 @@ pub fn open(path: &str) -> Result<Connection> {
         tx.pragma_update(None, "user_version", 3)?;
     }
     tx.commit()?;
+    if path != ":memory:" {
+        // WAL/SHM sidecars appeared during migration; tighten them too.
+        tighten_permissions(path);
+    }
     Ok(conn)
 }
 
@@ -998,6 +1036,40 @@ fn seed(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn database_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "poker-clock-db-perms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("poker-clock.db");
+        let path = path.to_string_lossy().into_owned();
+        // A pre-existing world-readable database (created by an older
+        // version under umask 022) is tightened on open, sidecars too.
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let conn = open(&path).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let sidecar = format!("{path}{suffix}");
+            if let Ok(meta) = std::fs::metadata(&sidecar) {
+                assert_eq!(
+                    meta.permissions().mode() & 0o777,
+                    0o600,
+                    "{sidecar} must be owner-only"
+                );
+            }
+        }
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn seed_profiles_match_defaults() {
