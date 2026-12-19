@@ -48,6 +48,12 @@
   .next { font-size: clamp(1.1rem, 2.2vw, 1.7rem); color: var(--muted); margin-top: 2.2vh; }
   .next b { color: var(--text); }
   .break-note { font-size: clamp(1.4rem, 3vw, 2.4rem); color: var(--warn); font-weight: 700; }
+  .h4h-banner {
+    font-size: clamp(1.6rem, 4vw, 3rem); font-weight: 800; letter-spacing: 0.1em;
+    text-transform: uppercase; color: #0d1117; background: var(--warn);
+    border-radius: 12px; padding: 0.3rem 1.4rem; margin-bottom: 1vh;
+  }
+  .status.handforhand { color: var(--warn); border-color: var(--warn); }
   .side {
     position: absolute; right: 0; width: 340px; top: 0; bottom: 0;
     background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
@@ -63,6 +69,17 @@
   .side .players { margin-top: 1.2rem; }
   .side .players td { font-size: 1.02rem; }
   .side tr.busted td { color: var(--muted); }
+  .panel-dots { display: flex; gap: 0.45rem; margin-bottom: 0.9rem; }
+  .panel-dots span {
+    width: 0.55rem; height: 0.55rem; border-radius: 50%;
+    background: var(--border);
+  }
+  .panel-dots span.on { background: var(--accent); }
+  .side .info-row {
+    display: flex; justify-content: space-between; gap: 1rem;
+    padding: 0.45rem 0; border-bottom: 1px solid var(--border); font-size: 1.1rem;
+  }
+  .side .info-row b { font-variant-numeric: tabular-nums; text-align: right; }
   .bottom {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
     gap: 1rem;
@@ -81,8 +98,10 @@
   #wall-clock { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
   #wall-clock span { display:block; color:var(--muted); text-transform:uppercase; letter-spacing:.08em; font-size:.85rem; }
   #current-time { font-size:clamp(1.2rem,2.1vw,2rem); font-weight:650; }
-  #sound { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:2rem; padding:.5rem .9rem; cursor:pointer; white-space:nowrap; }
+  #sound, #voice { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:2rem; padding:.5rem .9rem; cursor:pointer; white-space:nowrap; }
+  #voice.wanted { border-color:var(--warn); color:var(--warn); }
   #brand { color:var(--accent); font-size:clamp(.85rem,1.4vw,1.4rem); letter-spacing:.08em; }
+  #logo { height:clamp(2.5rem,7vh,5rem); width:auto; max-width:22vw; object-fit:contain; }
   #milestones { font-variant-numeric:tabular-nums; }
   #milestones, #chip-info { font-size:clamp(1rem,1.6vw,1.6rem); margin-top:.65rem; color:var(--muted); }
   #chip-info { color:var(--warn); }
@@ -94,13 +113,17 @@
 <body>
 <div class="wrap">
   <div class="top">
+    <img id="logo" src="/api/branding/logo" alt="" style="display:none"
+      onload="this.style.display=''" onerror="this.remove()">
     <div><div id="brand"></div><div class="tname" id="tname">Loading…</div></div>
     <div id="wall-clock" hidden><span>Current time</span><time id="current-time"></time></div>
     <button id="sound" onclick="toggleSound()">Sound off</button>
+    <button id="voice" onclick="toggleVoice()">Voice off</button>
     <div class="status" id="status">—</div>
   </div>
   <div class="mid">
     <div class="main">
+      <div class="h4h-banner" id="h4h-banner" style="display:none">🤚 Hand for hand</div>
       <div class="level" id="level">Level —</div>
       <div class="countdown" id="countdown">--:--</div>
       <div id="break-note" class="break-note" style="display:none"></div>
@@ -110,13 +133,24 @@
       <div id="milestones"></div>
       <div id="chip-info"></div>
     </div>
-    <aside class="side">
-      <h3>Payouts</h3>
-      <table id="payouts"><tbody></tbody></table>
-      <div class="players">
+    <aside class="side" id="side">
+      <div class="panel-dots" id="panel-dots" style="display:none"></div>
+      <section data-panel="payouts">
+        <h3>Payouts</h3>
+        <table id="payouts"><tbody></tbody></table>
+      </section>
+      <section data-panel="players" class="players">
         <h3>Players</h3>
         <table id="players"><tbody></tbody></table>
-      </div>
+      </section>
+      <section data-panel="bounties" class="players" style="display:none">
+        <h3>Bounty leaders</h3>
+        <table id="bounty-leaders"><tbody></tbody></table>
+      </section>
+      <section data-panel="info" style="display:none">
+        <h3>Tournament info</h3>
+        <div id="info-rows"></div>
+      </section>
     </aside>
   </div>
   <div class="bottom">
@@ -147,8 +181,15 @@ function render() {
   document.getElementById("tname").innerHTML =
     esc(t.name) + ' <span class="game">' + esc(t.game) + "</span>";
   const statusEl = document.getElementById("status");
-  statusEl.textContent = t.status;
-  statusEl.className = "status " + t.status;
+  statusEl.textContent = t.hand_for_hand ? "Hand for hand" : t.status;
+  statusEl.className = "status " + (t.hand_for_hand ? "handforhand" : t.status);
+  const h4h = document.getElementById("h4h-banner");
+  h4h.style.display = t.hand_for_hand ? "" : "none";
+  if (t.hand_for_hand) {
+    h4h.textContent = "🤚 Hand for hand" +
+      (t.h4h_hands ? " · hand " + (t.h4h_hands + 1) : "") +
+      " · clock paused";
+  }
 
   const lvl = t.current_level;
   document.getElementById("level").textContent =
@@ -189,7 +230,7 @@ function render() {
 
   document.getElementById("s-players").textContent = t.players_remaining;
   document.getElementById("s-entries").textContent =
-    t.total_entries + (t.reentries ? " (" + t.reentries + " re)" : "");
+    t.total_entries + ((t.reentries + (t.surrenders || 0)) ? " (" + (t.reentries + (t.surrenders || 0)) + " re)" : "");
   document.getElementById("s-pool").textContent = money(t.prize_pool_cents);
   document.getElementById("s-avg").textContent = chips(t.average_stack);
   document.getElementById("s-chips").textContent = chips(t.total_chips);
@@ -219,11 +260,85 @@ function render() {
   document.querySelector("#players tbody").innerHTML = t.players.length
     ? t.players.map(p => `<tr class="${p.alive ? "" : "busted"}">
         <td>${p.finish_position ? ordinal(p.finish_position) + " · " : ""}${esc(p.name)} <small>${seatText(t,p)}</small>${p.bounties_won ? " 🎯×" + p.bounties_won : ""}</td>
-        <td class="amt">${p.alive ? (t.options.progressive ? money(p.head_cents) : "") : (p.payout_cents ? money(p.payout_cents) : "")}</td>
+        <td class="amt">${p.alive && p.chip_count ? chips(p.chip_count) : p.alive ? (t.options.progressive ? money(p.head_cents) : "") : (p.payout_cents ? money(p.payout_cents) : "")}</td>
       </tr>`).join("")
     : `<tr><td style="color:var(--muted)">No players yet</td></tr>`;
 
+  const leaders = [...t.players]
+    .filter(p => p.bounties_won > 0 || (t.options.progressive && p.alive && p.head_cents > t.bounty_cents))
+    .sort((a, b) => b.bounty_cents - a.bounty_cents || b.head_cents - a.head_cents)
+    .slice(0, 8);
+  document.querySelector("#bounty-leaders tbody").innerHTML = leaders.length
+    ? leaders.map(p => `<tr class="${p.alive ? "" : "busted"}">
+        <td>${esc(p.name)}${p.bounties_won ? " 🎯×" + p.bounties_won : ""}</td>
+        <td class="amt">${t.options.progressive && p.alive ? money(p.head_cents) + " head" : money(p.bounty_cents)}</td>
+      </tr>`).join("")
+    : `<tr><td style="color:var(--muted)">No bounties yet</td></tr>`;
+
+  const bubble = t.places_paid > 0 && t.players_remaining > t.places_paid
+    ? (t.players_remaining - t.places_paid) + " from the money"
+    : t.places_paid > 0 && t.players_remaining > 0 ? "In the money" : "—";
+  const infoRows = [
+    ["Players left", t.players_remaining + " of " + t.unique_players],
+    ["Entries", t.total_entries],
+    ["Places paid", t.places_paid || "—"],
+    ["Bubble", bubble],
+    ["Average stack", chips(t.average_stack)],
+    ["Chips in play", chips(t.total_chips)],
+    ["Prize pool", money(t.prize_pool_cents)],
+    ...(t.bounty_cents > 0 ? [["Bounty pool", money(t.bounty_pool_cents)]] : []),
+    ...(t.promo_cents > 0 ? [["Promo jackpot", money(t.promo_pool_cents)]] : []),
+  ];
+  document.getElementById("info-rows").innerHTML = infoRows.map(([k, v]) =>
+    `<div class="info-row"><span>${k}</span><b>${v}</b></div>`).join("");
+
+  updatePanels(t);
   tickCountdown();
+  announce(t);
+}
+
+// Rotating side panels: payouts → players → bounty leaders (when the
+// tournament has bounties) → tournament info. Disabled = the classic
+// static payouts + players stack.
+let panelIndex = 0, panelTimer = null, panelKey = "";
+function panelList(t) {
+  const list = ["payouts", "players"];
+  if (t.bounty_cents > 0) list.push("bounties");
+  list.push("info");
+  return list;
+}
+function showPanel(t) {
+  const rotating = t.options.panels_enabled !== false;
+  const list = panelList(t);
+  const current = rotating ? list[panelIndex % list.length] : null;
+  document.querySelectorAll("#side [data-panel]").forEach(section => {
+    const name = section.dataset.panel;
+    section.style.display = rotating
+      ? (name === current ? "" : "none")
+      : (name === "payouts" || name === "players" ? "" : "none");
+    section.classList.toggle("players", name !== "payouts" && rotating ? false : name === "players");
+  });
+  const dots = document.getElementById("panel-dots");
+  dots.style.display = rotating ? "" : "none";
+  if (rotating) {
+    dots.innerHTML = list.map((_, i) =>
+      `<span class="${i === panelIndex % list.length ? "on" : ""}"></span>`).join("");
+  }
+}
+function updatePanels(t) {
+  const rotating = t.options.panels_enabled !== false;
+  const interval = Math.min(120, Math.max(3, t.options.panel_interval_secs || 10));
+  const key = rotating + ":" + interval + ":" + panelList(t).join(",");
+  if (key !== panelKey) {
+    panelKey = key;
+    panelIndex = 0;
+    if (panelTimer) clearInterval(panelTimer);
+    panelTimer = rotating ? setInterval(() => {
+      panelIndex += 1;
+      if (state) showPanel(state);
+    }, interval * 1000) : null;
+  }
+  showPanel(t);
 }
 
 function ordinal(n) {
@@ -253,6 +368,98 @@ async function toggleSound() {
     tone(660, .3);
   } catch { button.textContent = "Audio unavailable"; }
 }
+// Spoken announcements via the browser's speech synthesis — no audio
+// files, works offline. Like sound, each screen opts in with one tap
+// (browsers require a user gesture). The tournament option
+// voice_announcements just highlights the button so the host remembers.
+let voice = false, voicePrev = null;
+function speak(text) {
+  if (!voice || !("speechSynthesis" in window)) return;
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.rate = state?.options?.voice_rate || 1;
+  const voices = speechSynthesis.getVoices();
+  const preferred = voices.find(v => v.lang && v.lang.startsWith("en") && v.default)
+    || voices.find(v => v.lang && v.lang.startsWith("en"));
+  if (preferred) utterance.voice = preferred;
+  speechSynthesis.speak(utterance);
+}
+function levelSpeech(lvl) {
+  if (!lvl) return "";
+  if (lvl.is_break) {
+    return "Break. " + Math.round(lvl.duration_secs / 60) + " minutes.";
+  }
+  let text = "Level " + lvl.play_level_no + ". Blinds " +
+    lvl.small_blind + ", " + lvl.big_blind + ".";
+  if (lvl.ante > 0) text += " Ante " + lvl.ante + ".";
+  return text;
+}
+function toggleVoice() {
+  const button = document.getElementById("voice");
+  if (!("speechSynthesis" in window)) {
+    button.textContent = "Voice unavailable";
+    return;
+  }
+  voice = !voice;
+  button.textContent = voice ? "Voice on" : "Voice off";
+  button.classList.remove("wanted");
+  if (voice) {
+    voicePrev = null; // re-baseline so enabling doesn't replay transitions
+    speak("Voice announcements on. " + (state ? levelSpeech(state.current_level) : ""));
+  } else {
+    speechSynthesis.cancel();
+  }
+}
+function announce(t) {
+  const button = document.getElementById("voice");
+  if (!voice && t.options.voice_announcements) {
+    button.textContent = "Voice off — tap to enable";
+    button.classList.add("wanted");
+  }
+  const snap = {
+    status: t.status,
+    level_no: t.current_level?.level_no,
+    hand_for_hand: t.hand_for_hand,
+    reentry_open: t.reentry_open,
+    registration_open: t.registration_open,
+    players: t.players_remaining,
+    places_paid: t.places_paid,
+  };
+  const prev = voicePrev;
+  voicePrev = snap;
+  if (!voice || !prev) return;
+  const live = ["running", "paused"].includes(t.status);
+  if (prev.status === "scheduled" && t.status === "running") {
+    speak("Shuffle up and deal. " + levelSpeech(t.current_level));
+  } else if (live && snap.level_no !== prev.level_no) {
+    speak(levelSpeech(t.current_level));
+  }
+  if (!prev.hand_for_hand && t.hand_for_hand) {
+    speak("Hand for hand. The clock is paused.");
+  } else if (prev.hand_for_hand && !t.hand_for_hand && live) {
+    speak("Hand for hand is over. " + levelSpeech(t.current_level));
+  }
+  if (live && prev.reentry_open && !t.reentry_open) {
+    speak("Re-entries are now closed.");
+  }
+  if (live && prev.registration_open && !t.registration_open) {
+    speak("Registration is now closed.");
+  }
+  if (live && snap.players < prev.players && snap.places_paid > 0) {
+    if (snap.players === 2) {
+      speak("Heads up." + (snap.places_paid >= 2 ? " In the money." : ""));
+    } else if (snap.players === snap.places_paid + 1) {
+      speak("On the bubble. " + snap.players + " players remain, " +
+        snap.places_paid + " places paid.");
+    } else if (snap.players === snap.places_paid) {
+      speak("In the money. " + snap.players + " players remain.");
+    }
+  }
+  if (prev.status !== "finished" && t.status === "finished") {
+    const winner = t.players.find(p => p.finish_position === 1);
+    speak("Tournament complete." + (winner ? " Winner: " + winner.name + "." : ""));
+  }
+}
+
 function clockCues(seconds) {
   const row = state.current_level?.level_no;
   if (state.status === "running" && previousRow !== undefined) {

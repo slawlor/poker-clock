@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dashboard — Home & quick start</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#0d1117;--panel:#161c26;--panel2:#1c2431;--line:#2a3342;--text:#e9eff6;--muted:#8b98a9;
+--green:#2fbf71;--gold:#f5c542;--red:#ff5a52;--blue:#58a6ff}
+body{font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);
+display:flex;justify-content:center;padding:0 12px 40px}
+.wrap{width:min(1060px,100%)}
+/* nav with logo slot */
+nav{display:flex;align-items:center;gap:22px;padding:16px 4px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:11px;margin-right:6px}
+.logo{width:40px;height:40px;border-radius:11px;background:linear-gradient(145deg,#f5c542,#e09a1f);
+color:#171205;display:grid;place-items:center;font-size:22px;font-weight:900;flex:none;
+box-shadow:0 4px 14px rgba(245,197,66,.25)}
+.brand b{font-size:19px;display:block;line-height:1.1}
+.brand small{color:var(--muted);font-size:12px}
+nav a{color:var(--muted);text-decoration:none;font-weight:600;font-size:15px}
+nav a.on{color:var(--text)}
+nav .spacer{flex:1}
+.newbtn{background:var(--green);color:#06230f;border:none;border-radius:12px;font-weight:800;
+font-size:15px;padding:12px 18px;cursor:pointer;min-height:48px}
+h2{font-size:13px;letter-spacing:.24em;color:var(--muted);margin:30px 0 14px;font-weight:800}
+/* live hero card */
+.live{border-radius:20px;padding:24px;position:relative;overflow:hidden;
+background:radial-gradient(110% 160% at 15% 0%,#14532d 0%,#0c2b1c 55%,#081c12 100%);
+border:1px solid #1f4a33;display:grid;grid-template-columns:1.25fr .75fr;gap:24px}
+.live .tag{display:inline-flex;align-items:center;gap:7px;color:#ff8a83;font-weight:900;
+letter-spacing:.22em;font-size:12px}
+.live .tag i{width:8px;height:8px;border-radius:99px;background:var(--red);animation:pulse 1.6s infinite}
+@keyframes pulse{50%{opacity:.25}}
+.live h1{font-size:clamp(26px,4vw,40px);margin:8px 0 4px}
+.live .sub{color:#a9c6b8;font-size:15px}
+.live .stats{display:flex;gap:26px;margin-top:20px;flex-wrap:wrap}
+.live .stats b{display:block;font-size:24px;font-variant-numeric:tabular-nums}
+.live .stats small{color:#8fb3a0;font-size:11px;letter-spacing:.18em;font-weight:700}
+.live .cta{display:flex;gap:10px;margin-top:22px;flex-wrap:wrap}
+.btn{border:none;border-radius:13px;font-weight:800;font-size:15px;padding:14px 20px;cursor:pointer;min-height:52px}
+.btn.primary{background:var(--gold);color:#171205}
+.btn.ghost{background:rgba(255,255,255,.08);color:var(--text);border:1px solid rgba(255,255,255,.2)}
+.miniclock{background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.14);border-radius:16px;
+display:flex;flex-direction:column;align-items:center;justify-content:center;padding:18px;text-align:center}
+.miniclock small{color:#a9c6b8;letter-spacing:.3em;font-weight:700;font-size:11px}
+.miniclock .t{font-size:clamp(52px,7vw,78px);font-weight:800;font-variant-numeric:tabular-nums;line-height:1.05}
+.miniclock .b{font-size:20px;font-weight:700}
+.miniclock .n{color:#a9c6b8;font-size:14px;margin-top:3px}
+/* quick start */
+.qgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:14px}
+.qcard{background:var(--panel);border:1px solid var(--line);border-radius:17px;padding:18px;
+display:flex;flex-direction:column;gap:6px;transition:border-color .15s,transform .15s}
+.qcard:hover{border-color:#3d4a61;transform:translateY(-2px)}
+.qcard .fmt{align-self:flex-start;font-size:11px;font-weight:900;letter-spacing:.16em;
+padding:4px 9px;border-radius:99px;background:rgba(47,191,113,.14);color:#7be3a8}
+.qcard .fmt.plo{background:rgba(88,166,255,.14);color:#8ec9ff}
+.qcard .fmt.pko{background:rgba(245,197,66,.14);color:var(--gold)}
+.qcard h3{font-size:19px;margin-top:4px}
+.qcard p{color:var(--muted);font-size:14px;line-height:1.45;flex:1}
+.qcard .foot{display:flex;align-items:center;justify-content:space-between;margin-top:10px}
+.qcard .price{font-size:22px;font-weight:800}
+.qcard .price small{color:var(--muted);font-size:12px;font-weight:600;display:block}
+.start{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:11px;
+font-weight:800;font-size:14px;padding:11px 16px;cursor:pointer;min-height:46px}
+.start:hover{background:var(--green);color:#06230f;border-color:var(--green)}
+/* two-col lower */
+.cols{display:grid;grid-template-columns:1.1fr .9fr;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:17px;padding:20px}
+.card h3{font-size:17px;margin-bottom:4px}
+.card .hint{color:var(--muted);font-size:13px;margin-bottom:14px}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th{color:var(--muted);font-size:11px;letter-spacing:.16em;text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{padding:9px 8px;border-bottom:1px solid rgba(255,255,255,.05);font-variant-numeric:tabular-nums}
+tr:last-child td{border-bottom:none}
+.pos{width:26px;height:26px;border-radius:8px;background:var(--panel2);display:inline-grid;place-items:center;
+font-weight:800;font-size:13px;color:var(--muted)}
+tr.first .pos{background:var(--gold);color:#171205}
+.up{color:var(--green);font-weight:700}.down{color:#ff8a83;font-weight:700}
+.result{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.05)}
+.result:last-child{border-bottom:none}
+.result .when{color:var(--muted);font-size:13px;width:64px;flex:none}
+.result .what{flex:1}.result .what b{display:block;font-size:15px}
+.result .what small{color:var(--muted);font-size:13px}
+.result .win{color:var(--gold);font-weight:800;font-variant-numeric:tabular-nums}
+/* branding / logo upload */
+.brandcard{display:grid;grid-template-columns:auto 1fr auto;gap:18px;align-items:center}
+.drop{width:118px;height:118px;border-radius:18px;border:2px dashed #3d4a61;display:grid;place-items:center;
+text-align:center;cursor:pointer;background:rgba(255,255,255,.02);transition:border-color .15s,background .15s;padding:10px}
+.drop:hover,.drop.over{border-color:var(--gold);background:rgba(245,197,66,.06)}
+.drop .mark{font-size:34px;line-height:1}
+.drop small{color:var(--muted);font-size:11px;display:block;margin-top:6px;line-height:1.35}
+.brandcard p{color:var(--muted);font-size:14px;line-height:1.55}
+.brandcard p b{color:var(--text)}
+.preview{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.prev{border:1px solid var(--line);border-radius:11px;padding:8px 12px;font-size:12px;color:var(--muted);
+display:flex;align-items:center;gap:8px;background:var(--panel2)}
+.prev .mini{width:22px;height:22px;border-radius:6px;background:var(--gold);color:#171205;
+display:grid;place-items:center;font-weight:900;font-size:13px}
+/* empty state */
+.empty{border:1.5px dashed #33405a;border-radius:17px;padding:30px;text-align:center;color:var(--muted)}
+.empty .big{font-size:34px;margin-bottom:8px}
+.empty b{color:var(--text);display:block;font-size:17px;margin-bottom:4px}
+.empty p{font-size:14px;margin-bottom:16px}
+@media(max-width:760px){.live{grid-template-columns:1fr}.cols{grid-template-columns:1fr}.brandcard{grid-template-columns:1fr}}
+</style></head><body>
+<div class="wrap">
+  <nav>
+    <div class="brand"><div class="logo" title="Your club logo">♠</div>
+      <div><b>Your Club</b><small>Poker Clock</small></div></div>
+    <a href="#" class="on">Dashboard</a><a href="#">Tournaments</a><a href="#">Players</a>
+    <a href="#">Profiles</a><a href="#">Seasons</a><a href="#">Data</a>
+    <div class="spacer"></div>
+    <button class="newbtn">＋ New tournament</button>
+  </nav>
+
+  <h2>HAPPENING NOW</h2>
+  <section class="live">
+    <div>
+      <span class="tag"><i></i>LIVE · LEVEL 8</span>
+      <h1>Saturday Bounty</h1>
+      <div class="sub">NLHE · $100 buy-in · $25 bounty · started 7:02 PM</div>
+      <div class="stats">
+        <div><b>14 / 20</b><small>PLAYERS LEFT</small></div>
+        <div><b>$1,330</b><small>PRIZE POOL</small></div>
+        <div><b>53,571</b><small>AVG STACK</small></div>
+        <div><b>12:40 AM</b><small>EST. FINISH</small></div>
+      </div>
+      <div class="cta">
+        <button class="btn primary">Open control room</button>
+        <button class="btn ghost">📺 TV clock</button>
+        <button class="btn ghost">📱 Phone remote</button>
+      </div>
+    </div>
+    <div class="miniclock">
+      <small>LEVEL 8</small>
+      <div class="t" id="miniT">12:34</div>
+      <div class="b">600 / 1,200 · ante 1,200</div>
+      <div class="n">Next 800 / 1,600 · break in 2 levels</div>
+    </div>
+  </section>
+
+  <h2>QUICK START — ONE TAP FROM A PROFILE</h2>
+  <section class="qgrid">
+    <div class="qcard"><span class="fmt">NLHE · BOUNTY</span><h3>Saturday Bounty</h3>
+      <p>25,000 stack · 18-min levels · re-entry through level 7 · $25 bounty</p>
+      <div class="foot"><div class="price">$100<small>$70 + $25 + $5 promo</small></div><button class="start">Start ▸</button></div></div>
+    <div class="qcard"><span class="fmt">NLHE · RE-ENTRY</span><h3>Saturday Deepstack</h3>
+      <p>30,000 stack · 18-min levels · re-entry through level 7 · no bounty</p>
+      <div class="foot"><div class="price">$120<small>$115 + $5 promo</small></div><button class="start">Start ▸</button></div></div>
+    <div class="qcard"><span class="fmt plo">PLO · BOUNTY</span><h3>PLO Bounty Night</h3>
+      <p>30,000 stack · pot-limit Omaha · $30 bounty · re-entry through level 7</p>
+      <div class="foot"><div class="price">$120<small>$85 + $30 + $5 promo</small></div><button class="start">Start ▸</button></div></div>
+    <div class="qcard"><span class="fmt pko">PKO · SPECIAL</span><h3>Christmas Progressive</h3>
+      <p>25,000 stack · progressive bounty · no antes · surrender &amp; re-enter at break</p>
+      <div class="foot"><div class="price">$100<small>$37 + $24 PKO + promos</small></div><button class="start">Start ▸</button></div></div>
+  </section>
+
+  <div class="cols">
+    <section>
+      <h2>SEASON STANDINGS · 2027</h2>
+      <div class="card">
+        <table>
+          <tr><th></th><th>PLAYER</th><th>EVENTS</th><th>WINS</th><th>POINTS</th><th></th></tr>
+          <tr class="first"><td><span class="pos">1</span></td><td><b>Maya</b></td><td>9</td><td>2</td><td><b>212</b></td><td class="up">▲ 1</td></tr>
+          <tr><td><span class="pos">2</span></td><td>Alex</td><td>10</td><td>1</td><td>198</td><td class="down">▼ 1</td></tr>
+          <tr><td><span class="pos">3</span></td><td>Sam</td><td>8</td><td>1</td><td>171</td><td>—</td></tr>
+          <tr><td><span class="pos">4</span></td><td>Robin</td><td>10</td><td>0</td><td>154</td><td class="up">▲ 2</td></tr>
+          <tr><td><span class="pos">5</span></td><td>Casey</td><td>7</td><td>1</td><td>149</td><td class="down">▼ 1</td></tr>
+        </table>
+      </div>
+    </section>
+    <section>
+      <h2>RECENT RESULTS</h2>
+      <div class="card">
+        <div class="result"><div class="when">Dec 12</div><div class="what"><b>PLO Bounty Night</b><small>16 entries · 4 paid</small></div><div class="win">Maya · $486</div></div>
+        <div class="result"><div class="when">Nov 28</div><div class="what"><b>Saturday Deepstack</b><small>18 entries · 5 paid</small></div><div class="win">Alex · $612</div></div>
+        <div class="result"><div class="when">Nov 14</div><div class="what"><b>Saturday Bounty</b><small>20 entries · 5 paid</small></div><div class="win">Casey · $532</div></div>
+      </div>
+    </section>
+  </div>
+
+  <h2>CLUB BRANDING</h2>
+  <section class="card brandcard">
+    <div class="drop" id="drop" title="Upload logo">
+      <div><div class="mark">♠</div><small>Drop logo here<br>or click to upload<br>PNG / SVG · square</small></div>
+    </div>
+    <div>
+      <h3>Your logo, everywhere</h3>
+      <p>Upload once and it brands the <b>TV clock header</b>, the <b>admin nav</b>, printed structure
+      sheets, and the browser favicon. Transparent PNG or SVG works best; it's stored in the
+      database so backups and exports carry it along.</p>
+      <div class="preview">
+        <span class="prev"><span class="mini">♠</span> TV clock</span>
+        <span class="prev"><span class="mini">♠</span> Admin nav</span>
+        <span class="prev"><span class="mini">♠</span> Print sheet</span>
+        <span class="prev"><span class="mini">♠</span> Favicon</span>
+      </div>
+    </div>
+    <div>
+      <button class="btn ghost" style="width:100%">Club name…</button>
+      <button class="btn ghost" style="width:100%;margin-top:8px">Accent colour…</button>
+    </div>
+  </section>
+
+  <h2>UPCOMING</h2>
+  <section class="empty">
+    <div class="big">🗓️</div>
+    <b>No tournaments scheduled</b>
+    <p>Schedule the next game night and players can see it on the clock page before doors open.</p>
+    <button class="start">Schedule a tournament</button>
+  </section>
+</div>
+<script>
+let secs=12*60+34;const t=document.getElementById('miniT');
+setInterval(()=>{if(secs>0)secs--;t.textContent=Math.floor(secs/60)+':'+String(secs%60).padStart(2,'0')},1000);
+const drop=document.getElementById('drop');
+['dragover','dragenter'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('click',()=>{drop.querySelector('small').innerHTML='Logo picker would open<br>(mock-up)'});
+document.querySelectorAll('.start').forEach(b=>b.addEventListener('click',()=>{
+  const old=b.textContent;b.textContent='✓ Created — open setup';setTimeout(()=>b.textContent=old,1800);
+}));
+</script>
+</body></html>

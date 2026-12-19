@@ -17,6 +17,16 @@ struct Archive {
     seasons: Vec<db::Season>,
     profiles: Vec<db::Profile>,
     tournaments: Vec<Event>,
+    /// Club logo, included in "all data" exports. Absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branding: Option<BrandingExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrandingExport {
+    content_type: String,
+    data_base64: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,10 +43,11 @@ struct Event {
 // One explicit field list for reading and writing each ordered child table.
 // No SQL identifiers come from the uploaded file. IDs are allocated locally.
 macro_rules! records {
-    ($record:ident, $table:ident, $($field:ident: $ty:ty),+ $(,)?) => {
+    ($record:ident, $table:ident, $($field:ident: $ty:ty $(= $def:literal)?),+ $(,)?) => {
         #[derive(Serialize,Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct $record { $($field: $ty),+ }
+        // Defaults keep older export files importable when columns are added.
+        struct $record { $(#[serde(default $(= $def)?)] $field: $ty),+ }
         impl $record {
             fn load(conn:&Connection,id:i64)->rusqlite::Result<Vec<Self>> {
                 let columns=[$(stringify!($field)),+].join(",");
@@ -54,10 +65,14 @@ macro_rules! records {
         }
     }
 }
+fn minus_one() -> i64 {
+    -1
+}
 records!(Entry, entries, player_id:i64, kind:String, amount_cents:i64, chips:i64, created_at:i64);
 records!(Finish, results, player_id:i64, alive:bool, finish_position:Option<i64>,
     payout_cents:i64, bounty_cents:i64, points:f64, eliminated_by_player_id:Option<i64>,
-    busted_at:Option<i64>, seat:usize, head_cents:i64, bust_order:i64);
+    busted_at:Option<i64>, seat:usize, head_cents:i64, bust_order:i64,
+    chip_count:i64, deal_payout_cents:i64 = "minus_one");
 records!(Bounty, bounty_events, hunter_player_id:i64, victim_player_id:i64,
     amount_cents:i64, carried_cents:i64, created_at:i64);
 records!(Arrival, arrivals, player_id:i64, waiting:bool);
@@ -77,6 +92,7 @@ fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError>
         profiles: vec![],
         seasons: vec![],
         tournaments: vec![],
+        branding: None,
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -142,6 +158,14 @@ fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError>
                     || (matches!(scope, "all" | "seasons" | "season") && selected(p.id))
             })
             .collect();
+    }
+    if scope == "all" {
+        if let Some((bytes, content_type, _)) = super::branding::get_logo(conn).map_err(internal)? {
+            data.branding = Some(BrandingExport {
+                content_type,
+                data_base64: super::branding::base64_encode(&bytes),
+            });
+        }
     }
     if id.is_some()
         && data.players.is_empty()
@@ -275,8 +299,8 @@ impl Event {
             .levels(&levels)
             .created_at(t.created_at)
             .call()?;
-        conn.execute("UPDATE tournaments SET status=?1,current_level=?2,paused_remaining_secs=?3,finished_at=?4 WHERE id=?5",
-            params![t.status,t.current_level,t.paused_remaining_secs,t.finished_at,tid])?;
+        conn.execute("UPDATE tournaments SET status=?1,current_level=?2,paused_remaining_secs=?3,finished_at=?4,hand_for_hand=?5,h4h_hands=?6 WHERE id=?7",
+            params![t.status,t.current_level,t.paused_remaining_secs,t.finished_at,t.hand_for_hand,t.h4h_hands,tid])?;
         let mut registered = HashSet::new();
         let mut seats = HashSet::new();
         let mut places = HashSet::new();
@@ -311,10 +335,14 @@ impl Event {
         };
         let mut buyins = HashSet::new();
         for e in &mut self.entries {
-            if !matches!(e.kind.as_str(), "buyin" | "reentry" | "addon" | "rebuy")
-                || (e.kind == "buyin" && !buyins.insert(e.player_id))
+            if !matches!(
+                e.kind.as_str(),
+                "buyin" | "reentry" | "addon" | "rebuy" | "surrender"
+            ) || (e.kind == "buyin" && !buyins.insert(e.player_id))
                 || e.amount_cents < 0
-                || e.chips < 0
+                // Surrender entries record the net chip change, which
+                // can be negative when the fresh stack is smaller.
+                || (e.chips < 0 && e.kind != "surrender")
             {
                 return Err(bad("Invalid entry or duplicate buy-in"));
             }
@@ -402,6 +430,7 @@ fn import_data(conn: &Connection, mut data: Archive, apply: bool) -> Result<Repo
         && data.profiles.is_empty()
         && data.seasons.is_empty()
         && data.tournaments.is_empty()
+        && data.branding.is_none()
     {
         return Err(bad("The file contains no records"));
     }
@@ -457,6 +486,17 @@ fn import_data(conn: &Connection, mut data: Archive, apply: bool) -> Result<Repo
         report.bounties += event.bounty_events.len();
         report.arrivals += event.arrivals.len();
         event.restore(&tx, data.exported_at, &players, &profiles, &seasons)?;
+    }
+    if let Some(branding) = &data.branding {
+        let bytes = super::branding::base64_decode(&branding.data_base64)
+            .ok_or_else(|| bad("Logo in file is not valid base64"))?;
+        if bytes.len() > super::branding::MAX_LOGO_BYTES {
+            return Err(bad("Logo in file is larger than 2 MiB"));
+        }
+        // Trust the content, not the file's claimed type.
+        let content_type = super::branding::sniff_image(&bytes)
+            .ok_or_else(|| bad("Logo in file is not a PNG, JPEG, WebP or SVG image"))?;
+        super::branding::set_logo(&tx, &bytes, content_type).map_err(internal)?;
     }
     if apply {
         tx.commit()?;

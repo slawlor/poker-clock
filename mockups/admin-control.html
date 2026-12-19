@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin — Phone-first control room</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+:root{--bg:#0d1117;--panel:#161c26;--panel2:#1c2431;--line:#2a3342;--text:#e9eff6;--muted:#8b98a9;
+--green:#2fbf71;--gold:#f5c542;--red:#ff5a52;--blue:#58a6ff}
+body{font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#05070a;color:var(--text);
+display:flex;justify-content:center;padding:14px 10px}
+.phone{width:min(430px,100%);background:var(--bg);border:1px solid var(--line);border-radius:28px;overflow:hidden;
+box-shadow:0 24px 70px rgba(0,0,0,.65);display:flex;flex-direction:column;min-height:820px;position:relative}
+/* pinned clock header */
+.clockhead{position:sticky;top:0;z-index:6;background:linear-gradient(180deg,#12241b,#0e1a14);
+border-bottom:1px solid #1f3a2c;padding:14px 16px 12px}
+.clockhead .row1{display:flex;align-items:center;gap:10px}
+.logo{width:34px;height:34px;border-radius:9px;background:var(--gold);color:#171205;display:grid;place-items:center;
+font-size:19px;font-weight:900;flex:none}
+.clockhead .tname{flex:1;min-width:0}
+.clockhead .tname b{display:block;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.clockhead .tname small{color:#9fc4ae;font-size:12px}
+.iconbtn{width:40px;height:40px;border-radius:11px;border:1px solid var(--line);background:rgba(255,255,255,.05);
+color:var(--text);font-size:17px;cursor:pointer;flex:none}
+.clockrow{display:flex;align-items:baseline;gap:14px;margin-top:10px}
+.clockrow .time{font-size:52px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1}
+.clockrow .blinds{font-size:20px;font-weight:700}
+.clockrow .blinds small{display:block;color:#9fc4ae;font-size:13px;font-weight:600;margin-top:2px}
+.pausebtn{margin-left:auto;background:var(--gold);color:#171205;border:none;border-radius:14px;
+font-size:16px;font-weight:800;padding:14px 20px;cursor:pointer;min-height:52px}
+.pausebtn.paused{background:var(--green);color:#06230f}
+.levelbar{height:6px;background:rgba(255,255,255,.13);border-radius:99px;margin-top:12px;overflow:hidden}
+.levelbar i{display:block;height:100%;width:30%;background:var(--green);border-radius:99px;transition:width 1s linear}
+/* undo strip */
+.undo{display:none;align-items:center;gap:10px;background:#2a2110;border-bottom:1px solid #57451a;
+padding:11px 16px;font-size:14px}
+.undo.show{display:flex}
+.undo span{flex:1}
+.undo button{background:var(--gold);color:#171205;border:none;border-radius:9px;font-weight:800;
+padding:9px 16px;font-size:14px;cursor:pointer;min-height:40px}
+/* summary chips */
+.chips{display:flex;gap:8px;padding:12px 16px 4px;overflow-x:auto;scrollbar-width:none}
+.chip{flex:none;background:var(--panel);border:1px solid var(--line);border-radius:999px;
+padding:7px 13px;font-size:13px;color:var(--muted)}
+.chip b{color:var(--text)}
+.chip.warn{border-color:#57451a;color:var(--gold)}
+/* filter */
+.filters{display:flex;gap:8px;padding:12px 16px 8px}
+.filters button{flex:1;min-height:44px;border-radius:12px;border:1px solid var(--line);background:var(--panel);
+color:var(--muted);font-size:15px;font-weight:700;cursor:pointer}
+.filters button.on{background:var(--text);color:#0d1117;border-color:var(--text)}
+/* player rows */
+.list{flex:1;padding:4px 12px 96px}
+.prow{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px;margin-bottom:10px;
+transition:opacity .25s,transform .25s}
+.prow.busted{opacity:.45}
+.prow .top{display:flex;align-items:center;gap:11px}
+.avatar{width:44px;height:44px;border-radius:99px;display:grid;place-items:center;font-weight:800;font-size:16px;flex:none;color:#0d1117}
+.prow .who{flex:1;min-width:0}
+.prow .who b{font-size:17px;display:block}
+.prow .who small{color:var(--muted);font-size:13px}
+.prow .stack{text-align:right}
+.prow .stack b{font-size:17px;font-variant-numeric:tabular-nums;display:block}
+.prow .stack small{color:var(--muted);font-size:12px}
+.actions{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:8px;margin-top:11px}
+.actions button{min-height:52px;border-radius:13px;border:1px solid var(--line);background:var(--panel2);
+color:var(--text);font-size:15px;font-weight:750;cursor:pointer}
+.actions button:active{transform:scale(.97)}
+.actions .bust{background:rgba(255,90,82,.13);border-color:rgba(255,90,82,.45);color:#ff9d97}
+.actions .ko{background:rgba(245,197,66,.12);border-color:rgba(245,197,66,.45);color:var(--gold)}
+.actions button:disabled{opacity:.35}
+.finish{display:none;margin-top:11px;font-size:14px;color:var(--muted)}
+.prow.busted .finish{display:block}
+.prow.busted .actions{display:none}
+.more{text-align:center;color:var(--muted);font-size:13px;padding:2px 0 8px}
+/* bottom thumb bar */
+.thumbbar{position:absolute;left:0;right:0;bottom:0;z-index:6;display:grid;grid-template-columns:repeat(4,1fr);
+gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));
+background:rgba(13,17,23,.92);backdrop-filter:blur(10px);border-top:1px solid var(--line)}
+.thumbbar button{min-height:58px;border-radius:15px;border:1px solid var(--line);background:var(--panel2);
+color:var(--text);font-size:14px;font-weight:750;cursor:pointer;line-height:1.25}
+.thumbbar button small{display:block;color:var(--muted);font-size:11px;font-weight:600}
+.thumbbar button.on{background:var(--red);border-color:var(--red);color:#fff}
+.thumbbar button.on small{color:#ffd9d6}
+/* confirm sheet */
+.sheetwrap{position:absolute;inset:0;z-index:9;background:rgba(0,0,0,.55);display:none;align-items:flex-end}
+.sheetwrap.show{display:flex}
+.sheet{background:#1a222f;border-radius:22px 22px 0 0;padding:20px 18px 26px;width:100%;animation:up .22s ease}
+@keyframes up{from{transform:translateY(40px);opacity:0}}
+.sheet h3{font-size:19px;margin-bottom:4px}
+.sheet p{color:var(--muted);font-size:14px;margin-bottom:16px}
+.sheet .who-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.sheet .who-grid button{min-height:52px;border-radius:13px;border:1px solid var(--line);background:var(--panel2);
+color:var(--text);font-size:16px;font-weight:700;cursor:pointer}
+.sheet .who-grid button.sel{border-color:var(--gold);color:var(--gold)}
+.sheet .confirm{width:100%;min-height:58px;border:none;border-radius:15px;background:var(--red);color:#fff;
+font-size:17px;font-weight:800;cursor:pointer}
+.sheet .cancel{width:100%;min-height:50px;border:none;background:none;color:var(--muted);font-size:15px;cursor:pointer;margin-top:4px}
+</style></head><body>
+<div class="phone">
+  <header class="clockhead">
+    <div class="row1">
+      <div class="logo" title="Club logo (uploaded)">♠</div>
+      <div class="tname"><b>Saturday Bounty</b><small>Level 8 · 14 of 20 left · re-entry closed</small></div>
+      <button class="iconbtn" title="Clock appearance">🎨</button>
+      <button class="iconbtn" title="Open TV clock">📺</button>
+    </div>
+    <div class="clockrow">
+      <div class="time" id="time">12:34</div>
+      <div class="blinds">600 / 1,200<small>ante 1,200 · next 800 / 1,600</small></div>
+      <button class="pausebtn" id="pauseBtn" onclick="togglePause()">❚❚ Pause</button>
+    </div>
+    <div class="levelbar"><i id="lfill"></i></div>
+  </header>
+
+  <div class="undo" id="undo"><span id="undoText"></span><button onclick="doUndo()">Undo</button></div>
+
+  <div class="chips">
+    <span class="chip">Prize <b>$1,330</b></span>
+    <span class="chip">Bounties <b>$500</b></span>
+    <span class="chip">Avg <b>53,571</b></span>
+    <span class="chip warn">☕ Break in 2 levels</span>
+    <span class="chip">5 paid · bubble at 6</span>
+  </div>
+
+  <div class="filters" id="filters">
+    <button class="on" data-f="alive">Alive · 14</button>
+    <button data-f="busted">Busted · 6</button>
+    <button data-f="all">All · 20</button>
+  </div>
+
+  <div class="list" id="list"></div>
+
+  <nav class="thumbbar">
+    <button onclick="bump(60)">+1 min<small>extend level</small></button>
+    <button onclick="nextLevel()">Next level<small>800 / 1,600</small></button>
+    <button id="h4hBtn" onclick="toggleH4H(this)">✋ Hand-for-hand<small>bubble mode</small></button>
+    <button>＋ Player<small>late reg closed</small></button>
+  </nav>
+
+  <div class="sheetwrap" id="sheetwrap">
+    <div class="sheet">
+      <h3 id="sheetTitle">Who knocked them out?</h3>
+      <p id="sheetSub">Bounty goes to the eliminator. Tap a name, then confirm.</p>
+      <div class="who-grid" id="whoGrid"></div>
+      <button class="confirm" id="confirmBtn" onclick="confirmBust()">Confirm bust-out</button>
+      <button class="cancel" onclick="closeSheet()">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const COLORS=['#f5c542','#7be3a8','#8ec9ff','#ffb3ae','#cdb3da','#ffd9a0','#9fe8dd','#f2a7c3'];
+let players=[
+ {name:'Maya',seat:'T1 · S4',stack:'118,400',ko:3,alive:true},
+ {name:'Alex',seat:'T2 · S1',stack:'96,200',ko:2,alive:true},
+ {name:'Sam',seat:'T1 · S7',stack:'81,750',ko:2,alive:true},
+ {name:'Robin',seat:'T2 · S5',stack:'64,300',ko:1,alive:true},
+ {name:'Casey',seat:'T1 · S2',stack:'57,900',ko:0,alive:true},
+ {name:'Jordan',seat:'T2 · S3',stack:'41,250',ko:1,alive:true},
+ {name:'Taylor',seat:'T1 · S6',stack:'28,600',ko:0,alive:true},
+ {name:'Jamie',seat:'T2 · S6',stack:'19,800',ko:0,alive:true},
+ {name:'Quinn',seat:'—',stack:'',ko:0,alive:false,finish:'15th · $0 · 1 bounty won'},
+ {name:'Drew',seat:'—',stack:'',ko:0,alive:false,finish:'16th · $0'},
+];
+let filter='alive',lastAction=null,pendingBust=null,eliminator=null;
+const list=document.getElementById('list');
+function render(){
+  const shown=players.filter(p=>filter==='all'||(filter==='alive')===p.alive);
+  list.innerHTML=shown.map(p=>{
+    const i=players.indexOf(p);
+    return `<div class="prow ${p.alive?'':'busted'}">
+      <div class="top">
+        <div class="avatar" style="background:${COLORS[i%8]}">${p.name[0]}</div>
+        <div class="who"><b>${p.name}</b><small>${p.alive?p.seat+' · bounty $25':'Busted'}${p.ko?' · ◎ ×'+p.ko:''}</small></div>
+        ${p.alive?`<div class="stack"><b>${p.stack}</b><small>${(parseInt(p.stack.replace(/,/g,''))/1200).toFixed(0)} BB</small></div>`:''}
+      </div>
+      <div class="actions">
+        <button class="bust" onclick="openSheet(${i})">💥 Bust out</button>
+        <button class="ko" onclick="addKO(${i})">◎ + Bounty</button>
+        <button disabled title="Re-entry closed after level 7">↩ Re-entry</button>
+      </div>
+      <div class="finish">Finished ${p.finish||''}</div>
+    </div>`}).join('')
+   + (filter==='alive'?'<div class="more">+ 6 more alive below · sorted by stack</div>':'');
+}
+document.getElementById('filters').addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b)return;
+  [...e.currentTarget.children].forEach(x=>x.classList.toggle('on',x===b));
+  filter=b.dataset.f;render();
+});
+function showUndo(text,undoFn){
+  lastAction=undoFn;
+  document.getElementById('undoText').textContent=text;
+  document.getElementById('undo').classList.add('show');
+  clearTimeout(showUndo.t);showUndo.t=setTimeout(()=>document.getElementById('undo').classList.remove('show'),12000);
+}
+function doUndo(){if(lastAction)lastAction();document.getElementById('undo').classList.remove('show');render()}
+function addKO(i){
+  players[i].ko++;render();
+  showUndo(`◎ Bounty credited to ${players[i].name} (${players[i].ko} total)`,()=>players[i].ko--);
+}
+function openSheet(i){
+  pendingBust=i;eliminator=null;
+  document.getElementById('sheetTitle').textContent=`${players[i].name} busted — who got them?`;
+  document.getElementById('whoGrid').innerHTML=players
+    .filter((p,j)=>p.alive&&j!==i).slice(0,6)
+    .map(p=>`<button onclick="pickElim(this,'${p.name}')">${p.name}</button>`).join('')
+    +`<button onclick="pickElim(this,'')">Nobody / chop</button>`;
+  document.getElementById('sheetwrap').classList.add('show');
+}
+function pickElim(btn,name){
+  eliminator=name;
+  [...document.getElementById('whoGrid').children].forEach(x=>x.classList.toggle('sel',x===btn));
+}
+function closeSheet(){document.getElementById('sheetwrap').classList.remove('show')}
+function confirmBust(){
+  const p=players[pendingBust];closeSheet();
+  const aliveBefore=players.filter(x=>x.alive).length;
+  p.alive=false;p.finish=`${aliveBefore}th · $0`;
+  const elim=players.find(x=>x.name===eliminator);
+  if(elim)elim.ko++;
+  render();
+  showUndo(`💥 ${p.name} out in ${aliveBefore}th${elim?' · bounty to '+elim.name:''}`,
+    ()=>{p.alive=true;if(elim)elim.ko--});
+}
+/* clock */
+let secs=12*60+34,paused=false;
+const timeEl=document.getElementById('time'),lfill=document.getElementById('lfill');
+function fmt(s){return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+setInterval(()=>{if(!paused&&secs>0){secs--;timeEl.textContent=fmt(secs);
+  lfill.style.width=((18*60-secs)/(18*60)*100)+'%'}},1000);
+function togglePause(){
+  paused=!paused;const b=document.getElementById('pauseBtn');
+  b.textContent=paused?'▶ Resume':'❚❚ Pause';b.classList.toggle('paused',paused);
+}
+function bump(s){secs+=s;timeEl.textContent=fmt(secs);showUndo(`⏱ Level extended by ${s/60} min`,()=>{secs-=s;timeEl.textContent=fmt(secs)})}
+function nextLevel(){showUndo('⏭ Advanced to Level 9 · 800 / 1,600',()=>{})}
+function toggleH4H(btn){
+  btn.classList.toggle('on');paused=btn.classList.contains('on');
+  document.getElementById('pauseBtn').textContent=paused?'▶ Resume':'❚❚ Pause';
+  showUndo(paused?'✋ Hand-for-hand ON — clock held':'Hand-for-hand off — clock running',()=>{});
+}
+render();
+</script>
+</body></html>

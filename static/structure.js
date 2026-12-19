@@ -62,6 +62,17 @@ document.getElementById("structure-editor").innerHTML = `
     </div>
     ${appearanceFields()}
     <label class="check"><input type="checkbox" id="show-finish"> Show estimated finish</label>
+    <label class="check"><input type="checkbox" id="voice-announcements"> Voice announcements (each clock screen taps Voice once to enable)</label>
+    <div class="form-grid">
+      <div class="field"><label for="voice-rate">Voice rate</label><select id="voice-rate">
+        <option value="0.8">0.8×</option><option value="0.9">0.9×</option>
+        <option value="1">1.0×</option><option value="1.1">1.1×</option>
+        <option value="1.25">1.25×</option><option value="1.5">1.5×</option>
+      </select></div>
+      <div class="field"><label for="panel-interval">Rotating panel interval (seconds)</label>
+        <input id="panel-interval" type="number" min="3" max="120" step="1"></div>
+    </div>
+    <label class="check"><input type="checkbox" id="panels-enabled"> Rotating clock info panels (payouts / players / bounty leaders / info)</label>
     <p class="muted">Schedule colour-ups after a play level. Zero keeps the chip in play.</p>
     <div id="chip-rows"></div>
     <button class="small" type="button" onclick="addChip()">+ Denomination</button>
@@ -74,6 +85,39 @@ document.getElementById("structure-editor").innerHTML = `
       <button type="button" class="small" onclick="applyMinutes()">Apply to all except breaks</button>
     </div>
     <button type="button" class="small" onclick="equalBlinds()">Pot-limit · match small blind to big blind and clear antes</button>
+    <details style="margin-top:1rem">
+      <summary>Generate structure…</summary>
+      <p class="muted">Geometric progression from the starting big blind to the level
+        where the field holds about 20 big blinds in total, snapped to chip-friendly
+        values. Replaces the levels below (you can still edit them afterwards).</p>
+      <div class="form-grid">
+        <div class="field"><label>Expected entries (incl. re-entries)</label>
+          <input id="gen-entries" type="number" min="2" value="20"></div>
+        <div class="field"><label>Minutes per level</label>
+          <input id="gen-minutes" type="number" min="1" max="120" value="18"></div>
+        <div class="field"><label>Target duration, minutes (0 = ~35% growth)</label>
+          <input id="gen-target" type="number" min="0" value="0"></div>
+        <div class="field"><label>Starting big blind (0 = stack ÷ 250)</label>
+          <input id="gen-start-bb" type="number" min="0" value="0"></div>
+        <div class="field"><label>Ante style</label>
+          <select id="gen-ante">
+            <option value="bb_from">Big-blind ante from a level</option>
+            <option value="bb">Big-blind ante from level 1</option>
+            <option value="none">No antes</option>
+          </select></div>
+        <div class="field"><label>Ante from level</label>
+          <input id="gen-ante-from" type="number" min="1" value="5"></div>
+        <div class="field"><label>Break every N levels (0 = none)</label>
+          <input id="gen-break-every" type="number" min="0" value="7"></div>
+        <div class="field"><label>Break minutes</label>
+          <input id="gen-break-minutes" type="number" min="0" value="10"></div>
+      </div>
+      <label class="check"><input type="checkbox" id="gen-pot-limit"> Pot-limit (equal blinds, no antes)</label>
+      <div class="row">
+        <button type="button" class="small primary" onclick="generateStructure()">Generate levels</button>
+        <span class="muted" id="gen-summary"></span>
+      </div>
+    </details>
     <div style="overflow-x:auto">
       <table style="min-width:700px">
         <thead><tr><th>Level</th><th>Small blind</th><th>Big blind</th><th>Ante</th><th>Minutes</th><th>Break</th><th></th></tr></thead>
@@ -87,6 +131,41 @@ document.getElementById("structure-editor").innerHTML = `
   </details>`;
 
 let levels = [];
+
+async function generateStructure() {
+  const num = id => Number(document.getElementById(id).value) || 0;
+  const chipValues = Array.from(document.getElementById("chip-rows").children, row =>
+    row.querySelectorAll("input")[0].valueAsNumber).filter(v => v > 0);
+  const summary = document.getElementById("gen-summary");
+  try {
+    const generated = await post("/api/structure/generate", {
+      starting_stack: num("f-stack"),
+      entries: num("gen-entries"),
+      level_minutes: num("gen-minutes"),
+      target_minutes: num("gen-target"),
+      starting_big_blind: num("gen-start-bb"),
+      ante_style: document.getElementById("gen-ante").value,
+      ante_from_level: num("gen-ante-from"),
+      break_every_levels: num("gen-break-every"),
+      break_minutes: num("gen-break-minutes"),
+      pot_limit: document.getElementById("gen-pot-limit").checked,
+      chips: chipValues,
+    });
+    levels = generated.levels;
+    // Apply colour-up suggestions to the denomination rows.
+    for (const row of document.getElementById("chip-rows").children) {
+      const [value, , after] = row.querySelectorAll("input");
+      const hint = generated.colour_ups.find(c => c.value === value.valueAsNumber);
+      if (hint) after.value = hint.remove_after_level;
+    }
+    renderLevels();
+    summary.textContent = generated.play_levels + " levels · " +
+      Math.floor(generated.total_minutes / 60) + "h " + (generated.total_minutes % 60) + "m · " +
+      "final big blind " + chips(generated.final_big_blind);
+  } catch (e) {
+    summary.textContent = e.message;
+  }
+}
 
 function equalBlinds() {
   for (const l of levels) {
@@ -211,6 +290,12 @@ function loadStructure(p) {
   set("mystery-prizes", (options.mystery_prizes_cents || []).map(centsToDollars).join(", "));
   showBountySettings();
   check("show-finish", !options.hide_finish);
+  check("voice-announcements", options.voice_announcements);
+  const rate = document.getElementById("voice-rate");
+  rate.value = String(options.voice_rate || 1);
+  if (rate.value === "") rate.value = "1";
+  check("panels-enabled", options.panels_enabled !== false);
+  set("panel-interval", options.panel_interval_secs || 10);
   loadAppearance(options);
   set("seat-size", options.seats_per_table || 0);
   document.getElementById("chip-rows").innerHTML = "";
@@ -253,6 +338,10 @@ function structureValues() {
       seats_per_table: num("seat-size"),
       ...appearanceValues(),
       hide_finish: !on("show-finish"),
+      voice_announcements: on("voice-announcements"),
+      voice_rate: parseFloat(val("voice-rate")) || 1,
+      panels_enabled: on("panels-enabled"),
+      panel_interval_secs: Math.min(120, Math.max(3, num("panel-interval") || 10)),
       chips: Array.from(document.getElementById("chip-rows").children, row => {
         const [value, color, after] = row.querySelectorAll("input");
         return {value:value.valueAsNumber, color:color.value.trim(), remove_after:after.valueAsNumber};

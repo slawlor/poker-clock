@@ -12,7 +12,10 @@
   <h1 id="title">Season</h1>
   <p class="muted" id="subtitle"></p>
   <section class="card">
-    <h2 style="margin-top:0">Standings</h2>
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin-top:0">Standings</h2>
+      <a class="btn small" id="standings-csv">Standings CSV</a>
+    </div>
     <div id="standings" class="muted">Loading…</div>
   </section>
   <section class="card">
@@ -24,6 +27,7 @@
 <script>
 document.getElementById("nav").innerHTML = nav("Seasons");
 const id = pathId();
+document.getElementById("standings-csv").href = "/api/seasons/" + id + "/standings.csv";
 
 api("/api/seasons/" + id + "/standings").then(d => {
   const s = d.season;

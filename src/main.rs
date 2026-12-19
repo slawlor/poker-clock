@@ -1,10 +1,14 @@
 //! Poker tournament clock: single binary, SQLite, web UI + WebSocket clock.
 
+// The live-state json! literal in state.rs outgrew the default limit.
+#![recursion_limit = "256"]
+
 mod api;
 mod db;
 mod money;
 mod pages;
 mod state;
+mod structure;
 
 use axum::routing::{get, post, put};
 use axum::Router;
@@ -55,6 +59,8 @@ async fn main() -> anyhow::Result<()> {
         // Pages
         .route("/", get(pages::index))
         .route("/clock/{id}", get(pages::clock))
+        .route("/tournaments/{id}/structure", get(pages::structure_sheet))
+        .route("/profiles/{id}/structure", get(pages::structure_sheet))
         .route("/players/{id}", get(pages::player))
         .route("/seasons/{id}", get(pages::season))
         .route("/admin", get(pages::admin_home))
@@ -113,6 +119,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/seasons/{id}/standings", get(api::get_standings))
         .route(
+            "/api/seasons/{id}/standings.csv",
+            get(api::season_standings_csv),
+        )
+        .route(
             "/api/tournaments",
             get(api::list_tournaments).post(api::create_tournament),
         )
@@ -125,6 +135,10 @@ async fn main() -> anyhow::Result<()> {
             get(api::arrivals).post(api::desk_action),
         )
         .route("/api/tournaments/{id}/state", get(api::get_state))
+        .route(
+            "/api/tournaments/{id}/results.csv",
+            get(api::tournament_results_csv),
+        )
         .route("/api/tournaments/{id}/clock", post(api::clock_control))
         .route("/api/tournaments/{id}/register", post(api::register_player))
         .route(
@@ -135,6 +149,23 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tournaments/{id}/undo_bust", post(api::undo_bust))
         .route("/api/tournaments/{id}/set_finish", post(api::set_finish))
         .route("/api/tournaments/{id}/finalize", post(api::finalize))
+        .route(
+            "/api/tournaments/{id}/chip_counts",
+            post(api::set_chip_counts),
+        )
+        .route("/api/tournaments/{id}/deal", get(api::get_deal))
+        .route("/api/tournaments/{id}/deal/apply", post(api::apply_deal))
+        .route("/api/structure/generate", post(api::generate_structure))
+        .route("/api/branding", get(api::branding::branding_status))
+        .route(
+            "/api/branding/logo",
+            get(api::branding::serve_logo)
+                .post(api::branding::upload_logo)
+                .delete(api::branding::remove_logo)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    api::branding::MAX_LOGO_BYTES + 64 * 1024,
+                )),
+        )
         .with_state(app_state);
 
     let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;

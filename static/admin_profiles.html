@@ -59,6 +59,7 @@ async function load() {
             <span class="badge">${esc(p.game)}</span>
           </div>
           <div class="row">
+            <a class="btn small" href="/profiles/${p.id}/structure" target="_blank">Structure sheet</a>
             <a class="btn small" href="/admin/profiles/${p.id}">Edit</a>
             <button class="small" onclick="duplicate(${p.id})">Duplicate</button>
             <button class="small danger" onclick="remove(${p.id}, ${esc(JSON.stringify(p.name))})">Delete</button>

@@ -17,16 +17,31 @@ on the TV and drive from your phone.
   break state. Open it on as many screens as you like — every screen stays
   in sync over WebSocket, server-authoritative, auto-reconnecting.
 - **Control room** (`/admin/tournaments/<id>`): start/pause/resume, skip
-  levels, adjust time, register players (or quick-add by name), record
-  rebuys / re-entries / add-ons, bust players (with "who busted them" for
-  bounties), undo a bust, set finish positions manually for chops, and
-  finalize to lock payouts, bounties and points.
+  levels, adjust time, hand-for-hand bubble mode, register players (or
+  quick-add by name), record rebuys / re-entries / add-ons, bust players
+  (with "who busted them" for bounties), undo a bust, set finish
+  positions manually for chops, and finalize to lock payouts, bounties
+  and points.
 - **Profiles**: reusable tournament templates — game (NLHE, PLO, Drawmaha,
   Omaha Hi-Lo, Mixed…), buy-in, starting stack, bounty portion, promo
   portion, rebuy / re-entry / add-on rules (cost, chips, max per player,
   through which level), blind structure editor with breaks, payout
   structure, points formula. Duplicate and tweak. Editing a profile never
   changes a tournament already created from it (settings are snapshotted).
+  Seeded templates include the regular $100/$120 re-entry and bounty
+  formats plus **Christmas Progressive Bounty**: $100 = $37 prize pool +
+  $24 progressive bounty + $24 Twelve Hands + $10 Three Kings + $5
+  promotions (the $39 of promo slices ride in the promo portion), 25,000
+  stack, 18-minute levels, no antes.
+- **Surrender-and-re-enter**: while the re-entry window is open, a live
+  player's **Surrender + re-enter** button in the control room gives up
+  their stack and buys a fresh entry — handy at the first break of the
+  Christmas format. It counts as a re-entry for the per-player cap,
+  pools and points; a progressive bounty resets to its starting head
+  value and the surrendered head value leaves play. Chips in play assume
+  the surrendered stack was a starting stack unless a chip count was
+  recorded for the player. Not available in mystery bounty tournaments
+  (it would strand an envelope).
 - **Players**: roster with nickname/email/notes; each player gets a public
   stats page (events, wins, cashes, points, bounties, net, full history).
 - **Seasons**: series of tournaments with points standings. Points formulas:
@@ -41,6 +56,12 @@ on the TV and drive from your phone.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
   handy on a home LAN.
+- **Club logo**: upload a PNG, JPEG, WebP or SVG (up to 2 MiB, checked by
+  content) under **Admin → Club logo**. It shows on the clock display,
+  dashboard and admin header, is stored in the database (survives
+  restarts and the Docker volume), and travels in all-data JSON exports.
+  Replace or remove it from the same card; no logo means the plain
+  wordmark, as before.
 
 ## Running
 
@@ -155,6 +176,16 @@ the same name, scheduled date and creation timestamp is skipped, even if
 its results have changed. Running clocks arrive paused with the time left
 at export. Imports are additive and limited to 64 MiB per request.
 
+### CSV downloads and printable structure sheet
+
+**Results CSV** in the control room downloads one row per player
+(finish, entries, spent, prize, bounties, points, net; money as plain
+decimals for spreadsheets). **Standings CSV** on a season page does the
+same for the season table. **Structure sheet** (control room, or next to
+each profile) opens a print-friendly page with the buy-in breakdown,
+entry rules, points formula, full blind structure and current payouts —
+print it for the table or save as PDF.
+
 **Player CSV** supports UTF-8 with a header row. Only `name` is required.
 Optional columns are `nickname,email,notes,active,created_at`. Use true or
 false for active and Unix seconds for creation time. The Data page offers
@@ -196,6 +227,14 @@ Re-entry and rebuy windows are independent.
 ![Control room with live clock controls, player registration and two balanced tables](docs/screenshots/control-room.png)
 
 
+- **Hand-for-hand** (bubble play): **🤚 Hand for hand** in the control
+  room freezes the level timer and puts a HAND FOR HAND banner on every
+  clock screen. Press **Next hand** as each hand finishes (the screens
+  show the hand count); the timer does not move during the mode.
+  **End hand-for-hand** resumes the clock from where it froze if it was
+  running when the mode started, or leaves it paused if it was already
+  paused. Resume/start are blocked while the mode is on so the timer
+  can't restart by accident.
 - **Check in** and **Waitlist** track arrivals without taking money or
   adding chips. Buy in from either list before registration closes. The
   waitlist shows arrival order and the host chooses whom to admit.
@@ -240,6 +279,39 @@ Re-entry and rebuy windows are independent.
   Click **Sound off** on the TV to enable tones for level changes and
   warnings at 60 seconds, 10 seconds and each of the final five seconds.
   Sound is local to each screen and starts off on reload.
+- **Voice announcements**: click **Voice off** on a clock screen to have
+  the browser speak level changes ("Level 8. Blinds 600, 1200. Ante
+  1200."), breaks, registration/re-entry closing, the bubble, in the
+  money, heads-up, hand-for-hand, and the winner. It uses the device's
+  built-in speech synthesis — no audio files, works offline. Enable
+  **Voice announcements** in a profile, during setup, or live in the
+  control room to highlight the button on every screen as a reminder;
+  each screen still needs one tap (browser autoplay rules). Speech rate
+  (0.5–2.0×) is set with the profile.
+- **Rotating info panels**: the clock's side panel cycles through
+  payouts, players (with chip counts when recorded), bounty leaders
+  (bounty tournaments) and tournament info (players left, bubble
+  distance, average stack, pools) every 10 seconds by default, with dot
+  indicators. Set the interval in the profile/setup appearance section,
+  or toggle **Rotating panels** live in the control room — off restores
+  the static payouts + players stack.
+- **Chip counts & deal calculator**: record stacks for the players still
+  in under **Chip counts & deal calculator** in the control room (counts
+  show on the clock's players panel). **Calculate deal** compares an ICM
+  (Malmuth–Harville) split, a chip chop and an even split of the prizes
+  for the places still in play, rounded to whole dollars. **Apply …
+  & finalize** sets finish positions by chip count and locks the chosen
+  payouts. With progressive or mystery bounties the calculator is a
+  guide only — unsettled heads/envelopes can't be split cleanly, so
+  applying is refused. ICM is exact up to 12 players.
+- **Blind structure calculator**: **Generate structure…** in the blind
+  structure editor builds levels from starting stack, expected entries,
+  level length, an optional target duration, starting big blind, ante
+  style and break cadence. Blinds grow geometrically to the level where
+  the field holds ~20 big blinds in total, snapped to chip-friendly
+  values (and multiples of your smallest denomination, with colour-up
+  suggestions filled in). Generated levels stay fully editable and save
+  with the profile like any hand-written structure.
 - The clock and control room show time to the next break and registration
   cutoff in `h:mm:ss`. Toggle **Show estimated finish** in the control
   room to show or hide the estimate and schedule-end fallback on every
@@ -277,22 +349,33 @@ DELETE /api/profiles/:id               POST /api/profiles/:id/duplicate
 GET    /api/seasons                    POST /api/seasons
 PUT    /api/seasons/:id                DELETE /api/seasons/:id
 GET    /api/seasons/:id/standings
+GET    /api/seasons/:id/standings.csv  standings spreadsheet download
 GET    /api/tournaments                POST /api/tournaments
 GET    /api/tournaments/:id            DELETE /api/tournaments/:id
 GET    /api/tournaments/:id/state
+GET    /api/tournaments/:id/results.csv  results spreadsheet download
 POST   /api/tournaments/:id/clock      {action: start|pause|resume|next_level|
                                         prev_level|set_level|adjust_seconds|
-                                        finish|cancel, level?, seconds?}
+                                        hand_for_hand_on|hand_for_hand_off|
+                                        next_hand|finish|cancel, level?, seconds?}
 GET    /api/data/export?scope=all      admin JSON download
 POST   /api/data/import?apply=false    admin JSON preview (true to save)
 GET    /api/tournaments/:id/desk       admin check-in and waitlist
 POST   /api/tournaments/:id/desk       {action: checkin|wait|remove|draw|appearance|edit_level, ...}
 POST   /api/tournaments/:id/register   {player_id} or {name} (quick-add)
-POST   /api/tournaments/:id/entries    {player_id, kind: rebuy|reentry|addon}
+POST   /api/tournaments/:id/entries    {player_id, kind: rebuy|reentry|surrender|addon}
 POST   /api/tournaments/:id/bust       {player_id, eliminated_by_player_id?}
 POST   /api/tournaments/:id/undo_bust
 POST   /api/tournaments/:id/set_finish {player_id, position}
 POST   /api/tournaments/:id/finalize
+POST   /api/tournaments/:id/chip_counts {counts: [{player_id, chips}]}
+GET    /api/tournaments/:id/deal       ICM / chip-chop / even proposal
+POST   /api/tournaments/:id/deal/apply {method: icm|chip_chop|even}
+POST   /api/structure/generate         {starting_stack, entries, ...} → levels
+GET    /api/branding                   logo status
+GET    /api/branding/logo              logo image (ETag/cache headers)
+POST   /api/branding/logo              upload logo (raw image body, admin)
+DELETE /api/branding/logo              remove logo (admin)
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
 ```

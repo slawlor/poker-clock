@@ -191,6 +191,86 @@ pub fn pools(
     (prize_pool, bounty_pool, promo_pool)
 }
 
+/// Independent Chip Model (Malmuth–Harville) equities in cents, as
+/// floats. `stacks` are the remaining players' chip counts and
+/// `payouts_cents` the prizes for the places still in play (1st first;
+/// missing places pay 0). Each player's chance of taking the next place
+/// is proportional to their stack, recursively. Exact subset DP, so it
+/// is capped at 12 players — beyond a final table the caller should ask
+/// for fewer stacks. Returns None for empty/zero stacks or >12 players.
+pub fn icm_equities(stacks: &[i64], payouts_cents: &[i64]) -> Option<Vec<f64>> {
+    let n = stacks.len();
+    if n == 0 || n > 12 || stacks.iter().any(|s| *s < 0) || stacks.iter().sum::<i64>() <= 0 {
+        return None;
+    }
+    let payout = |place: usize| payouts_cents.get(place).copied().unwrap_or(0) as f64;
+    // memo[mask] = equities for the players in `mask`, competing for the
+    // next place = n - popcount(mask) (0-based).
+    let mut memo: std::collections::HashMap<u32, Vec<f64>> = std::collections::HashMap::new();
+    fn solve(
+        mask: u32,
+        stacks: &[i64],
+        payout: &dyn Fn(usize) -> f64,
+        memo: &mut std::collections::HashMap<u32, Vec<f64>>,
+    ) -> Vec<f64> {
+        if let Some(hit) = memo.get(&mask) {
+            return hit.clone();
+        }
+        let n = stacks.len();
+        let remaining: Vec<usize> = (0..n).filter(|i| mask & (1 << i) != 0).collect();
+        let place = n - remaining.len();
+        let mut equities = vec![0.0; n];
+        if remaining.len() == 1 {
+            equities[remaining[0]] = payout(place);
+        } else {
+            let total: i64 = remaining.iter().map(|i| stacks[*i]).sum();
+            for &i in &remaining {
+                let p_first = if total > 0 {
+                    stacks[i] as f64 / total as f64
+                } else {
+                    1.0 / remaining.len() as f64
+                };
+                equities[i] += p_first * payout(place);
+                let rest = solve(mask & !(1 << i), stacks, payout, memo);
+                for &j in &remaining {
+                    if j != i {
+                        equities[j] += p_first * rest[j];
+                    }
+                }
+            }
+        }
+        memo.insert(mask, equities.clone());
+        equities
+    }
+    let full = (1u32 << n) - 1;
+    Some(solve(full, stacks, &payout, &mut memo))
+}
+
+/// Round float equities to whole dollars that sum exactly to
+/// `total_cents` (remainder to the largest equity). Falls back to cents
+/// when the total is not a whole number of dollars.
+pub fn round_equities(equities: &[f64], total_cents: i64) -> Vec<i64> {
+    if equities.is_empty() {
+        return Vec::new();
+    }
+    let unit = if total_cents % 100 == 0 { 100 } else { 1 };
+    let mut rounded: Vec<i64> = equities
+        .iter()
+        .map(|e| (e / unit as f64).round() as i64 * unit)
+        .collect();
+    let diff = total_cents - rounded.iter().sum::<i64>();
+    if diff != 0 {
+        let biggest = equities
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        rounded[biggest] += diff;
+    }
+    rounded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +422,86 @@ mod tests {
         assert_eq!(prize, 75_000); // 10 × $70 + $50 rebuy
         assert_eq!(bounty, 25_000);
         assert_eq!(promo, 5_000);
+    }
+
+    #[test]
+    fn icm_known_values() {
+        // Heads-up 75/25 chips, $65/$35: 0.75*65 + 0.25*35 = $57.50.
+        let eq = icm_equities(&[7500, 2500], &[6500, 3500]).unwrap();
+        assert!((eq[0] - 5750.0).abs() < 0.01, "{eq:?}");
+        assert!((eq[1] - 4250.0).abs() < 0.01, "{eq:?}");
+        // Equal stacks split evenly regardless of payout shape.
+        let eq = icm_equities(&[1000, 1000, 1000], &[5000, 3000, 2000]).unwrap();
+        assert!(
+            eq.iter().all(|e| (e - 10000.0 / 3.0).abs() < 0.01),
+            "{eq:?}"
+        );
+        // Winner-take-all is just chip share.
+        let eq = icm_equities(&[3000, 1000], &[10000]).unwrap();
+        assert!((eq[0] - 7500.0).abs() < 0.01 && (eq[1] - 2500.0).abs() < 0.01);
+        // Equities conserve the remaining pool.
+        let payouts = [50_000, 30_000, 20_000, 10_000];
+        let eq = icm_equities(&[40_000, 25_000, 20_000, 15_000], &payouts).unwrap();
+        assert!((eq.iter().sum::<f64>() - 110_000.0).abs() < 0.01, "{eq:?}");
+        // Bigger stack, bigger equity; chip leader gets less than chip
+        // chop when payouts flatten.
+        assert!(eq[0] > eq[1] && eq[1] > eq[2] && eq[2] > eq[3]);
+        assert!(eq[0] < 0.40 * 110_000.0);
+        // Caps and degenerate inputs.
+        assert!(icm_equities(&[100; 13], &[100]).is_none());
+        assert!(icm_equities(&[0, 0], &[100]).is_none());
+        assert!(icm_equities(&[], &[100]).is_none());
+    }
+
+    #[test]
+    fn icm_matches_brute_force_permutations() {
+        // Independent check: enumerate every finishing order with its
+        // Malmuth-Harville probability.
+        let stacks = [5000i64, 3000, 2000, 1000];
+        let payouts = [40_000i64, 25_000, 15_000, 10_000];
+        let mut brute = [0.0f64; 4];
+        fn walk(
+            remaining: &mut Vec<usize>,
+            prob: f64,
+            place: usize,
+            stacks: &[i64; 4],
+            payouts: &[i64; 4],
+            brute: &mut [f64; 4],
+        ) {
+            if remaining.is_empty() {
+                return;
+            }
+            let total: i64 = remaining.iter().map(|i| stacks[*i]).sum();
+            for idx in 0..remaining.len() {
+                let i = remaining[idx];
+                let p = prob * stacks[i] as f64 / total as f64;
+                brute[i] += p * payouts[place] as f64;
+                remaining.remove(idx);
+                walk(remaining, p, place + 1, stacks, payouts, brute);
+                remaining.insert(idx, i);
+            }
+        }
+        walk(&mut vec![0, 1, 2, 3], 1.0, 0, &stacks, &payouts, &mut brute);
+        let eq = icm_equities(&stacks, &payouts).unwrap();
+        for i in 0..4 {
+            assert!(
+                (eq[i] - brute[i]).abs() < 0.01,
+                "player {i}: {} vs {}",
+                eq[i],
+                brute[i]
+            );
+        }
+    }
+
+    #[test]
+    fn round_equities_conserves_total() {
+        let rounded = round_equities(&[5750.0, 4250.0], 10_000);
+        assert_eq!(rounded.iter().sum::<i64>(), 10_000);
+        assert!(rounded.iter().all(|r| r % 100 == 0));
+        let rounded = round_equities(&[3333.3, 3333.3, 3333.4], 10_000);
+        assert_eq!(rounded.iter().sum::<i64>(), 10_000);
+        // Non-dollar totals round to cents.
+        let rounded = round_equities(&[100.4, 100.4], 201);
+        assert_eq!(rounded.iter().sum::<i64>(), 201);
     }
 }

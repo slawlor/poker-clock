@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clock — Direction B: Broadcast</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#0b0d12;--panel:#141922;--line:#262f3f;--text:#f2f5f9;--muted:#8d99ac;
+--gold:#f5c542;--red:#e83a30;--green:#2fbf71;--blue:#3d9bff}
+body{font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#05070a;color:var(--text);
+display:flex;align-items:center;justify-content:center;min-height:100vh;padding:10px}
+.stage{width:min(1400px,100%);aspect-ratio:16/9;max-height:96vh;border-radius:14px;overflow:hidden;position:relative;
+background:linear-gradient(135deg,#10151f 0%,var(--bg) 55%,#0d1119 100%);
+box-shadow:0 24px 70px rgba(0,0,0,.65),inset 0 0 0 1px var(--line);display:flex;flex-direction:column}
+.stage::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.5;
+background:repeating-linear-gradient(115deg,transparent 0 140px,rgba(255,255,255,.016) 140px 141px)}
+/* scorebug top bar */
+.bug{display:flex;align-items:stretch;z-index:2;border-bottom:1px solid var(--line);background:rgba(0,0,0,.35)}
+.bug .brand{background:var(--gold);color:#141414;font-weight:900;letter-spacing:.14em;
+padding:.55em 1.2em .55em .8em;font-size:clamp(10px,1.15vw,16px);display:flex;align-items:center;gap:.6em;
+clip-path:polygon(0 0,100% 0,calc(100% - 14px) 100%,0 100%)}
+.bug .brand .logo{width:1.9em;height:1.9em;border-radius:22%;background:#141414;color:var(--gold);
+display:grid;place-items:center;font-size:1.15em;flex:none}
+.bug .title{padding:.55em 1.2em .55em 1.6em}
+.bug .title b{font-size:clamp(14px,1.7vw,24px);display:block;line-height:1.1}
+.bug .title small{color:var(--muted);font-size:clamp(9px,.95vw,13px);letter-spacing:.16em;font-weight:700}
+.bug .spacer{flex:1}
+.bug .meta{display:flex;align-items:center;gap:1.4em;padding-right:1.4em;text-align:right}
+.bug .meta small{display:block;color:var(--muted);font-size:clamp(7px,.75vw,10px);letter-spacing:.26em;font-weight:700}
+.bug .meta b{font-size:clamp(13px,1.6vw,23px);font-variant-numeric:tabular-nums}
+.live{display:flex;align-items:center;gap:.45em;color:#ff6b64;font-weight:900;letter-spacing:.2em;font-size:clamp(10px,1.1vw,15px)}
+.live i{width:.62em;height:.62em;border-radius:99px;background:var(--red);animation:pulse 1.6s infinite}
+@keyframes pulse{50%{opacity:.25}}
+/* state banner */
+.banner{display:none;z-index:2;text-align:center;font-weight:900;letter-spacing:.3em;
+font-size:clamp(13px,1.9vw,27px);padding:.45em}
+.banner.show{display:block}
+.banner.h4h{background:var(--red);color:#fff}
+.banner.brk{background:var(--blue);color:#fff}
+.banner.bubble{background:var(--gold);color:#171205}
+/* main grid */
+.grid{flex:1;display:grid;grid-template-columns:1fr 29%;min-height:0;z-index:2}
+.main{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:2% 3%}
+.leveltag{display:flex;align-items:center;gap:.8em}
+.leveltag .lv{background:var(--text);color:#0b0d12;font-weight:900;letter-spacing:.18em;
+padding:.3em .9em;transform:skewX(-12deg);font-size:clamp(11px,1.4vw,20px)}
+.leveltag .of{color:var(--muted);font-weight:700;letter-spacing:.2em;font-size:clamp(10px,1.1vw,15px)}
+.timer{font-size:clamp(76px,16vw,240px);font-weight:900;line-height:1;letter-spacing:-.015em;
+font-variant-numeric:tabular-nums;margin-top:1%}
+.timer.urgent{color:#ff7a72}
+.timer.break{color:#8ec9ff}
+.segbar{display:flex;gap:4px;width:78%;margin-top:2.4%}
+.segbar i{flex:1;height:clamp(6px,.75vw,10px);background:#232c3c;transform:skewX(-18deg)}
+.segbar i.done{background:var(--gold)}
+.segbar.urgent i.done{background:var(--red)}
+.blinds{display:flex;align-items:baseline;gap:.5em;margin-top:3%;font-variant-numeric:tabular-nums}
+.blinds .b{font-size:clamp(34px,5.6vw,84px);font-weight:900}
+.blinds .slash{color:var(--muted);font-size:clamp(24px,3.6vw,54px)}
+.blinds .ante{color:var(--gold);font-weight:800;font-size:clamp(14px,1.9vw,28px);letter-spacing:.06em}
+.nextline{margin-top:1.8%;color:var(--muted);font-size:clamp(12px,1.5vw,21px)}
+.nextline b{color:var(--text)}
+.nextline .closed{color:#ff8a83;font-weight:700}
+/* side rail */
+.rail{border-left:1px solid var(--line);background:rgba(0,0,0,.28);padding:5% 6%;overflow:hidden}
+.rail h2{font-size:clamp(9px,1vw,13px);letter-spacing:.3em;color:var(--muted);margin:0 0 4%}
+.rail h2:not(:first-child){margin-top:9%}
+.srow{display:flex;align-items:center;gap:.7em;padding:.34em 0;border-bottom:1px solid rgba(255,255,255,.06);
+font-size:clamp(12px,1.45vw,20px)}
+.srow .pos{width:1.5em;height:1.5em;border-radius:5px;background:#232c3c;display:grid;place-items:center;
+font-size:.78em;font-weight:800;color:var(--muted);flex:none}
+.srow.top .pos{background:var(--gold);color:#171205}
+.srow .who{flex:1;font-weight:600}
+.srow .who small{display:block;color:var(--muted);font-size:.68em;font-weight:500}
+.srow b{font-variant-numeric:tabular-nums}
+.srow .ko{color:var(--gold);font-size:.8em;font-weight:800}
+/* lower third ticker */
+.ticker{z-index:2;display:flex;align-items:stretch;border-top:1px solid var(--line);background:#080a0f;overflow:hidden}
+.ticker .tag{background:var(--red);color:#fff;font-weight:900;letter-spacing:.18em;display:flex;align-items:center;
+padding:.65em 1.1em;font-size:clamp(10px,1.1vw,15px);flex:none;clip-path:polygon(0 0,100% 0,calc(100% - 12px) 100%,0 100%)}
+.ticker .track{display:flex;align-items:center;gap:2.6em;padding-left:1.8em;white-space:nowrap;
+font-size:clamp(12px,1.45vw,20px);animation:scroll 26s linear infinite}
+.ticker .track b{color:var(--gold);font-variant-numeric:tabular-nums}
+.ticker .track span{color:var(--muted)}
+@keyframes scroll{to{transform:translateX(-50%)}}
+/* mockup controls */
+.controls{position:absolute;right:12px;bottom:52px;z-index:5;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.controls button{background:rgba(0,0,0,.6);color:#c9d4e2;border:1px solid var(--line);border-radius:8px;
+padding:5px 10px;font-size:11px;cursor:pointer}
+.controls button.on{border-color:var(--gold);color:var(--gold)}
+@media(max-width:640px){.grid{grid-template-columns:1fr}.rail{display:none}.stage{aspect-ratio:auto}}
+</style></head><body>
+<div class="stage">
+  <div class="bug">
+    <div class="brand"><span class="logo" title="Your club logo (uploaded)">♠</span>YOUR CLUB</div>
+    <div class="title"><b>Saturday Bounty</b><small>NLHE · $100 BUY-IN · $25 BOUNTY</small></div>
+    <div class="spacer"></div>
+    <div class="meta">
+      <div><small>PRIZE POOL</small><b>$1,330</b></div>
+      <div><small>PLAYERS</small><b>14 / 20</b></div>
+      <div><small>AVG STACK</small><b>53,571</b></div>
+      <div class="live"><i></i>LIVE</div>
+    </div>
+  </div>
+
+  <div class="banner" id="banner"></div>
+
+  <div class="grid">
+    <div class="main">
+      <div class="leveltag"><span class="lv" id="lvTag">LEVEL 8</span><span class="of" id="lvSub">OF 24 · BREAK IN 2 LEVELS</span></div>
+      <div class="timer" id="timer">12:34</div>
+      <div class="segbar" id="segbar"></div>
+      <div class="blinds"><span class="b">600</span><span class="slash">/</span><span class="b">1,200</span><span class="ante">ANTE 1,200</span></div>
+      <div class="nextline" id="nextline">Next <b>800 / 1,600</b> · ante 1,600 &nbsp;·&nbsp; <span class="closed">Re-entry closed</span></div>
+    </div>
+
+    <aside class="rail">
+      <h2>CHIP LEADERS</h2>
+      <div id="leaders"></div>
+      <h2>BOUNTY LEADERS</h2>
+      <div id="kos"></div>
+    </aside>
+  </div>
+
+  <div class="ticker">
+    <div class="tag">PAYOUTS</div>
+    <div class="track" id="track"></div>
+  </div>
+
+  <div class="controls" id="controls">
+    <button data-s="normal" class="on">Normal</button>
+    <button data-s="urgent">Last minute</button>
+    <button data-s="bubble">Bubble</button>
+    <button data-s="h4h">Hand-for-hand</button>
+    <button data-s="break">Break</button>
+  </div>
+</div>
+
+<script>
+const leaders=[['Maya','Table 1 · Seat 4','118,400'],['Alex','Table 2 · Seat 1','96,200'],
+['Sam','Table 1 · Seat 7','81,750'],['Robin','Table 2 · Seat 5','64,300'],['Casey','Table 1 · Seat 2','57,900']];
+document.getElementById('leaders').innerHTML=leaders.map((r,i)=>
+ `<div class="srow ${i===0?'top':''}"><span class="pos">${i+1}</span><span class="who">${r[0]}<small>${r[1]}</small></span><b>${r[2]}</b></div>`).join('');
+const kos=[['Maya',3,'$75'],['Alex',2,'$50'],['Sam',2,'$50'],['Robin',1,'$25']];
+document.getElementById('kos').innerHTML=kos.map(r=>
+ `<div class="srow"><span class="who">${r[0]}</span><span class="ko">◎ ×${r[1]}</span><b>${r[2]}</b></div>`).join('');
+const pays='1ST <b>$532</b><span>·</span>2ND <b>$319</b><span>·</span>3RD <b>$213</b><span>·</span>4TH <b>$133</b><span>·</span>5TH <b>$80</b><span>·</span>BOUNTY POOL <b>$500</b><span>·</span>14 PLAYERS LEFT<span>·</span>AVG STACK <b>53,571</b><span>·</span>';
+document.getElementById('track').innerHTML=`<div style="display:flex;gap:2.6em">${pays}</div><div style="display:flex;gap:2.6em">${pays}</div>`;
+
+const seg=document.getElementById('segbar');
+for(let i=0;i<18;i++)seg.appendChild(document.createElement('i'));
+let secs=12*60+34,state='normal';
+const timer=document.getElementById('timer'),banner=document.getElementById('banner'),
+lvTag=document.getElementById('lvTag'),lvSub=document.getElementById('lvSub'),nextline=document.getElementById('nextline');
+function fmt(s){return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+function render(){
+  timer.textContent=fmt(Math.max(secs,0));
+  const done=Math.round((18*60-secs)/60);
+  [...seg.children].forEach((el,i)=>el.classList.toggle('done',i<done));
+  seg.classList.toggle('urgent',state==='urgent');
+  timer.className='timer'+(state==='urgent'?' urgent':state==='break'?' break':'');
+}
+setInterval(()=>{if(state!=='h4h'&&secs>0){secs--;render()}},1000);
+const states={
+ normal:{secs:12*60+34,banner:'',cls:'',tag:'LEVEL 8',sub:'OF 24 · BREAK IN 2 LEVELS',
+   next:'Next <b>800 / 1,600</b> · ante 1,600 &nbsp;·&nbsp; <span class="closed">Re-entry closed</span>'},
+ urgent:{secs:47,banner:'',cls:'',tag:'LEVEL 8',sub:'FINAL MINUTE OF LEVEL',
+   next:'Next <b>800 / 1,600</b> · ante 1,600 &nbsp;·&nbsp; <span class="closed">Re-entry closed</span>'},
+ bubble:{secs:9*60+12,banner:'⚠ ON THE BUBBLE — 6 LEFT · 5 PAID',cls:'bubble',tag:'LEVEL 14',sub:'OF 24 · HAND-FOR-HAND SOON',
+   next:'Next <b>3,000 / 6,000</b> · ante 6,000 &nbsp;·&nbsp; Min-cash <b>$80</b>'},
+ h4h:{secs:9*60+12,banner:'✋ HAND FOR HAND — CLOCK PAUSED',cls:'h4h',tag:'LEVEL 14',sub:'WAITING FOR ALL TABLES',
+   next:'Clock resumes when every table finishes the hand'},
+ break:{secs:8*60+20,banner:'☕ BREAK — BACK AT 10:05 PM',cls:'brk',tag:'BREAK',sub:'10 MINUTES · COLOUR UP 100s',
+   next:'Next level <b>1,500 / 3,000</b> · ante 3,000'}
+};
+document.getElementById('controls').addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b)return;
+  [...e.currentTarget.children].forEach(x=>x.classList.toggle('on',x===b));
+  state=b.dataset.s;const s=states[state];secs=s.secs;
+  banner.textContent=s.banner;banner.className='banner'+(s.banner?' show '+s.cls:'');
+  lvTag.textContent=s.tag;lvSub.textContent=s.sub;nextline.innerHTML=s.next;
+  render();
+});
+render();
+</script>
+</body></html>

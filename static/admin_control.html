@@ -28,6 +28,8 @@
     <h1 id="title" style="margin-bottom:0">Tournament</h1>
     <div class="row">
       <button id="appearance-button" onclick="editAppearance()" hidden>Clock appearance</button>
+      <a class="btn" id="structure-link" target="_blank">Structure sheet</a>
+      <a class="btn" id="results-csv-link">Results CSV</a>
       <a class="btn" id="clock-link" target="_blank">Open clock display ↗</a>
     </div>
   </div>
@@ -57,7 +59,11 @@
       <button onclick="adjust(60)" data-show="running paused">+1 min</button>
       <button onclick="adjust(-10)" data-show="running paused">−10s</button>
       <button onclick="adjust(10)" data-show="running paused">+10s</button>
+      <button id="h4h-on" onclick="clock('hand_for_hand_on')" data-show="running paused">🤚 Hand for hand</button>
+      <button id="h4h-next" class="primary" onclick="clock('next_hand')" style="display:none">Next hand</button>
+      <button id="h4h-off" onclick="clock('hand_for_hand_off')" style="display:none">End hand-for-hand</button>
     </div>
+    <p id="h4h-note" class="muted" style="display:none;margin-bottom:0"></p>
     <div class="stat-row" style="margin-top:1.1rem">
       <div class="stat"><div class="v" id="s-left">—</div><div class="k">Players left</div></div>
       <div class="stat"><div class="v" id="s-entries">—</div><div class="k">Entries</div></div>
@@ -69,6 +75,12 @@
       <span id="milestones" style="font-variant-numeric:tabular-nums"></span>
       <label class="check" id="finish-toggle" style="margin:0">
         <input type="checkbox" id="show-finish" onchange="toggleFinish(this)"> Show estimated finish
+      </label>
+      <label class="check" id="voice-toggle" style="margin:0">
+        <input type="checkbox" id="voice-announcements" onchange="toggleVoiceOption(this)"> Voice announcements
+      </label>
+      <label class="check" id="panels-toggle" style="margin:0">
+        <input type="checkbox" id="panels-enabled" onchange="togglePanelsOption(this)"> Rotating panels
       </label>
     </div>
     <p id="mystery-info" hidden></p>
@@ -111,6 +123,22 @@
       Busts record finish positions automatically. To end early (chop / chip count),
       set finish positions manually with the ✎ button, then finalize.
     </p>
+  </section>
+
+  <section class="card" id="deal-card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Chip counts &amp; deal calculator</h2>
+      <div class="row">
+        <button class="small" onclick="saveChipCounts()">Save chip counts</button>
+        <button class="small primary" onclick="showDeal()">Calculate deal</button>
+      </div>
+    </div>
+    <p class="muted">Record stacks for the players still in, then compare an ICM
+      split, a chip chop and an even split of the remaining prizes.
+      Applying a deal sets finish positions by chip count and finalizes
+      (not available with progressive or mystery bounties).</p>
+    <div id="chip-counts" class="muted">—</div>
+    <div id="deal" style="margin-top:0.8rem"></div>
   </section>
 
   <div class="grid">
@@ -165,6 +193,8 @@
 document.getElementById("nav").innerHTML = nav("Tournaments");
 const id = pathId();
 document.getElementById("clock-link").href = "/clock/" + id;
+document.getElementById("structure-link").href = "/tournaments/" + id + "/structure";
+document.getElementById("results-csv-link").href = "/api/tournaments/" + id + "/results.csv";
 let state = null;
 let serverSkewMs = 0;
 let bustVictim = null;
@@ -180,6 +210,71 @@ async function act(fn) {
 function clock(action) { return act(() => post(`/api/tournaments/${id}/clock`, { action })); }
 function adjust(seconds) { return act(() => post(`/api/tournaments/${id}/clock`, { action: "adjust_seconds", seconds })); }
 function entry(playerId, kind) { return act(() => post(`/api/tournaments/${id}/entries`, { player_id: playerId, kind })); }
+function surrender(playerId, name) {
+  if (!confirm(name + " surrenders their current stack and re-enters fresh? " +
+      "This counts as a re-entry; a progressive bounty resets to its starting value.")) return;
+  entry(playerId, "surrender");
+}
+
+let chipKey = "";
+function renderChipCounts(t) {
+  const alive = t.players.filter(p => p.alive);
+  const key = alive.map(p => p.player_id + ":" + p.chip_count).join(",");
+  if (key === chipKey) return; // don't clobber typing on every tick
+  chipKey = key;
+  document.getElementById("deal-card").style.display =
+    ["finished", "cancelled"].includes(t.status) ? "none" : "";
+  document.getElementById("chip-counts").innerHTML = alive.length === 0
+    ? "No players still in."
+    : `<table><tr><th>Player</th><th class="num">Chip count</th><th class="num">Share</th></tr>` +
+      alive.map(p => `<tr>
+        <td>${esc(p.name)}</td>
+        <td class="num"><input type="number" min="0" step="100" style="width:8rem;text-align:right"
+          id="chips-${p.player_id}" value="${p.chip_count || ""}" placeholder="—"></td>
+        <td class="num">${p.chip_count && t.counted_chips
+          ? (100 * p.chip_count / t.counted_chips).toFixed(1) + "%" : "—"}</td>
+      </tr>`).join("") + `</table>` +
+      (t.counted_players ? `<p class="muted">Counted: ${chips(t.counted_chips)} chips across ` +
+        `${t.counted_players} of ${alive.length} players still in` +
+        (t.total_chips ? ` (chips in play: ${chips(t.total_chips)})` : "") + `.</p>` : "");
+}
+async function saveChipCounts() {
+  const counts = state.players.filter(p => p.alive).map(p => ({
+    player_id: p.player_id,
+    chips: Math.max(0, parseInt(document.getElementById("chips-" + p.player_id).value) || 0),
+  }));
+  chipKey = "";
+  await act(() => post(`/api/tournaments/${id}/chip_counts`, { counts }));
+}
+async function showDeal() {
+  const el = document.getElementById("deal");
+  try {
+    await saveChipCounts();
+    const d = await api(`/api/tournaments/${id}/deal`);
+    el.innerHTML =
+      `<p>Remaining prizes: ${d.remaining_payouts_cents.map(money).join(" / ")} ` +
+      `(pool ${money(d.remaining_pool_cents)})` +
+      (d.bounties_excluded ? " · bounties are not part of the split" : "") + `</p>` +
+      `<table><tr><th>Player</th><th class="num">Chips</th><th class="num">ICM</th>` +
+      `<th class="num">Chip chop</th><th class="num">Even</th></tr>` +
+      d.players.map(p => `<tr><td>${esc(p.name)}</td><td class="num">${chips(p.chips)}</td>` +
+        `<td class="num">${money(p.icm_cents)}</td><td class="num">${money(p.chip_chop_cents)}</td>` +
+        `<td class="num">${money(p.even_cents)}</td></tr>`).join("") + `</table>` +
+      (d.can_apply
+        ? `<div class="row" style="margin-top:0.8rem">
+             <button class="small primary" onclick="applyDeal('icm')">Apply ICM &amp; finalize</button>
+             <button class="small" onclick="applyDeal('chip_chop')">Apply chip chop &amp; finalize</button>
+             <button class="small" onclick="applyDeal('even')">Apply even split &amp; finalize</button>
+           </div>`
+        : `<p class="muted">Calculator only: deals can't be applied with progressive or mystery bounties.</p>`);
+  } catch (e) {
+    el.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+  }
+}
+function applyDeal(method) {
+  if (!confirm("Apply the " + method.replace("_", " ") + " deal and finalize the tournament?")) return;
+  act(() => post(`/api/tournaments/${id}/deal/apply`, { method }));
+}
 function undoBust() { return act(() => post(`/api/tournaments/${id}/undo_bust`)); }
 
 function finalize() {
@@ -233,6 +328,20 @@ async function toggleFinish(input) {
   input.disabled = true;
   await act(() => deskAction({action:"appearance", hide_finish:!input.checked}));
   input.checked = !state.options.hide_finish;
+  input.disabled = false;
+}
+
+async function toggleVoiceOption(input) {
+  input.disabled = true;
+  await act(() => deskAction({action:"appearance", voice_announcements:input.checked}));
+  input.checked = !!state.options.voice_announcements;
+  input.disabled = false;
+}
+
+async function togglePanelsOption(input) {
+  input.disabled = true;
+  await act(() => deskAction({action:"appearance", panels_enabled:input.checked}));
+  input.checked = state.options.panels_enabled !== false;
   input.disabled = false;
 }
 
@@ -345,17 +454,45 @@ function render() {
     ? "Next: " + (t.next_level.is_break ? "Break" : blindsText(t.next_level))
     : "Final level";
   const statusEl = document.getElementById("c-status");
-  statusEl.textContent = t.status;
-  statusEl.className = "badge " + t.status;
+  statusEl.textContent = t.hand_for_hand ? "hand for hand" : t.status;
+  statusEl.className = "badge " + (t.hand_for_hand ? "paused" : t.status);
 
   document.querySelectorAll("#clock-controls button").forEach(b => {
     b.style.display = (b.dataset.show || "").split(" ").includes(t.status) ? "" : "none";
   });
+  // Hand-for-hand overrides the normal pause/resume affordances: the
+  // timer stays frozen until the mode is turned off.
+  const h4hOn = document.getElementById("h4h-on");
+  const h4hNext = document.getElementById("h4h-next");
+  const h4hOff = document.getElementById("h4h-off");
+  const h4hNote = document.getElementById("h4h-note");
+  h4hOn.style.display = !t.hand_for_hand && ["running", "paused"].includes(t.status) ? "" : "none";
+  h4hNext.style.display = t.hand_for_hand ? "" : "none";
+  h4hNext.textContent = "Next hand (" + (t.h4h_hands + 1) + ")";
+  h4hOff.style.display = t.hand_for_hand ? "" : "none";
+  h4hNote.style.display = t.hand_for_hand ? "" : "none";
+  if (t.hand_for_hand) {
+    h4hNote.textContent = "🤚 Hand for hand — clock paused, " + t.h4h_hands +
+      " hand" + (t.h4h_hands === 1 ? "" : "s") + " completed. " +
+      "Press Next hand as each hand finishes; ending the mode resumes the clock if it was running.";
+    document.querySelectorAll('#clock-controls button[data-show]').forEach(b => {
+      if (b.id !== "h4h-on") {
+        const action = b.getAttribute("onclick") || "";
+        if (action.includes("'resume'") || action.includes("'pause'") || action.includes("'start'")) {
+          b.style.display = "none";
+        }
+      }
+    });
+  }
   const live = t.status !== "finished" && t.status !== "cancelled";
   document.getElementById("appearance-button").hidden = !live;
   document.getElementById("finish-toggle").style.display = live ? "" : "none";
   const showFinish = document.getElementById("show-finish");
   if (!showFinish.disabled) showFinish.checked = !t.options.hide_finish;
+  const voiceBox = document.getElementById("voice-announcements");
+  if (!voiceBox.disabled) voiceBox.checked = !!t.options.voice_announcements;
+  const panelsBox = document.getElementById("panels-enabled");
+  if (!panelsBox.disabled) panelsBox.checked = t.options.panels_enabled !== false;
   renderDesk(t, live);
   document.getElementById("chip-info").textContent = chipText(t);
   document.getElementById("finish-help").hidden = t.options.progressive || !!t.mystery;
@@ -399,7 +536,7 @@ function render() {
               ${seatText(t,p)} ${p.alive && t.options.progressive ? " · " + money(p.head_cents) + " bounty" : ""}
               ${p.alive ? "" : '<span class="badge">out</span>'}</td>
           <td class="num">${p.finish_position || "—"}</td>
-          <td class="num">${p.entries}${p.reentries ? " (" + p.reentries + " re)" : ""}${p.rebuys ? " +" + p.rebuys + " rb" : ""}${p.addons ? " +ao" : ""}</td>
+          <td class="num">${p.entries}${p.reentries ? " (" + p.reentries + " re)" : ""}${p.surrenders ? " (" + p.surrenders + " surr)" : ""}${p.rebuys ? " +" + p.rebuys + " rb" : ""}${p.addons ? " +ao" : ""}</td>
           <td class="num">${money(p.spent_cents)}</td>
           <td class="num">${p.bounties_won ? "🎯×" + p.bounties_won + " " + money(p.bounty_cents) : "—"}</td>
           ${finished
@@ -408,12 +545,14 @@ function render() {
                 ${p.alive && t.rebuy_open ? `<button class="small" onclick="entry(${p.player_id},'rebuy')">Rebuy</button>` : ""}
                 ${p.alive && t.addon_enabled && !p.addons ? `<button class="small" onclick="entry(${p.player_id},'addon')">Add-on</button>` : ""}
                 ${!p.alive && t.reentry_open ? `<button class="small primary" onclick="entry(${p.player_id},'reentry')">Re-enter</button>` : ""}
+                ${p.alive && t.reentry_open && !t.mystery ? `<button class="small" title="Surrender stack and re-enter fresh" onclick="surrender(${p.player_id}, ${esc(JSON.stringify(p.name))})">Surrender + re-enter</button>` : ""}
                 ${p.alive ? `<button class="small danger" onclick="openBust(${p.player_id})">Bust</button>` : ""}
                 ${t.options.progressive || t.mystery ? "" : `<button class="small" title="Set finish position" onclick="setFinish(${p.player_id}, ${p.finish_position || "null"})">✎</button>`}
               </td>`}
         </tr>`).join("")}
       </table>`;
 
+  renderChipCounts(t);
   document.getElementById("payouts").innerHTML = t.payouts.length === 0
     ? "No entries yet."
     : `<table>${t.payouts.map(p =>
