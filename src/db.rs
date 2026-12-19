@@ -186,6 +186,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             points REAL NOT NULL DEFAULT 0,
             eliminated_by_player_id INTEGER REFERENCES players(id),
             busted_at INTEGER,
+            chip_count INTEGER NOT NULL DEFAULT 0,
+            deal_payout_cents INTEGER NOT NULL DEFAULT -1,
             UNIQUE(tournament_id, player_id)
         );
 
@@ -209,7 +211,13 @@ fn migrate(conn: &Connection) -> Result<()> {
         add_column_if_missing(conn, table, "registration_until_level")?;
         add_column_if_missing(conn, table, "options")?;
     }
-    for col in ["seat", "head_cents", "bust_order"] {
+    for col in [
+        "seat",
+        "head_cents",
+        "bust_order",
+        "chip_count",
+        "deal_payout_cents",
+    ] {
         add_column_if_missing(conn, "results", col)?;
     }
     add_column_if_missing(conn, "bounty_events", "carried_cents")?;
@@ -235,6 +243,9 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
     if !names.iter().any(|n| n == column) {
         let definition = if column == "options" {
             "TEXT NOT NULL DEFAULT '{}'"
+        } else if column == "deal_payout_cents" {
+            // -1 = no deal override; finalize uses the payout table.
+            "INTEGER NOT NULL DEFAULT -1"
         } else {
             "INTEGER NOT NULL DEFAULT 0"
         };

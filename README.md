@@ -289,6 +289,15 @@ Re-entry and rebuy windows are independent.
   indicators. Set the interval in the profile/setup appearance section,
   or toggle **Rotating panels** live in the control room — off restores
   the static payouts + players stack.
+- **Chip counts & deal calculator**: record stacks for the players still
+  in under **Chip counts & deal calculator** in the control room (counts
+  show on the clock's players panel). **Calculate deal** compares an ICM
+  (Malmuth–Harville) split, a chip chop and an even split of the prizes
+  for the places still in play, rounded to whole dollars. **Apply …
+  & finalize** sets finish positions by chip count and locks the chosen
+  payouts. With progressive or mystery bounties the calculator is a
+  guide only — unsettled heads/envelopes can't be split cleanly, so
+  applying is refused. ICM is exact up to 12 players.
 - The clock and control room show time to the next break and registration
   cutoff in `h:mm:ss`. Toggle **Show estimated finish** in the control
   room to show or hide the estimate and schedule-end fallback on every
@@ -345,6 +354,9 @@ POST   /api/tournaments/:id/bust       {player_id, eliminated_by_player_id?}
 POST   /api/tournaments/:id/undo_bust
 POST   /api/tournaments/:id/set_finish {player_id, position}
 POST   /api/tournaments/:id/finalize
+POST   /api/tournaments/:id/chip_counts {counts: [{player_id, chips}]}
+GET    /api/tournaments/:id/deal       ICM / chip-chop / even proposal
+POST   /api/tournaments/:id/deal/apply {method: icm|chip_chop|even}
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
 ```

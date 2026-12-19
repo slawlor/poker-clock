@@ -125,6 +125,22 @@
     </p>
   </section>
 
+  <section class="card" id="deal-card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Chip counts &amp; deal calculator</h2>
+      <div class="row">
+        <button class="small" onclick="saveChipCounts()">Save chip counts</button>
+        <button class="small primary" onclick="showDeal()">Calculate deal</button>
+      </div>
+    </div>
+    <p class="muted">Record stacks for the players still in, then compare an ICM
+      split, a chip chop and an even split of the remaining prizes.
+      Applying a deal sets finish positions by chip count and finalizes
+      (not available with progressive or mystery bounties).</p>
+    <div id="chip-counts" class="muted">—</div>
+    <div id="deal" style="margin-top:0.8rem"></div>
+  </section>
+
   <div class="grid">
     <section class="card">
       <h2 style="margin-top:0">Payouts</h2>
@@ -198,6 +214,66 @@ function surrender(playerId, name) {
   if (!confirm(name + " surrenders their current stack and re-enters fresh? " +
       "This counts as a re-entry; a progressive bounty resets to its starting value.")) return;
   entry(playerId, "surrender");
+}
+
+let chipKey = "";
+function renderChipCounts(t) {
+  const alive = t.players.filter(p => p.alive);
+  const key = alive.map(p => p.player_id + ":" + p.chip_count).join(",");
+  if (key === chipKey) return; // don't clobber typing on every tick
+  chipKey = key;
+  document.getElementById("deal-card").style.display =
+    ["finished", "cancelled"].includes(t.status) ? "none" : "";
+  document.getElementById("chip-counts").innerHTML = alive.length === 0
+    ? "No players still in."
+    : `<table><tr><th>Player</th><th class="num">Chip count</th><th class="num">Share</th></tr>` +
+      alive.map(p => `<tr>
+        <td>${esc(p.name)}</td>
+        <td class="num"><input type="number" min="0" step="100" style="width:8rem;text-align:right"
+          id="chips-${p.player_id}" value="${p.chip_count || ""}" placeholder="—"></td>
+        <td class="num">${p.chip_count && t.counted_chips
+          ? (100 * p.chip_count / t.counted_chips).toFixed(1) + "%" : "—"}</td>
+      </tr>`).join("") + `</table>` +
+      (t.counted_players ? `<p class="muted">Counted: ${chips(t.counted_chips)} chips across ` +
+        `${t.counted_players} of ${alive.length} players still in` +
+        (t.total_chips ? ` (chips in play: ${chips(t.total_chips)})` : "") + `.</p>` : "");
+}
+async function saveChipCounts() {
+  const counts = state.players.filter(p => p.alive).map(p => ({
+    player_id: p.player_id,
+    chips: Math.max(0, parseInt(document.getElementById("chips-" + p.player_id).value) || 0),
+  }));
+  chipKey = "";
+  await act(() => post(`/api/tournaments/${id}/chip_counts`, { counts }));
+}
+async function showDeal() {
+  const el = document.getElementById("deal");
+  try {
+    await saveChipCounts();
+    const d = await api(`/api/tournaments/${id}/deal`);
+    el.innerHTML =
+      `<p>Remaining prizes: ${d.remaining_payouts_cents.map(money).join(" / ")} ` +
+      `(pool ${money(d.remaining_pool_cents)})` +
+      (d.bounties_excluded ? " · bounties are not part of the split" : "") + `</p>` +
+      `<table><tr><th>Player</th><th class="num">Chips</th><th class="num">ICM</th>` +
+      `<th class="num">Chip chop</th><th class="num">Even</th></tr>` +
+      d.players.map(p => `<tr><td>${esc(p.name)}</td><td class="num">${chips(p.chips)}</td>` +
+        `<td class="num">${money(p.icm_cents)}</td><td class="num">${money(p.chip_chop_cents)}</td>` +
+        `<td class="num">${money(p.even_cents)}</td></tr>`).join("") + `</table>` +
+      (d.can_apply
+        ? `<div class="row" style="margin-top:0.8rem">
+             <button class="small primary" onclick="applyDeal('icm')">Apply ICM &amp; finalize</button>
+             <button class="small" onclick="applyDeal('chip_chop')">Apply chip chop &amp; finalize</button>
+             <button class="small" onclick="applyDeal('even')">Apply even split &amp; finalize</button>
+           </div>`
+        : `<p class="muted">Calculator only: deals can't be applied with progressive or mystery bounties.</p>`);
+  } catch (e) {
+    el.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+  }
+}
+function applyDeal(method) {
+  if (!confirm("Apply the " + method.replace("_", " ") + " deal and finalize the tournament?")) return;
+  act(() => post(`/api/tournaments/${id}/deal/apply`, { method }));
 }
 function undoBust() { return act(() => post(`/api/tournaments/${id}/undo_bust`)); }
 
@@ -476,6 +552,7 @@ function render() {
         </tr>`).join("")}
       </table>`;
 
+  renderChipCounts(t);
   document.getElementById("payouts").innerHTML = t.payouts.length === 0
     ? "No entries yet."
     : `<table>${t.payouts.map(p =>

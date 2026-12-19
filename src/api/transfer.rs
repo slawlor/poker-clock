@@ -33,10 +33,11 @@ struct Event {
 // One explicit field list for reading and writing each ordered child table.
 // No SQL identifiers come from the uploaded file. IDs are allocated locally.
 macro_rules! records {
-    ($record:ident, $table:ident, $($field:ident: $ty:ty),+ $(,)?) => {
+    ($record:ident, $table:ident, $($field:ident: $ty:ty $(= $def:literal)?),+ $(,)?) => {
         #[derive(Serialize,Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct $record { $($field: $ty),+ }
+        // Defaults keep older export files importable when columns are added.
+        struct $record { $(#[serde(default $(= $def)?)] $field: $ty),+ }
         impl $record {
             fn load(conn:&Connection,id:i64)->rusqlite::Result<Vec<Self>> {
                 let columns=[$(stringify!($field)),+].join(",");
@@ -54,10 +55,14 @@ macro_rules! records {
         }
     }
 }
+fn minus_one() -> i64 {
+    -1
+}
 records!(Entry, entries, player_id:i64, kind:String, amount_cents:i64, chips:i64, created_at:i64);
 records!(Finish, results, player_id:i64, alive:bool, finish_position:Option<i64>,
     payout_cents:i64, bounty_cents:i64, points:f64, eliminated_by_player_id:Option<i64>,
-    busted_at:Option<i64>, seat:usize, head_cents:i64, bust_order:i64);
+    busted_at:Option<i64>, seat:usize, head_cents:i64, bust_order:i64,
+    chip_count:i64, deal_payout_cents:i64 = "minus_one");
 records!(Bounty, bounty_events, hunter_player_id:i64, victim_player_id:i64,
     amount_cents:i64, carried_cents:i64, created_at:i64);
 records!(Arrival, arrivals, player_id:i64, waiting:bool);

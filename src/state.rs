@@ -272,6 +272,14 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
 
     // Players table for the control room / clock sidebar.
     let players = player_rows(conn, t.id)?;
+    // Recorded chip counts (0 = not recorded) for deal making.
+    let counted: Vec<i64> = players
+        .iter()
+        .filter(|p| p["alive"] == true && p["chip_count"].as_i64().unwrap_or(0) > 0)
+        .map(|p| p["chip_count"].as_i64().unwrap_or(0))
+        .collect();
+    let counted_chips: i64 = counted.iter().sum();
+    let counted_players = counted.len() as i64;
     let mystery = if t.settings.options.mystery {
         let draws = mystery_draws(conn, t.id)?;
         let mut remaining =
@@ -322,6 +330,8 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "starting_stack": t.settings.starting_stack,
         "total_chips": agg.total_chips,
         "average_stack": average_stack,
+        "counted_chips": counted_chips,
+        "counted_players": counted_players,
         "payouts": payouts,
         "places_paid": payouts.len(),
         "registration_open": registration_open(t, play_level),
@@ -338,7 +348,8 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
 pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(
         "SELECT r.player_id, p.name, p.nickname, r.alive, r.finish_position, \
-                r.payout_cents, r.bounty_cents, r.points, r.eliminated_by_player_id,r.seat,r.head_cents \
+                r.payout_cents, r.bounty_cents, r.points, r.eliminated_by_player_id,r.seat,r.head_cents, \
+                r.chip_count \
          FROM results r JOIN players p ON p.id = r.player_id \
          WHERE r.tournament_id = ?1 \
          ORDER BY r.alive DESC, r.finish_position ASC, p.name",
@@ -357,13 +368,26 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
                 r.get::<_, Option<i64>>(8)?,
                 r.get::<_, i64>(9)?,
                 r.get::<_, i64>(10)?,
+                r.get::<_, i64>(11)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut out = Vec::new();
-    for (pid, name, nickname, alive, finish, payout, bounty_won, points, elim_by, seat, head) in
-        base
+    for (
+        pid,
+        name,
+        nickname,
+        alive,
+        finish,
+        payout,
+        bounty_won,
+        points,
+        elim_by,
+        seat,
+        head,
+        chip_count,
+    ) in base
     {
         let (entries_count, spent, reentries, rebuys, addons, surrenders): (
             i64,
@@ -402,7 +426,7 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
         )?;
         out.push(json!({
             "player_id": pid,
-            "seat":seat, "head_cents":head,
+            "seat":seat, "head_cents":head, "chip_count":chip_count,
             "name": name,
             "nickname": nickname,
             "alive": alive != 0,

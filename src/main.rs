@@ -148,6 +148,12 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tournaments/{id}/undo_bust", post(api::undo_bust))
         .route("/api/tournaments/{id}/set_finish", post(api::set_finish))
         .route("/api/tournaments/{id}/finalize", post(api::finalize))
+        .route(
+            "/api/tournaments/{id}/chip_counts",
+            post(api::set_chip_counts),
+        )
+        .route("/api/tournaments/{id}/deal", get(api::get_deal))
+        .route("/api/tournaments/{id}/deal/apply", post(api::apply_deal))
         .with_state(app_state);
 
     let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;

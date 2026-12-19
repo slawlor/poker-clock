@@ -1665,8 +1665,8 @@ pub async fn add_entry_endpoint(
                 )?;
                 conn.execute("UPDATE results SET finish_position=finish_position+1 WHERE tournament_id=?1 AND busted_at IS NOT NULL AND finish_position < (SELECT finish_position FROM results WHERE tournament_id=?1 AND player_id=?2)",params![id,player_id])?;
                 conn.execute(
-                    "UPDATE results SET head_cents=?1 WHERE tournament_id=?2 AND player_id=?3",
-                    params![s.bounty_cents, id, player_id],
+                    "UPDATE results SET head_cents=?1, chip_count=?2 WHERE tournament_id=?3 AND player_id=?4",
+                    params![s.bounty_cents, s.reentry_chips, id, player_id],
                 )?;
                 // Back in: clear the provisional finish from the bust.
                 conn.execute(
@@ -1707,17 +1707,34 @@ pub async fn add_entry_endpoint(
                 {
                     return Err(conflict("player has used all their re-entries"));
                 }
+                // The surrendered stack leaves play. Use the recorded
+                // chip count when there is one; otherwise assume a
+                // starting stack. The entry records the net chip change.
+                let recorded: i64 = conn
+                    .query_row(
+                        "SELECT chip_count FROM results \
+                         WHERE tournament_id = ?1 AND player_id = ?2",
+                        params![id, player_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| internal(e.into()))?;
+                let surrendered = if recorded > 0 {
+                    recorded
+                } else {
+                    s.starting_stack
+                };
                 add_entry(
                     &conn,
                     id,
                     player_id,
                     "surrender",
                     s.reentry_cost_cents,
-                    s.reentry_chips - s.starting_stack,
+                    s.reentry_chips - surrendered,
                 )?;
                 conn.execute(
-                    "UPDATE results SET head_cents=?1 WHERE tournament_id=?2 AND player_id=?3",
-                    params![s.bounty_cents, id, player_id],
+                    "UPDATE results SET head_cents=?1, chip_count=?2 \
+                     WHERE tournament_id=?3 AND player_id=?4",
+                    params![s.bounty_cents, s.reentry_chips, id, player_id],
                 )
                 .map_err(|e| internal(e.into()))?;
             }
@@ -1818,7 +1835,7 @@ pub async fn bust_player(
         }
 
         conn.execute(
-            "UPDATE results SET alive=0, seat=0, finish_position=?1, eliminated_by_player_id=?2, busted_at=?3, bust_order=(SELECT COALESCE(MAX(bust_order),0)+1 FROM results WHERE tournament_id=?4) \
+            "UPDATE results SET alive=0, seat=0, chip_count=0, finish_position=?1, eliminated_by_player_id=?2, busted_at=?3, bust_order=(SELECT COALESCE(MAX(bust_order),0)+1 FROM results WHERE tournament_id=?4) \
              WHERE tournament_id=?4 AND player_id=?5",
             params![alive_count, hunter, db::now_secs(), id, player_id],
         )
@@ -2042,13 +2059,20 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
     let percents = money::payout_percents(&t.settings.payout_structure, agg.entries());
     let payouts = money::compute_payouts(prize_pool, &percents);
 
-    let results: Vec<(i64, i64)> = {
+    let results: Vec<(i64, i64, i64)> = {
         let mut stmt = conn
-            .prepare("SELECT player_id, finish_position FROM results WHERE tournament_id = ?1")
+            .prepare(
+                "SELECT player_id, finish_position, deal_payout_cents \
+                 FROM results WHERE tournament_id = ?1",
+            )
             .map_err(|e| internal(e.into()))?;
         let rows = stmt
             .query_map(params![t.id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })
             .map_err(|e| internal(e.into()))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2065,8 +2089,13 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
     } else {
         0
     };
-    for (player_id, place) in results {
-        let payout = payouts.get((place - 1) as usize).copied().unwrap_or(0);
+    for (player_id, place, deal_payout) in results {
+        // An applied deal overrides the payout table for that player.
+        let payout = if deal_payout >= 0 {
+            deal_payout
+        } else {
+            payouts.get((place - 1) as usize).copied().unwrap_or(0)
+        };
         let bounty_won: i64 = conn
             .query_row(
                 "SELECT COALESCE(SUM(amount_cents),0) FROM bounty_events \
@@ -2104,6 +2133,205 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
     .map_err(|e| internal(e.into()))?;
     conn.commit()?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Chip counts + deal calculator (ICM / chip chop / even split)
+// ---------------------------------------------------------------------------
+
+pub async fn set_chip_counts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&state, &headers)?;
+    {
+        let mut db = state.db.lock().unwrap();
+        let conn = db.transaction()?;
+        let t = db::get_tournament(&conn, id)
+            .map_err(internal)?
+            .ok_or_else(|| not_found("tournament not found"))?;
+        ensure_playable(&t)?;
+        let counts = body
+            .get("counts")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| bad("counts array is required"))?;
+        for entry in counts {
+            let player_id = entry
+                .get("player_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| bad("player_id is required"))?;
+            let chips = entry
+                .get("chips")
+                .and_then(|v| v.as_i64())
+                .filter(|c| *c >= 0)
+                .ok_or_else(|| bad("chips must be zero or more"))?;
+            let updated = conn
+                .execute(
+                    "UPDATE results SET chip_count=?1 \
+                     WHERE tournament_id=?2 AND player_id=?3 AND alive=1",
+                    params![chips, id, player_id],
+                )
+                .map_err(|e| internal(e.into()))?;
+            if updated == 0 {
+                return Err(bad("chip counts are for players still in the tournament"));
+            }
+        }
+        conn.commit()?;
+    }
+    state.broadcast(id);
+    get_state(State(state), Path(id)).await
+}
+
+/// Deal proposal for the players still in: ICM equity, chip chop and an
+/// even split of the prizes for the places still in play. Bounties are
+/// not part of the split.
+fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiError> {
+    let players = state::player_rows(conn, t.id).map_err(internal)?;
+    let alive: Vec<&Value> = players.iter().filter(|p| p["alive"] == true).collect();
+    if alive.len() < 2 {
+        return Err(conflict("a deal needs at least two players still in"));
+    }
+    let missing: Vec<&str> = alive
+        .iter()
+        .filter(|p| p["chip_count"].as_i64().unwrap_or(0) <= 0)
+        .map(|p| p["name"].as_str().unwrap_or("?"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(conflict(format!(
+            "record chip counts first — missing: {}",
+            missing.join(", ")
+        )));
+    }
+    let stacks: Vec<i64> = alive
+        .iter()
+        .map(|p| p["chip_count"].as_i64().unwrap_or(0))
+        .collect();
+    let agg = state::aggregates(conn, t.id).map_err(internal)?;
+    let (prize_pool, _, _) = money::pools(
+        agg.total_amount_cents,
+        agg.entries(),
+        t.settings.bounty_cents,
+        t.settings.promo_cents,
+    );
+    let percents = money::payout_percents(&t.settings.payout_structure, agg.entries());
+    let table = money::compute_payouts(prize_pool, &percents);
+    // Places already paid out to busted players are gone; the remaining
+    // players split the top `alive` prizes.
+    let remaining: Vec<i64> = (0..alive.len())
+        .map(|i| table.get(i).copied().unwrap_or(0))
+        .collect();
+    let remaining_pool: i64 = remaining.iter().sum();
+    let icm = money::icm_equities(&stacks, &remaining).ok_or_else(|| {
+        conflict("ICM is exact up to 12 players; record counts at the final table")
+    })?;
+    let total_chips: i64 = stacks.iter().sum();
+    let chip_chop: Vec<f64> = stacks
+        .iter()
+        .map(|s| remaining_pool as f64 * *s as f64 / total_chips as f64)
+        .collect();
+    let even: Vec<f64> = vec![remaining_pool as f64 / alive.len() as f64; alive.len()];
+    let icm_rounded = money::round_equities(&icm, remaining_pool);
+    let chop_rounded = money::round_equities(&chip_chop, remaining_pool);
+    let even_rounded = money::round_equities(&even, remaining_pool);
+    let rows: Vec<Value> = alive
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "player_id": p["player_id"],
+                "name": p["name"],
+                "chips": stacks[i],
+                "icm_cents": icm_rounded[i],
+                "chip_chop_cents": chop_rounded[i],
+                "even_cents": even_rounded[i],
+            })
+        })
+        .collect();
+    Ok(json!({
+        "remaining_pool_cents": remaining_pool,
+        "remaining_payouts_cents": remaining,
+        "total_chips": total_chips,
+        "players": rows,
+        "bounties_excluded": t.settings.bounty_cents > 0,
+        "can_apply": !t.settings.options.progressive && !t.settings.options.mystery,
+    }))
+}
+
+pub async fn get_deal(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = state.db.lock().unwrap();
+    let t = db::get_tournament(&conn, id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("tournament not found"))?;
+    Ok(Json(deal_proposal(&conn, &t)?))
+}
+
+/// Apply a deal: finish positions by chip count, payouts from the chosen
+/// split, then finalize. Blocked for progressive/mystery bounties, where
+/// unsettled heads/envelopes make a clean split impossible — use the
+/// calculator as a guide and play it out or settle bounties by hand.
+pub async fn apply_deal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    require_admin(&state, &headers)?;
+    let method = body
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let key = match method.as_str() {
+        "icm" => "icm_cents",
+        "chip_chop" => "chip_chop_cents",
+        "even" => "even_cents",
+        _ => return Err(bad("method must be icm, chip_chop or even")),
+    };
+    {
+        let conn = state.db.lock().unwrap();
+        let t = db::get_tournament(&conn, id)
+            .map_err(internal)?
+            .ok_or_else(|| not_found("tournament not found"))?;
+        ensure_playable(&t)?;
+        if t.settings.options.progressive || t.settings.options.mystery {
+            return Err(conflict(
+                "deals cannot be applied with progressive or mystery bounties; \
+                 the calculator is a guide only",
+            ));
+        }
+        let proposal = deal_proposal(&conn, &t)?;
+        let mut rows: Vec<&Value> = proposal["players"].as_array().unwrap().iter().collect();
+        rows.sort_by(|a, b| {
+            b["chips"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&a["chips"].as_i64().unwrap_or(0))
+                .then_with(|| {
+                    a["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b["name"].as_str().unwrap_or(""))
+                })
+        });
+        for (i, row) in rows.iter().enumerate() {
+            conn.execute(
+                "UPDATE results SET finish_position=?1, deal_payout_cents=?2, alive=0, seat=0 \
+                 WHERE tournament_id=?3 AND player_id=?4",
+                params![
+                    (i + 1) as i64,
+                    row[key].as_i64().unwrap_or(0),
+                    id,
+                    row["player_id"].as_i64().unwrap_or(0)
+                ],
+            )
+            .map_err(|e| internal(e.into()))?;
+        }
+        finalize_tournament(&conn, &t)?;
+    }
+    state.broadcast(id);
+    get_state(State(state), Path(id)).await
 }
 
 pub async fn finalize(
@@ -2496,6 +2724,106 @@ mod tests {
         );
         assert!(results_csv(&conn, 9999).unwrap().is_none());
         assert!(standings_csv(&conn, 9999).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn chip_counts_icm_deal_and_apply() {
+        let app = app();
+        let id = create(&app, json!({"profile_id":1})).await;
+        for name in ["A", "B", "C", "D"] {
+            let _ = register(&app, id, name).await.unwrap();
+        }
+        // Deal without counts names the missing players.
+        assert!(get_deal(State(app.clone()), Path(id)).await.is_err());
+        let Json(state) = set_chip_counts(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"counts":[
+                {"player_id":1,"chips":40000},
+                {"player_id":2,"chips":30000},
+                {"player_id":3,"chips":20000},
+                {"player_id":4,"chips":10000}
+            ]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state["counted_chips"], 100000);
+        assert_eq!(state["counted_players"], 4);
+        let Json(deal) = get_deal(State(app.clone()), Path(id)).await.unwrap();
+        // 4 x $95 prize pool; auto table pays 2 places 65/35 here, but
+        // the remaining split covers the top 4 prizes (two are $0).
+        let pool = deal["remaining_pool_cents"].as_i64().unwrap();
+        assert_eq!(pool, 4 * 9500);
+        let sum = |key: &str| {
+            deal["players"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p[key].as_i64().unwrap())
+                .sum::<i64>()
+        };
+        assert_eq!(sum("icm_cents"), pool);
+        assert_eq!(sum("chip_chop_cents"), pool);
+        assert_eq!(sum("even_cents"), pool);
+        // Chip leader: ICM < chip chop (payouts flatten), even < ICM.
+        let a = &deal["players"][0];
+        assert!(a["icm_cents"].as_i64().unwrap() < a["chip_chop_cents"].as_i64().unwrap());
+        assert!(a["even_cents"].as_i64().unwrap() < a["icm_cents"].as_i64().unwrap());
+        assert_eq!(deal["can_apply"], true);
+        // Apply ICM: positions by chips, payouts from the deal.
+        let Json(done) = apply_deal(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"method":"icm"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done["status"], "finished");
+        let players = done["players"].as_array().unwrap();
+        assert_eq!(players[0]["name"], "A");
+        assert_eq!(players[0]["finish_position"], 1);
+        assert_eq!(players[0]["payout_cents"], a["icm_cents"]);
+        assert_eq!(
+            players
+                .iter()
+                .map(|p| p["payout_cents"].as_i64().unwrap())
+                .sum::<i64>(),
+            pool
+        );
+
+        // Progressive bounties: calculator works, apply is refused.
+        let pko = create(
+            &app,
+            json!({"profile_id":1,"bounty_cents":2500,"options":{"progressive":true}}),
+        )
+        .await;
+        for name in ["E", "F"] {
+            let _ = register(&app, pko, name).await.unwrap();
+        }
+        let _ = set_chip_counts(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(pko),
+            Json(json!({"counts":[
+                {"player_id":5,"chips":30000},
+                {"player_id":6,"chips":20000}
+            ]})),
+        )
+        .await
+        .unwrap();
+        let Json(deal) = get_deal(State(app.clone()), Path(pko)).await.unwrap();
+        assert_eq!(deal["can_apply"], false);
+        assert_eq!(deal["bounties_excluded"], true);
+        assert!(apply_deal(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(pko),
+            Json(json!({"method":"icm"})),
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
