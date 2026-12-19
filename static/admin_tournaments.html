@@ -60,7 +60,7 @@ async function load() {
   document.getElementById("list").innerHTML = d.tournaments.length === 0
     ? "No tournaments yet."
     : `<table>
-        <tr><th>Tournament</th><th>Date</th><th>Status</th><th class="num">Entries</th><th class="num">Left</th><th></th><th></th></tr>
+        <tr><th>Tournament</th><th>Date</th><th>Status</th><th class="num">Entries</th><th class="num">Left</th><th></th><th></th><th></th></tr>
         ${d.tournaments.map(t => `<tr>
           <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a>
               <span class="muted">${esc(t.game)} · ${money(t.buyin_cents)}${t.bounty_cents ? " · " + money(t.bounty_cents) + " bounty" : ""}${t.promo_cents ? " · " + money(t.promo_cents) + " promo" : ""}</span></td>
@@ -69,12 +69,20 @@ async function load() {
           <td class="num">${t.entries}</td>
           <td class="num">${t.players_remaining}</td>
           <td class="num"><a class="btn small" href="/clock/${t.id}">Clock</a></td>
+          <td class="num"><button class="small" onclick="duplicate(${t.id}, ${esc(JSON.stringify(t.name))})">Copy</button></td>
           <td class="num">${t.status !== "running" && t.status !== "paused"
             ? `<button class="small danger" onclick="remove(${t.id})">Delete</button>` : ""}</td>
         </tr>`).join("")}
       </table>`;
 }
 
+async function duplicate(id, name) {
+  if (!confirm("Copy tournament \"" + name + "\"? Settings and structure are copied; entries and results are not. The fresh copy opens in the control room.")) return;
+  try {
+    const d = await post("/api/tournaments/" + id + "/duplicate");
+    location.href = "/admin/tournaments/" + d.tournament.id;
+  } catch (e) { alert(e.message); }
+}
 async function remove(id) {
   if (!confirm("Delete this tournament and all its entries/results?")) return;
   try { await del("/api/tournaments/" + id); await load(); }

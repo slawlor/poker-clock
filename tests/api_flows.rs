@@ -742,6 +742,11 @@ fn custom_sounds_upload_assign_serve_export_delete_and_auth() {
     assert_eq!(status, 401, "sound delete requires admin");
     let (status, headers, _) = server.raw("GET", "/admin/sounds", None, "text/html");
     assert_eq!(status, 303, "sounds page redirects to login");
+    // Copy endpoints are admin-only mutations too.
+    let (status, _) = server.json("POST", "/api/tournaments/1/duplicate", Some(json!({})));
+    assert_eq!(status, 401, "tournament copy requires admin");
+    let (status, _) = server.json("POST", "/api/profiles/1/duplicate", Some(json!({})));
+    assert_eq!(status, 401, "profile copy requires admin");
     assert!(headers["location"].ends_with("/admin/login"));
 
     // Log in and upload.
@@ -785,7 +790,32 @@ fn custom_sounds_upload_assign_serve_export_delete_and_auth() {
     let tid = created["tournament"]["id"].as_i64().unwrap();
     let state = server.state(tid);
     assert_eq!(state["options"]["sounds"]["level_change"], sound_id);
-    assert_eq!(state["options"]["sound_voice_mode"], "sound_only");
+    // Legacy sound_only migrated to per-event custom modes.
+    assert_eq!(state["options"]["sound_modes"]["level_change"], "custom");
+    assert_eq!(state["options"]["sound_modes"]["winner"], "custom");
+    assert_eq!(state["options"]["sound_modes"]["bubble"], "tone_voice");
+    assert!(state["options"].get("sound_voice_mode").is_none());
+
+    // Copying the tournament duplicates settings/options into a
+    // fresh scheduled tournament; copying a profile duplicates it.
+    let copied = server.post(&format!("/api/tournaments/{tid}/duplicate"), json!({}));
+    let copy_id = copied["tournament"]["id"].as_i64().unwrap();
+    assert_ne!(copy_id, tid);
+    assert!(copied["tournament"]["name"]
+        .as_str()
+        .unwrap()
+        .ends_with(" (copy)"));
+    assert_eq!(copied["tournament"]["status"], "scheduled");
+    let copy_state = server.state(copy_id);
+    assert_eq!(copy_state["total_entries"], 0);
+    assert_eq!(copy_state["players"].as_array().unwrap().len(), 0);
+    assert_eq!(copy_state["options"]["sounds"]["winner"], sound_id);
+    assert_eq!(copy_state["options"]["sound_modes"]["winner"], "custom");
+    let copied_profile = server.post("/api/profiles/1/duplicate", json!({}));
+    assert!(copied_profile["profile"]["name"]
+        .as_str()
+        .unwrap()
+        .ends_with(" (copy)"));
 
     // Public serving with range support, no cookie needed.
     server.cookie = None;
@@ -830,7 +860,8 @@ fn custom_sounds_upload_assign_serve_export_delete_and_auth() {
     );
     assert_eq!(status, 200);
     let deleted: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(deleted["unassigned"], 2);
+    // Two assignments on the original tournament, two on its copy.
+    assert_eq!(deleted["unassigned"], 4);
     assert_eq!(
         server.state(tid)["options"]["sounds"]["level_change"],
         Value::Null

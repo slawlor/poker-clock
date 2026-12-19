@@ -1296,10 +1296,27 @@ mod tests {
         let assigned = t.settings.options.sounds.level_change.unwrap();
         assert_ne!(assigned, other, "assignment remapped to imported sound");
         assert_eq!(t.settings.options.sounds.winner, Some(assigned));
+        // Legacy sound_only in the source migrated to custom modes,
+        // and the export carries modes (no legacy field).
         assert_eq!(
-            t.settings.options.sound_voice_mode,
-            db::SoundVoiceMode::SoundOnly
+            t.settings.options.sound_modes.level_change,
+            db::EventSoundMode::Custom
         );
+        assert_eq!(
+            t.settings.options.sound_modes.winner,
+            db::EventSoundMode::Custom
+        );
+        assert_eq!(
+            t.settings.options.sound_modes.bubble,
+            db::EventSoundMode::ToneVoice
+        );
+        assert_eq!(
+            value["tournaments"][0]["tournament"]["options"]["sound_modes"]["winner"],
+            "custom"
+        );
+        assert!(value["tournaments"][0]["tournament"]["options"]
+            .get("sound_voice_mode")
+            .is_none());
         let imported = super::sounds::get_sound(&dest.lock_db(), assigned)
             .unwrap()
             .unwrap();
@@ -1323,6 +1340,10 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("sound_voice_mode");
+            profile["options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sound_modes");
         }
         let event = &mut old["tournaments"][0];
         event["tournament"]["options"]
@@ -1333,6 +1354,10 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("sound_voice_mode");
+        event["tournament"]["options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sound_modes");
         let fresh = app();
         import_data(
             &fresh.lock_db(),
@@ -1342,6 +1367,40 @@ mod tests {
         .unwrap();
         let t = db::get_tournament(&fresh.lock_db(), 1).unwrap().unwrap();
         assert_eq!(t.settings.options.sounds, db::SoundAssignments::default());
+        assert_eq!(t.settings.options.sound_modes, db::SoundModes::default());
+
+        // Pre-mode export with assignments + legacy global setting:
+        // modes derive on import (sound_only → custom).
+        let mut legacy = value.clone();
+        for profile in legacy["profiles"].as_array_mut().unwrap() {
+            profile["options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sound_modes");
+        }
+        let event = &mut legacy["tournaments"][0];
+        event["tournament"]["options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sound_modes");
+        event["tournament"]["options"]["sound_voice_mode"] = json!("sound_only");
+        let fresh = app();
+        import_data(
+            &fresh.lock_db(),
+            read(&serde_json::to_vec(&legacy).unwrap()),
+            true,
+        )
+        .unwrap();
+        let t = db::get_tournament(&fresh.lock_db(), 1).unwrap().unwrap();
+        assert_eq!(
+            t.settings.options.sound_modes.level_change,
+            db::EventSoundMode::Custom
+        );
+        assert_eq!(
+            t.settings.options.sound_modes.bubble,
+            db::EventSoundMode::ToneVoice
+        );
+        assert!(t.settings.options.sounds.level_change.is_some());
 
         // A sound that is not audio, and an assignment referencing a
         // sound missing from the file, are both rejected.
@@ -1359,6 +1418,15 @@ mod tests {
         assert!(import_data(
             &app().lock_db(),
             read(&serde_json::to_vec(&missing).unwrap()),
+            true
+        )
+        .is_err());
+        // A custom mode without an assignment is rejected on import.
+        let mut unassigned = value.clone();
+        unassigned["tournaments"][0]["tournament"]["options"]["sounds"]["winner"] = Value::Null;
+        assert!(import_data(
+            &app().lock_db(),
+            read(&serde_json::to_vec(&unassigned).unwrap()),
             true
         )
         .is_err());

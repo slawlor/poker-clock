@@ -89,20 +89,18 @@ document.getElementById("structure-editor").innerHTML = `
     <button class="small" type="button" onclick="addChip()">+ Denomination</button>
   </details>
   <details class="card">
-    <summary>Custom sounds</summary>
-    <p class="muted" style="margin-top:1rem">Assign an uploaded sound to a clock
-      event and it replaces the built-in tone for that event on screens with
-      Sound enabled (each screen taps Sound once). Manage the library under
+    <summary>Event sounds</summary>
+    <p class="muted" style="margin-top:1rem">Choose how each clock event
+      sounds: built-in tone, automated voice, an uploaded custom sound,
+      a combination, or off. Manage custom clips under
       <a href="/admin/sounds">Admin → Sounds</a>. Short clips work best —
       the 10-second warning repeats through the final countdown.</p>
+    <p class="muted">Each clock screen still has master Sound and Voice
+      buttons (browser autoplay rules): tone/custom need Sound on for that
+      screen, voice needs Voice on. So an event set to Voice only is silent
+      on a screen with Sound on but Voice off. Switching an event away from
+      a custom mode keeps its assigned clip stored for later.</p>
     <div id="sound-assignments" class="form-grid"></div>
-    <div class="field">
-      <label for="sound-voice-mode">Voice announcements when a custom sound plays</label>
-      <select id="sound-voice-mode">
-        <option value="both">Speak as well (sound replaces only the tone)</option>
-        <option value="sound_only">Custom sound only (for recorded announcements)</option>
-      </select>
-    </div>
     <p class="muted" id="sound-library-status"></p>
   </details>
   <details class="card">
@@ -160,10 +158,11 @@ document.getElementById("structure-editor").innerHTML = `
 
 let levels = [];
 
-// Custom sound assignments. The library loads async; assignments
-// from loadStructure are kept in pendingSoundAssignments and applied
-// to the selects whenever they (re)render, so a slow library fetch
-// can never silently clear a profile's assignments on save.
+// Event sound modes + custom assignments. The library loads async;
+// values from loadStructure are kept in pendingSoundAssignments /
+// pendingSoundModes and applied to the selects whenever they
+// (re)render, so a slow library fetch can never silently clear a
+// profile's assignments or modes on save.
 const SOUND_EVENTS = [
   ["level_change", "Level change"],
   ["break_start", "Break starts"],
@@ -179,33 +178,101 @@ const SOUND_EVENTS = [
 ];
 let soundLibrary = null; // null until /api/sounds answers
 let pendingSoundAssignments = {};
+let pendingSoundModes = {};
+const SOUND_MODES = [
+  ["tone_voice", "Tone + voice (default)"],
+  ["tone", "Tone only"],
+  ["voice", "Voice only"],
+  ["custom", "Custom sound only"],
+  ["custom_voice", "Custom sound + voice"],
+  ["off", "Off"],
+];
+const SOUND_PREVIEW_SPEECH = {
+  level_change: "Level 8. Blinds 600, 1200. Ante 1200.",
+  break_start: "Break. 10 minutes.",
+  break_end: "Level 8. Blinds 600, 1200. Ante 1200.",
+  warning_60: "One minute left in this level.",
+  warning_10: "Ten seconds left in this level.",
+  registration_closing: "Registration is now closed.",
+  bubble: "On the bubble.",
+  in_the_money: "In the money.",
+  heads_up: "Heads up.",
+  hand_for_hand: "Hand for hand. The clock is paused.",
+  winner: "Tournament complete.",
+};
+
+function soundMode(event) {
+  return pendingSoundModes[event] || "tone_voice";
+}
 
 function renderSoundAssignments() {
   const wrap = document.getElementById("sound-assignments");
   if (!wrap) return;
   wrap.innerHTML = SOUND_EVENTS.map(([event, label]) => {
     const assigned = pendingSoundAssignments[event] ?? "";
-    const options = [`<option value="">Default tone / voice</option>`]
+    const mode = soundMode(event);
+    const modeOptions = SOUND_MODES.map(([value, text]) =>
+      `<option value="${value}"${value === mode ? " selected" : ""}>${text}</option>`);
+    const options = [`<option value="">Choose a custom sound…</option>`]
       .concat((soundLibrary || []).map(s =>
         `<option value="${s.id}"${String(s.id) === String(assigned) ? " selected" : ""}>${esc(s.name)}</option>`));
     if (assigned && soundLibrary && !soundLibrary.some(s => String(s.id) === String(assigned))) {
       options.push(`<option value="${assigned}" selected>(missing sound #${assigned})</option>`);
     }
+    const custom = soundModeUsesCustom(mode);
     return `<div class="field">
-      <label for="sound-${event}">${label}</label>
-      <div class="row" style="flex-wrap:nowrap">
-        <select id="sound-${event}" onchange="pendingSoundAssignments['${event}'] = this.value ? Number(this.value) : null">${options.join("")}</select>
-        <button type="button" class="small" aria-label="Preview ${label} sound"
+      <label for="sound-mode-${event}">${label}</label>
+      <select id="sound-mode-${event}" aria-label="${label} sound mode"
+        onchange="setSoundMode('${event}', this.value)">${modeOptions.join("")}</select>
+      <div class="row" style="flex-wrap:nowrap;margin-top:0.4rem">
+        <select id="sound-${event}" aria-label="${label} custom sound" ${custom ? "" : "disabled"}
+          onchange="pendingSoundAssignments['${event}'] = this.value ? Number(this.value) : null">${options.join("")}</select>
+        <button type="button" class="small" id="sound-preview-${event}"
+          aria-label="Preview ${label} sound" ${mode === "off" ? "disabled" : ""}
           onclick="previewSound('${event}')">▶</button>
       </div>
     </div>`;
   }).join("");
 }
 
+function setSoundMode(event, mode) {
+  pendingSoundModes[event] = mode;
+  const picker = document.getElementById("sound-" + event);
+  if (picker) picker.disabled = !soundModeUsesCustom(mode);
+  const preview = document.getElementById("sound-preview-" + event);
+  if (preview) preview.disabled = mode === "off";
+}
+
+let previewAudio = null;
+function previewTone() {
+  try {
+    previewAudio ??= new AudioContext();
+    previewAudio.resume();
+    const oscillator = previewAudio.createOscillator();
+    const gain = previewAudio.createGain();
+    oscillator.frequency.value = 660;
+    oscillator.connect(gain).connect(previewAudio.destination);
+    gain.gain.setValueAtTime(0.18, previewAudio.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, previewAudio.currentTime + 0.3);
+    oscillator.start();
+    oscillator.stop(previewAudio.currentTime + 0.3);
+  } catch (_) { /* audio unavailable in this browser */ }
+}
+function previewSpeech(event) {
+  if (!("speechSynthesis" in window)) return;
+  const utterance = new SpeechSynthesisUtterance(SOUND_PREVIEW_SPEECH[event] || "Announcement.");
+  utterance.rate = parseFloat(document.getElementById("voice-rate")?.value) || 1;
+  speechSynthesis.speak(utterance);
+}
 function previewSound(event) {
-  const id = pendingSoundAssignments[event];
-  if (!id) return;
-  new Audio("/api/sounds/" + id).play().catch(() => {});
+  const mode = soundMode(event);
+  if (mode === "off") return;
+  if (soundModeUsesTone(mode)) previewTone();
+  if (soundModeUsesCustom(mode)) {
+    const id = pendingSoundAssignments[event];
+    if (id) new Audio("/api/sounds/" + id).play().catch(() => {});
+  }
+  if (soundModeUsesVoice(mode)) previewSpeech(event);
 }
 
 api("/api/sounds").then(d => {
@@ -389,7 +456,7 @@ function loadStructure(p) {
   check("panels-enabled", options.panels_enabled !== false);
   set("panel-interval", options.panel_interval_secs || 10);
   pendingSoundAssignments = { ...(options.sounds || {}) };
-  set("sound-voice-mode", options.sound_voice_mode || "both");
+  pendingSoundModes = { ...(options.sound_modes || {}) };
   renderSoundAssignments();
   loadAppearance(options);
   set("seat-size", options.seats_per_table || 0);
@@ -438,7 +505,8 @@ function structureValues() {
       voice_rate: parseFloat(val("voice-rate")) || 1,
       sounds: Object.fromEntries(SOUND_EVENTS.map(([event]) =>
         [event, pendingSoundAssignments[event] ?? null])),
-      sound_voice_mode: val("sound-voice-mode") || "both",
+      sound_modes: Object.fromEntries(SOUND_EVENTS.map(([event]) =>
+        [event, soundMode(event)])),
       panels_enabled: on("panels-enabled"),
       panel_interval_secs: Math.min(120, Math.max(3, num("panel-interval") || 10)),
       chips: Array.from(document.getElementById("chip-rows").children, row => {

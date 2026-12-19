@@ -481,8 +481,9 @@ fn tournament_structure(
     // A partial options overlay inherits the surrender disposition
     // from the defaults (profile / existing tournament) instead of
     // silently resetting a legacy tournament to the new default.
-    // Sound assignments inherit the same way, per event: an omitted
-    // event keeps the default assignment, an explicit null clears it.
+    // Sound assignments and modes inherit the same way, per event:
+    // an omitted event keeps the default, an explicit assignment
+    // null clears just that assignment.
     if let Some(options) = body.get("options").and_then(Value::as_object) {
         if let Some(target) = settings.get_mut("options").and_then(Value::as_object_mut) {
             if !options.contains_key("surrender_bounty") {
@@ -491,15 +492,10 @@ fn tournament_structure(
                     json!(defaults.options.surrender_bounty),
                 );
             }
-            if !options.contains_key("sound_voice_mode") {
-                target.insert(
-                    "sound_voice_mode".into(),
-                    json!(defaults.options.sound_voice_mode),
-                );
-            }
-            match options.get("sounds") {
+            let supplied_sounds = match options.get("sounds") {
                 None => {
                     target.insert("sounds".into(), json!(defaults.options.sounds));
+                    None
                 }
                 Some(Value::Object(assigned)) => {
                     let inherited = json!(defaults.options.sounds);
@@ -510,9 +506,68 @@ fn tournament_structure(
                         }
                     }
                     target.insert("sounds".into(), Value::Object(merged));
+                    Some(assigned.clone())
                 }
                 // Present but not an object: leave it for serde to reject.
-                Some(_) => {}
+                Some(_) => None,
+            };
+            match options.get("sound_modes") {
+                Some(Value::Object(supplied)) => {
+                    let inherited = json!(defaults.options.sound_modes);
+                    let mut merged = supplied.clone();
+                    for event in db::SOUND_EVENTS {
+                        if !merged.contains_key(event) {
+                            merged.insert(event.into(), inherited[event].clone());
+                        }
+                    }
+                    target.insert("sound_modes".into(), Value::Object(merged));
+                    // Explicit per-event modes win over the legacy
+                    // global setting if a client sends both.
+                    target.remove("sound_voice_mode");
+                }
+                Some(_) => {
+                    // Present but not an object: serde rejects it.
+                    target.remove("sound_voice_mode");
+                }
+                None if options.contains_key("sound_voice_mode") => {
+                    // Legacy client/import: leave sound_modes absent
+                    // so Options deserialization derives every mode
+                    // from the effective assignments + legacy value.
+                    target.remove("sound_modes");
+                }
+                None => {
+                    let mut modes = defaults.options.sound_modes;
+                    // Assigning/clearing a sound without mentioning
+                    // modes keeps the old intuitive behaviour: a
+                    // newly assigned event becomes custom+voice
+                    // (unless it already had a custom mode), and
+                    // clearing a custom event falls back to
+                    // tone+voice instead of failing validation.
+                    if let Some(assigned) = supplied_sounds {
+                        for event in db::SOUND_EVENTS {
+                            let Some(value) = assigned.get(event) else {
+                                continue;
+                            };
+                            let inherited = modes.get(event).expect("known event");
+                            if value.is_null() && inherited.uses_custom() {
+                                modes.set(event, db::EventSoundMode::ToneVoice);
+                            } else if !value.is_null() && !inherited.uses_custom() {
+                                // Warnings never spoke alongside a
+                                // custom sound; keep them custom-only
+                                // unless modes are chosen explicitly.
+                                modes.set(
+                                    event,
+                                    if matches!(event, "warning_60" | "warning_10") {
+                                        db::EventSoundMode::Custom
+                                    } else {
+                                        db::EventSoundMode::CustomVoice
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    target.insert("sound_modes".into(), json!(modes));
+                }
             }
         }
     }
@@ -652,6 +707,13 @@ fn tournament_structure(
     if options.sounds.assigned_ids().iter().any(|id| *id <= 0) {
         return Err(bad("Invalid sound assignment"));
     }
+    for (event, mode) in options.sound_modes.iter() {
+        if mode.uses_custom() && options.sounds.get(event).is_none() {
+            return Err(bad(format!(
+                "Choose a custom sound for {event}, or change its sound mode"
+            )));
+        }
+    }
     if !(3..=120).contains(&options.panel_interval_secs) {
         return Err(bad("Panel interval must be between 3 and 120 seconds"));
     }
@@ -783,13 +845,22 @@ pub async fn update_profile(
     Ok(Json(json!({"profile": profile})))
 }
 
+/// Name for a duplicated profile/tournament, truncating the base
+/// (on a character boundary) so the suffix always fits the name cap.
+fn copy_name(name: &str) -> String {
+    const SUFFIX: &str = " (copy)";
+    let keep = limits::MAX_NAME_CHARS.saturating_sub(SUFFIX.chars().count());
+    let base: String = name.chars().take(keep).collect();
+    format!("{}{SUFFIX}", base.trim_end())
+}
+
 pub async fn duplicate_profile(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.lock_db();
     let profile = db::get_profile(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("profile not found"))?;
     let mut body = serde_json::to_value(&profile).map_err(|e| internal(e.into()))?;
-    body["name"] = json!(format!("{} (copy)", profile.name));
+    body["name"] = json!(copy_name(&profile.name));
     let new_id = write_profile(&conn, None, &body)?;
     let profile = db::get_profile(&conn, new_id).map_err(internal)?;
     drop(conn);
@@ -1343,6 +1414,58 @@ pub async fn create_tournament(
     drop(guard);
     state.broadcast(tid);
     Ok(Json(json!({"tournament": t})))
+}
+
+/// Duplicate a tournament's snapshot (settings, structure and
+/// options, including sound assignments/modes) into a fresh
+/// scheduled tournament. Entries, results, finishes, bounty events
+/// and clock state are not copied.
+pub async fn duplicate_tournament(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let guard = state.lock_db();
+    let source = db::get_tournament(&guard, id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("tournament not found"))?;
+    let levels = db::tournament_levels(&guard, id).map_err(internal)?;
+    // Re-validate/normalize the snapshot exactly as a save would
+    // (this also migrates legacy sound options to per-event modes).
+    let mut body = serde_json::to_value(&source.settings).map_err(|e| internal(e.into()))?;
+    body["levels"] = serde_json::to_value(&levels).map_err(|e| internal(e.into()))?;
+    let (settings, levels) = tournament_structure(&body, source.settings.clone(), levels)?;
+    sounds::validate_assignments(&guard, &settings.options)?;
+    // Keep profile/season links when they still exist; a dangling
+    // legacy link becomes no link rather than failing the copy,
+    // since the settings snapshot is self-contained.
+    let profile_id = match source.profile_id {
+        Some(pid) if db::get_profile(&guard, pid).map_err(internal)?.is_some() => Some(pid),
+        _ => None,
+    };
+    let season_id = match source.season_id {
+        Some(sid) if db::get_season(&guard, sid).map_err(internal)?.is_some() => Some(sid),
+        _ => None,
+    };
+    let name = copy_name(&source.name);
+    check_len(&name, limits::MAX_NAME_CHARS, "Tournament name")?;
+    check_len(
+        &source.scheduled_at,
+        limits::MAX_SCHEDULED_CHARS,
+        "Scheduled time",
+    )?;
+    let conn = guard
+        .unchecked_transaction()
+        .map_err(|e| internal(e.into()))?;
+    let tid = insert_tournament(&conn)
+        .maybe_profile_id(profile_id)
+        .maybe_season_id(season_id)
+        .name(&name)
+        .scheduled_at(&source.scheduled_at)
+        .settings(&settings)
+        .levels(&levels)
+        .call()?;
+    let tournament = db::get_tournament(&conn, tid).map_err(internal)?;
+    conn.commit().map_err(|e| internal(e.into()))?;
+    drop(guard);
+    state.broadcast(tid);
+    Ok(Json(json!({ "tournament": tournament })))
 }
 
 #[bon::builder]
@@ -3649,7 +3772,11 @@ mod tests {
         assert_eq!(state["options"]["sounds"]["level_change"], sound_id);
         assert_eq!(state["options"]["sounds"]["winner"], sound_id);
         assert_eq!(state["options"]["sounds"]["bubble"], Value::Null);
-        assert_eq!(state["options"]["sound_voice_mode"], "sound_only");
+        // Legacy global setting migrated to per-event modes.
+        assert_eq!(state["options"]["sound_modes"]["level_change"], "custom");
+        assert_eq!(state["options"]["sound_modes"]["winner"], "custom");
+        assert_eq!(state["options"]["sound_modes"]["bubble"], "tone_voice");
+        assert!(state["options"].get("sound_voice_mode").is_none());
         assert!(create_tournament(
             State(app.clone()),
             Json(json!({"profile_id":1, "options":{"sounds":{"bubble":9999}}})),
@@ -3671,6 +3798,9 @@ mod tests {
         let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
         assert_eq!(state["options"]["sounds"]["level_change"], Value::Null);
         assert_eq!(state["options"]["sounds"]["winner"], Value::Null);
+        // Custom modes fall back to tone when their sound is deleted.
+        assert_eq!(state["options"]["sound_modes"]["level_change"], "tone");
+        assert_eq!(state["options"]["sound_modes"]["winner"], "tone");
         let response = sounds::serve(State(app.clone()), Path(sound_id), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(sounds::delete(State(app.clone()), Path(sound_id))
@@ -3704,6 +3834,11 @@ mod tests {
         let id = create(&app, json!({"profile_id":profile_id})).await;
         let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
         assert_eq!(state["options"]["sounds"]["break_start"], sound_id);
+        // Assigning without modes defaults that event to custom+voice.
+        assert_eq!(
+            state["options"]["sound_modes"]["break_start"],
+            "custom_voice"
+        );
         // A partial options overlay keeps inherited assignments;
         // an explicit null clears just that event.
         let id = create(
@@ -3720,6 +3855,165 @@ mod tests {
         .await;
         let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
         assert_eq!(state["options"]["sounds"]["break_start"], Value::Null);
+        // Clearing the assignment falls back to tone+voice.
+        assert_eq!(state["options"]["sound_modes"]["break_start"], "tone_voice");
+    }
+
+    #[tokio::test]
+    async fn sound_modes_validate_and_inherit_per_event() {
+        let app = app();
+        let Json(uploaded) = sounds::upload(
+            State(app.clone()),
+            Query(sounds::UploadQuery {
+                name: Some("Horn".into()),
+            }),
+            axum::body::Bytes::from(sounds::tests::mp3()),
+        )
+        .await
+        .unwrap();
+        let sound_id = uploaded["sound"]["id"].as_i64().unwrap();
+        // Custom modes require an assigned, existing sound.
+        assert!(create_tournament(
+            State(app.clone()),
+            Json(json!({"profile_id":1, "options":{
+                "sound_modes":{"winner":"custom"}}})),
+        )
+        .await
+        .is_err());
+        assert!(create_tournament(
+            State(app.clone()),
+            Json(json!({"profile_id":1, "options":{
+                "sounds":{"winner":9999},
+                "sound_modes":{"winner":"custom_voice"}}})),
+        )
+        .await
+        .is_err());
+        // Unknown mode/event rejected by serde.
+        assert!(create_tournament(
+            State(app.clone()),
+            Json(json!({"profile_id":1, "options":{
+                "sound_modes":{"winner":"airhorn"}}})),
+        )
+        .await
+        .is_err());
+        assert!(create_tournament(
+            State(app.clone()),
+            Json(json!({"profile_id":1, "options":{
+                "sound_modes":{"nope":"tone"}}})),
+        )
+        .await
+        .is_err());
+
+        // Profile modes snapshot into tournaments; a partial mode
+        // overlay changes one event and inherits the rest. Switching
+        // away from custom keeps the assignment stored.
+        let Json(profile) = create_profile(
+            State(app.clone()),
+            Json(json!({"name":"Modes","levels":[
+                {"small_blind":50,"big_blind":100,"duration_secs":1200}],
+                "options":{
+                    "sounds":{"winner":sound_id},
+                    "sound_modes":{"winner":"custom","bubble":"voice","heads_up":"off"}}})),
+        )
+        .await
+        .unwrap();
+        let profile_id = profile["profile"]["id"].as_i64().unwrap();
+        let id = create(
+            &app,
+            json!({"profile_id":profile_id, "options":{
+                "sound_modes":{"winner":"tone"}}}),
+        )
+        .await;
+        let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(state["options"]["sound_modes"]["winner"], "tone");
+        assert_eq!(state["options"]["sound_modes"]["bubble"], "voice");
+        assert_eq!(state["options"]["sound_modes"]["heads_up"], "off");
+        assert_eq!(
+            state["options"]["sound_modes"]["level_change"],
+            "tone_voice"
+        );
+        assert_eq!(state["options"]["sounds"]["winner"], sound_id);
+    }
+
+    #[tokio::test]
+    async fn duplicate_tournament_and_profile_copy_snapshot_only() {
+        let app = app();
+        let Json(uploaded) = sounds::upload(
+            State(app.clone()),
+            Query(sounds::UploadQuery {
+                name: Some("Horn".into()),
+            }),
+            axum::body::Bytes::from(sounds::tests::mp3()),
+        )
+        .await
+        .unwrap();
+        let sound_id = uploaded["sound"]["id"].as_i64().unwrap();
+        let Json(profile) = create_profile(
+            State(app.clone()),
+            Json(json!({"name":"Copy me","levels":[
+                {"small_blind":50,"big_blind":100,"duration_secs":1200},
+                {"small_blind":0,"big_blind":0,"duration_secs":600,"is_break":true}],
+                "options":{
+                    "sounds":{"winner":sound_id},
+                    "sound_modes":{"winner":"custom","bubble":"voice"}}})),
+        )
+        .await
+        .unwrap();
+        let profile_id = profile["profile"]["id"].as_i64().unwrap();
+
+        // Profile copy: same settings/levels/options, suffixed name.
+        let Json(copied) = duplicate_profile(State(app.clone()), Path(profile_id))
+            .await
+            .unwrap();
+        assert_eq!(copied["profile"]["name"], "Copy me (copy)");
+        assert_ne!(copied["profile"]["id"], profile_id);
+        assert_eq!(copied["profile"]["levels"], profile["profile"]["levels"]);
+        assert_eq!(copied["profile"]["options"], profile["profile"]["options"]);
+
+        // Tournament with entries/results, then copy it.
+        let id = create(
+            &app,
+            json!({"profile_id":profile_id, "name":"Friday game",
+                   "scheduled_at":"2026-12-19"}),
+        )
+        .await;
+        let _ = register(&app, id, "Ann").await.unwrap();
+        let _ = register(&app, id, "Ben").await.unwrap();
+        let Json(copied) = duplicate_tournament(State(app.clone()), Path(id))
+            .await
+            .unwrap();
+        let copy_id = copied["tournament"]["id"].as_i64().unwrap();
+        assert_ne!(copy_id, id);
+        assert_eq!(copied["tournament"]["name"], "Friday game (copy)");
+        assert_eq!(copied["tournament"]["status"], "scheduled");
+        assert_eq!(copied["tournament"]["profile_id"], profile_id);
+        assert_eq!(copied["tournament"]["scheduled_at"], "2026-12-19");
+        assert_eq!(
+            copied["tournament"]["options"],
+            profile["profile"]["options"]
+        );
+        let state = get_state(State(app.clone()), Path(copy_id))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(state["players"].as_array().unwrap().len(), 0);
+        assert_eq!(state["total_entries"], 0);
+        assert_eq!(state["players_remaining"], 0);
+        assert_eq!(state["options"]["sounds"]["winner"], sound_id);
+        assert_eq!(state["options"]["sound_modes"]["winner"], "custom");
+        assert_eq!(state["options"]["sound_modes"]["bubble"], "voice");
+        // Structure copied too (play level + break).
+        assert_eq!(state["levels"].as_array().unwrap().len(), 2);
+        // Source is untouched.
+        let source = get_state(State(app.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(source["players"].as_array().unwrap().len(), 2);
+        // Missing records 404.
+        assert!(duplicate_tournament(State(app.clone()), Path(9999))
+            .await
+            .is_err());
+        assert!(duplicate_profile(State(app.clone()), Path(9999))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

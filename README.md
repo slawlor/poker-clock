@@ -41,14 +41,17 @@ on the TV and drive from your phone.
   quick-add by name), record rebuys / re-entries / add-ons, bust players
   (with "who busted them" for bounties), undo a bust, set finish
   positions manually for chops, and finalize to lock payouts, bounties
-  and points. On a phone it becomes a one-thumb remote: pinned clock
+  and points. **Copy tournament** (also on the tournaments list)
+  duplicates the settings/structure snapshot into a fresh scheduled
+  tournament — no entries or results — and opens its control room. On a phone it becomes a one-thumb remote: pinned clock
   header, summary chips, stack-sorted player cards with big actions, a
   bust-out bottom sheet, a 12-second undo strip, and a bottom thumb bar.
 - **Profiles**: reusable tournament templates — game (NLHE, PLO, Drawmaha,
   Omaha Hi-Lo, Mixed…), buy-in, starting stack, bounty portion, promo
   portion, rebuy / re-entry / add-on rules (cost, chips, max per player,
   through which level), blind structure editor with breaks, payout
-  structure, points formula. Duplicate and tweak. Editing a profile never
+  structure, points formula. **Copy** (on the profiles list and in the
+  profile editor) duplicates a template and opens the copy for tweaking. Editing a profile never
   changes a tournament already created from it (settings are snapshotted).
   Seeded templates include the regular $100/$120 re-entry and bounty
   formats plus **Christmas Progressive Bounty**: $100 = $37 prize pool +
@@ -521,21 +524,24 @@ Re-entry and rebuy windows are independent.
   control room to highlight the button on every screen as a reminder;
   each screen still needs one tap (browser autoplay rules). Speech rate
   (0.5–2.0×) is set with the profile.
-- **Custom sounds**: upload short audio clips under **Admin → Sounds**
-  (MP3, WAV, Ogg or M4A, up to 5 MiB each, 64 sounds / 24 MiB total;
-  files are identified by content, not extension) and assign them to
-  clock events in a profile or during setup under **Custom sounds**:
-  level change, break start/end, 60-second and 10-second/countdown
-  warnings, registration/re-entry closing, bubble, in the money,
-  heads-up, hand-for-hand and winner. A custom sound replaces the
-  built-in tone for its event on screens with Sound enabled, and is
-  preloaded so it plays without network delay; if it fails to decode,
-  the tone plays instead. Voice announcements still speak alongside
-  by default — set **Voice announcements when a custom sound plays**
-  to *Custom sound only* for recorded announcements. Sounds are
-  stored in the database, travel in exports (referenced sounds with
+- **Event sounds**: each clock event — level change, break start/end,
+  60-second and 10-second/countdown warnings, registration/re-entry
+  closing, bubble, in the money, heads-up, hand-for-hand and winner —
+  has a per-profile/tournament mode under **Event sounds** in setup:
+  *Tone + voice* (default), *Tone only*, *Voice only*, *Custom sound
+  only*, *Custom sound + voice*, or *Off*. Upload custom clips under
+  **Admin → Sounds** (MP3, WAV, Ogg or M4A, up to 5 MiB each, 64 sounds
+  / 24 MiB total; files are identified by content, not extension);
+  switching an event away from a custom mode keeps its clip assigned
+  for later. The per-screen Sound/Voice buttons remain master gates:
+  tone/custom need Sound on for that screen, voice needs Voice on, so
+  a Voice-only event is silent on a screen with Sound on but Voice
+  off. Custom clips are preloaded so they play without network delay;
+  if one fails to decode, the tone plays instead. Sounds are stored
+  in the database, travel in exports (referenced sounds with
   profile/tournament exports, the whole library in all-data exports),
-  and deleting one unassigns it from every profile and tournament.
+  and deleting one unassigns it everywhere, falling its events back
+  to tone / tone+voice.
 - **Rotating info panels**: the clock's side panel cycles through
   payouts, players (with chip counts when recorded), bounty leaders
   (bounty tournaments) and tournament info (players left, bubble
@@ -608,6 +614,7 @@ GET    /api/seasons/:id/standings
 GET    /api/seasons/:id/standings.csv  standings spreadsheet download
 GET    /api/tournaments                POST /api/tournaments
 GET    /api/tournaments/:id            DELETE /api/tournaments/:id
+POST   /api/tournaments/:id/duplicate  fresh copy, no entries/results
 GET    /api/tournaments/:id/state
 GET    /api/tournaments/:id/results.csv  results spreadsheet download
 POST   /api/tournaments/:id/clock      {action: start|pause|resume|next_level|

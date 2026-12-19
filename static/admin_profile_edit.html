@@ -68,6 +68,7 @@
     <p class="error" id="error"></p>
     <div class="row">
       <button class="primary" type="submit">Save profile</button>
+      <button type="button" id="copy-profile" onclick="copyProfile()" hidden>Copy profile</button>
       <a class="btn" href="/admin/profiles">Back to profiles</a>
     </div>
   </form>
@@ -78,6 +79,15 @@
 document.getElementById("nav").innerHTML = nav("Profiles");
 const id = pathId();
 const isNew = id === "new";
+async function copyProfile() {
+  const name = document.getElementById("f-name").value || "this profile";
+  if (!confirm("Copy profile \"" + name + "\"? Unsaved changes are not included; the copy opens for editing.")) return;
+  try {
+    const d = await post("/api/profiles/" + id + "/duplicate");
+    location.href = "/admin/profiles/" + d.profile.id;
+  } catch (e) { showError(document.getElementById("error"), e); }
+}
+document.getElementById("copy-profile").hidden = isNew;
 document.getElementById("f-game").addEventListener("change", ev => {
   if (/^(PLO|Drawmaha|pot[ -]?limit)/i.test(ev.target.value.trim())) equalBlinds();
 });

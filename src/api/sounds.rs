@@ -234,12 +234,31 @@ pub fn unassign_everywhere(conn: &Connection, sound_id: i64) -> anyhow::Result<u
         for (id, options) in rows {
             let mut value: Value = serde_json::from_str(&options).unwrap_or_else(|_| json!({}));
             let mut changed = false;
+            let mut cleared = Vec::new();
             if let Some(sounds) = value.get_mut("sounds").and_then(Value::as_object_mut) {
                 for event in db::SOUND_EVENTS {
                     if sounds.get(event).and_then(Value::as_i64) == Some(sound_id) {
                         sounds.insert(event.into(), Value::Null);
+                        cleared.push(event);
                         changed = true;
                         removed += 1;
+                    }
+                }
+            }
+            // A custom mode without its sound would be invalid (and
+            // silent); fall back to the equivalent built-in mode:
+            // custom → tone, custom+voice → tone+voice. Legacy
+            // options without sound_modes need no surgery — their
+            // modes re-derive from the cleared assignment.
+            if let Some(modes) = value.get_mut("sound_modes").and_then(Value::as_object_mut) {
+                for event in cleared {
+                    let fallback = match modes.get(event).and_then(Value::as_str) {
+                        Some("custom") => Some("tone"),
+                        Some("custom_voice") => Some("tone_voice"),
+                        _ => None,
+                    };
+                    if let Some(fallback) = fallback {
+                        modes.insert(event.into(), json!(fallback));
                     }
                 }
             }

@@ -137,6 +137,56 @@ function durationText(seconds) {
   return seconds % 60 ? mmss(seconds) : (seconds / 60) + " min";
 }
 
+// Per-event clock sound modes. `sound_modes` is the current schema;
+// the legacy fallback keeps an older state payload audible the same
+// way (assigned custom + optional voice, otherwise tone + voice).
+const EVENT_SOUND_MODES = [
+  "off", "tone", "voice", "tone_voice", "custom", "custom_voice",
+];
+function eventSoundMode(options, event) {
+  const mode = options?.sound_modes?.[event];
+  if (EVENT_SOUND_MODES.includes(mode)) return mode;
+  if (options?.sounds?.[event]) {
+    // Warnings never had a spoken announcement to speak alongside.
+    if (options.sound_voice_mode === "sound_only" ||
+        event === "warning_60" || event === "warning_10") return "custom";
+    return "custom_voice";
+  }
+  return "tone_voice";
+}
+function soundModeUsesTone(mode) {
+  return mode === "tone" || mode === "tone_voice";
+}
+function soundModeUsesCustom(mode) {
+  return mode === "custom" || mode === "custom_voice";
+}
+function soundModeUsesVoice(mode) {
+  return mode === "voice" || mode === "tone_voice" || mode === "custom_voice";
+}
+// Resolve what one event should do on one screen. The mode chooses
+// the channels; the screen's Sound/Voice opt-ins are master gates.
+// `hasTone`/`hasSpeech` say what this trigger historically
+// produced (tones for level changes/warnings, speech for the
+// announcement events): tone_voice preserves that exactly, while
+// explicit tone-only still beeps for speech-only events and
+// voice/custom+voice speak a default announcement for warnings.
+// A custom mode with a missing assignment falls back to tone.
+function eventSoundPlan(options, event, gates = {}) {
+  const mode = eventSoundMode(options, event);
+  const customId = options?.sounds?.[event] ?? null;
+  const soundOn = !!gates.soundOn;
+  const voiceOn = !!gates.voiceOn;
+  const custom = soundOn && soundModeUsesCustom(mode) && !!customId;
+  const tone = soundOn && gates.toneAllowed !== false && (
+    mode === "tone" ||
+    (mode === "tone_voice" && !!gates.hasTone) ||
+    (soundModeUsesCustom(mode) && !customId)
+  );
+  const voice = voiceOn && soundModeUsesVoice(mode) && !gates.speechSuppressed &&
+    (!!gates.hasSpeech || mode === "voice" || mode === "custom_voice");
+  return { mode, customId, tone, custom, voice };
+}
+
 function seatText(t, player) {
   const size = t.options.seats_per_table;
   if (!player.alive || !player.seat || !size) return "";

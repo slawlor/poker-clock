@@ -2,22 +2,37 @@
 
 ## Unreleased
 
-- **Custom sounds per clock event.** Upload audio clips under
-  Admin → Sounds (MP3/WAV/Ogg/M4A by content sniffing, 5 MiB each,
-  64 sounds / 24 MiB library cap, stored as database blobs like the
-  club logo) and assign them in a profile or during tournament setup
-  to level change, break start/end, 60s and 10s/countdown warnings,
+- **Custom sounds per clock event, with a per-event sound mode.**
+  Upload audio clips under Admin → Sounds (MP3/WAV/Ogg/M4A by content
+  sniffing, 5 MiB each, 64 sounds / 24 MiB library cap, stored as
+  database blobs like the club logo). In a profile or during
+  tournament setup under **Event sounds**, each event (level change,
+  break start/end, 60s and 10s/countdown warnings,
   registration/re-entry closing, bubble, in the money, heads-up,
-  hand-for-hand and winner. A custom sound replaces the built-in
-  tone for its event on Sound-enabled clock screens, is preloaded
-  for delay-free playback, and falls back to the tone if it fails to
-  decode. `options.sound_voice_mode` controls whether voice
-  announcements still speak alongside (`both`, default) or the
-  custom sound plays alone (`sound_only`, for recorded
-  announcements). Sounds travel in exports — referenced sounds with
-  profile/tournament exports, the whole library in all-data exports
-  — with IDs remapped on import; older exports import unchanged.
-  Deleting a sound unassigns it everywhere.
+  hand-for-hand, winner) chooses how it sounds:
+  `options.sound_modes` is `tone_voice` (default), `tone`, `voice`,
+  `custom`, `custom_voice`, or `off`, with the clip assignment in
+  `options.sounds` kept when switching away from a custom mode.
+  Custom modes require an assigned sound. The per-screen Sound/Voice
+  buttons remain master gates (tone/custom need Sound on, voice
+  needs Voice on). Custom clips are preloaded for delay-free
+  playback and fall back to the tone if they fail to decode. Sounds
+  travel in exports — referenced sounds with profile/tournament
+  exports, the whole library in all-data exports — with IDs remapped
+  on import; older exports (including the interim global
+  `sound_voice_mode`) import with modes derived to preserve their
+  audible behaviour. Deleting a sound unassigns it everywhere and
+  falls its events back to tone / tone+voice.
+- **Copy buttons for tournaments and templates.** **Copy tournament**
+  in the control room and on the tournaments list duplicates the
+  settings/structure/options snapshot (including sound assignments
+  and modes) into a fresh scheduled tournament with no entries or
+  results, named "… (copy)", and opens its control room.
+  **Copy** on the profiles list and in the profile editor duplicates
+  a template the same way and opens the copy. Both ask for
+  confirmation first and are admin-only mutations
+  (`POST /api/tournaments/:id/duplicate`,
+  `POST /api/profiles/:id/duplicate`).
 
 ## v0.5.0 — 2026-12-19
 

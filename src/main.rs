@@ -419,6 +419,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tournaments", post(api::create_tournament))
         .route("/api/tournaments/{id}", delete(api::delete_tournament))
         .route(
+            "/api/tournaments/{id}/duplicate",
+            post(api::duplicate_tournament),
+        )
+        .route(
             "/api/tournaments/{id}/desk",
             get(api::arrivals).post(api::desk_action),
         )

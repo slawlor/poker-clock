@@ -102,6 +102,7 @@
   <div class="row" style="justify-content:space-between">
     <h1 id="title" style="margin-bottom:0">Tournament</h1>
     <div class="row">
+      <button id="copy-tournament" onclick="copyTournament()">Copy tournament</button>
       <button id="appearance-button" onclick="editAppearance()" hidden>Clock appearance</button>
       <a class="btn" id="structure-link" target="_blank">Structure sheet</a>
       <a class="btn" id="results-csv-link">Results CSV</a>
@@ -311,6 +312,15 @@ async function act(fn) {
   } catch (e) { err(e); return false; }
 }
 function clock(action) { return act(() => post(`/api/tournaments/${id}/clock`, { action })); }
+async function copyTournament() {
+  const name = state?.name || "this tournament";
+  if (!confirm("Copy tournament \"" + name + "\"? Settings and structure are copied; entries and results are not. The fresh copy opens in the control room.")) return;
+  clearErr();
+  try {
+    const d = await post("/api/tournaments/" + id + "/duplicate");
+    location.href = "/admin/tournaments/" + d.tournament.id;
+  } catch (e) { err(e); }
+}
 function adjust(seconds) { return act(() => post(`/api/tournaments/${id}/clock`, { action: "adjust_seconds", seconds })); }
 function entry(playerId, kind) { return act(() => post(`/api/tournaments/${id}/entries`, { player_id: playerId, kind })); }
 function surrender(playerId, name) {
