@@ -3,8 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -29,7 +34,76 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Build
-        run: cargo build
+        run: cargo build --locked
 
       - name: Test
-        run: cargo test
+        run: cargo test --locked
+
+  binaries:
+    name: Package ${{ matrix.platform }}
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: windows-x86_64
+            runner: windows-latest
+          - platform: macos-arm64
+            runner: macos-15
+          - platform: macos-x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build optimized executable
+        run: cargo build --release --locked
+      - name: Package executable, README and license
+        shell: bash
+        run: |
+          mkdir -p dist
+          name="poker-clock-${{ matrix.platform }}"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp target/release/poker-clock.exe .
+            7z a "dist/$name.zip" poker-clock.exe README.md LICENSE
+          else
+            cp target/release/poker-clock .
+            tar -czf "dist/$name.tar.gz" poker-clock README.md LICENSE
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poker-clock-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish tagged binaries
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: poker-clock-*
+          merge-multiple: true
+          path: dist
+      - name: Publish archives and SHA-256 checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber *.tar.gz *.zip SHA256SUMS
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz *.zip SHA256SUMS
+          fi

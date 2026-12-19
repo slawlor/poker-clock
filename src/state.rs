@@ -176,6 +176,14 @@ fn window_open(enabled: bool, until_level: i64, play_level: i64) -> bool {
     enabled && (until_level == 0 || play_level <= until_level)
 }
 
+pub fn registration_open(t: &Tournament, play_level: i64) -> bool {
+    match t.status.as_str() {
+        "scheduled" => true,
+        "running" | "paused" => window_open(true, t.settings.registration_until_level, play_level),
+        _ => false,
+    }
+}
+
 /// Full live state for a tournament — what clock screens render.
 pub fn tournament_state(conn: &Connection, tournament_id: i64) -> Result<Option<Value>> {
     let Some(t) = db::get_tournament(conn, tournament_id)? else {
@@ -242,6 +250,8 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
     Ok(json!({
         "id": t.id,
         "name": t.name,
+        "options":t.settings.options,
+        "arrival_revision":conn.query_row("SELECT arrival_revision FROM tournaments WHERE id=?1",[t.id],|r|r.get::<_,i64>(0))?,
         "game": t.settings.game,
         "status": t.status,
         "scheduled_at": t.scheduled_at,
@@ -271,6 +281,8 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "average_stack": average_stack,
         "payouts": payouts,
         "places_paid": payouts.len(),
+        "registration_open": registration_open(t, play_level),
+        "registration_until_level": t.settings.registration_until_level,
         "rebuy_open": window_open(t.settings.rebuy_enabled, t.settings.rebuy_until_level, play_level),
         "reentry_open": window_open(t.settings.reentry_enabled, t.settings.reentry_until_level, play_level),
         "addon_enabled": t.settings.addon_enabled,
@@ -283,7 +295,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
 pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(
         "SELECT r.player_id, p.name, p.nickname, r.alive, r.finish_position, \
-                r.payout_cents, r.bounty_cents, r.points, r.eliminated_by_player_id \
+                r.payout_cents, r.bounty_cents, r.points, r.eliminated_by_player_id,r.seat,r.head_cents \
          FROM results r JOIN players p ON p.id = r.player_id \
          WHERE r.tournament_id = ?1 \
          ORDER BY r.alive DESC, r.finish_position ASC, p.name",
@@ -300,12 +312,16 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
                 r.get::<_, i64>(6)?,
                 r.get::<_, f64>(7)?,
                 r.get::<_, Option<i64>>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut out = Vec::new();
-    for (pid, name, nickname, alive, finish, payout, bounty_won, points, elim_by) in base {
+    for (pid, name, nickname, alive, finish, payout, bounty_won, points, elim_by, seat, head) in
+        base
+    {
         let (entries_count, spent, reentries, rebuys, addons): (i64, i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT COUNT(*), COALESCE(SUM(amount_cents),0), \
@@ -328,6 +344,7 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
         )?;
         out.push(json!({
             "player_id": pid,
+            "seat":seat, "head_cents":head,
             "name": name,
             "nickname": nickname,
             "alive": alive != 0,

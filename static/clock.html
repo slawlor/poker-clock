@@ -15,14 +15,14 @@
   body {
     margin: 0; background: var(--bg); color: var(--text);
     font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    overflow: hidden;
+    overflow: auto;
   }
   .wrap {
-    height: 100vh; display: grid;
+    min-height: 100vh; display: grid;
     grid-template-rows: auto 1fr auto;
     padding: 2.2vh 3vw; gap: 1.5vh;
   }
-  .top { display: flex; justify-content: space-between; align-items: baseline; gap: 2rem; }
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
   .tname { font-size: clamp(1.4rem, 3.4vw, 2.6rem); font-weight: 700; }
   .tname .game { color: var(--muted); font-weight: 500; }
   .status {
@@ -32,12 +32,13 @@
   }
   .status.running { color: var(--accent); border-color: var(--accent); }
   .status.paused { color: var(--warn); border-color: var(--warn); }
-  .mid { display: grid; grid-template-columns: 1fr 340px; gap: 3vw; min-height: 0; }
+  .mid { position: relative; display: grid; grid-template-columns: 1fr 340px; gap: 3vw; min-height: 0; }
   @media (max-width: 900px) { .mid { grid-template-columns: 1fr; } .side { display: none; } }
   .main { display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; }
   .level { font-size: clamp(1.3rem, 3vw, 2.4rem); color: var(--muted); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
   .countdown {
-    font-size: clamp(6rem, 22vw, 19rem); font-weight: 800; line-height: 1.02;
+    color: var(--timer, var(--text));
+    font-size: min(21vw,28vh); font-weight: 800; line-height: 1.02;
     font-variant-numeric: tabular-nums; letter-spacing: -0.01em;
   }
   .countdown.low { color: var(--warn); }
@@ -48,6 +49,7 @@
   .next b { color: var(--text); }
   .break-note { font-size: clamp(1.4rem, 3vw, 2.4rem); color: var(--warn); font-weight: 700; }
   .side {
+    position: absolute; right: 0; width: 340px; top: 0; bottom: 0;
     background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
     padding: 1.2rem 1.3rem; overflow-y: auto;
   }
@@ -73,12 +75,23 @@
   .stat .k { color: var(--muted); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.07em; margin-top: 0.15rem; }
   .conn { position: fixed; bottom: 10px; right: 14px; color: var(--muted); font-size: 0.85rem; }
   .conn.bad { color: var(--danger); }
+  body[data-theme="felt"] { --panel:#104638; --border:#286353; --muted:#b0cfbf; }
+  body[data-theme="plum"] { --panel:#351944; --border:#563264; --muted:#cdb3da; }
+  body[data-theme="light"] { --panel:white; --text:#131b2a; --border:#ced5df; --muted:#465066; --warn:#9a5100; --danger:#bb1731; }
+  #sound { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:2rem; padding:.5rem .9rem; cursor:pointer; white-space:nowrap; }
+  #brand { color:var(--accent); font-size:clamp(.85rem,1.4vw,1.4rem); letter-spacing:.08em; }
+  #milestones, #chip-info { font-size:clamp(1rem,1.6vw,1.6rem); margin-top:.65rem; color:var(--muted); }
+  #chip-info { color:var(--warn); }
+  .top > div:first-child { flex:1; overflow-wrap:anywhere; }
+  @media (max-width:900px) { .top { flex-wrap:wrap; } .top > div:first-child { flex-basis:100%; } }
+  @media (max-height:800px) { .stat { padding:.45rem; } .next { margin-top:.4rem; font-size:1.12rem; } .countdown { font-size:min(20vw,24vh); } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="top">
-    <div class="tname" id="tname">Loading…</div>
+    <div><div id="brand"></div><div class="tname" id="tname">Loading…</div></div>
+    <button id="sound" onclick="toggleSound()">Sound off</button>
     <div class="status" id="status">—</div>
   </div>
   <div class="mid">
@@ -89,6 +102,8 @@
       <div class="blinds" id="blinds">—</div>
       <div class="ante" id="ante"></div>
       <div class="next" id="next"></div>
+      <div id="milestones"></div>
+      <div id="chip-info"></div>
     </div>
     <aside class="side">
       <h3>Payouts</h3>
@@ -120,6 +135,9 @@ let serverSkewMs = 0;    // server_now - local now, in ms
 function render() {
   if (!state) return;
   const t = state;
+  paintClock(document.body, t.options);
+  document.getElementById("brand").textContent = t.options.brand;
+  document.getElementById("chip-info").textContent = chipText(t);
   document.title = t.name + " — Clock";
   document.getElementById("tname").innerHTML =
     esc(t.name) + ' <span class="game">' + esc(t.game) + "</span>";
@@ -151,15 +169,18 @@ function render() {
   const nextEl = document.getElementById("next");
   if (t.next_level) {
     nextEl.innerHTML = "Next: <b>" + (t.next_level.is_break
-      ? "Break (" + Math.round(t.next_level.duration_secs / 60) + " min)"
+      ? "Break (" + durationText(t.next_level.duration_secs) + ")"
       : blindsText(t.next_level)) + "</b>";
   } else {
     nextEl.innerHTML = "Final level";
   }
-  const extras = [];
-  if (t.reentry_open) extras.push("re-entry open");
-  if (t.rebuy_open) extras.push("rebuys open");
-  if (extras.length) nextEl.innerHTML += ' <span style="color:var(--accent)">· ' + extras.join(" · ") + "</span>";
+  if (t.status !== "finished" && t.status !== "cancelled") {
+    const color = t.registration_open ? "var(--accent)" : "var(--warn)";
+    const extras = [`<span style="color:${color}">${registrationText(t)}</span>`];
+    if (t.reentry_open) extras.push("re-entry open");
+    if (t.rebuy_open) extras.push("rebuys open");
+    nextEl.innerHTML += "<br>" + extras.join(" · ");
+  }
 
   document.getElementById("s-players").textContent = t.players_remaining;
   document.getElementById("s-entries").textContent =
@@ -171,7 +192,7 @@ function render() {
   if (t.bounty_cents > 0) {
     bw.style.display = "";
     document.getElementById("s-bounty").textContent =
-      money(t.bounty_pool_cents) + " (" + money(t.bounty_cents) + " ea)";
+      money(t.bounty_pool_cents) + (t.options.progressive ? " · PKO" : " (" + money(t.bounty_cents) + " ea)");
   } else {
     bw.style.display = "none";
   }
@@ -191,8 +212,8 @@ function render() {
 
   document.querySelector("#players tbody").innerHTML = t.players.length
     ? t.players.map(p => `<tr class="${p.alive ? "" : "busted"}">
-        <td>${p.finish_position ? ordinal(p.finish_position) + " · " : ""}${esc(p.name)}${p.bounties_won ? " 🎯×" + p.bounties_won : ""}</td>
-        <td class="amt">${p.alive ? "" : (p.payout_cents ? money(p.payout_cents) : "")}</td>
+        <td>${p.finish_position ? ordinal(p.finish_position) + " · " : ""}${esc(p.name)} <small>${seatText(t,p)}</small>${p.bounties_won ? " 🎯×" + p.bounties_won : ""}</td>
+        <td class="amt">${p.alive ? (t.options.progressive ? money(p.head_cents) : "") : (p.payout_cents ? money(p.payout_cents) : "")}</td>
       </tr>`).join("")
     : `<tr><td style="color:var(--muted)">No players yet</td></tr>`;
 
@@ -204,6 +225,38 @@ function ordinal(n) {
   return n + (s[(v - 20) % 10] || s[v] || s[0]);
 }
 
+// A user gesture unlocks audio on this display only.
+let audio, sound = false, previousRow, previousSeconds;
+function tone(hz, length) {
+  if (!sound) return;
+  const oscillator = audio.createOscillator(), gain = audio.createGain();
+  oscillator.frequency.value = hz;
+  oscillator.connect(gain).connect(audio.destination);
+  gain.gain.setValueAtTime(0.18, audio.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + length);
+  oscillator.start();
+  oscillator.stop(audio.currentTime + length);
+}
+async function toggleSound() {
+  const button = document.getElementById("sound");
+  try {
+    audio ??= new AudioContext();
+    await audio.resume();
+    sound = !sound;
+    button.textContent = sound ? "Sound on" : "Sound off";
+    tone(660, .3);
+  } catch { button.textContent = "Audio unavailable"; }
+}
+function clockCues(seconds) {
+  const row = state.current_level?.level_no;
+  if (state.status === "running" && previousRow !== undefined) {
+    if (row !== previousRow) tone(880, 1.2);
+    else if (seconds < previousSeconds && [60,10,5,4,3,2,1].includes(seconds)) tone(440,.25);
+  }
+  previousRow = row;
+  previousSeconds = seconds;
+}
+
 function tickCountdown() {
   if (!state) return;
   let remaining = state.seconds_remaining;
@@ -211,6 +264,8 @@ function tickCountdown() {
     const serverNowMs = Date.now() + serverSkewMs;
     remaining = Math.max(0, state.level_ends_at - serverNowMs / 1000);
   }
+  clockCues(Math.ceil(remaining));
+  document.getElementById("milestones").textContent = milestones(state, remaining);
   const el = document.getElementById("countdown");
   el.textContent = mmss(Math.ceil(remaining));
   el.className = "countdown" +

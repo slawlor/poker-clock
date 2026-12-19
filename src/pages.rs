@@ -37,6 +37,14 @@ pub async fn app_js() -> Response {
         .into_response()
 }
 
+pub async fn structure_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/structure.js"),
+    )
+        .into_response()
+}
+
 /// Admin pages: redirect to the PIN login when a PIN is configured and the
 /// cookie is missing/wrong.
 macro_rules! admin_page {
@@ -51,6 +59,7 @@ macro_rules! admin_page {
     };
 }
 
+admin_page!(admin_data, "admin_data.html");
 admin_page!(admin_home, "admin.html");
 admin_page!(admin_players, "admin_players.html");
 admin_page!(admin_profiles, "admin_profiles.html");

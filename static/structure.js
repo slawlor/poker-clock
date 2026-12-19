@@ -1,0 +1,251 @@
+// Shared by the profile editor and one-off tournament setup.
+document.getElementById("structure-editor").innerHTML = `
+  <section class="card">
+    <h2 style="margin-top:0">Late registration</h2>
+    <div class="field">
+      <label for="registration">First buy-ins</label>
+      <select id="registration" onchange="updateCutoff()"></select>
+    </div>
+    <p class="muted">A level cutoff includes the break that follows it. Re-entries have their own cutoff.</p>
+    <details id="amount-settings">
+      <summary>Buy-in, starting stack and extra entries</summary>
+      <div class="form-grid" style="margin-top:1rem">
+        <div class="field"><label>Buy-in ($)</label><input id="f-buyin" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Starting stack</label><input id="f-stack" type="number" step="1" min="0"></div>
+        <div class="field"><label>Bounty portion of buy-in ($, 0 = none)</label><input id="f-bounty" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Promo portion of buy-in ($, 0 = none)</label><input id="f-promo" type="number" step="0.01" min="0"></div>
+      </div>
+      <div class="check"><input id="progressive" type="checkbox"><label for="progressive">Progressive knockout · half cash, half added to the winner’s bounty</label></div>
+      <h2 style="margin-top:0">Re-entry / rebuy / add-on</h2>
+      <div class="check"><input type="checkbox" id="f-reentry-on"><label for="f-reentry-on">Re-entries allowed</label></div>
+      <div class="form-grid">
+        <div class="field"><label>Re-entry cost ($)</label><input id="f-reentry-cost" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Re-entry chips</label><input id="f-reentry-chips" type="number" step="1" min="0"></div>
+        <div class="field"><label>Max re-entries per player (0 = unlimited)</label><input id="f-reentry-max" type="number" min="0"></div>
+        <div class="field"><label>Re-entry through level (play levels, breaks don't count; 0 = no limit)</label><input id="f-reentry-until" type="number" min="0"></div>
+      </div>
+      <div class="check"><input type="checkbox" id="f-rebuy-on"><label for="f-rebuy-on">Rebuys allowed</label></div>
+      <div class="form-grid">
+        <div class="field"><label>Rebuy cost ($)</label><input id="f-rebuy-cost" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Rebuy chips</label><input id="f-rebuy-chips" type="number" step="1" min="0"></div>
+        <div class="field"><label>Max rebuys per player (0 = unlimited)</label><input id="f-rebuy-max" type="number" min="0"></div>
+        <div class="field"><label>Rebuy through level (play levels, breaks don't count; 0 = no limit)</label><input id="f-rebuy-until" type="number" min="0"></div>
+      </div>
+      <div class="check"><input type="checkbox" id="f-addon-on"><label for="f-addon-on">Add-on allowed (once per player)</label></div>
+      <div class="form-grid">
+        <div class="field"><label>Add-on cost ($)</label><input id="f-addon-cost" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Add-on chips</label><input id="f-addon-chips" type="number" step="1" min="0"></div>
+      </div>
+    </details>
+  </section>
+  <details class="card">
+    <summary>Tables, chip colours and clock appearance</summary>
+    <div class="form-grid" style="margin-top:1rem">
+      <div class="field"><label for="seat-size">Automatic seating</label><select id="seat-size">
+        <option value="0">Off</option>
+        ${Array.from({length:11},(_,i)=>`<option value="${i+2}">${i+2} seats per table</option>`).join("")}
+      </select></div>
+    </div>
+    ${appearanceFields()}
+    <p class="muted">Schedule colour-ups after a play level. Zero keeps the chip in play.</p>
+    <div id="chip-rows"></div>
+    <button class="small" type="button" onclick="addChip()">+ Denomination</button>
+  </details>
+  <details class="card">
+    <summary>Blind structure · <span class="muted" id="structure-summary"></span></summary>
+    <div class="row" style="margin:1rem 0">
+      <label for="all-minutes">Minutes per play level</label>
+      <input style="width:6rem" id="all-minutes" type="number" step="any" min="0.01">
+      <button type="button" class="small" onclick="applyMinutes()">Apply to all except breaks</button>
+    </div>
+    <button type="button" class="small" onclick="equalBlinds()">Pot-limit · match small blind to big blind and clear antes</button>
+    <div style="overflow-x:auto">
+      <table style="min-width:700px">
+        <thead><tr><th>Level</th><th>Small blind</th><th>Big blind</th><th>Ante</th><th>Minutes</th><th>Break</th><th></th></tr></thead>
+        <tbody id="levels"></tbody>
+      </table>
+    </div>
+    <div class="row" style="margin-top:0.8rem">
+      <button type="button" class="small" onclick="addLevel(false)">+ Level</button>
+      <button type="button" class="small" onclick="addLevel(true)">+ Break</button>
+    </div>
+  </details>`;
+
+let levels = [];
+
+function equalBlinds() {
+  for (const l of levels) {
+    if (l.is_break) continue;
+    l.small_blind = l.big_blind;
+    l.ante = 0;
+  }
+  renderLevels();
+}
+
+function addChip(chip = {value:"",color:"",remove_after:0}) {
+  const row = document.createElement("div");
+  row.className = "row";
+  row.style.marginBottom = "0.8rem";
+  row.innerHTML = `
+    <label>Value<input type="number" required min="1" value="${chip.value}"></label>
+    <label>Colour<input required maxlength="32" value="${esc(chip.color)}"></label>
+    <label>Remove after level<input type="number" required min="0" value="${chip.remove_after}"></label>
+    <button type="button" class="small danger" onclick="this.parentNode.remove()">Remove</button>`;
+  document.getElementById("chip-rows").appendChild(row);
+}
+
+
+function levelRow(l, i, number) {
+  const dis = l.is_break ? "disabled" : "";
+  return `<tr data-i="${i}">
+    <td>${l.is_break ? "Break" : number}</td>
+    <td><input type="number" min="0" required value="${l.small_blind}" ${dis} oninput="upd(${i},'small_blind',this.value)"></td>
+    <td><input type="number" min="1" required value="${l.big_blind}" ${dis} oninput="upd(${i},'big_blind',this.value)"></td>
+    <td><input type="number" min="0" required value="${l.ante}" ${dis} oninput="upd(${i},'ante',this.value)"></td>
+    <td><input type="number" required min="0.01" step="any" value="${l.duration_secs / 60}" oninput="upd(${i},'minutes',this.value)"></td>
+    <td><input type="checkbox" ${l.is_break ? "checked" : ""} oninput="upd(${i},'is_break',this.checked)" style="width:auto"></td>
+    <td class="num" style="white-space:nowrap">
+      <button type="button" class="small" onclick="move(${i},-1)" ${i === 0 ? "disabled" : ""}>↑</button>
+      <button type="button" class="small" onclick="move(${i},1)" ${i === levels.length - 1 ? "disabled" : ""}>↓</button>
+      <button type="button" class="small danger" onclick="removeLevel(${i})">✕</button>
+    </td>
+  </tr>`;
+}
+
+function renderLevels(cutoff) {
+  let count = 0;
+  document.getElementById("levels").innerHTML = levels.map((l, i) =>
+    levelRow(l, i, l.is_break ? null : ++count)).join("");
+  updateCutoff(cutoff);
+  updateSummary();
+}
+
+function updateCutoff(previous = Number(document.getElementById("registration").value)) {
+  const cutoff = document.getElementById("registration");
+  const count = levels.filter(l => !l.is_break).length;
+  cutoff.innerHTML = '<option value="-1">Close at start</option><option value="0">No cutoff</option>';
+  for (let n = 1; n <= count; n++) {
+    cutoff.add(new Option("Through level " + n + (n === count ? " (final level)" : ""), n));
+  }
+  if (previous > count) cutoff.add(new Option("Level " + previous + " removed — choose again", previous));
+  cutoff.value = previous;
+  cutoff.setCustomValidity(previous > count ? "Choose a cutoff within the remaining levels." : "");
+}
+
+function updateSummary() {
+  const total = levels.reduce((a, l) => a + l.duration_secs, 0);
+  const play = levels.filter(l => !l.is_break).length;
+  document.getElementById("structure-summary").textContent =
+    play + " levels · " + (levels.length - play) + " breaks · " +
+    Math.floor(total / 3600) + "h " + Math.floor(total % 3600 / 60) + "m" +
+    (total % 60 ? " " + total % 60 + "s" : "");
+}
+
+function upd(i, field, value) {
+  if (field === "is_break") {
+    levels[i].is_break = value;
+    renderLevels();
+  } else if (field === "minutes") {
+    levels[i].duration_secs = Math.round(Number(value) * 60);
+    updateSummary();
+  } else {
+    levels[i][field] = Number(value);
+  }
+}
+
+function applyMinutes() {
+  const input = document.getElementById("all-minutes");
+  if (!input.reportValidity() || !input.value) return;
+  for (const l of levels) {
+    if (!l.is_break) l.duration_secs = Math.round(input.valueAsNumber * 60);
+  }
+  renderLevels();
+}
+
+function move(i, dir) {
+  const j = i + dir;
+  if (j < 0 || j >= levels.length) return;
+  [levels[i], levels[j]] = [levels[j], levels[i]];
+  renderLevels();
+}
+function removeLevel(i) { levels.splice(i, 1); renderLevels(); }
+function addLevel(isBreak) {
+  const lastPlay = [...levels].reverse().find(l => !l.is_break);
+  levels.push(isBreak
+    ? { small_blind: 0, big_blind: 0, ante: 0, duration_secs: 600, is_break: true }
+    : {
+        small_blind: lastPlay ? lastPlay.big_blind * (lastPlay.small_blind === lastPlay.big_blind ? 2 : 1) : 100,
+        big_blind: lastPlay ? lastPlay.big_blind * 2 : 200,
+        ante: lastPlay ? lastPlay.ante : 0,
+        duration_secs: lastPlay ? lastPlay.duration_secs : 1200,
+        is_break: false,
+      });
+  renderLevels();
+}
+
+function loadStructure(p) {
+  const set = (id, v) => document.getElementById(id).value = v;
+  const check = (id, v) => document.getElementById(id).checked = !!v;
+  const options = p.options || {};
+  check("progressive", options.progressive);
+  loadAppearance(options);
+  set("seat-size", options.seats_per_table || 0);
+  document.getElementById("chip-rows").innerHTML = "";
+  (options.chips || []).forEach(addChip);
+  set("f-buyin", centsToDollars(p.buyin_cents));
+  set("f-stack", p.starting_stack);
+  set("f-bounty", centsToDollars(p.bounty_cents));
+  set("f-promo", centsToDollars(p.promo_cents || 0));
+  check("f-reentry-on", p.reentry_enabled);
+  set("f-reentry-cost", centsToDollars(p.reentry_cost_cents));
+  set("f-reentry-chips", p.reentry_chips);
+  set("f-reentry-max", p.reentry_max);
+  set("f-reentry-until", p.reentry_until_level);
+  check("f-rebuy-on", p.rebuy_enabled);
+  set("f-rebuy-cost", centsToDollars(p.rebuy_cost_cents));
+  set("f-rebuy-chips", p.rebuy_chips);
+  set("f-rebuy-max", p.rebuy_max);
+  set("f-rebuy-until", p.rebuy_until_level);
+  check("f-addon-on", p.addon_enabled);
+  set("f-addon-cost", centsToDollars(p.addon_cost_cents));
+  set("f-addon-chips", p.addon_chips);
+
+  levels = p.levels.map(l => ({ ...l }));
+  set("all-minutes", "");
+  renderLevels(p.registration_until_level ?? 0);
+}
+
+function structureValues() {
+  const val = id => document.getElementById(id).value;
+  const num = id => Number(val(id));
+  const on = id => document.getElementById(id).checked;
+  return {
+    options: {
+      progressive: on("progressive"), seats_per_table: num("seat-size"),
+      ...appearanceValues(),
+      chips: Array.from(document.getElementById("chip-rows").children, row => {
+        const [value, color, after] = row.querySelectorAll("input");
+        return {value:value.valueAsNumber, color:color.value.trim(), remove_after:after.valueAsNumber};
+      }),
+    },
+    registration_until_level: num("registration"),
+    buyin_cents: dollarsToCents(val("f-buyin")),
+    starting_stack: num("f-stack"),
+    bounty_cents: dollarsToCents(val("f-bounty")),
+    promo_cents: dollarsToCents(val("f-promo")),
+    reentry_enabled: on("f-reentry-on"),
+    reentry_cost_cents: dollarsToCents(val("f-reentry-cost")),
+    reentry_chips: num("f-reentry-chips"),
+    reentry_max: num("f-reentry-max"),
+    reentry_until_level: num("f-reentry-until"),
+    rebuy_enabled: on("f-rebuy-on"),
+    rebuy_cost_cents: dollarsToCents(val("f-rebuy-cost")),
+    rebuy_chips: num("f-rebuy-chips"),
+    rebuy_max: num("f-rebuy-max"),
+    rebuy_until_level: num("f-rebuy-until"),
+    addon_enabled: on("f-addon-on"),
+    addon_cost_cents: dollarsToCents(val("f-addon-cost")),
+    addon_chips: num("f-addon-chips"),
+    levels,
+  };
+}

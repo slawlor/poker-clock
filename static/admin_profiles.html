@@ -22,6 +22,10 @@ document.getElementById("nav").innerHTML = nav("Profiles");
 
 function rulesSummary(p) {
   const bits = [];
+  if (p.registration_until_level === -1) bits.push("Registration closes at start");
+  if (p.registration_until_level > 0) bits.push("Registration through L" + p.registration_until_level);
+  if (p.options.seats_per_table) bits.push(p.options.seats_per_table + " seats per table");
+  if (p.options.progressive) bits.push("Progressive knockout");
   if (p.bounty_cents > 0) bits.push(money(p.bounty_cents) + " bounty");
   if (p.promo_cents > 0) bits.push(money(p.promo_cents) + " promo");
   if (p.reentry_enabled) bits.push("re-entry " + money(p.reentry_cost_cents) +
@@ -32,6 +36,14 @@ function rulesSummary(p) {
     (p.rebuy_until_level ? " thru L" + p.rebuy_until_level : ""));
   if (p.addon_enabled) bits.push("add-on " + money(p.addon_cost_cents));
   return bits.join(" · ") || "freezeout";
+}
+
+function scheduleSummary(p) {
+  const play = p.levels.filter(l => !l.is_break);
+  const durations = new Set(play.map(l => l.duration_secs));
+  const timing = durations.size === 1 ? durationText(play[0].duration_secs) + " each" : "variable timing";
+  const equal = play.every(l => l.small_blind === l.big_blind && !l.ante);
+  return play.length + " levels · " + timing + (equal ? " · equal blinds, no ante" : "");
 }
 
 async function load() {
@@ -48,13 +60,12 @@ async function load() {
           <div class="row">
             <a class="btn small" href="/admin/profiles/${p.id}">Edit</a>
             <button class="small" onclick="duplicate(${p.id})">Duplicate</button>
-            <button class="small danger" onclick="remove(${p.id}, ${JSON.stringify(p.name)})">Delete</button>
+            <button class="small danger" onclick="remove(${p.id}, ${esc(JSON.stringify(p.name))})">Delete</button>
           </div>
         </div>
         <p style="margin:0.5rem 0 0">
           ${money(p.buyin_cents)} buy-in · ${chips(p.starting_stack)} stack · ${esc(rulesSummary(p))}
-          <span class="muted">· ${p.levels.filter(l => !l.is_break).length} levels,
-          ${p.levels.length && p.levels[0].duration_secs ? Math.round(p.levels.find(l => !l.is_break).duration_secs / 60) : "?"} min each</span>
+          <span class="muted">· ${scheduleSummary(p)}</span>
         </p>
         ${p.notes ? `<p class="muted" style="margin:0.3rem 0 0">${esc(p.notes)}</p>` : ""}
       </section>`).join("");

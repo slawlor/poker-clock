@@ -19,6 +19,8 @@
         <div class="field"><label>Name (blank = profile name)</label><input id="f-name"></div>
         <div class="field"><label>Date</label><input id="f-date" type="date"></div>
       </div>
+      <p class="muted">Changes apply to this tournament only. Selecting another profile resets the settings below.</p>
+      <div id="structure-editor"></div>
       <p class="error" id="error"></p>
       <button class="primary" type="submit">Create tournament</button>
     </form>
@@ -29,6 +31,7 @@
   </section>
 </main>
 <script src="/static/app.js"></script>
+<script src="/static/structure.js"></script>
 <script>
 document.getElementById("nav").innerHTML = nav("Tournaments");
 
@@ -36,6 +39,9 @@ async function loadForm() {
   const [profiles, seasons] = await Promise.all([api("/api/profiles"), api("/api/seasons")]);
   document.getElementById("f-profile").innerHTML = profiles.profiles.map(p =>
     `<option value="${p.id}">${esc(p.name)} — ${money(p.buyin_cents)} ${esc(p.game)}</option>`).join("");
+  const selector = document.getElementById("f-profile");
+  selector.onchange = () => loadStructure(profiles.profiles[selector.selectedIndex]);
+  if (selector.selectedIndex >= 0) selector.onchange();
   document.getElementById("f-season").innerHTML =
     `<option value="">No season</option>` + seasons.seasons.map(s =>
       `<option value="${s.id}">${esc(s.name)}</option>`).join("");
@@ -72,6 +78,7 @@ document.getElementById("form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const seasonVal = document.getElementById("f-season").value;
   const body = {
+    ...structureValues(),
     profile_id: parseInt(document.getElementById("f-profile").value),
     season_id: seasonVal ? parseInt(seasonVal) : null,
     name: document.getElementById("f-name").value,

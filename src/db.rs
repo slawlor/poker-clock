@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,10 @@ pub fn open(path: &str) -> Result<Connection> {
          PRAGMA foreign_keys = ON;",
     )?;
     migrate(&conn)?;
-    seed(&conn)?;
+    let tx = conn.unchecked_transaction()?;
+    seed(&tx)?;
+    upgrade_pot_limit_templates(&tx)?;
+    tx.commit()?;
     Ok(conn)
 }
 
@@ -163,6 +166,14 @@ fn migrate(conn: &Connection) -> Result<()> {
             UNIQUE(tournament_id, player_id)
         );
 
+        CREATE TABLE IF NOT EXISTS arrivals (
+            id INTEGER PRIMARY KEY,
+            tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+            player_id INTEGER NOT NULL REFERENCES players(id),
+            waiting INTEGER NOT NULL,
+            UNIQUE(tournament_id, player_id)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_entries_tournament ON entries(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);
@@ -170,8 +181,22 @@ fn migrate(conn: &Connection) -> Result<()> {
         "#,
     )?;
     // Columns added after the first release: add them to pre-existing DBs.
-    add_column_if_missing(conn, "profiles", "promo_cents")?;
-    add_column_if_missing(conn, "tournaments", "promo_cents")?;
+    for table in ["profiles", "tournaments"] {
+        add_column_if_missing(conn, table, "promo_cents")?;
+        add_column_if_missing(conn, table, "registration_until_level")?;
+        add_column_if_missing(conn, table, "options")?;
+    }
+    for col in ["seat", "head_cents", "bust_order"] {
+        add_column_if_missing(conn, "results", col)?;
+    }
+    add_column_if_missing(conn, "bounty_events", "carried_cents")?;
+    add_column_if_missing(conn, "tournaments", "arrival_revision")?;
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS arrival_insert AFTER INSERT ON arrivals BEGIN
+        UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=NEW.tournament_id; END;
+        CREATE TRIGGER IF NOT EXISTS arrival_update AFTER UPDATE ON arrivals BEGIN
+        UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=NEW.tournament_id; END;
+        CREATE TRIGGER IF NOT EXISTS arrival_delete AFTER DELETE ON arrivals BEGIN
+        UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=OLD.tournament_id; END;")?;
     Ok(())
 }
 
@@ -183,8 +208,13 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !names.iter().any(|n| n == column) {
+        let definition = if column == "options" {
+            "TEXT NOT NULL DEFAULT '{}'"
+        } else {
+            "INTEGER NOT NULL DEFAULT 0"
+        };
         conn.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
         ))?;
     }
     Ok(())
@@ -194,7 +224,7 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
 // Row types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Player {
     pub id: i64,
     pub name: String,
@@ -205,19 +235,48 @@ pub struct Player {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Level {
+    #[serde(default)]
     pub level_no: i64,
+    #[serde(default)]
     pub small_blind: i64,
+    #[serde(default)]
     pub big_blind: i64,
+    #[serde(default)]
     pub ante: i64,
     pub duration_secs: i64,
+    #[serde(default)]
     pub is_break: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Options {
+    pub progressive: bool,
+    pub seats_per_table: usize,
+    pub brand: String,
+    pub theme: String,
+    pub accent: String,
+    pub background: String,
+    pub countdown: String,
+    pub chips: Vec<Denomination>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Denomination {
+    pub value: i64,
+    pub color: String,
+    /// Remove after this play level, or keep in play when zero.
+    pub remove_after: i64,
+}
+
 /// Settings shared by profiles and tournament snapshots.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    pub options: Options,
+    /// -1 closes at start, 0 is unlimited, positive values count play levels.
+    pub registration_until_level: i64,
     pub game: String,
     pub buyin_cents: i64,
     pub starting_stack: i64,
@@ -245,6 +304,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            options: Options::default(),
+            registration_until_level: 0,
             game: "NLHE".into(),
             buyin_cents: 10_000,
             starting_stack: 20_000,
@@ -269,45 +330,7 @@ impl Default for Settings {
     }
 }
 
-impl Settings {
-    /// Parse from a JSON request body, falling back to defaults per field.
-    pub fn from_json(v: &Value) -> Settings {
-        let d = Settings::default();
-        let i = |k: &str, dv: i64| v.get(k).and_then(|x| x.as_i64()).unwrap_or(dv);
-        let b = |k: &str, dv: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(dv);
-        Settings {
-            game: v
-                .get("game")
-                .and_then(|x| x.as_str())
-                .unwrap_or(&d.game)
-                .to_string(),
-            buyin_cents: i("buyin_cents", d.buyin_cents),
-            starting_stack: i("starting_stack", d.starting_stack),
-            bounty_cents: i("bounty_cents", d.bounty_cents),
-            promo_cents: i("promo_cents", d.promo_cents),
-            rebuy_enabled: b("rebuy_enabled", d.rebuy_enabled),
-            rebuy_cost_cents: i("rebuy_cost_cents", d.rebuy_cost_cents),
-            rebuy_chips: i("rebuy_chips", d.rebuy_chips),
-            rebuy_max: i("rebuy_max", d.rebuy_max),
-            rebuy_until_level: i("rebuy_until_level", d.rebuy_until_level),
-            reentry_enabled: b("reentry_enabled", d.reentry_enabled),
-            reentry_cost_cents: i("reentry_cost_cents", d.reentry_cost_cents),
-            reentry_chips: i("reentry_chips", d.reentry_chips),
-            reentry_max: i("reentry_max", d.reentry_max),
-            reentry_until_level: i("reentry_until_level", d.reentry_until_level),
-            addon_enabled: b("addon_enabled", d.addon_enabled),
-            addon_cost_cents: i("addon_cost_cents", d.addon_cost_cents),
-            addon_chips: i("addon_chips", d.addon_chips),
-            payout_structure: v
-                .get("payout_structure")
-                .cloned()
-                .unwrap_or(d.payout_structure),
-            points_formula: v.get("points_formula").cloned().unwrap_or(d.points_formula),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub id: i64,
     pub name: String,
@@ -317,7 +340,7 @@ pub struct Profile {
     pub levels: Vec<Level>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Season {
     pub id: i64,
     pub name: String,
@@ -327,7 +350,7 @@ pub struct Season {
     pub best_n_results: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tournament {
     pub id: i64,
     pub profile_id: Option<i64>,
@@ -351,11 +374,19 @@ pub struct Tournament {
 const SETTINGS_COLS: &str = "game, buyin_cents, starting_stack, bounty_cents, promo_cents, \
     rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
     reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
-    addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula";
+    addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options";
 
 fn settings_from_row(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<Settings> {
     let parse = |s: String| serde_json::from_str(&s).unwrap_or_else(|_| json!({}));
     Ok(Settings {
+        options: serde_json::from_str(&row.get::<_, String>(offset + 21)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                offset + 21,
+                rusqlite::types::Type::Text,
+                Box::new(e),
+            )
+        })?,
+        registration_until_level: row.get(offset + 20)?,
         game: row.get(offset)?,
         buyin_cents: row.get(offset + 1)?,
         starting_stack: row.get(offset + 2)?,
@@ -537,11 +568,11 @@ pub fn get_tournament(conn: &Connection, id: i64) -> Result<Option<Tournament>> 
             scheduled_at: r.get(4)?,
             status: r.get(5)?,
             settings: settings_from_row(r, 6)?,
-            current_level: r.get(26)?,
-            level_ends_at: r.get(27)?,
-            paused_remaining_secs: r.get(28)?,
-            created_at: r.get(29)?,
-            finished_at: r.get(30)?,
+            current_level: r.get(28)?,
+            level_ends_at: r.get(29)?,
+            paused_remaining_secs: r.get(30)?,
+            created_at: r.get(31)?,
+            finished_at: r.get(32)?,
         })),
         None => Ok(None),
     }
@@ -641,8 +672,8 @@ fn insert_profile(
         "INSERT INTO profiles (name, notes, game, buyin_cents, starting_stack, bounty_cents, \
          promo_cents, rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
          reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
-         addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+         addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
         params![
             name,
             notes,
@@ -666,6 +697,7 @@ fn insert_profile(
             s.addon_chips,
             s.payout_structure.to_string(),
             s.points_formula.to_string(),
+            s.registration_until_level,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -677,6 +709,66 @@ fn insert_profile(
         )?;
     }
     Ok(id)
+}
+
+// Upgrade stock schedules once. An edited level or break makes the whole
+// schedule custom. Tournament snapshots are never touched.
+fn upgrade_pot_limit_templates(conn: &Connection) -> Result<()> {
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 1 {
+        return Ok(());
+    }
+    let original = gpb_structure();
+    let profiles = list_profiles(conn)?;
+    for p in &profiles {
+        if !matches!(
+            (p.name.as_str(), p.settings.game.as_str()),
+            ("GPB PLO $100 Re-Entry" | "GPB PLO $120 Bounty", "PLO")
+                | ("Drawmaha $100", "Drawmaha")
+        ) {
+            continue;
+        }
+        if p.levels
+            .iter()
+            .map(|l| {
+                (
+                    l.small_blind,
+                    l.big_blind,
+                    l.ante,
+                    l.duration_secs,
+                    l.is_break,
+                )
+            })
+            .eq(original.iter().copied())
+        {
+            conn.execute("UPDATE profile_levels SET small_blind=big_blind,ante=0 WHERE profile_id=?1 AND is_break=0",[p.id])?;
+        }
+    }
+    if !profiles.iter().any(|p| p.name == "PLO5 $100") {
+        insert_plo5(conn)?;
+    }
+    conn.pragma_update(None, "user_version", 1)?;
+    Ok(())
+}
+
+fn pot_limit_structure() -> Vec<SeedLevel> {
+    gpb_structure()
+        .into_iter()
+        .map(|(_, bb, _, duration, is_break)| (bb, bb, 0, duration, is_break))
+        .collect()
+}
+
+fn insert_plo5(conn: &Connection) -> Result<()> {
+    let settings = Settings {
+        game: "PLO5".into(),
+        starting_stack: 25000,
+        reentry_enabled: true,
+        reentry_chips: 25000,
+        reentry_cost_cents: 10000,
+        reentry_until_level: 7,
+        ..Settings::default()
+    };
+    insert_profile(conn,"PLO5 $100","Five-card pot-limit Omaha. Equal blinds, no ante, 18-minute levels and re-entry through level 7.",&settings,&pot_limit_structure())?;
+    Ok(())
 }
 
 fn seed(conn: &Connection) -> Result<()> {
@@ -703,6 +795,7 @@ fn seed(conn: &Connection) -> Result<()> {
         ..Settings::default()
     };
     let structure = gpb_structure();
+    let pot_limit = pot_limit_structure();
 
     insert_profile(
         conn,
@@ -733,7 +826,7 @@ fn seed(conn: &Connection) -> Result<()> {
         "GPB PLO $100 Re-Entry",
         "GPB PLO tournament (4 of 24 yearly), \"$95/$5 PLO Re-Entry\": $95 prize pool + $5 Promotions Jackpot. 25,000 stack, 18-min levels, re-entry through level 7. No rebuys/add-ons.",
         &gpb("PLO", 10_000, 0, 25_000),
-        &structure,
+        &pot_limit,
     )?;
 
     insert_profile(
@@ -741,7 +834,7 @@ fn seed(conn: &Connection) -> Result<()> {
         "GPB PLO $120 Bounty",
         "GPB PLO bounty tournament, \"$85+$30/$5 PLO Bounty\": $85 prize pool + $30 bounty + $5 Promotions Jackpot. 30,000 stack, re-entry through level 7 carries a fresh bounty. No rebuys/add-ons.",
         &gpb("PLO", 12_000, 3_000, 30_000),
-        &structure,
+        &pot_limit,
     )?;
 
     insert_profile(
@@ -763,10 +856,10 @@ fn seed(conn: &Connection) -> Result<()> {
         "Drawmaha $100",
         "Drawmaha tournament (Omaha + 2-7 triple draw split). $100 buy-in, 25,000 stack, GPB-style 18-min structure, re-entry through level 7. No promo deduction, no rebuys/add-ons.",
         &drawmaha,
-        &structure,
+        &pot_limit,
     )?;
 
-    Ok(())
+    insert_plo5(conn)
 }
 
 #[cfg(test)]
@@ -793,11 +886,23 @@ mod tests {
             ("GPB PLO $120 Bounty", "PLO", 12_000, 3_000, 500, 30_000),
             ("GPB Main Event $200", "NLHE", 20_000, 0, 500, 40_000),
             ("Drawmaha $100", "Drawmaha", 10_000, 0, 0, 25_000),
+            ("PLO5 $100", "PLO5", 10_000, 0, 0, 25_000),
         ];
         assert_eq!(profiles.len(), expected.len());
         for (name, game, buyin, bounty, promo, stack) in expected {
             let p = by_name(name);
             let s = &p.settings;
+            if matches!(game, "PLO" | "PLO5" | "Drawmaha") {
+                assert!(p
+                    .levels
+                    .iter()
+                    .filter(|l| !l.is_break)
+                    .all(|l| l.small_blind == l.big_blind && l.ante == 0));
+                assert_eq!(p.levels[0].small_blind, 100);
+            } else {
+                assert_eq!(p.levels[0].small_blind, 50);
+                assert!(p.levels.iter().any(|l| l.ante > 0));
+            }
             assert_eq!(s.game, game, "{name} game");
             assert_eq!(s.buyin_cents, buyin, "{name} buyin");
             assert_eq!(s.bounty_cents, bounty, "{name} bounty");
@@ -811,6 +916,25 @@ mod tests {
             assert!(!s.rebuy_enabled, "{name} no rebuys");
             assert!(!s.addon_enabled, "{name} no add-ons");
         }
+    }
+
+    #[test]
+    fn upgrade_converts_only_original_schedules_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let settings = Settings {
+            game: "PLO".into(),
+            ..Default::default()
+        };
+        let mut levels = gpb_structure();
+        let stock = insert_profile(&conn, "GPB PLO $100 Re-Entry", "", &settings, &levels).unwrap();
+        levels[0].3 = 900;
+        let custom = insert_profile(&conn, "GPB PLO $120 Bounty", "", &settings, &levels).unwrap();
+        upgrade_pot_limit_templates(&conn).unwrap();
+        assert_eq!(profile_levels(&conn, stock).unwrap()[0].small_blind, 100);
+        assert_eq!(profile_levels(&conn, custom).unwrap()[0].small_blind, 50);
+        upgrade_pot_limit_templates(&conn).unwrap();
+        assert_eq!(list_profiles(&conn).unwrap().len(), 3);
     }
 
     #[test]
@@ -852,6 +976,7 @@ mod tests {
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
+            assert!(names.iter().any(|n| n == "registration_until_level"));
             assert!(
                 names.iter().any(|n| n == "promo_cents"),
                 "{table} should gain promo_cents"

@@ -40,6 +40,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/seasons/{id}", get(pages::season))
         .route("/admin", get(pages::admin_home))
         .route("/admin/login", get(pages::login).post(api::login))
+        .route("/admin/data", get(pages::admin_data))
         .route("/admin/players", get(pages::admin_players))
         .route("/admin/profiles", get(pages::admin_profiles))
         .route("/admin/profiles/new", get(pages::admin_profile_edit))
@@ -49,10 +50,17 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/tournaments/{id}", get(pages::admin_control))
         .route("/static/app.css", get(pages::app_css))
         .route("/static/app.js", get(pages::app_js))
+        .route("/static/structure.js", get(pages::structure_js))
         .route("/health", get(pages::health))
         // WebSocket clock feed
         .route("/ws/tournaments/{id}", get(pages::tournament_ws))
         // JSON API
+        .route("/api/data/export", get(api::transfer::export))
+        .route(
+            "/api/data/import",
+            post(api::transfer::import)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/dashboard", get(api::dashboard))
         .route(
             "/api/players",
@@ -92,6 +100,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/tournaments/{id}",
             get(api::get_tournament).delete(api::delete_tournament),
+        )
+        .route(
+            "/api/tournaments/{id}/desk",
+            get(api::arrivals).post(api::desk_action),
         )
         .route("/api/tournaments/{id}/state", get(api::get_state))
         .route("/api/tournaments/{id}/clock", post(api::clock_control))
