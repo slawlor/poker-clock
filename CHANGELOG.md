@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.0 — 2026-12-19
 
 - **Surrendered bounty disposition** is now configurable per profile /
   tournament (`options.surrender_bounty`): `prize_pool` (default for
@@ -14,6 +14,10 @@
   `removed`); older export files import with the `prize_pool` default
   and surrendered heads backfilled at the standard bounty value
   (progressive growth was not recorded in those files).
+
+- README screenshots refreshed from the current build, including a
+  dashboard shot and a mobile row (dashboard with install card,
+  phone control room, bust-out sheet, mobile clock).
 
 ## v0.4.0 — 2026-12-19
 
