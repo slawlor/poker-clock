@@ -1,0 +1,20 @@
+[package]
+name = "poker-clock"
+version = "0.2.0"
+edition = "2021"
+description = "Poker tournament clock with players, seasons, points, bounties, rebuys and re-entries — single Rust binary, SQLite, web UI"
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+bon = "3"
+rand = "0.9"
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,58 @@
+# Changelog
+
+## v0.2.0 — 2026-12-19
+
+### Features
+
+- Hand-for-hand bubble mode: freezes the level timer, counts hands,
+  banner on every screen.
+- Voice announcements on the clock display (levels, breaks,
+  registration closing, bubble, in the money, heads-up, winner),
+  opt-in per screen.
+- Christmas Progressive Bounty profile and surrender-and-re-enter for
+  any live player inside the re-entry window.
+- CSV export of tournament results and season standings, plus a
+  printable structure sheet.
+- Rotating clock info panels (payouts, bounty leaders, structure
+  ahead, players, info).
+- Chip counts and an ICM deal calculator (exact Malmuth–Harville),
+  with apply-a-deal finalization.
+- Blind structure calculator that generates editable structures and
+  saves them as profiles.
+- Club logo upload: stored in the database, shown on the clock,
+  dashboard and admin header, used as the favicon, carried in
+  exports.
+
+### Layouts
+
+- Hero clock layout (default): giant timer, level progress bar,
+  next-then preview, rotating side panel, five-stat strip.
+- Broadcast clock layout: sports-TV scorebug, segmented progress,
+  chip/bounty leader rail, payout ticker, full-width state banners.
+  Switchable live per tournament; themes and custom colours apply to
+  either layout.
+- Phone-first control room: pinned clock header, summary chips,
+  player cards with large actions, two-tap bust-out sheet that
+  credits the bounty in the same flow, undo strip, thumb bar.
+- Dashboard refresh: "Happening now" live hero, one-tap quick-start
+  profile cards with buy-in split, season standings with movement,
+  branding card with drag-and-drop logo upload.
+
+### Tests
+
+- End-to-end API flow tests driving full tournament lifecycles over
+  HTTP (bounty, progressive knockout + surrender, hand-for-hand,
+  ICM, logo/export round-trip, structure calculator, admin PIN,
+  season best-N). 63 tests total.
+
+## v0.1.0 — 2026-12-19
+
+- Initial release: server-authoritative tournament clock with
+  WebSocket-synced screens, profiles with snapshotted settings and
+  levels, players, seasons with points standings, bounty / progressive
+  knockout / mystery bounty, seat draw with automatic table
+  balancing, check-in and waitlist, late-registration cutoff, clock
+  themes and sound tones, chip colour configuration with colour-up
+  reminders, versioned JSON import/export, player CSV, Docker
+  storage modes, and prebuilt binaries for Linux, macOS and Windows
+  (x86_64 and arm64).

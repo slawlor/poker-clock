@@ -1,0 +1,794 @@
+//! End-to-end API flow tests.
+//!
+//! Each test spawns the real binary on an ephemeral port with an in-memory
+//! database and drives full tournament lifecycles over HTTP, asserting the
+//! money and state at every step. These complement the unit tests, which
+//! cover the pool/points math in isolation but cannot catch a broken
+//! workflow (registration -> busts -> re-entry -> finalize -> CSV).
+//!
+//! The HTTP client is hand-rolled over `TcpStream` so the suite needs no
+//! extra dependencies beyond serde_json (already a runtime dependency).
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------
+// Server harness
+// ---------------------------------------------------------------------------
+
+struct Server {
+    child: Child,
+    port: u16,
+    cookie: Option<String>,
+}
+
+impl Server {
+    fn start(admin_pin: Option<&str>) -> Server {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
+        command
+            .args(["--ephemeral", "--bind", "127.0.0.1", "--port", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for key in ["ADMIN_PIN", "PORT", "BIND_ADDRESS", "DATABASE_PATH"] {
+            command.env_remove(key);
+        }
+        if let Some(pin) = admin_pin {
+            command.env("ADMIN_PIN", pin);
+        }
+        let mut child = command.spawn().expect("spawn poker-clock");
+        // First stdout line: "poker-clock listening on http://127.0.0.1:PORT ..."
+        let stdout = child.stdout.take().expect("stdout piped");
+        let mut lines = BufReader::new(stdout).lines();
+        let first = lines
+            .next()
+            .expect("server prints a listening line")
+            .expect("read listening line");
+        let port: u16 = first
+            .split("127.0.0.1:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|p| p.parse().ok())
+            .unwrap_or_else(|| panic!("cannot parse port from: {first}"));
+        // Drain remaining stdout so the pipe never blocks the server.
+        std::thread::spawn(move || for _ in lines {});
+        let server = Server {
+            child,
+            port,
+            cookie: None,
+        };
+        for _ in 0..100 {
+            if server.raw("GET", "/health", None, "application/json").0 == 200 {
+                return server;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("server did not become healthy on port {port}");
+    }
+
+    /// Raw HTTP request. Returns (status, headers, body bytes).
+    fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_type: &str,
+    ) -> (u16, HashMap<String, String>, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut request =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        if let Some(cookie) = &self.cookie {
+            request.push_str(&format!("Cookie: {cookie}\r\n"));
+        }
+        if let Some(body) = body {
+            request.push_str(&format!(
+                "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        request.push_str("\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        if let Some(body) = body {
+            stream.write_all(body).unwrap();
+        }
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read response");
+        let split = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("response has headers");
+        let head = String::from_utf8_lossy(&response[..split]).into_owned();
+        let mut body = response[split + 4..].to_vec();
+        let mut lines = head.lines();
+        let status: u16 = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .expect("status line");
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_lowercase(), value.trim().to_string());
+            }
+        }
+        if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.contains("chunked"))
+        {
+            body = decode_chunked(&body);
+        }
+        (status, headers, body)
+    }
+
+    fn json(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let bytes = body.map(|b| serde_json::to_vec(&b).unwrap());
+        let (status, _, body) = self.raw(method, path, bytes.as_deref(), "application/json");
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body)
+                .unwrap_or_else(|_| panic!("{method} {path} -> {status}: non-JSON body"))
+        };
+        (status, value)
+    }
+
+    fn get(&self, path: &str) -> Value {
+        let (status, value) = self.json("GET", path, None);
+        assert_eq!(status, 200, "GET {path}: {value}");
+        value
+    }
+
+    fn post(&self, path: &str, body: Value) -> Value {
+        let (status, value) = self.json("POST", path, Some(body));
+        assert_eq!(status, 200, "POST {path}: {value}");
+        value
+    }
+
+    // -- Domain helpers -----------------------------------------------------
+
+    fn add_players(&self, names: &[&str]) -> Vec<i64> {
+        names
+            .iter()
+            .map(|name| {
+                let player = self.post("/api/players", json!({ "name": name }));
+                player["player"]["id"].as_i64().unwrap()
+            })
+            .collect()
+    }
+
+    fn profile_id(&self, name: &str) -> i64 {
+        let profiles = self.get("/api/profiles");
+        profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("seed profile {name:?} exists"))["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    /// Create a tournament from a seed profile, register players, start clock.
+    fn start_tournament(&self, profile_name: &str, players: &[i64], season_id: Option<i64>) -> i64 {
+        let mut body = json!({
+            "profile_id": self.profile_id(profile_name),
+            "name": format!("{profile_name} (test)"),
+        });
+        if let Some(season_id) = season_id {
+            body["season_id"] = json!(season_id);
+        }
+        let created = self.post("/api/tournaments", body);
+        let tid = created["tournament"]["id"].as_i64().unwrap();
+        for player_id in players {
+            self.post(
+                &format!("/api/tournaments/{tid}/register"),
+                json!({ "player_id": player_id }),
+            );
+        }
+        self.clock(tid, json!({ "action": "start" }));
+        tid
+    }
+
+    fn state(&self, tid: i64) -> Value {
+        self.get(&format!("/api/tournaments/{tid}/state"))
+    }
+
+    fn clock(&self, tid: i64, body: Value) -> Value {
+        self.post(&format!("/api/tournaments/{tid}/clock"), body)
+    }
+
+    fn bust(&self, tid: i64, player_id: i64, eliminated_by: i64) {
+        self.post(
+            &format!("/api/tournaments/{tid}/bust"),
+            json!({ "player_id": player_id, "eliminated_by_player_id": eliminated_by }),
+        );
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn decode_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("chunk size");
+        let size =
+            usize::from_str_radix(std::str::from_utf8(&rest[..line_end]).unwrap().trim(), 16)
+                .expect("chunk size hex");
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return out;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+fn player(state: &Value, player_id: i64) -> Value {
+    state["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["player_id"] == player_id)
+        .unwrap_or_else(|| panic!("player {player_id} in state"))
+        .clone()
+}
+
+fn cents(value: &Value) -> i64 {
+    value.as_i64().expect("integer cents")
+}
+
+// ---------------------------------------------------------------------------
+// Flows
+// ---------------------------------------------------------------------------
+
+#[test]
+fn standard_bounty_tournament_lifecycle() {
+    let server = Server::start(None);
+    let season = server.post("/api/seasons", json!({ "name": "2027 Season" }));
+    let season_id = season["season"]["id"].as_i64().unwrap();
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan", "Eli", "Fay", "Gil", "Hal"]);
+    let (ann, hal) = (players[0], players[7]);
+
+    // NLHE $100 Bounty: $70 prize + $25 bounty + $5 promo per entry.
+    let tid = server.start_tournament("NLHE $100 Bounty", &players, Some(season_id));
+    let state = server.state(tid);
+    assert_eq!(state["status"], "running");
+    assert_eq!(cents(&state["prize_pool_cents"]), 56_000);
+    assert_eq!(cents(&state["bounty_pool_cents"]), 20_000);
+    assert_eq!(cents(&state["promo_pool_cents"]), 4_000);
+    assert_eq!(state["players_remaining"], 8);
+    assert_eq!(state["reentry_open"], true);
+
+    // Bust Hal (Ann collects the $25 bounty), then Hal re-enters.
+    server.bust(tid, hal, ann);
+    let state = server.state(tid);
+    assert_eq!(state["players_remaining"], 7);
+    assert_eq!(cents(&player(&state, ann)["bounty_cents"]), 2_500);
+    assert_eq!(player(&state, hal)["finish_position"], 8);
+
+    server.post(
+        &format!("/api/tournaments/{tid}/entries"),
+        json!({ "player_id": hal, "kind": "reentry" }),
+    );
+    let state = server.state(tid);
+    assert_eq!(state["players_remaining"], 8);
+    assert_eq!(state["total_entries"], 9);
+    assert_eq!(cents(&state["prize_pool_cents"]), 63_000);
+    assert_eq!(cents(&state["bounty_pool_cents"]), 22_500);
+    assert_eq!(cents(&state["promo_pool_cents"]), 4_500);
+    assert_eq!(player(&state, hal)["finish_position"], Value::Null);
+    assert_eq!(cents(&player(&state, hal)["spent_cents"]), 20_000);
+
+    // Clock: pause, resume, advance a level.
+    let state = server.clock(tid, json!({ "action": "pause" }));
+    assert_eq!(state["status"], "paused");
+    let state = server.clock(tid, json!({ "action": "resume" }));
+    assert_eq!(state["status"], "running");
+    let state = server.clock(tid, json!({ "action": "next_level" }));
+    assert_eq!(state["current_play_level"], 2);
+
+    // Jump past the re-entry window (through play level 7): a late
+    // re-entry is rejected with 409.
+    let state = server.clock(tid, json!({ "action": "set_level", "level": 10 }));
+    assert_eq!(state["current_play_level"], 8);
+    assert_eq!(state["reentry_open"], false);
+    server.bust(tid, hal, ann);
+    let (status, error) = server.json(
+        "POST",
+        &format!("/api/tournaments/{tid}/entries"),
+        Some(json!({ "player_id": hal, "kind": "reentry" })),
+    );
+    assert_eq!(status, 409, "{error}");
+
+    // Ann busts everyone else and wins.
+    for &player_id in &players[1..7] {
+        server.bust(tid, player_id, ann);
+    }
+    let state = server.state(tid);
+    assert_eq!(state["players_remaining"], 1);
+
+    let state = server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    assert_eq!(state["status"], "finished");
+    let payouts: i64 = state["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| cents(&p["payout_cents"]))
+        .sum();
+    assert_eq!(payouts, 63_000, "payouts exhaust the prize pool");
+    let bounties: i64 = state["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| cents(&p["bounty_cents"]))
+        .sum();
+    // Every head is paid except the winner's own.
+    assert_eq!(bounties, 22_500 - 2_500);
+    let winner = player(&state, ann);
+    assert_eq!(winner["finish_position"], 1);
+    assert_eq!(cents(&winner["payout_cents"]), 31_500);
+    assert_eq!(winner["bounties_won"], 8);
+    assert_eq!(cents(&winner["bounty_cents"]), 20_000);
+    assert_eq!(winner["points"].as_f64().unwrap(), 31.0);
+    assert!(player(&state, players[1])["points"].as_f64().unwrap() < 31.0);
+
+    // Results CSV matches the final state.
+    let (status, headers, body) = server.raw(
+        "GET",
+        &format!("/api/tournaments/{tid}/results.csv"),
+        None,
+        "text/csv",
+    );
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("text/csv"));
+    let csv = String::from_utf8(body).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "finish,player,entries,spent,prize,bounties_won,bounty_amount,points,net"
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        "1,Ann,1,100.00,315.00,8,200.00,31,415.00"
+    );
+    assert_eq!(csv.lines().count(), 9, "header + 8 players");
+
+    // Season standings reflect the result.
+    let standings = server.get(&format!("/api/seasons/{season_id}/standings"));
+    let top = &standings["standings"][0];
+    assert_eq!(top["name"], "Ann");
+    assert_eq!(top["wins"], 1);
+    assert_eq!(top["points"].as_f64().unwrap(), 31.0);
+    assert_eq!(cents(&top["net_cents"]), 41_500);
+}
+
+#[test]
+fn christmas_pko_surrender_and_mystery_rejection() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
+    let (ann, ben, cat, dan) = (players[0], players[1], players[2], players[3]);
+
+    // Christmas Progressive Bounty: $37 prize + $24 PKO head + $39 promo.
+    let tid = server.start_tournament("Christmas Progressive Bounty", &players, None);
+    let state = server.state(tid);
+    assert_eq!(cents(&state["prize_pool_cents"]), 14_800);
+    assert_eq!(cents(&state["bounty_pool_cents"]), 9_600);
+    assert_eq!(cents(&state["promo_pool_cents"]), 15_600);
+
+    // PKO: Ann busts Dan — half his $24 head in cash, half onto her head.
+    server.bust(tid, dan, ann);
+    let state = server.state(tid);
+    let ann_state = player(&state, ann);
+    assert_eq!(cents(&ann_state["bounty_cents"]), 1_200);
+    assert_eq!(cents(&ann_state["head_cents"]), 3_600);
+
+    // Ben surrenders in the window: fresh stack, another entry in the pools.
+    server.post(
+        &format!("/api/tournaments/{tid}/entries"),
+        json!({ "player_id": ben, "kind": "surrender" }),
+    );
+    let state = server.state(tid);
+    assert_eq!(state["total_entries"], 5);
+    assert_eq!(state["surrenders"], 1);
+    assert_eq!(cents(&state["prize_pool_cents"]), 18_500);
+    assert_eq!(cents(&state["bounty_pool_cents"]), 12_000);
+    assert_eq!(cents(&state["promo_pool_cents"]), 19_500);
+    let ben_state = player(&state, ben);
+    assert_eq!(ben_state["entries"], 2);
+    assert_eq!(cents(&ben_state["spent_cents"]), 20_000);
+    assert_eq!(ben_state["chip_count"], 25_000);
+
+    // Ann surrenders her grown head: it resets to the $24 base, and the
+    // surrendered head leaves play (bounty pool grows only by the new entry).
+    server.post(
+        &format!("/api/tournaments/{tid}/entries"),
+        json!({ "player_id": ann, "kind": "surrender" }),
+    );
+    let state = server.state(tid);
+    assert_eq!(cents(&player(&state, ann)["head_cents"]), 2_400);
+    assert_eq!(
+        cents(&player(&state, ann)["bounty_cents"]),
+        1_200,
+        "cash kept"
+    );
+    assert_eq!(cents(&state["bounty_pool_cents"]), 14_400);
+
+    // Outside the window, surrender is rejected.
+    server.clock(tid, json!({ "action": "set_level", "level": 10 }));
+    let (status, error) = server.json(
+        "POST",
+        &format!("/api/tournaments/{tid}/entries"),
+        Some(json!({ "player_id": cat, "kind": "surrender" })),
+    );
+    assert_eq!(status, 409, "{error}");
+
+    // Mystery bounties: surrender would strand an envelope, so it is refused.
+    let bounty_profile = server.get(&format!(
+        "/api/profiles/{}",
+        server.profile_id("NLHE $100 Bounty")
+    ));
+    let mut mystery = bounty_profile["profile"].clone();
+    mystery["name"] = json!("Mystery Test");
+    mystery["options"]["mystery"] = json!(true);
+    mystery["options"]["mystery_prizes_cents"] = json!([1000, 4000]);
+    let created = server.post("/api/profiles", mystery);
+    let mystery_profile_id = created["profile"]["id"].as_i64().unwrap();
+    let created = server.post(
+        "/api/tournaments",
+        json!({ "profile_id": mystery_profile_id, "name": "Mystery (test)" }),
+    );
+    let mtid = created["tournament"]["id"].as_i64().unwrap();
+    for &player_id in &players[..3] {
+        server.post(
+            &format!("/api/tournaments/{mtid}/register"),
+            json!({ "player_id": player_id }),
+        );
+    }
+    server.clock(mtid, json!({ "action": "start" }));
+    let (status, error) = server.json(
+        "POST",
+        &format!("/api/tournaments/{mtid}/entries"),
+        Some(json!({ "player_id": ann, "kind": "surrender" })),
+    );
+    assert_eq!(status, 409, "{error}");
+}
+
+#[test]
+fn hand_for_hand_freezes_clock() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let tid = server.start_tournament("NLHE $100 Re-Entry", &players, None);
+
+    let state = server.clock(tid, json!({ "action": "hand_for_hand_on" }));
+    assert_eq!(state["hand_for_hand"], true);
+    assert_eq!(state["status"], "paused");
+    let frozen = state["seconds_remaining"].as_i64().unwrap();
+
+    std::thread::sleep(Duration::from_millis(1_200));
+    let state = server.state(tid);
+    assert_eq!(
+        state["seconds_remaining"].as_i64().unwrap(),
+        frozen,
+        "timer stays frozen during hand-for-hand"
+    );
+
+    let state = server.clock(tid, json!({ "action": "next_hand" }));
+    assert_eq!(state["h4h_hands"], 1);
+    assert_eq!(state["seconds_remaining"].as_i64().unwrap(), frozen);
+
+    // Resume is blocked while hand-for-hand is on.
+    let (status, error) = server.json(
+        "POST",
+        &format!("/api/tournaments/{tid}/clock"),
+        Some(json!({ "action": "resume" })),
+    );
+    assert_eq!(status, 409, "{error}");
+
+    // Turning it off resumes the clock (it was running when enabled).
+    let state = server.clock(tid, json!({ "action": "hand_for_hand_off" }));
+    assert_eq!(state["hand_for_hand"], false);
+    assert_eq!(state["status"], "running");
+    assert_eq!(state["h4h_hands"], 1);
+}
+
+#[test]
+fn chip_counts_and_icm_deal() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
+    let (ann, ben, cat, dan) = (players[0], players[1], players[2], players[3]);
+
+    let tid = server.start_tournament("NLHE $100 Re-Entry", &players, None);
+    server.bust(tid, dan, ann);
+    server.post(
+        &format!("/api/tournaments/{tid}/chip_counts"),
+        json!({ "counts": [
+            { "player_id": ann, "chips": 50_000 },
+            { "player_id": ben, "chips": 30_000 },
+            { "player_id": cat, "chips": 20_000 },
+        ]}),
+    );
+    let state = server.state(tid);
+    assert_eq!(state["counted_players"], 3);
+    assert_eq!(state["counted_chips"], 100_000);
+    assert_eq!(cents(&state["prize_pool_cents"]), 38_000);
+
+    let deal = server.get(&format!("/api/tournaments/{tid}/deal"));
+    assert_eq!(deal["can_apply"], true);
+    assert_eq!(cents(&deal["remaining_pool_cents"]), 38_000);
+    let icm: Vec<i64> = deal["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| cents(&p["icm_cents"]))
+        .collect();
+    assert_eq!(icm.iter().sum::<i64>(), 38_000, "ICM exhausts the pool");
+    // Chip leader gets the most, but less than the $247 first prize.
+    assert_eq!(icm, vec![16_900, 12_400, 8_700]);
+
+    // Applying finalizes with positions by chip count.
+    let state = server.post(
+        &format!("/api/tournaments/{tid}/deal/apply"),
+        json!({ "method": "icm" }),
+    );
+    assert_eq!(state["status"], "finished");
+    for (player_id, finish, payout) in [(ann, 1, 16_900), (ben, 2, 12_400), (cat, 3, 8_700)] {
+        let p = player(&state, player_id);
+        assert_eq!(p["finish_position"], finish);
+        assert_eq!(cents(&p["payout_cents"]), payout);
+    }
+    assert_eq!(player(&state, dan)["finish_position"], 4);
+
+    // PKO: calculator only — applying is refused.
+    let tid = server.start_tournament("Christmas Progressive Bounty", &players[..3], None);
+    server.post(
+        &format!("/api/tournaments/{tid}/chip_counts"),
+        json!({ "counts": [
+            { "player_id": ann, "chips": 40_000 },
+            { "player_id": ben, "chips": 20_000 },
+            { "player_id": cat, "chips": 15_000 },
+        ]}),
+    );
+    let deal = server.get(&format!("/api/tournaments/{tid}/deal"));
+    assert_eq!(deal["can_apply"], false);
+    assert_eq!(deal["bounties_excluded"], true);
+    let (status, error) = server.json(
+        "POST",
+        &format!("/api/tournaments/{tid}/deal/apply"),
+        Some(json!({ "method": "icm" })),
+    );
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(
+        server.state(tid)["status"],
+        "running",
+        "tournament untouched"
+    );
+}
+
+#[test]
+fn logo_upload_serve_replace_remove_and_export_import() {
+    let server = Server::start(None);
+    // 1x1 transparent PNG.
+    let png: Vec<u8> = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xe2, 0x21, 0xbc, 0x33, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]
+    .to_vec();
+
+    assert_eq!(server.get("/api/branding")["has_logo"], false);
+    let (status, _, _) = server.raw("GET", "/api/branding/logo", None, "image/png");
+    assert_eq!(status, 404);
+
+    let (status, _, body) = server.raw("POST", "/api/branding/logo", Some(&png), "image/png");
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (status, headers, body) = server.raw("GET", "/api/branding/logo", None, "image/png");
+    assert_eq!(status, 200);
+    assert_eq!(headers["content-type"], "image/png");
+    assert!(headers.contains_key("etag"), "ETag served: {headers:?}");
+    assert_eq!(body, png);
+
+    // Invalid content is rejected by sniffing, whatever the header claims.
+    let (status, _, _) = server.raw(
+        "POST",
+        "/api/branding/logo",
+        Some(b"not an image"),
+        "image/png",
+    );
+    assert_eq!(status, 400);
+    assert_eq!(server.get("/api/branding")["content_type"], "image/png");
+
+    // Replace with an SVG.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#;
+    let (status, _, _) = server.raw("POST", "/api/branding/logo", Some(svg), "image/svg+xml");
+    assert_eq!(status, 200);
+    let (status, headers, body) = server.raw("GET", "/api/branding/logo", None, "image/svg+xml");
+    assert_eq!(status, 200);
+    assert_eq!(headers["content-type"], "image/svg+xml");
+    assert_eq!(body, svg.to_vec());
+
+    // Export carries the logo; removing then re-importing restores it.
+    let export = server.get("/api/data/export?scope=all");
+    assert_eq!(export["branding"]["content_type"], "image/svg+xml");
+    assert!(!export["branding"]["data_base64"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    let (status, _) = server.json("POST", "/api/data/import?apply=false", Some(export.clone()));
+    assert_eq!(status, 200, "import preview");
+
+    let (status, _, _) = server.raw("DELETE", "/api/branding/logo", None, "application/json");
+    assert_eq!(status, 200);
+    assert_eq!(server.get("/api/branding")["has_logo"], false);
+    let (status, _, _) = server.raw("GET", "/api/branding/logo", None, "image/svg+xml");
+    assert_eq!(status, 404);
+
+    let (status, _) = server.json("POST", "/api/data/import?apply=true", Some(export));
+    assert_eq!(status, 200, "import apply");
+    let branding = server.get("/api/branding");
+    assert_eq!(branding["has_logo"], true);
+    assert_eq!(branding["content_type"], "image/svg+xml");
+}
+
+#[test]
+fn structure_calculator_saves_as_profile() {
+    let server = Server::start(None);
+    let generated = server.post(
+        "/api/structure/generate",
+        json!({ "starting_stack": 25_000, "entries": 20 }),
+    );
+    let levels = generated["levels"].as_array().unwrap();
+    assert!(levels.len() > 10, "a full structure: {}", levels.len());
+    let play_levels: Vec<&Value> = levels.iter().filter(|l| l["is_break"] == false).collect();
+    assert!(
+        play_levels
+            .windows(2)
+            .all(|w| cents(&w[1]["big_blind"]) > cents(&w[0]["big_blind"])),
+        "big blinds strictly increase"
+    );
+    assert_eq!(
+        cents(&generated["final_big_blind"]),
+        cents(&play_levels.last().unwrap()["big_blind"])
+    );
+
+    // Save the generated levels as a profile and run a tournament from it.
+    let base = server.get(&format!(
+        "/api/profiles/{}",
+        server.profile_id("NLHE $100 Re-Entry")
+    ));
+    let mut profile = base["profile"].clone();
+    profile["name"] = json!("Generated Structure");
+    profile["levels"] = generated["levels"].clone();
+    let created = server.post("/api/profiles", profile);
+    let profile_id = created["profile"]["id"].as_i64().unwrap();
+    assert_eq!(
+        created["profile"]["levels"].as_array().unwrap().len(),
+        levels.len()
+    );
+
+    let players = server.add_players(&["Ann", "Ben"]);
+    let created = server.post(
+        "/api/tournaments",
+        json!({ "profile_id": profile_id, "name": "Generated (test)" }),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for &player_id in &players {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({ "player_id": player_id }),
+        );
+    }
+    server.clock(tid, json!({ "action": "start" }));
+    let state = server.state(tid);
+    assert_eq!(state["status"], "running");
+    assert_eq!(
+        cents(&state["current_level"]["big_blind"]),
+        cents(&play_levels[0]["big_blind"])
+    );
+    assert_eq!(state["levels"].as_array().unwrap().len(), levels.len());
+}
+
+#[test]
+fn admin_pin_gates_mutations() {
+    let mut server = Server::start(Some("4242"));
+
+    // Public surfaces stay public.
+    for path in ["/", "/clock/1", "/api/dashboard", "/api/profiles"] {
+        let (status, _, _) = server.raw("GET", path, None, "text/html");
+        assert_eq!(status, 200, "GET {path} is public");
+    }
+    // Admin pages redirect to login.
+    let (status, headers, _) = server.raw("GET", "/admin", None, "text/html");
+    assert_eq!(status, 303);
+    assert!(headers["location"].ends_with("/admin/login"));
+
+    // Mutations and data export require the cookie.
+    let (status, _) = server.json("POST", "/api/players", Some(json!({ "name": "Ann" })));
+    assert_eq!(status, 401);
+    let (status, _, _) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 401);
+
+    // Wrong PIN rejected; right PIN sets the cookie and unlocks mutations.
+    let (status, _) = server.json("POST", "/admin/login", Some(json!({ "pin": "0000" })));
+    assert_eq!(status, 401);
+    let (status, headers, _) = server.raw(
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let cookie = headers["set-cookie"].split(';').next().unwrap().to_string();
+    assert!(cookie.starts_with("admin_pin="));
+    server.cookie = Some(cookie);
+
+    let created = server.post("/api/players", json!({ "name": "Ann" }));
+    assert_eq!(created["player"]["name"], "Ann");
+    let (status, _, _) = server.raw("GET", "/admin", None, "text/html");
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn season_standings_best_n() {
+    let server = Server::start(None);
+    let season = server.post(
+        "/api/seasons",
+        json!({ "name": "Best Of", "best_n_results": 1 }),
+    );
+    let season_id = season["season"]["id"].as_i64().unwrap();
+    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let (ann, ben, cat) = (players[0], players[1], players[2]);
+
+    // Two events, Ann and Ben win one each and finish second in the other.
+    for (winner, second) in [(ann, ben), (ben, ann)] {
+        let tid = server.start_tournament("NLHE $100 Re-Entry", &players, Some(season_id));
+        server.bust(tid, cat, winner);
+        server.bust(tid, second, winner);
+        server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    }
+
+    let standings = server.get(&format!("/api/seasons/{season_id}/standings"));
+    let rows = standings["standings"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows[..2] {
+        assert_eq!(row["events"], 2);
+        assert_eq!(row["wins"], 1);
+        // Best-1: only the winning score counts (18), not 18 + 15.
+        assert_eq!(row["points"].as_f64().unwrap(), 18.0, "{}", row["name"]);
+    }
+    assert_eq!(rows[2]["name"], "Cat");
+    assert_eq!(rows[2]["points"].as_f64().unwrap(), 11.0);
+
+    // Standings CSV agrees.
+    let (status, _, body) = server.raw(
+        "GET",
+        &format!("/api/seasons/{season_id}/standings.csv"),
+        None,
+        "text/csv",
+    );
+    assert_eq!(status, 200);
+    let csv = String::from_utf8(body).unwrap();
+    assert!(csv.starts_with("rank,player,points,events,wins,top3,cashes,spent,won,net\n"));
+    assert_eq!(csv.lines().count(), 4);
+}

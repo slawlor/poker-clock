@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Admin</h1>
+  <div class="grid">
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/tournaments">Tournaments</a></h2>
+      <p class="muted">Create tournaments from profiles, run the clock, register players, record busts and re-entries, finalize results.</p>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/players">Players</a></h2>
+      <p class="muted">The roster: names, nicknames, contact info. Player pages show career stats.</p>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/profiles">Profiles</a></h2>
+      <p class="muted">Tournament templates: game, buy-in, stack, blind structure, bounty / promo / rebuy / re-entry / add-on rules, payouts, points.</p>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/seasons">Seasons</a></h2>
+      <p class="muted">Series of tournaments with points standings across the season.</p>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/data">Import &amp; export</a></h2>
+      <p class="muted">Transfer players, seasons, tournament templates and records. Preview imports before saving.</p>
+    </section>
+  </div>
+  <section class="card">
+    <h2 style="margin-top:0">Club logo</h2>
+    <p class="muted">Shown on the clock display, dashboard and admin header.
+      PNG, JPEG, WebP or SVG, up to 2 MiB. Stored in the database, so it
+      survives restarts and travels in all-data exports.</p>
+    <div class="row">
+      <img id="logo-preview" alt="Current logo" style="display:none;height:4rem;width:auto;max-width:16rem;object-fit:contain">
+      <span class="muted" id="logo-status">Loading…</span>
+    </div>
+    <div class="row" style="margin-top:0.8rem">
+      <input type="file" id="logo-file" accept="image/png,image/jpeg,image/webp,image/svg+xml">
+      <button class="primary" onclick="uploadLogo()">Upload logo</button>
+      <button class="danger" id="logo-remove" onclick="removeLogo()" style="display:none">Remove logo</button>
+    </div>
+    <p class="error" id="logo-error"></p>
+  </section>
+  <section class="card">
+    <h2 style="margin-top:0">Running now</h2>
+    <div id="live" class="muted">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Admin");
+
+async function loadLogo() {
+  const d = await api("/api/branding");
+  const preview = document.getElementById("logo-preview");
+  const status = document.getElementById("logo-status");
+  const remove = document.getElementById("logo-remove");
+  if (d.has_logo) {
+    preview.src = "/api/branding/logo?v=" + d.updated_at;
+    preview.style.display = "";
+    status.textContent = d.content_type + " · " + Math.round(d.bytes / 1024) + " KiB";
+    remove.style.display = "";
+  } else {
+    preview.style.display = "none";
+    status.textContent = "No logo set.";
+    remove.style.display = "none";
+  }
+}
+async function uploadLogo() {
+  const file = document.getElementById("logo-file").files[0];
+  const error = document.getElementById("logo-error");
+  error.textContent = "";
+  if (!file) { error.textContent = "Choose an image file first."; return; }
+  try {
+    const response = await fetch("/api/branding/logo", {
+      method: "POST",
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+      body: file,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Upload failed");
+    await loadLogo();
+  } catch (e) { error.textContent = e.message; }
+}
+async function removeLogo() {
+  if (!confirm("Remove the club logo?")) return;
+  await del("/api/branding/logo");
+  await loadLogo();
+}
+loadLogo().catch(e => showError(document.getElementById("logo-status"), e));
+
+api("/api/dashboard").then(d => {
+  document.getElementById("live").innerHTML = d.live.length === 0
+    ? "Nothing running."
+    : d.live.map(t => `<p><b>${esc(t.name)}</b>
+        <span class="badge ${esc(t.status)}">${esc(t.status)}</span>
+        <span class="muted">Level ${t.current_level ? t.current_level.level_no : "—"} · ${blindsText(t.current_level)} · ${t.players_remaining} left</span><br>
+        <a class="btn small primary" href="/admin/tournaments/${t.id}">Control room</a>
+        <a class="btn small" href="/clock/${t.id}">Clock display</a></p>`).join("");
+}).catch(e => showError(document.getElementById("live"), e));
+</script>
+</body>
+</html>

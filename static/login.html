@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin login — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main style="max-width:380px;margin-top:12vh">
+  <section class="card">
+    <h1 style="margin-top:0">♠️ Admin</h1>
+    <form id="form">
+      <div class="field">
+        <label for="pin">Admin PIN</label>
+        <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" autofocus>
+      </div>
+      <p class="error" id="error"></p>
+      <button class="primary" type="submit" style="width:100%">Unlock</button>
+    </form>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  try {
+    await post("/admin/login", { pin: document.getElementById("pin").value });
+    location.href = "/admin";
+  } catch (e) {
+    showError(document.getElementById("error"), e);
+  }
+});
+</script>
+</body>
+</html>

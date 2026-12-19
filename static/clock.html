@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tournament Clock</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+  :root {
+    --bg: #0a0e13; --panel: #12181f; --border: #232d3a;
+    --text: #f2f6fb; --muted: #a7b6c6; --accent: #2fbf71;
+    --warn: #f5c542; --danger: #ff5a52; --info: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    overflow: auto;
+  }
+  body.idle { cursor: none; }
+  .wrap {
+    min-height: 100vh; display: grid;
+    grid-template-rows: auto auto 1fr auto;
+    padding: 2.2vh 3vw; gap: 1.4vh;
+  }
+  /* ---------- header (hero) ---------- */
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+  .brandrow { display: flex; align-items: center; gap: 1rem; min-width: 0; }
+  #logo { height: clamp(2.6rem, 7vh, 5rem); width: auto; max-width: 22vw; object-fit: contain; }
+  .logo-tile {
+    width: clamp(2.6rem, 7vh, 5rem); height: clamp(2.6rem, 7vh, 5rem); flex: none;
+    border-radius: 22%; background: var(--accent); color: #0d1117;
+    display: grid; place-items: center; font-weight: 900;
+    font-size: clamp(1.5rem, 4vh, 2.8rem);
+  }
+  #brand {
+    color: var(--accent); font-size: clamp(0.8rem, 1.3vw, 1.2rem);
+    letter-spacing: 0.3em; text-transform: uppercase; font-weight: 700;
+  }
+  .tname { font-size: clamp(1.4rem, 3.2vw, 2.6rem); font-weight: 800; overflow-wrap: anywhere; }
+  .tname .game { color: var(--muted); font-weight: 600; }
+  .topright { display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; justify-content: flex-end; }
+  #wall-clock { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #wall-clock span { display: block; color: var(--muted); text-transform: uppercase; letter-spacing: 0.2em; font-size: 0.72rem; }
+  #current-time { font-size: clamp(1.1rem, 2vw, 1.9rem); font-weight: 700; }
+  #sound, #voice {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 999px; padding: 0.5rem 0.9rem; cursor: pointer; white-space: nowrap;
+    font-family: inherit;
+  }
+  #voice.wanted { border-color: var(--warn); color: var(--warn); }
+  .status {
+    font-size: clamp(0.95rem, 1.8vw, 1.4rem); font-weight: 800; letter-spacing: 0.14em;
+    text-transform: uppercase; padding: 0.3rem 1.1rem; border-radius: 999px;
+    border: 2px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .status.running { color: var(--accent); border-color: var(--accent); }
+  .status.paused, .status.bubble { color: var(--warn); border-color: var(--warn); }
+  .status.final-minute, .status.handforhand {
+    color: #fff; background: var(--danger); border-color: var(--danger);
+  }
+  .status.break { color: var(--info); border-color: var(--info); }
+
+  /* ---------- scorebug (broadcast) ---------- */
+  .scorebug { display: none; }
+  body[data-layout="broadcast"] .top { display: none; }
+  body[data-layout="broadcast"] .scorebug {
+    display: flex; align-items: stretch; gap: 0; overflow: hidden;
+    border: 1px solid var(--border); border-radius: 14px; background: var(--panel);
+  }
+  .bug-brand {
+    display: flex; align-items: center; gap: 0.8rem; padding: 0.6rem 1.2rem;
+    background: var(--accent); color: #0d1117; font-weight: 800;
+    font-size: clamp(1rem, 2vw, 1.6rem); max-width: 38vw;
+  }
+  .bug-brand img { height: clamp(2rem, 5.5vh, 3.6rem); width: auto; max-width: 10vw; object-fit: contain; }
+  .bug-brand .logo-tile { background: #0d1117; color: var(--accent); width: clamp(2rem,5.5vh,3.6rem); height: clamp(2rem,5.5vh,3.6rem); font-size: clamp(1.1rem,3vh,2rem); }
+  .bug-brand .bug-name { overflow-wrap: anywhere; line-height: 1.1; }
+  .bug-brand .bug-sub { font-size: 0.62em; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; opacity: 0.75; }
+  .bug-stats { display: flex; flex: 1; }
+  .bug-stat {
+    flex: 1; text-align: center; padding: 0.5rem 0.4rem;
+    border-left: 1px solid var(--border); align-self: center;
+  }
+  .bug-stat b { display: block; font-size: clamp(1.2rem, 2.6vw, 2.2rem); font-variant-numeric: tabular-nums; }
+  .bug-stat span { color: var(--muted); font-size: 0.72rem; letter-spacing: 0.22em; text-transform: uppercase; font-weight: 700; }
+  .bug-live {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 0.35rem; padding: 0.5rem 1rem; border-left: 1px solid var(--border);
+  }
+  .live-dot { display: flex; align-items: center; gap: 0.45rem; font-weight: 800; letter-spacing: 0.2em; font-size: 0.85rem; }
+  .live-dot i { width: 0.7rem; height: 0.7rem; border-radius: 50%; background: var(--danger); animation: pulse 1.6s infinite; }
+  .live-dot.off i { background: var(--muted); animation: none; }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+  .bug-live .row-btns { display: flex; gap: 0.4rem; }
+  .bug-live button {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 999px; padding: 0.2rem 0.7rem; cursor: pointer; font-family: inherit; font-size: 0.82rem;
+  }
+
+  /* ---------- state banner ---------- */
+  .banner {
+    display: none; text-align: center; font-weight: 800;
+    font-size: clamp(1.3rem, 3.4vw, 2.6rem); letter-spacing: 0.08em;
+    text-transform: uppercase; border-radius: 14px; padding: 0.5rem 1rem;
+  }
+  .banner.show { display: block; }
+  .banner.danger { background: var(--danger); color: #fff; }
+  .banner.warn { background: var(--warn); color: #171205; }
+  .banner.info { background: var(--info); color: #06121f; }
+
+  /* ---------- main ---------- */
+  .mid { display: grid; grid-template-columns: 1fr 340px; gap: 3vw; min-height: 0; }
+  @media (max-width: 900px) { .mid { grid-template-columns: 1fr; } .side { display: none; } }
+  .main { display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; }
+  .level {
+    display: flex; align-items: center; gap: 1rem; color: var(--muted);
+    font-size: clamp(1.2rem, 2.8vw, 2.2rem); font-weight: 700;
+    letter-spacing: 0.34em; text-transform: uppercase;
+  }
+  .level::before, .level::after { content: ""; height: 1px; width: 3.5rem; background: var(--border); }
+  body[data-layout="broadcast"] .level {
+    background: var(--accent); color: #0d1117; padding: 0.25rem 1.6rem;
+    transform: skewX(-12deg); letter-spacing: 0.22em;
+  }
+  body[data-layout="broadcast"] .level::before,
+  body[data-layout="broadcast"] .level::after { display: none; }
+  .countdown {
+    color: var(--timer, var(--text));
+    font-size: min(21vw, 28vh); font-weight: 800; line-height: 1.02;
+    font-variant-numeric: tabular-nums; letter-spacing: -0.02em;
+  }
+  .countdown.low { color: var(--warn); }
+  .countdown.critical { color: var(--danger); }
+  .countdown.on-break { color: var(--info); }
+  .progress {
+    width: min(82%, 900px); height: clamp(6px, 1vh, 12px); border-radius: 999px;
+    background: var(--border); overflow: hidden; margin-top: 1vh;
+  }
+  .progress i {
+    display: block; height: 100%; width: 0; border-radius: 999px;
+    background: var(--accent); transition: width 0.9s linear;
+  }
+  .progress.warn i { background: var(--warn); }
+  .progress.critical i { background: var(--danger); }
+  .progress.on-break i { background: var(--info); }
+  .segments { display: none; }
+  body[data-layout="broadcast"] .progress { display: none; }
+  body[data-layout="broadcast"] .segments {
+    display: flex; gap: 4px; width: min(82%, 900px); margin-top: 1vh;
+  }
+  .segments i { flex: 1; height: clamp(8px, 1.4vh, 16px); border-radius: 3px; background: var(--border); }
+  .segments i.done { background: var(--accent); }
+  .segments.warn i.done { background: var(--warn); }
+  .segments.critical i.done { background: var(--danger); }
+  .segments.on-break i.done { background: var(--info); }
+  .blinds-row {
+    display: flex; align-items: center; justify-content: center; gap: 0.5em;
+    margin-top: 2vh; font-size: clamp(2.2rem, 6vw, 4.6rem); font-weight: 800;
+    font-variant-numeric: tabular-nums;
+  }
+  .blinds-row .slash { color: var(--muted); font-weight: 400; }
+  .ante-chip {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    border: 1px solid var(--warn); color: var(--warn);
+    font-size: 0.32em; font-weight: 800; letter-spacing: 0.12em;
+    border-radius: 999px; padding: 0.45em 0.95em; white-space: nowrap;
+  }
+  .break-note { font-size: clamp(1.4rem, 3vw, 2.4rem); color: var(--info); font-weight: 800; }
+  .next { font-size: clamp(1.1rem, 2.2vw, 1.7rem); color: var(--muted); margin-top: 1.6vh; }
+  .next b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .statusline { font-size: clamp(1rem, 1.9vw, 1.45rem); color: var(--muted); margin-top: 0.7vh; }
+  .statusline .closed { color: var(--danger); font-weight: 700; }
+  .statusline .open { color: var(--accent); font-weight: 700; }
+  .statusline .bubble { color: var(--warn); font-weight: 800; }
+  .statusline .break-soon { color: var(--warn); font-weight: 700; }
+  #milestones, #chip-info {
+    font-size: clamp(0.95rem, 1.6vw, 1.4rem); margin-top: 0.6rem; color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  #chip-info { color: var(--warn); }
+
+  /* ---------- side panel / rail ---------- */
+  .side {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+    padding: 1.2rem 1.3rem; overflow-y: auto; min-height: 0;
+  }
+  .side h3 {
+    margin: 0 0 0.7rem; font-size: 0.85rem; text-transform: uppercase;
+    letter-spacing: 0.28em; color: var(--muted);
+  }
+  .side section + section { margin-top: 1.4rem; }
+  .side table { width: 100%; border-collapse: collapse; font-size: 1.15rem; }
+  .side td { padding: 0.36rem 0; border-bottom: 1px solid var(--border); }
+  .side tr:last-child td { border-bottom: none; }
+  .side td.amt { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .side tr.first td { font-size: 1.25rem; }
+  .side tr.first td.amt { color: var(--accent); }
+  .side tr.busted td { color: var(--muted); }
+  .side tr.current td { color: var(--accent); font-weight: 700; }
+  .panel-dots { display: flex; gap: 0.45rem; margin-bottom: 0.9rem; }
+  .panel-dots button {
+    width: 0.6rem; height: 0.6rem; border-radius: 999px; border: none;
+    background: var(--border); cursor: pointer; padding: 0;
+    transition: width 0.25s ease;
+  }
+  .panel-dots button.on { background: var(--accent); width: 1.7rem; }
+  .side .info-row {
+    display: flex; justify-content: space-between; gap: 1rem;
+    padding: 0.45rem 0; border-bottom: 1px solid var(--border); font-size: 1.1rem;
+  }
+  .side .info-row b { font-variant-numeric: tabular-nums; text-align: right; }
+  .fade { animation: fade 0.45s ease; }
+  @keyframes fade { from { opacity: 0; transform: translateY(6px); } }
+
+  /* ---------- bottom strip (hero) ---------- */
+  .bottom { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1rem; align-self: start; }
+  @media (max-width: 900px) { .bottom { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); } }
+  .stat {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 0.9rem 0.6rem; text-align: center;
+  }
+  .stat .v { font-size: clamp(1.4rem, 2.8vw, 2.3rem); font-weight: 800; font-variant-numeric: tabular-nums; }
+  .stat .k { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.2em; margin-top: 0.15rem; font-weight: 700; }
+  .stat.hot .v { color: var(--accent); }
+
+  /* ---------- ticker (broadcast) ---------- */
+  .ticker { display: none; }
+  body[data-layout="broadcast"] .bottom { display: none; }
+  body[data-layout="broadcast"] .ticker {
+    display: block; overflow: hidden; border: 1px solid var(--border);
+    border-radius: 12px; background: var(--panel); padding: 0.7rem 0;
+    font-size: clamp(1rem, 1.9vw, 1.5rem); font-weight: 600;
+    font-variant-numeric: tabular-nums; white-space: nowrap; align-self: start;
+  }
+  .ticker-track { display: inline-block; animation: tick 40s linear infinite; }
+  .ticker:hover .ticker-track { animation-play-state: paused; }
+  @keyframes tick { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+  .ticker .sep { color: var(--accent); margin: 0 1.2rem; }
+  .ticker b { color: var(--accent); }
+
+  .conn { position: fixed; bottom: 10px; right: 14px; color: var(--muted); font-size: 0.85rem; }
+  .conn.bad { color: var(--danger); font-weight: 700; }
+
+  body[data-theme="felt"] { --panel:#104638; --border:#286353; --muted:#b8d6c6; }
+  body[data-theme="plum"] { --panel:#351944; --border:#563264; --muted:#d8c2e4; }
+  body[data-theme="light"] { --panel:#ffffff; --text:#131b2a; --border:#ced5df; --muted:#465066; --warn:#9a5100; --danger:#bb1731; --info:#0b5cad; }
+  @media (max-height: 800px) {
+    .stat { padding: 0.45rem; }
+    .next { margin-top: 0.5rem; }
+    .countdown { font-size: min(20vw, 24vh); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ticker-track, .live-dot i, .fade { animation: none !important; }
+    .progress i { transition: none; }
+  }
+</style>
+</head>
+<body data-layout="hero">
+<div class="wrap">
+  <div class="top">
+    <div class="brandrow">
+      <img id="logo" src="/api/branding/logo" alt="" style="display:none"
+        onload="this.style.display='';document.getElementById('logo-tile').style.display='none'"
+        onerror="this.remove()">
+      <div class="logo-tile" id="logo-tile" aria-hidden="true">♠</div>
+      <div><div id="brand"></div><div class="tname" id="tname">Loading…</div></div>
+    </div>
+    <div class="topright">
+      <div id="wall-clock" hidden><span>Current time</span><time id="current-time"></time></div>
+      <button id="sound" onclick="toggleSound()">Sound off</button>
+      <button id="voice" onclick="toggleVoice()">Voice off</button>
+      <div class="status" id="status">—</div>
+    </div>
+  </div>
+
+  <div class="scorebug">
+    <div class="bug-brand">
+      <img src="/api/branding/logo" alt="" style="display:none"
+        onload="this.style.display='';document.getElementById('bug-tile').style.display='none'"
+        onerror="this.remove()">
+      <div class="logo-tile" id="bug-tile" aria-hidden="true">♠</div>
+      <div>
+        <div class="bug-sub" id="bug-brand"></div>
+        <div class="bug-name" id="bug-name">Loading…</div>
+      </div>
+    </div>
+    <div class="bug-stats">
+      <div class="bug-stat"><b id="bug-pool">—</b><span>Prize pool</span></div>
+      <div class="bug-stat"><b id="bug-players">—</b><span>Players</span></div>
+      <div class="bug-stat"><b id="bug-avg">—</b><span>Avg stack</span></div>
+      <div class="bug-stat"><b id="bug-blinds">—</b><span>Blinds</span></div>
+    </div>
+    <div class="bug-live">
+      <div class="live-dot off" id="live-dot"><i></i><span id="live-label">—</span></div>
+      <div class="row-btns">
+        <button id="bug-sound" onclick="toggleSound()">Sound off</button>
+        <button id="bug-voice" onclick="toggleVoice()">Voice off</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="banner" id="banner" role="status"></div>
+
+  <div class="mid">
+    <div class="main">
+      <div class="level" id="level">Level —</div>
+      <div class="countdown" id="countdown">--:--</div>
+      <div class="progress" id="progress"><i id="progress-fill"></i></div>
+      <div class="segments" id="segments"></div>
+      <div id="break-note" class="break-note" style="display:none"></div>
+      <div class="blinds-row" id="blinds-row">
+        <span id="blinds">—</span>
+        <span class="ante-chip" id="ante" style="display:none"></span>
+      </div>
+      <div class="next" id="next"></div>
+      <div class="statusline" id="statusline"></div>
+      <div id="milestones"></div>
+      <div id="chip-info"></div>
+    </div>
+    <aside class="side" id="side">
+      <div class="panel-dots" id="panel-dots" style="display:none"></div>
+      <section data-panel="payouts">
+        <h3>Payouts</h3>
+        <table id="payouts"><tbody></tbody></table>
+      </section>
+      <section data-panel="leaders" style="display:none">
+        <h3>Chip leaders</h3>
+        <table id="chip-leaders"><tbody></tbody></table>
+      </section>
+      <section data-panel="bounties" style="display:none">
+        <h3>Bounty leaders</h3>
+        <table id="bounty-leaders"><tbody></tbody></table>
+      </section>
+      <section data-panel="structure" style="display:none">
+        <h3>Structure ahead</h3>
+        <table id="structure-ahead"><tbody></tbody></table>
+      </section>
+      <section data-panel="players" style="display:none">
+        <h3>Players</h3>
+        <table id="players"><tbody></tbody></table>
+      </section>
+      <section data-panel="info" style="display:none">
+        <h3>Tournament info</h3>
+        <div id="info-rows"></div>
+      </section>
+    </aside>
+  </div>
+
+  <div class="bottom">
+    <div class="stat"><div class="v" id="s-players">—</div><div class="k">Players left</div></div>
+    <div class="stat"><div class="v" id="s-avg">—</div><div class="k">Average stack</div></div>
+    <div class="stat hot"><div class="v" id="s-pool">—</div><div class="k">Prize pool</div></div>
+    <div class="stat" id="s-bounty-wrap"><div class="v" id="s-bounty">—</div><div class="k" id="bounty-label">Bounty pool</div></div>
+    <div class="stat"><div class="v" id="s-break">—</div><div class="k">Next break</div></div>
+  </div>
+  <div class="ticker" id="ticker"><div class="ticker-track" id="ticker-track"></div></div>
+</div>
+<div class="conn" id="conn"></div>
+<script src="/static/app.js"></script>
+<script>
+const id = pathId();
+let state = null;
+let receivedAt = 0;      // local ms when state arrived
+let serverSkewMs = 0;    // server_now - local now, in ms
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function ordinal(n) {
+  const s = ["th", "st", "nd", "rd"], v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+function isBroadcast(t) { return t.options.layout === "broadcast"; }
+function onBubble(t) {
+  return t.places_paid > 0 && t.players_remaining === t.places_paid + 1 &&
+    ["running", "paused"].includes(t.status);
+}
+// Play levels from now until the next break starts (0 = on break / none).
+function levelsToBreak(t) {
+  const lvl = t.current_level;
+  if (!lvl) return null;
+  if (lvl.is_break) return 0;
+  let count = 1;
+  for (const l of t.levels.slice(lvl.level_no)) {
+    if (l.is_break) return count;
+    count += 1;
+  }
+  return null;
+}
+function remainingNow(t) {
+  if (t.status === "running" && t.level_ends_at) {
+    return Math.max(0, t.level_ends_at - (Date.now() + serverSkewMs) / 1000);
+  }
+  return t.seconds_remaining;
+}
+
+function render() {
+  if (!state) return;
+  const t = state;
+  paintClock(document.body, t.options);
+  document.body.dataset.layout = isBroadcast(t) ? "broadcast" : "hero";
+  document.getElementById("brand").textContent = t.options.brand;
+  document.getElementById("bug-brand").textContent = t.options.brand || t.game;
+  document.getElementById("bug-name").textContent = t.name;
+  document.getElementById("chip-info").textContent = chipText(t);
+  document.title = t.name + " — Clock";
+  document.getElementById("tname").innerHTML =
+    esc(t.name) + ' <span class="game">' + esc(t.game) + "</span>";
+
+  const lvl = t.current_level;
+  document.getElementById("level").textContent =
+    lvl ? (lvl.is_break ? "Break" : "Level " + lvl.play_level_no) : "—";
+
+  const breakNote = document.getElementById("break-note");
+  const blindsEl = document.getElementById("blinds");
+  const anteEl = document.getElementById("ante");
+  if (lvl && lvl.is_break) {
+    breakNote.style.display = "";
+    const backAt = t.status === "running"
+      ? " · back at " + clockTime(t.options, (Date.now() + serverSkewMs) + remainingNow(t) * 1000)
+      : "";
+    breakNote.textContent = "☕ On break" + backAt;
+    blindsEl.innerHTML = t.next_play_level
+      ? chips(t.next_play_level.small_blind) + ' <span class="slash">/</span> ' + chips(t.next_play_level.big_blind)
+      : "";
+    anteEl.style.display = t.next_play_level && t.next_play_level.ante > 0 ? "" : "none";
+    anteEl.textContent = t.next_play_level && t.next_play_level.ante > 0
+      ? "ANTE " + chips(t.next_play_level.ante) : "";
+  } else {
+    breakNote.style.display = "none";
+    blindsEl.innerHTML = lvl
+      ? chips(lvl.small_blind) + ' <span class="slash">/</span> ' + chips(lvl.big_blind)
+      : "—";
+    anteEl.style.display = lvl && lvl.ante > 0 ? "" : "none";
+    anteEl.textContent = lvl && lvl.ante > 0 ? "ANTE " + chips(lvl.ante) : "";
+  }
+
+  // Next, then the one after.
+  const upcoming = lvl ? t.levels.slice(lvl.level_no, lvl.level_no + 2) : [];
+  const describe = l => l.is_break
+    ? "Break (" + durationText(l.duration_secs) + ")"
+    : blindsText(l);
+  document.getElementById("next").innerHTML = upcoming.length
+    ? "Next <b>" + describe(upcoming[0]) + "</b>" +
+      (upcoming[1] ? " &nbsp;·&nbsp; then <b>" + describe(upcoming[1]) + "</b>" : "")
+    : "Final level";
+
+  // Status line: registration / re-entry / bubble / break proximity.
+  // Colour semantics: red = closed, amber = bubble or break soon.
+  const bits = [];
+  if (!["finished", "cancelled"].includes(t.status)) {
+    bits.push(t.registration_open
+      ? `<span class="open">${registrationText(t)}</span>`
+      : `<span class="closed">Registration closed</span>`);
+    if (t.reentry_open) bits.push(`<span class="open">re-entry open</span>`);
+    else if (t.reentry_enabled && t.status !== "scheduled") {
+      bits.push(`<span class="closed">re-entry closed</span>`);
+    }
+    if (t.rebuy_open) bits.push(`<span class="open">rebuys open</span>`);
+    if (onBubble(t)) {
+      bits.push(`<span class="bubble">On the bubble — ${t.players_remaining} left · ${t.places_paid} paid</span>`);
+    } else if (t.places_paid > 0 && t.players_remaining <= t.places_paid &&
+               t.players_remaining > 0 && ["running", "paused"].includes(t.status)) {
+      bits.push(`<span class="open">In the money</span>`);
+    }
+    const toBreak = levelsToBreak(t);
+    if (toBreak === 1) bits.push(`<span class="break-soon">Break after this level</span>`);
+    else if (toBreak === 2) bits.push(`<span class="break-soon">Break in 2 levels</span>`);
+  }
+  document.getElementById("statusline").innerHTML = bits.join(" &nbsp;·&nbsp; ");
+
+  // Bottom strip (hero): five stats, prize pool accented.
+  document.getElementById("s-players").textContent =
+    t.players_remaining + " / " + t.unique_players;
+  document.getElementById("s-avg").textContent = chips(t.average_stack);
+  document.getElementById("s-pool").textContent = money(t.prize_pool_cents);
+  const bw = document.getElementById("s-bounty-wrap");
+  if (t.bounty_cents > 0) {
+    bw.style.display = "";
+    document.getElementById("bounty-label").textContent = lastDraw(t) || "Bounty pool";
+    document.getElementById("s-bounty").textContent =
+      money(t.bounty_pool_cents) + (t.mystery ? " · Mystery" : t.options.progressive ? " · PKO" : "");
+  } else {
+    bw.style.display = "none";
+  }
+  const toBreak = levelsToBreak(t);
+  document.getElementById("s-break").textContent =
+    toBreak === null ? "—" : toBreak === 0 ? "Now" :
+    toBreak === 1 ? "After level" : toBreak + " levels";
+
+  // Scorebug (broadcast).
+  document.getElementById("bug-pool").textContent = money(t.prize_pool_cents);
+  document.getElementById("bug-players").textContent =
+    t.players_remaining + " / " + t.unique_players;
+  document.getElementById("bug-avg").textContent = chips(t.average_stack);
+  document.getElementById("bug-blinds").textContent = lvl && !lvl.is_break
+    ? chips(lvl.small_blind) + "/" + chips(lvl.big_blind) : "Break";
+  const liveDot = document.getElementById("live-dot");
+  const isLive = t.status === "running" && !t.hand_for_hand;
+  liveDot.className = "live-dot" + (isLive ? "" : " off");
+  document.getElementById("live-label").textContent =
+    t.hand_for_hand ? "H4H" : t.status.toUpperCase();
+
+  // Ticker (broadcast): payouts and headline numbers, duplicated for loop.
+  const tickerBits = [
+    `Prize pool <b>${money(t.prize_pool_cents)}</b>`,
+    ...t.payouts.map(p => `${ordinal(p.place)} <b>${money(p.amount_cents)}</b>`),
+    `${t.players_remaining} of ${t.unique_players} players left`,
+    `Average stack <b>${chips(t.average_stack)}</b>`,
+    ...(t.bounty_cents > 0 ? [`Bounty pool <b>${money(t.bounty_pool_cents)}</b>`] : []),
+    ...(t.promo_cents > 0 ? [`Promo jackpot <b>${money(t.promo_pool_cents)}</b>`] : []),
+  ];
+  const tickerHtml = tickerBits.join('<span class="sep">♠</span>') + '<span class="sep">♠</span>';
+  const track = document.getElementById("ticker-track");
+  if (track.dataset.html !== tickerHtml) {
+    track.dataset.html = tickerHtml;
+    track.innerHTML = tickerHtml + tickerHtml;
+  }
+
+  // Side panels.
+  document.querySelector("#payouts tbody").innerHTML = t.payouts.length
+    ? t.payouts.map((p, i) =>
+        `<tr class="${i === 0 ? "first" : ""}"><td>${ordinal(p.place)}</td><td class="amt">${money(p.amount_cents)}</td></tr>`).join("")
+    : `<tr><td colspan="2" style="color:var(--muted)">No entries yet</td></tr>`;
+
+  const counted = t.players.filter(p => p.alive && p.chip_count > 0)
+    .sort((a, b) => b.chip_count - a.chip_count).slice(0, 6);
+  document.querySelector("#chip-leaders tbody").innerHTML = counted.length
+    ? counted.map((p, i) =>
+        `<tr class="${i === 0 ? "first" : ""}"><td>${esc(p.name)}</td><td class="amt">${chips(p.chip_count)}</td></tr>`).join("")
+    : `<tr><td style="color:var(--muted)">No chip counts recorded yet</td></tr>`;
+
+  const leaders = [...t.players]
+    .filter(p => p.bounties_won > 0 || (t.options.progressive && p.alive && p.head_cents > t.bounty_cents))
+    .sort((a, b) => b.bounty_cents - a.bounty_cents || b.head_cents - a.head_cents)
+    .slice(0, 8);
+  document.querySelector("#bounty-leaders tbody").innerHTML = leaders.length
+    ? leaders.map(p => `<tr class="${p.alive ? "" : "busted"}">
+        <td>${esc(p.name)}${p.bounties_won ? " 🎯×" + p.bounties_won : ""}</td>
+        <td class="amt">${t.options.progressive && p.alive ? money(p.head_cents) + " head" : money(p.bounty_cents)}</td>
+      </tr>`).join("")
+    : `<tr><td style="color:var(--muted)">No bounties yet</td></tr>`;
+
+  const ahead = lvl ? t.levels.slice(lvl.level_no - 1, lvl.level_no + 6) : [];
+  document.querySelector("#structure-ahead tbody").innerHTML = ahead.length
+    ? ahead.map(l => `<tr class="${lvl && l.level_no === lvl.level_no ? "current" : ""}">
+        <td>${l.is_break ? "☕ Break" : "L" + l.play_level_no + " · " + blindsText(l)}</td>
+        <td class="amt">${durationText(l.duration_secs)}</td>
+      </tr>`).join("")
+    : `<tr><td style="color:var(--muted)">—</td></tr>`;
+
+  document.querySelector("#players tbody").innerHTML = t.players.length
+    ? t.players.map(p => `<tr class="${p.alive ? "" : "busted"}">
+        <td>${p.finish_position ? ordinal(p.finish_position) + " · " : ""}${esc(p.name)} <small>${seatText(t,p)}</small>${p.bounties_won ? " 🎯×" + p.bounties_won : ""}</td>
+        <td class="amt">${p.alive && p.chip_count ? chips(p.chip_count) : p.alive ? (t.options.progressive ? money(p.head_cents) : "") : (p.payout_cents ? money(p.payout_cents) : "")}</td>
+      </tr>`).join("")
+    : `<tr><td style="color:var(--muted)">No players yet</td></tr>`;
+
+  const bubble = t.places_paid > 0 && t.players_remaining > t.places_paid
+    ? (t.players_remaining - t.places_paid) + " from the money"
+    : t.places_paid > 0 && t.players_remaining > 0 ? "In the money" : "—";
+  const infoRows = [
+    ["Players left", t.players_remaining + " of " + t.unique_players],
+    ["Entries", t.total_entries + ((t.reentries + (t.surrenders || 0)) ? " (" + (t.reentries + (t.surrenders || 0)) + " re)" : "")],
+    ["Places paid", t.places_paid || "—"],
+    ["Bubble", bubble],
+    ["Average stack", chips(t.average_stack)],
+    ["Chips in play", chips(t.total_chips)],
+    ["Prize pool", money(t.prize_pool_cents)],
+    ...(t.bounty_cents > 0 ? [["Bounty pool", money(t.bounty_pool_cents)]] : []),
+    ...(t.promo_cents > 0 ? [["Promo jackpot", money(t.promo_pool_cents)]] : []),
+  ];
+  document.getElementById("info-rows").innerHTML = infoRows.map(([k, v]) =>
+    `<div class="info-row"><span>${k}</span><b>${v}</b></div>`).join("");
+
+  updatePanels(t);
+  tickCountdown();
+  announce(t);
+}
+
+// Hero: rotating side panel (payouts → bounty leaders → structure ahead
+// → players → info) with clickable dots; manual pick holds longer.
+// Broadcast: fixed rail — chip leaders over bounty leaders (or payouts
+// when there are no bounties). Panels disabled = static payouts+players.
+let panelIndex = 0, panelTimer = null, panelKey = "", panelHoldUntil = 0;
+function panelList(t) {
+  if (isBroadcast(t)) {
+    return t.bounty_cents > 0 ? ["leaders", "bounties"] : ["leaders", "payouts"];
+  }
+  const list = ["payouts"];
+  if (t.bounty_cents > 0) list.push("bounties");
+  list.push("structure", "players", "info");
+  return list;
+}
+function showPanel(t) {
+  const rotating = !isBroadcast(t) && t.options.panels_enabled !== false && !reducedMotion;
+  const list = panelList(t);
+  const visible = isBroadcast(t) ? list
+    : rotating ? [list[panelIndex % list.length]]
+    : ["payouts", "players"];
+  document.querySelectorAll("#side [data-panel]").forEach(section => {
+    const show = visible.includes(section.dataset.panel);
+    if (show && section.style.display === "none" && rotating) {
+      section.classList.remove("fade");
+      void section.offsetWidth;
+      section.classList.add("fade");
+    }
+    section.style.display = show ? "" : "none";
+  });
+  const dots = document.getElementById("panel-dots");
+  dots.style.display = rotating ? "" : "none";
+  if (rotating) {
+    dots.innerHTML = list.map((name, i) =>
+      `<button aria-label="Show ${name} panel" class="${i === panelIndex % list.length ? "on" : ""}"
+        onclick="pickPanel(${i})"></button>`).join("");
+  }
+}
+function pickPanel(i) {
+  panelIndex = i;
+  panelHoldUntil = Date.now() + 30000; // hold manual pick for 30s
+  if (state) showPanel(state);
+}
+function updatePanels(t) {
+  const rotating = !isBroadcast(t) && t.options.panels_enabled !== false && !reducedMotion;
+  const interval = Math.min(120, Math.max(3, t.options.panel_interval_secs || 10));
+  const key = rotating + ":" + interval + ":" + panelList(t).join(",");
+  if (key !== panelKey) {
+    panelKey = key;
+    panelIndex = 0;
+    if (panelTimer) clearInterval(panelTimer);
+    panelTimer = rotating ? setInterval(() => {
+      if (Date.now() < panelHoldUntil) return;
+      panelIndex += 1;
+      if (state) showPanel(state);
+    }, interval * 1000) : null;
+  }
+  showPanel(t);
+}
+
+// A user gesture unlocks audio on this display only.
+let audio, sound = false, previousRow, previousSeconds;
+function tone(hz, length) {
+  if (!sound) return;
+  const oscillator = audio.createOscillator(), gain = audio.createGain();
+  oscillator.frequency.value = hz;
+  oscillator.connect(gain).connect(audio.destination);
+  gain.gain.setValueAtTime(0.18, audio.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + length);
+  oscillator.start();
+  oscillator.stop(audio.currentTime + length);
+}
+function soundButtons() {
+  return [document.getElementById("sound"), document.getElementById("bug-sound")];
+}
+function voiceButtons() {
+  return [document.getElementById("voice"), document.getElementById("bug-voice")];
+}
+async function toggleSound() {
+  try {
+    audio ??= new AudioContext();
+    await audio.resume();
+    sound = !sound;
+    soundButtons().forEach(b => b.textContent = sound ? "Sound on" : "Sound off");
+    tone(660, .3);
+  } catch { soundButtons().forEach(b => b.textContent = "Audio unavailable"); }
+}
+// Spoken announcements via the browser's speech synthesis — no audio
+// files, works offline. Like sound, each screen opts in with one tap
+// (browsers require a user gesture). The tournament option
+// voice_announcements just highlights the button so the host remembers.
+let voice = false, voicePrev = null;
+function speak(text) {
+  if (!voice || !("speechSynthesis" in window)) return;
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.rate = state?.options?.voice_rate || 1;
+  const voices = speechSynthesis.getVoices();
+  const preferred = voices.find(v => v.lang && v.lang.startsWith("en") && v.default)
+    || voices.find(v => v.lang && v.lang.startsWith("en"));
+  if (preferred) utterance.voice = preferred;
+  speechSynthesis.speak(utterance);
+}
+function levelSpeech(lvl) {
+  if (!lvl) return "";
+  if (lvl.is_break) {
+    return "Break. " + Math.round(lvl.duration_secs / 60) + " minutes.";
+  }
+  let text = "Level " + lvl.play_level_no + ". Blinds " +
+    lvl.small_blind + ", " + lvl.big_blind + ".";
+  if (lvl.ante > 0) text += " Ante " + lvl.ante + ".";
+  return text;
+}
+function toggleVoice() {
+  if (!("speechSynthesis" in window)) {
+    voiceButtons().forEach(b => b.textContent = "Voice unavailable");
+    return;
+  }
+  voice = !voice;
+  voiceButtons().forEach(b => {
+    b.textContent = voice ? "Voice on" : "Voice off";
+    b.classList.remove("wanted");
+  });
+  if (voice) {
+    voicePrev = null; // re-baseline so enabling doesn't replay transitions
+    speak("Voice announcements on. " + (state ? levelSpeech(state.current_level) : ""));
+  } else {
+    speechSynthesis.cancel();
+  }
+}
+function announce(t) {
+  if (!voice && t.options.voice_announcements) {
+    voiceButtons().forEach(b => {
+      b.textContent = "Voice off — tap to enable";
+      b.classList.add("wanted");
+    });
+  }
+  const snap = {
+    status: t.status,
+    level_no: t.current_level?.level_no,
+    hand_for_hand: t.hand_for_hand,
+    reentry_open: t.reentry_open,
+    registration_open: t.registration_open,
+    players: t.players_remaining,
+    places_paid: t.places_paid,
+  };
+  const prev = voicePrev;
+  voicePrev = snap;
+  if (!voice || !prev) return;
+  const live = ["running", "paused"].includes(t.status);
+  if (prev.status === "scheduled" && t.status === "running") {
+    speak("Shuffle up and deal. " + levelSpeech(t.current_level));
+  } else if (live && snap.level_no !== prev.level_no) {
+    speak(levelSpeech(t.current_level));
+  }
+  if (!prev.hand_for_hand && t.hand_for_hand) {
+    speak("Hand for hand. The clock is paused.");
+  } else if (prev.hand_for_hand && !t.hand_for_hand && live) {
+    speak("Hand for hand is over. " + levelSpeech(t.current_level));
+  }
+  if (live && prev.reentry_open && !t.reentry_open) {
+    speak("Re-entries are now closed.");
+  }
+  if (live && prev.registration_open && !t.registration_open) {
+    speak("Registration is now closed.");
+  }
+  if (live && snap.players < prev.players && snap.places_paid > 0) {
+    if (snap.players === 2) {
+      speak("Heads up." + (snap.places_paid >= 2 ? " In the money." : ""));
+    } else if (snap.players === snap.places_paid + 1) {
+      speak("On the bubble. " + snap.players + " players remain, " +
+        snap.places_paid + " places paid.");
+    } else if (snap.players === snap.places_paid) {
+      speak("In the money. " + snap.players + " players remain.");
+    }
+  }
+  if (prev.status !== "finished" && t.status === "finished") {
+    const winner = t.players.find(p => p.finish_position === 1);
+    speak("Tournament complete." + (winner ? " Winner: " + winner.name + "." : ""));
+  }
+}
+
+function clockCues(seconds) {
+  const row = state.current_level?.level_no;
+  if (state.status === "running" && previousRow !== undefined) {
+    if (row !== previousRow) tone(880, 1.2);
+    else if (seconds < previousSeconds && [60,10,5,4,3,2,1].includes(seconds)) tone(440,.25);
+  }
+  previousRow = row;
+  previousSeconds = seconds;
+}
+
+// Urgency semantics, shared by pill/banner/timer/progress:
+// red = final minute or hand-for-hand, amber = bubble, blue = break.
+function urgency(t, remaining) {
+  if (t.hand_for_hand) return "handforhand";
+  if (t.current_level?.is_break && ["running", "paused"].includes(t.status)) return "break";
+  if (t.status === "running" && remaining <= 60 && remaining > 0) return "final-minute";
+  if (onBubble(t)) return "bubble";
+  return t.status;
+}
+
+function tickCountdown() {
+  if (!state) return;
+  const t = state;
+  const serverNowMs = Date.now() + serverSkewMs;
+  showCurrentTime(t.options, serverNowMs);
+  const remaining = remainingNow(t);
+  clockCues(Math.ceil(remaining));
+  document.getElementById("milestones").textContent = milestones(t, remaining);
+
+  const mood = urgency(t, remaining);
+  const el = document.getElementById("countdown");
+  el.textContent = mmss(Math.ceil(remaining));
+  el.className = "countdown" +
+    (mood === "final-minute" || mood === "handforhand" ? " critical"
+      : mood === "break" ? " on-break"
+      : t.status === "running" && remaining <= 120 ? " low" : "");
+
+  // Level progress: bar in hero, one segment per minute in broadcast.
+  const duration = t.current_level?.duration_secs || 0;
+  const elapsed = duration > 0 ? Math.min(1, Math.max(0, 1 - remaining / duration)) : 0;
+  const moodClass = mood === "final-minute" || mood === "handforhand" ? " critical"
+    : mood === "break" ? " on-break"
+    : mood === "bubble" || (t.status === "running" && remaining <= 120) ? " warn" : "";
+  document.getElementById("progress").className = "progress" + moodClass;
+  document.getElementById("progress-fill").style.width = (elapsed * 100).toFixed(1) + "%";
+  const segments = document.getElementById("segments");
+  const segCount = Math.max(1, Math.ceil(duration / 60));
+  if (segments.childElementCount !== segCount) {
+    segments.innerHTML = "<i></i>".repeat(segCount);
+  }
+  segments.className = "segments" + moodClass;
+  const doneSegs = Math.floor(elapsed * segCount);
+  [...segments.children].forEach((seg, i) =>
+    seg.classList.toggle("done", i < doneSegs));
+
+  // Status pill (hero).
+  const statusEl = document.getElementById("status");
+  statusEl.textContent =
+    mood === "handforhand" ? "Hand for hand · hand " + (t.h4h_hands + 1)
+    : mood === "final-minute" ? "Final minute"
+    : mood === "break" ? "On break"
+    : mood === "bubble" ? "On the bubble"
+    : t.status;
+  statusEl.className = "status " + mood;
+
+  // Full-width banner (broadcast; hero keeps the pill only).
+  const banner = document.getElementById("banner");
+  let bannerText = "", bannerClass = "";
+  if (isBroadcast(t)) {
+    if (mood === "handforhand") {
+      bannerText = "🤚 Hand for hand — clock paused · hand " + (t.h4h_hands + 1);
+      bannerClass = "danger";
+    } else if (mood === "break") {
+      bannerText = "☕ Break — back at " +
+        clockTime(t.options, serverNowMs + remaining * 1000);
+      bannerClass = "info";
+    } else if (mood === "bubble") {
+      bannerText = `On the bubble — ${t.players_remaining} left · ${t.places_paid} paid`;
+      bannerClass = "warn";
+    } else if (mood === "final-minute") {
+      bannerText = "Final minute of level " + (t.current_level?.play_level_no ?? "");
+      bannerClass = "danger";
+    }
+  }
+  banner.textContent = bannerText;
+  banner.className = "banner" + (bannerText ? " show " + bannerClass : "");
+}
+setInterval(tickCountdown, 200);
+
+// Kiosk niceties: hide the cursor when idle, F for fullscreen, and ask
+// the display not to sleep while the clock is up.
+let idleTimer = null;
+addEventListener("mousemove", () => {
+  document.body.classList.remove("idle");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => document.body.classList.add("idle"), 3000);
+});
+addEventListener("keydown", (ev) => {
+  if (ev.key === "f" || ev.key === "F") {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen?.();
+  }
+});
+navigator.wakeLock?.request("screen").catch(() => {});
+
+let ws = null;
+let reconnectMs = 1000;
+function connect() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(proto + "//" + location.host + "/ws/tournaments/" + id);
+  const conn = document.getElementById("conn");
+  ws.onopen = () => { conn.textContent = ""; conn.className = "conn"; reconnectMs = 1000; };
+  ws.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      if (data.error) {
+        document.getElementById("tname").textContent = data.error;
+        return;
+      }
+      state = data;
+      receivedAt = Date.now();
+      serverSkewMs = data.server_now * 1000 - receivedAt;
+      render();
+    } catch (_) { /* ignore */ }
+  };
+  ws.onclose = () => {
+    conn.textContent = "reconnecting…";
+    conn.className = "conn bad";
+    setTimeout(connect, reconnectMs);
+    reconnectMs = Math.min(reconnectMs * 2, 10000);
+  };
+  ws.onerror = () => { try { ws.close(); } catch (_) {} };
+}
+connect();
+</script>
+</body>
+</html>

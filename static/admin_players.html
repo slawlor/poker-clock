@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Players — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Players</h1>
+  <section class="card">
+    <h2 style="margin-top:0" id="form-title">Add player</h2>
+    <form id="form">
+      <input type="hidden" id="f-id">
+      <div class="form-grid">
+        <div class="field"><label>Name *</label><input id="f-name" required></div>
+        <div class="field"><label>Nickname</label><input id="f-nickname"></div>
+        <div class="field"><label>Email</label><input id="f-email" type="email"></div>
+        <div class="field"><label>Notes</label><input id="f-notes"></div>
+      </div>
+      <div class="check"><input type="checkbox" id="f-active" checked><label for="f-active">Active</label></div>
+      <p class="error" id="error"></p>
+      <div class="row">
+        <button class="primary" type="submit" id="submit">Add player</button>
+        <button type="button" id="cancel" style="display:none">Cancel edit</button>
+      </div>
+    </form>
+  </section>
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Roster</h2>
+      <label class="check" style="margin:0"><input type="checkbox" id="show-inactive"> Show inactive</label>
+    </div>
+    <div id="list" class="muted">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Players");
+let players = [];
+
+async function load() {
+  const all = document.getElementById("show-inactive").checked;
+  const d = await api("/api/players" + (all ? "?all=1" : ""));
+  players = d.players;
+  document.getElementById("list").innerHTML = players.length === 0
+    ? "No players yet."
+    : `<table>
+        <tr><th>Name</th><th>Nickname</th><th>Email</th><th></th><th></th></tr>
+        ${players.map(p => `<tr class="${p.active ? "" : "busted"}">
+          <td><a href="/players/${p.id}">${esc(p.name)}</a>${p.active ? "" : ' <span class="badge">inactive</span>'}</td>
+          <td>${esc(p.nickname)}</td>
+          <td>${esc(p.email)}</td>
+          <td class="num"><button class="small" onclick="editPlayer(${p.id})">Edit</button></td>
+          <td class="num">${p.active ? `<button class="small danger" onclick="deactivate(${p.id})">Deactivate</button>` : ""}</td>
+        </tr>`).join("")}
+      </table>`;
+}
+
+function editPlayer(id) {
+  const p = players.find(x => x.id === id);
+  if (!p) return;
+  document.getElementById("f-id").value = p.id;
+  document.getElementById("f-name").value = p.name;
+  document.getElementById("f-nickname").value = p.nickname;
+  document.getElementById("f-email").value = p.email;
+  document.getElementById("f-notes").value = p.notes;
+  document.getElementById("f-active").checked = p.active;
+  document.getElementById("form-title").textContent = "Edit " + p.name;
+  document.getElementById("submit").textContent = "Save changes";
+  document.getElementById("cancel").style.display = "";
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function resetForm() {
+  document.getElementById("form").reset();
+  document.getElementById("f-id").value = "";
+  document.getElementById("f-active").checked = true;
+  document.getElementById("form-title").textContent = "Add player";
+  document.getElementById("submit").textContent = "Add player";
+  document.getElementById("cancel").style.display = "none";
+  document.getElementById("error").textContent = "";
+}
+
+async function deactivate(id) {
+  const p = players.find(x => x.id === id);
+  if (!confirm("Deactivate " + (p ? p.name : "player") + "? Their history is kept.")) return;
+  try { await del("/api/players/" + id); await load(); }
+  catch (e) { alert(e.message); }
+}
+
+document.getElementById("cancel").addEventListener("click", resetForm);
+document.getElementById("show-inactive").addEventListener("change", load);
+document.getElementById("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const body = {
+    name: document.getElementById("f-name").value,
+    nickname: document.getElementById("f-nickname").value,
+    email: document.getElementById("f-email").value,
+    notes: document.getElementById("f-notes").value,
+    active: document.getElementById("f-active").checked,
+  };
+  const id = document.getElementById("f-id").value;
+  try {
+    if (id) await put("/api/players/" + id, body);
+    else await post("/api/players", body);
+    resetForm();
+    await load();
+  } catch (e) { showError(document.getElementById("error"), e); }
+});
+
+load().catch(e => showError(document.getElementById("list"), e));
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+.env
+
+# Internal working files (not part of the public repo)
+/mockups/
+/feature-comparison-*.md
+/run/
