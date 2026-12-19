@@ -69,7 +69,10 @@ document.getElementById("structure-editor").innerHTML = `
         <option value="1">1.0×</option><option value="1.1">1.1×</option>
         <option value="1.25">1.25×</option><option value="1.5">1.5×</option>
       </select></div>
+      <div class="field"><label for="panel-interval">Rotating panel interval (seconds)</label>
+        <input id="panel-interval" type="number" min="3" max="120" step="1"></div>
     </div>
+    <label class="check"><input type="checkbox" id="panels-enabled"> Rotating clock info panels (payouts / players / bounty leaders / info)</label>
     <p class="muted">Schedule colour-ups after a play level. Zero keeps the chip in play.</p>
     <div id="chip-rows"></div>
     <button class="small" type="button" onclick="addChip()">+ Denomination</button>
@@ -223,6 +226,8 @@ function loadStructure(p) {
   const rate = document.getElementById("voice-rate");
   rate.value = String(options.voice_rate || 1);
   if (rate.value === "") rate.value = "1";
+  check("panels-enabled", options.panels_enabled !== false);
+  set("panel-interval", options.panel_interval_secs || 10);
   loadAppearance(options);
   set("seat-size", options.seats_per_table || 0);
   document.getElementById("chip-rows").innerHTML = "";
@@ -267,6 +272,8 @@ function structureValues() {
       hide_finish: !on("show-finish"),
       voice_announcements: on("voice-announcements"),
       voice_rate: parseFloat(val("voice-rate")) || 1,
+      panels_enabled: on("panels-enabled"),
+      panel_interval_secs: Math.min(120, Math.max(3, num("panel-interval") || 10)),
       chips: Array.from(document.getElementById("chip-rows").children, row => {
         const [value, color, after] = row.querySelectorAll("input");
         return {value:value.valueAsNumber, color:color.value.trim(), remove_after:after.valueAsNumber};

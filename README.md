@@ -282,6 +282,13 @@ Re-entry and rebuy windows are independent.
   control room to highlight the button on every screen as a reminder;
   each screen still needs one tap (browser autoplay rules). Speech rate
   (0.5–2.0×) is set with the profile.
+- **Rotating info panels**: the clock's side panel cycles through
+  payouts, players (with chip counts when recorded), bounty leaders
+  (bounty tournaments) and tournament info (players left, bubble
+  distance, average stack, pools) every 10 seconds by default, with dot
+  indicators. Set the interval in the profile/setup appearance section,
+  or toggle **Rotating panels** live in the control room — off restores
+  the static payouts + players stack.
 - The clock and control room show time to the next break and registration
   cutoff in `h:mm:ss`. Toggle **Show estimated finish** in the control
   room to show or hide the estimate and schedule-end fallback on every

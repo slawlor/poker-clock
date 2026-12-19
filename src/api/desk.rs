@@ -97,6 +97,18 @@ pub async fn desk_action(
                         .ok_or_else(|| bad("Voice rate must be between 0.5 and 2.0"))?;
                     options.voice_rate = rate;
                 }
+                if let Some(value) = body.get("panels_enabled") {
+                    options.panels_enabled = value
+                        .as_bool()
+                        .ok_or_else(|| bad("Expected a boolean for panels_enabled"))?;
+                }
+                if let Some(value) = body.get("panel_interval_secs") {
+                    let secs = value
+                        .as_u64()
+                        .filter(|s| (3..=120).contains(s))
+                        .ok_or_else(|| bad("Panel interval must be between 3 and 120 seconds"))?;
+                    options.panel_interval_secs = secs;
+                }
                 validate_appearance(&options)?;
                 tx.execute(
                     "UPDATE tournaments SET options=?1 WHERE id=?2",

@@ -299,10 +299,25 @@ pub struct Options {
     /// Default speech rate for announcements (0.5–2.0).
     #[serde(default = "default_voice_rate")]
     pub voice_rate: f64,
+    /// Rotate the clock side panel (payouts / players / bounty leaders /
+    /// tournament info) instead of showing payouts + players statically.
+    #[serde(default = "default_true")]
+    pub panels_enabled: bool,
+    /// Seconds each rotating panel stays up.
+    #[serde(default = "default_panel_interval")]
+    pub panel_interval_secs: u64,
 }
 
 fn default_voice_rate() -> f64 {
     1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_panel_interval() -> u64 {
+    10
 }
 
 impl Default for Options {
@@ -324,6 +339,8 @@ impl Default for Options {
             chips: Vec::new(),
             voice_announcements: false,
             voice_rate: default_voice_rate(),
+            panels_enabled: true,
+            panel_interval_secs: default_panel_interval(),
         }
     }
 }

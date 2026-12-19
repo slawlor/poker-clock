@@ -492,6 +492,9 @@ fn tournament_structure(
     if !(0.5..=2.0).contains(&options.voice_rate) {
         return Err(bad("Voice rate must be between 0.5 and 2.0"));
     }
+    if !(3..=120).contains(&options.panel_interval_secs) {
+        return Err(bad("Panel interval must be between 3 and 120 seconds"));
+    }
     validate_appearance(options)?;
     let mut values = std::collections::HashSet::new();
     for chip in &options.chips {
@@ -2589,6 +2592,16 @@ mod tests {
             State(app.clone()),
             HeaderMap::new(),
             Json(json!({"profile_id":1,"options":{"voice_rate":3.0}})),
+        )
+        .await
+        .is_err());
+        // Rotating panels default on at 10s; interval is validated.
+        assert_eq!(state["options"]["panels_enabled"], true);
+        assert_eq!(state["options"]["panel_interval_secs"], 10);
+        assert!(create_tournament(
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({"profile_id":1,"options":{"panel_interval_secs":2}})),
         )
         .await
         .is_err());
