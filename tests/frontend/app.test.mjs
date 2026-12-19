@@ -31,6 +31,7 @@ vm.runInContext(readFileSync(appJs, "utf8"), sandbox, { filename: "app.js" });
 const {
   esc, money, chips, mmss, hms, blindsText, dollarsToCents, centsToDollars,
   durationText, seatText, registrationText, pathId, playerCSV, parseCSV,
+  eventSoundMode, eventSoundPlan,
 } = sandbox;
 
 test("esc escapes HTML metacharacters", () => {
@@ -157,4 +158,79 @@ test("playerCSV round-trips through parseCSV, neutralising formulas", () => {
       assert.deepEqual(out.players[i][key], players[i][key], `player ${i} ${key}`);
     }
   }
+});
+
+
+test("eventSoundMode defaults and legacy migration", () => {
+  assert.equal(eventSoundMode({}, "winner"), "tone_voice");
+  assert.equal(eventSoundMode({ sounds: { winner: 3 } }, "winner"), "custom_voice");
+  assert.equal(
+    eventSoundMode({ sounds: { winner: 3 }, sound_voice_mode: "sound_only" }, "winner"),
+    "custom",
+  );
+  assert.equal(
+    eventSoundMode({ sounds: { winner: 3 }, sound_modes: { winner: "voice" } }, "winner"),
+    "voice",
+  );
+  assert.equal(
+    eventSoundMode({ sound_modes: { winner: "bogus" } }, "winner"),
+    "tone_voice",
+  );
+});
+
+test("eventSoundPlan applies mode channels and screen master gates", () => {
+  const options = {
+    sounds: { winner: 3, bubble: 4 },
+    sound_modes: {
+      level_change: "tone_voice",
+      warning_60: "tone",
+      bubble: "voice",
+      winner: "custom",
+      heads_up: "custom_voice",
+      hand_for_hand: "off",
+    },
+  };
+  const both = { soundOn: true, voiceOn: true, hasTone: true, hasSpeech: true };
+  // Spread into this realm's objects for deepEqual.
+  const plan = (event, gates) => ({ ...eventSoundPlan(options, event, gates) });
+  assert.deepEqual(plan("level_change", both),
+    { mode: "tone_voice", customId: null, tone: true, custom: false, voice: true });
+  // tone_voice on a speech-only trigger keeps the old no-tone behaviour.
+  assert.deepEqual(plan("registration_closing", { ...both, hasTone: false }),
+    { mode: "tone_voice", customId: null, tone: false, custom: false, voice: true });
+  // Explicit tone-only beeps even without a historical tone.
+  assert.equal(plan("warning_60", { ...both, hasTone: false }).tone, true);
+  assert.equal(plan("warning_60", both).voice, false);
+  // Voice-only is silent when this screen has Sound on but Voice off.
+  assert.deepEqual(plan("bubble", { soundOn: true, voiceOn: false, hasSpeech: true }),
+    { mode: "voice", customId: 4, tone: false, custom: false, voice: false });
+  assert.equal(plan("bubble", both).voice, true);
+  assert.equal(plan("bubble", both).custom, false);
+  // Custom needs Sound; custom_voice also needs Voice for speech.
+  assert.deepEqual(plan("winner", { soundOn: false, voiceOn: true, hasSpeech: true }),
+    { mode: "custom", customId: 3, tone: false, custom: false, voice: false });
+  assert.equal(plan("winner", both).custom, true);
+  assert.equal(plan("winner", both).voice, false);
+  // heads_up is custom_voice but has no assignment: tone fallback + voice.
+  assert.deepEqual(plan("heads_up", both),
+    { mode: "custom_voice", customId: null, tone: true, custom: false, voice: true });
+  assert.deepEqual(plan("hand_for_hand", both),
+    { mode: "off", customId: null, tone: false, custom: false, voice: false });
+  // Warnings historically had no speech: tone_voice stays tone-only
+  // there, while voice/custom+voice opt into spoken warnings.
+  const warning = { soundOn: true, voiceOn: true, hasTone: true, hasSpeech: false };
+  assert.equal(plan("warning_60", warning).voice, false);
+  assert.equal(plan("warning_60", warning).tone, true);
+  const spokenWarning = {
+    sounds: { warning_60: 9 },
+    sound_modes: { warning_60: "custom_voice" },
+  };
+  assert.equal({ ...eventSoundPlan(spokenWarning, "warning_60", warning) }.voice, true);
+  assert.equal(
+    { ...eventSoundPlan({ sound_modes: { warning_60: "voice" } }, "warning_60", warning) }.voice,
+    true,
+  );
+  // Paused level advance: tone suppressed, voice still speaks.
+  assert.deepEqual(plan("level_change", { ...both, toneAllowed: false }),
+    { mode: "tone_voice", customId: null, tone: false, custom: false, voice: true });
 });

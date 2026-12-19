@@ -448,6 +448,12 @@ impl SoundAssignments {
         })
     }
 
+    pub fn get(&self, event: &str) -> Option<i64> {
+        self.iter()
+            .into_iter()
+            .find_map(|(name, id)| (name == event).then_some(id).flatten())
+    }
+
     pub fn assigned_ids(&self) -> Vec<i64> {
         self.iter().into_iter().filter_map(|(_, id)| id).collect()
     }
@@ -467,8 +473,9 @@ impl SoundAssignments {
     }
 }
 
-/// What happens to the spoken announcement for an event that has a
-/// custom sound assigned (and the screen has Sound enabled).
+/// Legacy global custom-sound/voice setting. It is accepted when
+/// reading older databases, API requests and exports, then migrated
+/// to per-event [`EventSoundMode`] values; it is never serialized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SoundVoiceMode {
@@ -480,8 +487,123 @@ pub enum SoundVoiceMode {
     SoundOnly,
 }
 
+/// How one clock event sounds. The per-screen Sound and Voice
+/// buttons remain master gates: tone/custom need Sound enabled on
+/// that screen, voice needs Voice enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EventSoundMode {
+    /// Silent for this event.
+    Off,
+    /// Built-in oscillator tone only.
+    Tone,
+    /// Automated spoken announcement only.
+    Voice,
+    /// Built-in tone plus automated voice. This was the behaviour
+    /// before per-event modes, so it is the default.
+    #[default]
+    ToneVoice,
+    /// Uploaded custom sound only (requires an assignment).
+    Custom,
+    /// Uploaded custom sound plus automated voice (requires an
+    /// assignment).
+    CustomVoice,
+}
+
+impl EventSoundMode {
+    pub fn uses_custom(self) -> bool {
+        matches!(self, Self::Custom | Self::CustomVoice)
+    }
+}
+
+/// Per-event sound modes, keyed like [`SoundAssignments`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoundModes {
+    pub level_change: EventSoundMode,
+    pub break_start: EventSoundMode,
+    pub break_end: EventSoundMode,
+    pub warning_60: EventSoundMode,
+    pub warning_10: EventSoundMode,
+    pub registration_closing: EventSoundMode,
+    pub bubble: EventSoundMode,
+    pub in_the_money: EventSoundMode,
+    pub heads_up: EventSoundMode,
+    pub hand_for_hand: EventSoundMode,
+    pub winner: EventSoundMode,
+}
+
+impl SoundModes {
+    pub fn iter(&self) -> [(&'static str, EventSoundMode); 11] {
+        [
+            ("level_change", self.level_change),
+            ("break_start", self.break_start),
+            ("break_end", self.break_end),
+            ("warning_60", self.warning_60),
+            ("warning_10", self.warning_10),
+            ("registration_closing", self.registration_closing),
+            ("bubble", self.bubble),
+            ("in_the_money", self.in_the_money),
+            ("heads_up", self.heads_up),
+            ("hand_for_hand", self.hand_for_hand),
+            ("winner", self.winner),
+        ]
+    }
+
+    pub fn get(&self, event: &str) -> Option<EventSoundMode> {
+        self.iter()
+            .into_iter()
+            .find_map(|(name, mode)| (name == event).then_some(mode))
+    }
+
+    pub fn set(&mut self, event: &str, mode: EventSoundMode) -> bool {
+        let slot = match event {
+            "level_change" => &mut self.level_change,
+            "break_start" => &mut self.break_start,
+            "break_end" => &mut self.break_end,
+            "warning_60" => &mut self.warning_60,
+            "warning_10" => &mut self.warning_10,
+            "registration_closing" => &mut self.registration_closing,
+            "bubble" => &mut self.bubble,
+            "in_the_money" => &mut self.in_the_money,
+            "heads_up" => &mut self.heads_up,
+            "hand_for_hand" => &mut self.hand_for_hand,
+            "winner" => &mut self.winner,
+            _ => return false,
+        };
+        *slot = mode;
+        true
+    }
+
+    /// Preserve the pre-mode audible behaviour exactly: an assigned
+    /// custom sound replaced the tone and either spoke alongside
+    /// (`both`) or played alone (`sound_only`); unassigned events
+    /// could produce both tone and voice, subject to each screen's
+    /// Sound/Voice opt-ins. The countdown warnings never had a
+    /// spoken announcement, so an assigned warning migrates to
+    /// `custom` even under `both` (switching it to `custom_voice`
+    /// afterwards opts into spoken warnings).
+    pub fn from_legacy(assignments: &SoundAssignments, legacy: SoundVoiceMode) -> Self {
+        let mut modes = Self::default();
+        for (event, assigned) in assignments.iter() {
+            if assigned.is_some() {
+                modes.set(
+                    event,
+                    match legacy {
+                        SoundVoiceMode::Both if !matches!(event, "warning_60" | "warning_10") => {
+                            EventSoundMode::CustomVoice
+                        }
+                        _ => EventSoundMode::Custom,
+                    },
+                );
+            }
+        }
+        modes
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, from = "OptionsWire")]
 pub struct Options {
     pub progressive: bool,
     pub mystery: bool,
@@ -516,9 +638,11 @@ pub struct Options {
     /// Custom sounds per clock event (sound-library IDs).
     #[serde(default)]
     pub sounds: SoundAssignments,
-    /// Whether voice still speaks for events with a custom sound.
+    /// How each clock event sounds: off, tone, voice, tone+voice,
+    /// custom, or custom+voice. Assignments in `sounds` are kept
+    /// even when an event is switched away from a custom mode.
     #[serde(default)]
-    pub sound_voice_mode: SoundVoiceMode,
+    pub sound_modes: SoundModes,
     /// Rotate the clock side panel (payouts / players / bounty leaders /
     /// tournament info) instead of showing payouts + players statically.
     #[serde(default = "default_true")]
@@ -526,6 +650,74 @@ pub struct Options {
     /// Seconds each rotating panel stays up.
     #[serde(default = "default_panel_interval")]
     pub panel_interval_secs: u64,
+}
+
+/// Deserialization shape for [`Options`], including the legacy
+/// global `sound_voice_mode`. When `sound_modes` is absent, modes
+/// are derived from assignments + the legacy setting (see
+/// [`SoundModes::from_legacy`]); when present, they win and the
+/// legacy field is ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OptionsWire {
+    progressive: bool,
+    mystery: bool,
+    surrender_bounty: SurrenderBounty,
+    mystery_prizes_cents: Vec<i64>,
+    seats_per_table: usize,
+    brand: String,
+    theme: String,
+    layout: String,
+    accent: String,
+    background: String,
+    countdown: String,
+    locale: String,
+    time_zone: String,
+    time_format: String,
+    hide_finish: bool,
+    chips: Vec<Denomination>,
+    voice_announcements: bool,
+    #[serde(default = "default_voice_rate")]
+    voice_rate: f64,
+    sounds: SoundAssignments,
+    sound_modes: Option<SoundModes>,
+    sound_voice_mode: Option<SoundVoiceMode>,
+    #[serde(default = "default_true")]
+    panels_enabled: bool,
+    #[serde(default = "default_panel_interval")]
+    panel_interval_secs: u64,
+}
+
+impl From<OptionsWire> for Options {
+    fn from(wire: OptionsWire) -> Self {
+        let sound_modes = wire.sound_modes.unwrap_or_else(|| {
+            SoundModes::from_legacy(&wire.sounds, wire.sound_voice_mode.unwrap_or_default())
+        });
+        Self {
+            progressive: wire.progressive,
+            mystery: wire.mystery,
+            surrender_bounty: wire.surrender_bounty,
+            mystery_prizes_cents: wire.mystery_prizes_cents,
+            seats_per_table: wire.seats_per_table,
+            brand: wire.brand,
+            theme: wire.theme,
+            layout: wire.layout,
+            accent: wire.accent,
+            background: wire.background,
+            countdown: wire.countdown,
+            locale: wire.locale,
+            time_zone: wire.time_zone,
+            time_format: wire.time_format,
+            hide_finish: wire.hide_finish,
+            chips: wire.chips,
+            voice_announcements: wire.voice_announcements,
+            voice_rate: wire.voice_rate,
+            sounds: wire.sounds,
+            sound_modes,
+            panels_enabled: wire.panels_enabled,
+            panel_interval_secs: wire.panel_interval_secs,
+        }
+    }
 }
 
 fn default_voice_rate() -> f64 {
@@ -562,7 +754,7 @@ impl Default for Options {
             voice_announcements: false,
             voice_rate: default_voice_rate(),
             sounds: SoundAssignments::default(),
-            sound_voice_mode: SoundVoiceMode::Both,
+            sound_modes: SoundModes::default(),
             panels_enabled: true,
             panel_interval_secs: default_panel_interval(),
         }
@@ -1533,6 +1725,58 @@ mod tests {
         assert_eq!(play_before, 7);
         // Blinds strictly increase across play levels.
         assert!(play.windows(2).all(|w| w[1].1 > w[0].1));
+    }
+
+    #[test]
+    fn legacy_sound_options_migrate_to_per_event_modes() {
+        let both: Options = serde_json::from_value(json!({
+            "sounds": {"level_change": 7, "winner": null, "warning_60": 7},
+            "sound_voice_mode": "both"
+        }))
+        .unwrap();
+        assert_eq!(both.sound_modes.level_change, EventSoundMode::CustomVoice);
+        assert_eq!(both.sound_modes.winner, EventSoundMode::ToneVoice);
+        // Warnings never spoke, so both still migrates them to custom.
+        assert_eq!(both.sound_modes.warning_60, EventSoundMode::Custom);
+        assert_eq!(both.sound_modes.bubble, EventSoundMode::ToneVoice);
+
+        let sound_only: Options = serde_json::from_value(json!({
+            "sounds": {"level_change": 7},
+            "sound_voice_mode": "sound_only"
+        }))
+        .unwrap();
+        assert_eq!(sound_only.sound_modes.level_change, EventSoundMode::Custom);
+        assert_eq!(sound_only.sound_modes.winner, EventSoundMode::ToneVoice);
+
+        // No legacy field at all (pre-custom-sounds): assigned events
+        // get the old default, unassigned events tone+voice.
+        let older: Options = serde_json::from_value(json!({"sounds": {"bubble": 3}})).unwrap();
+        assert_eq!(older.sound_modes.bubble, EventSoundMode::CustomVoice);
+        assert_eq!(older.sound_modes.level_change, EventSoundMode::ToneVoice);
+
+        // Explicit modes win over a legacy field sent alongside, and
+        // serialization carries modes only.
+        let explicit: Options = serde_json::from_value(json!({
+            "sounds": {"level_change": 7},
+            "sound_modes": {"level_change": "voice", "winner": "off"},
+            "sound_voice_mode": "sound_only"
+        }))
+        .unwrap();
+        assert_eq!(explicit.sound_modes.level_change, EventSoundMode::Voice);
+        assert_eq!(explicit.sound_modes.winner, EventSoundMode::Off);
+        assert_eq!(explicit.sound_modes.bubble, EventSoundMode::ToneVoice);
+        let serialized = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(serialized["sound_modes"]["level_change"], "voice");
+        assert!(serialized.get("sound_voice_mode").is_none());
+
+        // Unknown events / modes are rejected, not defaulted.
+        assert!(
+            serde_json::from_value::<Options>(json!({"sound_modes": {"nope": "tone"}})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<Options>(json!({"sound_modes": {"winner": "airhorn"}}))
+                .is_err()
+        );
     }
 
     #[test]

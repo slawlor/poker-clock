@@ -675,20 +675,17 @@ function tone(hz, length) {
   oscillator.stop(audio.currentTime + length);
 }
 
-// Custom event sounds (Admin → Sounds, assigned per profile /
-// tournament). Assigned files are preloaded when the clock state
-// arrives so playback has no network delay at the trigger moment.
-// A custom sound replaces the built-in tone for its event; whether
-// voice still speaks is the tournament's sound_voice_mode. If the
-// file fails to load/decode, the tone plays instead.
+// Per-event sound modes (Admin → Sounds for custom clips, assigned
+// per profile / tournament). Files used by custom modes are
+// preloaded when the clock state arrives so playback has no network
+// delay at the trigger moment. If a custom file fails to
+// load/decode, the tone plays instead.
 const customAudio = new Map();   // sound id -> preloaded element
 const playingCustom = new Map(); // event -> element now playing
-function assignedSound(event) {
-  return state?.options?.sounds?.[event] ?? null;
-}
 function preloadCustomSounds() {
-  for (const id of Object.values(state?.options?.sounds || {})) {
-    if (id && !customAudio.has(id)) {
+  for (const [event, id] of Object.entries(state?.options?.sounds || {})) {
+    if (id && soundModeUsesCustom(eventSoundMode(state?.options, event)) &&
+        !customAudio.has(id)) {
       const el = new Audio("/api/sounds/" + id);
       el.preload = "auto";
       el.load();
@@ -718,17 +715,38 @@ function playCustom(event, id, fallbackTone) {
   player.addEventListener("error", fallback);
   player.play().catch(fallback);
 }
-// One trigger point for tones, custom sounds and speech. Sound and
-// Voice remain separate per-screen opt-ins: custom sounds and tones
-// need Sound on, speech needs Voice on.
-function fireEvent(event, { toneSpec = null, speech = "" } = {}) {
-  const id = event ? assignedSound(event) : null;
-  const customPlays = !!(id && sound);
-  if (customPlays) playCustom(event, id, toneSpec);
-  else if (toneSpec) tone(toneSpec[0], toneSpec[1]);
-  const suppressVoice = customPlays &&
-    state?.options?.sound_voice_mode === "sound_only";
-  if (speech && !suppressVoice) speak(speech);
+const DEFAULT_EVENT_SPEECH = {
+  level_change: "Level change.",
+  break_start: "Break.",
+  break_end: "Play resumes.",
+  warning_60: "One minute left in this level.",
+  warning_10: "Ten seconds left in this level.",
+  registration_closing: "Registration is now closed.",
+  bubble: "On the bubble.",
+  in_the_money: "In the money.",
+  heads_up: "Heads up.",
+  hand_for_hand: "Hand for hand. The clock is paused.",
+  winner: "Tournament complete.",
+};
+// One trigger point for tones, custom sounds and speech. The
+// tournament's per-event mode chooses the channels; Sound and Voice
+// remain separate per-screen master gates (tone/custom need Sound
+// on, speech needs Voice on). Passing speech: "" suppresses the
+// default announcement (used by the Sound-button preview).
+function fireEvent(event, { toneSpec = null, speech = null, defaultSpeech = null, toneAllowed = true } = {}) {
+  const text = speech ?? defaultSpeech ?? DEFAULT_EVENT_SPEECH[event] ?? "";
+  const plan = eventSoundPlan(state?.options, event, {
+    soundOn: sound,
+    voiceOn: voice,
+    hasTone: !!toneSpec,
+    hasSpeech: !!speech,
+    speechSuppressed: speech === "",
+    toneAllowed,
+  });
+  const fallbackTone = toneSpec || [660, .3];
+  if (plan.custom) playCustom(event, plan.customId, fallbackTone);
+  else if (plan.tone) tone(fallbackTone[0], fallbackTone[1]);
+  if (plan.voice) speak(text);
 }
 function soundButtons() {
   return [document.getElementById("sound"), document.getElementById("bug-sound")];
@@ -745,7 +763,7 @@ async function toggleSound() {
     if (sound) {
       preloadCustomSounds();
       // Preview what a level change will sound like on this screen.
-      fireEvent("level_change", { toneSpec: [660, .3] });
+      fireEvent("level_change", { toneSpec: [660, .3], speech: "" });
     } else {
       for (const player of playingCustom.values()) player.pause();
       playingCustom.clear();
@@ -825,17 +843,24 @@ function announce(t) {
   if (prev.status === "scheduled" && t.status === "running") {
     fireEvent(snap.is_break ? "break_start" : "level_change", {
       toneSpec: levelTone,
+      toneAllowed: t.status === "running",
       speech: "Shuffle up and deal. " + levelSpeech(t.current_level),
     });
   } else if (live && snap.level_no !== prev.level_no) {
     fireEvent(
       snap.is_break ? "break_start" : prev.is_break ? "break_end" : "level_change",
-      { toneSpec: levelTone, speech: levelSpeech(t.current_level) });
+      { toneSpec: levelTone, toneAllowed: t.status === "running",
+        speech: levelSpeech(t.current_level) });
   }
   if (!prev.hand_for_hand && t.hand_for_hand) {
     fireEvent("hand_for_hand", { speech: "Hand for hand. The clock is paused." });
   } else if (prev.hand_for_hand && !t.hand_for_hand && live) {
-    speak("Hand for hand is over. " + levelSpeech(t.current_level));
+    // The end of hand-for-hand is a voice-only follow-up to the
+    // start event: it speaks only when that event's mode includes
+    // voice (and this screen has Voice on, via speak()).
+    if (soundModeUsesVoice(eventSoundMode(t.options, "hand_for_hand"))) {
+      speak("Hand for hand is over. " + levelSpeech(t.current_level));
+    }
   }
   if (live && ((prev.reentry_open && !t.reentry_open) ||
                (prev.registration_open && !t.registration_open))) {
@@ -874,7 +899,10 @@ function clockCues(seconds) {
     if (seconds === 60) {
       fireEvent("warning_60", { toneSpec: [440, .25] });
     } else if ([10, 5, 4, 3, 2, 1].includes(seconds)) {
-      fireEvent("warning_10", { toneSpec: [440, .25] });
+      fireEvent("warning_10", {
+        toneSpec: [440, .25],
+        defaultSpeech: seconds === 10 ? "Ten seconds left in this level." : String(seconds),
+      });
     }
   }
   previousSeconds = seconds;

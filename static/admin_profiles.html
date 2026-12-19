@@ -68,7 +68,7 @@ async function load() {
           <div class="row">
             <a class="btn small" href="/profiles/${p.id}/structure" target="_blank">Structure sheet</a>
             <a class="btn small" href="/admin/profiles/${p.id}">Edit</a>
-            <button class="small" onclick="duplicate(${p.id})">Duplicate</button>
+            <button class="small" onclick="duplicate(${p.id}, ${esc(JSON.stringify(p.name))})">Copy</button>
             <button class="small danger" onclick="remove(${p.id}, ${esc(JSON.stringify(p.name))})">Delete</button>
           </div>
         </div>
@@ -80,9 +80,12 @@ async function load() {
       </section>`).join("");
 }
 
-async function duplicate(id) {
-  try { await post("/api/profiles/" + id + "/duplicate"); await load(); }
-  catch (e) { alert(e.message); }
+async function duplicate(id, name) {
+  if (!confirm("Copy profile \"" + name + "\"? The copy opens for editing.")) return;
+  try {
+    const d = await post("/api/profiles/" + id + "/duplicate");
+    location.href = "/admin/profiles/" + d.profile.id;
+  } catch (e) { alert(e.message); }
 }
 async function remove(id, name) {
   if (!confirm("Delete profile \"" + name + "\"? Existing tournaments keep their settings.")) return;
