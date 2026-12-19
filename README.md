@@ -442,6 +442,13 @@ cargo build
 cargo test
 ```
 
+`cargo test` runs the unit tests plus the API flow tests in
+`tests/api_flows.rs`, which spawn the real binary on an ephemeral port
+with an in-memory database and drive full tournament lifecycles over
+HTTP (bounty/PKO/mystery flows, hand-for-hand, ICM deals, logo
+upload/export/import, structure generation, admin PIN, season
+standings), asserting pools, payouts and points at each step.
+
 CI (`.github/workflows/ci.yml`) tests both Docker storage modes and checks pushes and pull requests to `main`.
 Pushes to `main`, version tags and manual runs also build five platform
 archives. Pushing a `v*` tag publishes the archives and checksums as a
