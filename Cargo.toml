@@ -15,6 +15,14 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 bon = "3"
 rand = "0.9"
+# tls-rustls-no-provider + ring: avoids aws-lc-rs (needs cmake/NASM on
+# some CI cross builds); ring prebuilds cleanly on all five platforms.
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"
+sha2 = "0.10"
+time = "0.3"
 
 [dev-dependencies]
 serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

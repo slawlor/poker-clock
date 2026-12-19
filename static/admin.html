@@ -55,6 +55,10 @@
     </div>
     <p class="error" id="logo-error"></p>
   </section>
+  <section class="card" id="https-card" style="display:none">
+    <h2 style="margin-top:0">HTTPS</h2>
+    <div id="https-body" class="muted">Loading…</div>
+  </section>
   <section class="card">
     <h2 style="margin-top:0">Running now</h2>
     <div id="live" class="muted">Loading…</div>
@@ -102,6 +106,29 @@ async function removeLogo() {
   await loadLogo();
 }
 loadLogo().catch(e => showError(document.getElementById("logo-status"), e));
+
+api("/api/tls").then(d => {
+  if (!d.enabled) return;
+  document.getElementById("https-card").style.display = "";
+  document.getElementById("https-body").innerHTML = `
+    <p style="margin-top:0">Serving HTTPS with a ${d.generated ? "self-signed" : "provided"}
+      certificate for: ${d.sans.map(esc).join(", ")}.</p>
+    <p>SHA-256 fingerprint:<br><code style="word-break:break-all">${esc(d.fingerprint)}</code></p>
+    <p>Each phone/tablet trusts it once, then the browser warning goes
+      away and the app can be installed:</p>
+    <ol>
+      <li><a class="btn small primary" href="/cert.pem" download>Download certificate</a>
+        on the device (or copy the file over).</li>
+      <li><b>Android:</b> Settings → Security &amp; privacy → More security
+        settings → Install a certificate → CA certificate, pick the file.</li>
+      <li><b>iPhone/iPad:</b> open the file, install the profile
+        (Settings → General → VPN &amp; Device Management), then
+        Settings → General → About → Certificate Trust Settings and
+        enable full trust for Poker Clock.</li>
+      <li>Reload this page — no warning means it worked. Check the
+        fingerprint matches if the browser shows one.</li>
+    </ol>`;
+}).catch(() => {});
 
 api("/api/dashboard").then(d => {
   document.getElementById("live").innerHTML = d.live.length === 0

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Built-in HTTPS (`--tls`): self-signed certificate generated on
+  first run and persisted (stable fingerprint, SANs for localhost /
+  hostname / LAN IPs), or bring your own with
+  `--tls-cert`/`--tls-key`. Dual publish: HTTPS on the main port for
+  phones (unlocks the PWA install prompt on a LAN) plus the same app
+  over plain HTTP on `--http-port` (default 3001, `0` disables) for
+  TV displays that can't handle certificate warnings. Admin → HTTPS
+  offers the certificate download and per-device trust instructions.
+
 - Installable web app (PWA): web app manifest with spade icons
   (including maskable and Apple touch icons), service worker with an
   offline fallback page, and a dismissible install offer on the

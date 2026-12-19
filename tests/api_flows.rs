@@ -902,3 +902,255 @@ fn pwa_manifest_service_worker_and_icons_are_served() {
     assert!(clock.contains("manifest.webmanifest"));
     assert!(clock.contains("wakeLock"), "clock keeps the screen awake");
 }
+
+// ---------------------------------------------------------------------------
+// HTTPS (self-signed) + dual publish
+// ---------------------------------------------------------------------------
+
+struct TlsServer {
+    child: Child,
+    https_port: u16,
+    fingerprint: String,
+}
+
+impl Drop for TlsServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_tls(extra_args: &[&str]) -> TlsServer {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
+    command
+        .args(["--ephemeral", "--bind", "127.0.0.1", "--port", "0", "--tls"])
+        .args(extra_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in [
+        "ADMIN_PIN",
+        "PORT",
+        "BIND_ADDRESS",
+        "DATABASE_PATH",
+        "TLS",
+        "TLS_CERT",
+        "TLS_KEY",
+        "TLS_DIR",
+        "HTTP_PORT",
+    ] {
+        command.env_remove(key);
+    }
+    let mut child = command.spawn().expect("spawn poker-clock --tls");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut lines = BufReader::new(stdout).lines();
+    let mut https_port = None;
+    let mut fingerprint = None;
+    for line in lines.by_ref() {
+        let line = line.expect("startup line");
+        if let Some(rest) = line.split("127.0.0.1:").nth(1) {
+            if https_port.is_none() {
+                https_port = rest.split_whitespace().next().and_then(|p| p.parse().ok());
+            }
+        }
+        if let Some(fp) = line.strip_prefix("  SHA-256 fingerprint: ") {
+            fingerprint = Some(fp.trim().to_string());
+            break;
+        }
+    }
+    std::thread::spawn(move || for _ in lines {});
+    TlsServer {
+        child,
+        https_port: https_port.expect("https port in startup output"),
+        fingerprint: fingerprint.expect("fingerprint in startup output"),
+    }
+}
+
+#[derive(Debug)]
+struct AcceptAnyCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    #[allow(deprecated)]
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// HTTPS GET accepting the self-signed cert. Returns (status, body).
+#[allow(deprecated)] // ring provider helpers
+fn https_get(port: u16, path: &str) -> (u16, String) {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyCert))
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name).unwrap();
+    let sock = TcpStream::connect(("127.0.0.1", port)).expect("connect https");
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut stream = rustls::StreamOwned::new(conn, sock);
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read https response");
+    let status: u16 = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("https status line");
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+fn http_get(port: u16, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect http");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read http response");
+    let status: u16 = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("http status line");
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[test]
+fn tls_self_signed_dual_publish_and_persistence() {
+    let dir = std::env::temp_dir().join(format!(
+        "poker-clock-tls-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir_arg = dir.to_string_lossy().into_owned();
+    let http_port = free_port();
+    let http_arg = http_port.to_string();
+
+    // First run: generates the cert, serves HTTPS + HTTP (dual publish).
+    let server = spawn_tls(&["--tls-dir", &dir_arg, "--http-port", &http_arg]);
+    assert_eq!(
+        server.fingerprint.split(':').count(),
+        32,
+        "SHA-256 fingerprint"
+    );
+    assert!(dir.join("cert.pem").exists());
+    assert!(dir.join("key.pem").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("key.pem"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "private key permissions");
+    }
+
+    let (status, body) = https_get(server.https_port, "/health");
+    assert_eq!((status, body.trim()), (200, "ok"));
+    let (status, body) = https_get(server.https_port, "/manifest.webmanifest");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"Poker Clock\""), "manifest over HTTPS");
+    let (status, body) = https_get(server.https_port, "/api/tls");
+    assert_eq!(status, 200);
+    let tls_status: Value = serde_json::from_str(body.trim()).expect("tls status JSON");
+    assert_eq!(tls_status["enabled"], true);
+    assert_eq!(tls_status["fingerprint"], server.fingerprint);
+    assert_eq!(tls_status["generated"], true);
+    let (status, body) = https_get(server.https_port, "/cert.pem");
+    assert_eq!(status, 200);
+    assert!(body.contains("BEGIN CERTIFICATE"));
+    assert!(!body.contains("PRIVATE KEY"), "key must never be served");
+
+    // TV side: same app over plain HTTP, same state.
+    let (status, body) = http_get(http_port, "/health");
+    assert_eq!((status, body.trim()), (200, "ok"));
+    let (status, body) = http_get(http_port, "/api/tls");
+    assert_eq!(status, 200);
+    assert!(
+        body.contains(&server.fingerprint),
+        "same state on HTTP side"
+    );
+    let fingerprint = server.fingerprint.clone();
+    drop(server);
+
+    // Restart with the same tls-dir: fingerprint is stable (cert reused).
+    let server = spawn_tls(&["--tls-dir", &dir_arg, "--http-port", "0"]);
+    assert_eq!(server.fingerprint, fingerprint, "stable fingerprint");
+    let (status, _) = https_get(server.https_port, "/health");
+    assert_eq!(status, 200);
+    drop(server);
+
+    // Bring-your-own paths: reuse the generated pair explicitly.
+    let cert = dir.join("cert.pem").to_string_lossy().into_owned();
+    let key = dir.join("key.pem").to_string_lossy().into_owned();
+    let server = spawn_tls(&["--tls-cert", &cert, "--tls-key", &key, "--http-port", "0"]);
+    assert_eq!(server.fingerprint, fingerprint);
+    let (status, body) = https_get(server.https_port, "/api/tls");
+    assert_eq!(status, 200);
+    let tls_status: Value = serde_json::from_str(body.trim()).expect("tls status JSON");
+    assert_eq!(tls_status["generated"], false);
+    drop(server);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

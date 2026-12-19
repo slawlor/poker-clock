@@ -197,13 +197,75 @@ a *secure context* — HTTPS, or `localhost` on the host machine itself.
 Over plain `http://192.168.…` on the LAN, Android Chrome won't offer the
 install prompt and the service worker won't register (everything else
 works exactly as before). iOS home-screen adds work over HTTP, just
-without the offline shell. If you want the full install experience on
-the LAN, put the server behind an HTTPS reverse proxy (Caddy, Tailscale
-Serve, or a locally-trusted certificate) and install from that address.
+without the offline shell. For the full install experience on the LAN,
+run the server with `--tls` (next section).
 
 The clock display also holds a screen wake lock where the browser
 supports it, so a tablet or TV stick showing the clock doesn't go to
 sleep mid-level.
+
+### HTTPS on your LAN (for PWA install)
+
+`--tls` makes the binary serve HTTPS directly, with a self-signed
+certificate it generates on first run and reuses after that (stored in
+a `tls` directory next to the database; `--tls-dir` to move it,
+`--tls-regenerate` to replace it). The certificate covers `localhost`,
+the machine's hostname, `hostname.local`, and its LAN IP addresses,
+and startup prints the URLs plus the certificate's SHA-256
+fingerprint.
+
+**Dual publish — phones HTTPS, TVs HTTP.** With `--tls`, the same app
+is served on both ports at once:
+
+- **Phones/tablets (installable app):** `https://<host>:3000` —
+  HTTPS is what unlocks the install prompt and offline shell.
+- **TV displays:** `http://<host>:3001/clock/<tournament-id>` — plain
+  HTTP on `--http-port` (default 3001; `0` disables it). TV browsers
+  (Fire TV Silk, Google TV) can't click through self-signed warnings
+  with a remote, so they never see one. Chromecast has no browser:
+  cast a browser tab showing the clock, or open the HTTP URL in a
+  Google TV / Fire TV browser. WebSocket updates work on both sides,
+  and everyone must be on the same Wi-Fi.
+
+**Trusting the certificate (once per phone/tablet).** Until a device
+trusts it, the browser warns — that's expected for self-signed.
+Admin → **HTTPS** has the certificate download and steps; in short:
+
+- **Android:** download the certificate, then Settings → Security &
+  privacy → More security settings → Install a certificate → CA
+  certificate, and pick the file.
+- **iPhone/iPad:** open the downloaded file and install the profile
+  (Settings → General → VPN & Device Management), then Settings →
+  General → About → Certificate Trust Settings and enable full trust
+  for Poker Clock.
+
+After that the warning disappears and **Install app** appears. If the
+browser shows a fingerprint, check it matches the one printed at
+startup / shown in Admin — that's how you know it's really your
+server. The private key never leaves the host (only the public
+certificate is downloadable) and is stored with owner-only
+permissions.
+
+**Alternatives.** `--tls-cert`/`--tls-key` take your own PEM pair —
+for example from [mkcert](https://github.com/FiloSottile/mkcert),
+whose local CA is nicer to trust if you already use it. If the server
+has a real domain name, a reverse proxy with a public certificate is
+cleanest (no per-device trust step), e.g. Caddy:
+
+```
+clock.example.com {
+    reverse_proxy localhost:3000
+}
+```
+
+(run Poker Clock without `--tls` behind it), or Tailscale Serve if
+everyone is on your tailnet.
+
+**Security note.** The plain-HTTP side is ordinary unauthenticated LAN
+traffic, exactly as before `--tls` existed. The admin PIN (if set)
+still gates mutations on both ports. On a trusted home LAN that's
+fine; if the HTTP port is reachable beyond it, set an admin PIN or
+disable HTTP with `--http-port 0`.
 
 ## Data & backups
 

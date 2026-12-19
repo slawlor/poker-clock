@@ -48,6 +48,8 @@ pub struct AppState {
     #[builder(default)]
     pub hub: Arc<Hub>,
     pub admin_pin: Option<String>,
+    /// Public TLS details when HTTPS is enabled (never key material).
+    pub tls: Option<crate::tls::TlsInfo>,
 }
 
 impl AppState {
