@@ -575,8 +575,11 @@ Single Rust binary ([axum](https://github.com/tokio-rs/axum) + tokio,
 - `src/db.rs` — SQLite schema, migrations and row types
 - `src/state.rs` — server-authoritative clock engine (250 ms tick,
   drift-free level advance), live state computation, WebSocket broadcast hub
-- `src/money.rs` — payout tables, pool math, points formulas (unit-tested)
-- `src/api.rs` — JSON API, admin PIN auth, standings
+- `src/money.rs` — payout tables, pool math, points formulas,
+  payout/points config validation (unit-tested)
+- `src/limits.rs` — input caps enforced at every API/import boundary
+- `src/auth.rs` — admin PIN sessions, CSRF and HTTP-admin guards
+- `src/api.rs` — JSON API, standings
 - `src/pages.rs` — embedded HTML pages + clock WebSocket
 - `static/` — pages/CSS/JS, embedded at compile time via `include_str!`
 
@@ -592,6 +595,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo build
 cargo test
+node --test tests/frontend/*.test.mjs
 ```
 
 `cargo test` runs the unit tests plus the API flow tests in
@@ -600,6 +604,8 @@ with an in-memory database and drive full tournament lifecycles over
 HTTP (bounty/PKO/mystery flows, hand-for-hand, ICM deals, logo
 upload/export/import, structure generation, admin PIN, season
 standings), asserting pools, payouts and points at each step.
+The frontend tests syntax-check every script in `static/` and
+unit-test the pure helpers in `static/app.js`.
 
 CI (`.github/workflows/ci.yml`) tests both Docker storage modes and checks pushes and pull requests to `main`.
 Pushes to `main`, version tags and manual runs also build five platform

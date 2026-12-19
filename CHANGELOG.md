@@ -29,6 +29,62 @@
   concurrency limit (128, excess gets 503) and timeouts
   (60 s; 120 s export; 300 s import).
 
+- Money conservation hardening (audit Area B): paid places are
+  capped by unique players (not entries) and renormalized; deal
+  apply and finalize are atomic and validate that payouts sum to
+  the prize pool, finish positions are exactly 1st..last, and bounty
+  payouts do not exceed the bounty pool; a fixed-bounty winner now
+  collects their own head plus any unclaimed heads; payout/points
+  configs are validated on write (finite, bounded, no unknown
+  fields, custom percents summing to at most 100); pool math uses
+  i128/saturating arithmetic so hostile or legacy values cannot
+  overflow. The deal calculator warns when recorded chip counts do
+  not add up to the chips in play.
+- Security hardening (audit Area A): the certificate download never
+  serves private-key material (even from a combined cert+key PEM)
+  and generated certificates are name-constrained CAs; player
+  email/notes are admin-only; CSV exports escape spreadsheet
+  formulas; cross-origin browser mutations are refused (CSRF
+  `Origin`/`Referer` guard); with `--tls` the plain-HTTP listener is
+  public/read-only by default; admin sessions carry a random epoch
+  keyed by a server secret outside the database, so a PIN change
+  signs every device out; database/secret/key files get owner-only
+  permissions and `.gitignore` covers keys, databases and exports.
+- Dependencies, CI and tests (audit Area D): axum-server 0.9
+  (drops unmaintained rustls-pemfile); CI actions pinned to SHAs,
+  toolchain pinned, cargo-audit and Dependabot added (see
+  `SECURITY.md`); frontend syntax/unit tests
+  (`node --test tests/frontend/*.test.mjs`) and WebSocket
+  integration tests; remaining non-lock `unwrap()`s in request
+  paths replaced with errors or documented invariants.
+
+### Breaking changes
+
+- **Admin over plain HTTP is off by default with `--tls`**: login,
+  admin pages and mutations on the HTTP port return 403; pass
+  `--http-admin` to opt back in. Without `--tls`, HTTP admin works
+  as before.
+- **Existing admin sessions are signed out once** (session epoch
+  change); log in again after upgrading.
+- **Re-entry floor**: a re-entry (or surrender) must cost at least
+  the bounty + promo it funds, for every bounty type; cheaper
+  re-entries are rejected when saving a profile/tournament.
+- **Input caps return 400**: amounts over $100M, stacks/blinds over
+  1B chips, over-long strings, oversized structures/tables and
+  similar out-of-range values are now rejected instead of stored.
+- **Import validation is stricter**: archives with impossible
+  clock/result/entry state or invalid payout/points configs are
+  refused at preview/apply.
+- **Fixed-bounty winner heads**: the winner now collects their own
+  bounty head plus unclaimed heads at finalize (previously the
+  house silently kept them), so bounty payouts increase.
+- **Deal chip-mismatch confirmation**: applying a deal whose
+  recorded chip counts do not match the chips in play requires an
+  explicit confirmation.
+- **WebSocket/concurrency caps**: excess WebSocket connections and
+  in-flight requests are refused (503) and slow requests time out
+  (408) instead of queueing unboundedly.
+
 ## v0.3.0 — 2026-12-19
 
 - Admin auth hardening, on standard axum tooling: sessions via
