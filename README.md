@@ -25,6 +25,8 @@ on the TV and drive from your phone.
   banners. Colour always means something in both: red is the final
   minute or hand-for-hand, amber is the bubble or a break coming, blue
   is a break. Themes and custom colours apply to either layout.
+
+  ![Broadcast clock layout with scorebug, chip and bounty leader rail, and payout ticker](docs/screenshots/clock-broadcast.png)
 - **Dashboard** (`/`): a "Happening now" hero card for the live
   tournament, one-tap quick-start cards for every profile (buy-in split
   shown up front), upcoming tournaments, season standings with movement
