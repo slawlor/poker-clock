@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 — 2026-12-19
 
 - mDNS/Bonjour name registration: the server advertises
   `pokerclock.local` on the LAN by default (`--mdns-name` to
