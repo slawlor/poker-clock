@@ -179,13 +179,36 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
 // Players
 // ---------------------------------------------------------------------------
 
+/// Player record as served by the public endpoints. Email and notes
+/// are admin-only (the export warning already treats them as
+/// private); the public dashboard/standings/clock need only identity.
+/// With no PIN configured everyone is admin, so nothing is redacted.
+fn player_view(player: &db::Player, admin: bool) -> Value {
+    if admin {
+        json!(player)
+    } else {
+        json!({
+            "id": player.id,
+            "name": player.name,
+            "nickname": player.nickname,
+            "active": player.active,
+        })
+    }
+}
+
 pub async fn list_players(
     State(state): State<AppState>,
+    session: tower_sessions::Session,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    let admin = state.auth.session_is_admin(&session).await;
     let conn = state.lock_db();
     let include_inactive = q.get("all").map(|v| v == "1").unwrap_or(false);
-    let players = db::list_players(&conn, include_inactive).map_err(internal)?;
+    let players: Vec<Value> = db::list_players(&conn, include_inactive)
+        .map_err(internal)?
+        .iter()
+        .map(|p| player_view(p, admin))
+        .collect();
     Ok(Json(json!({"players": players})))
 }
 
@@ -237,10 +260,15 @@ pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value
     Ok(Json(json!({"player": player})))
 }
 
-pub async fn get_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+pub async fn get_player(
+    State(state): State<AppState>,
+    session: tower_sessions::Session,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let admin = state.auth.session_is_admin(&session).await;
     let conn = state.lock_db();
     match db::get_player(&conn, id).map_err(internal)? {
-        Some(p) => Ok(Json(json!({"player": p}))),
+        Some(p) => Ok(Json(json!({"player": player_view(&p, admin)}))),
         None => Err(not_found("player not found")),
     }
 }
@@ -282,7 +310,12 @@ pub async fn delete_player(State(state): State<AppState>, Path(id): Path<i64>) -
     Ok(Json(json!({"ok": true})))
 }
 
-pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+pub async fn player_stats(
+    State(state): State<AppState>,
+    session: tower_sessions::Session,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let admin = state.auth.session_is_admin(&session).await;
     let conn = state.lock_db();
     let player = db::get_player(&conn, id)
         .map_err(internal)?
@@ -358,7 +391,7 @@ pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) ->
         .map_err(|e| internal(e.into()))?;
 
     Ok(Json(json!({
-        "player": player,
+        "player": player_view(&player, admin),
         "summary": {
             "events": events,
             "wins": wins,
@@ -989,10 +1022,22 @@ pub async fn get_standings(State(state): State<AppState>, Path(id): Path<i64>) -
 // ---------------------------------------------------------------------------
 
 fn csv_field(value: &str) -> String {
+    // Formula injection: a player named "=2+5+cmd|…" or "@SUM(…)" must
+    // not become a live formula when the CSV is opened in a
+    // spreadsheet. Prefixing a single quote forces text, mirroring
+    // the client-side player CSV in admin_data.html. Leading
+    // whitespace/tab/CR are stripped by some importers before they
+    // check for a formula, so look past them too.
+    let trimmed = value.trim_start_matches([' ', '\t', '\r', '\n']);
+    let value = if trimmed.starts_with(['=', '+', '-', '@', '|', '%']) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    };
     if value.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
-        value.to_string()
+        value
     }
 }
 
@@ -2887,6 +2932,71 @@ mod tests {
     }
 
     #[test]
+    fn payout_and_points_configs_are_validated() {
+        // A2: string percents were stored verbatim and rendered
+        // unescaped on the public structure sheet (stored XSS).
+        for bad_payout in [
+            json!({"mode":"custom","percents":["<img src=x onerror=alert(1)>",50]}),
+            json!({"mode":"custom","percents":[-50,-50]}),
+            json!({"mode":"custom","percents":[0,0]}),
+            json!({"mode":"custom","percents":[60,60]}),
+            json!({"mode":"custom","percents":[]}),
+            json!({"mode":"custom"}),
+            json!({"mode":"winner-take-all"}),
+            json!({"mode":"custom","percents":[50,50],"extra":1}),
+            json!("custom"),
+        ] {
+            assert!(
+                money::validate_payout_structure(&bad_payout).is_err(),
+                "{bad_payout}"
+            );
+        }
+        for good_payout in [
+            json!({"mode":"auto"}),
+            json!({"mode":"custom","percents":[50,30,20]}),
+            json!({"mode":"custom","percents":[65,35]}),
+            json!({"mode":"custom","percents":[100]}),
+        ] {
+            assert!(
+                money::validate_payout_structure(&good_payout).is_ok(),
+                "{good_payout}"
+            );
+        }
+        for bad_points in [
+            json!({"type":"sqrt","base":"<script>"}),
+            json!({"type":"sqrt","base":1.5e308}),
+            json!({"type":"linear","first":50,"decay":-5}),
+            json!({"type":"table","points":[-100,50]}),
+            json!({"type":"table"}),
+            json!({"type":"exponential"}),
+            json!({"type":"inverse","participation":-5}),
+        ] {
+            assert!(
+                money::validate_points_formula(&bad_points).is_err(),
+                "{bad_points}"
+            );
+        }
+        for good_points in [
+            json!({"type":"sqrt","base":10,"participation":1}),
+            json!({"type":"inverse","participation":1}),
+            json!({"type":"table","points":[100,70,50],"participation":1}),
+            json!({"type":"linear","first":50,"decay":5,"participation":1}),
+        ] {
+            assert!(
+                money::validate_points_formula(&good_points).is_ok(),
+                "{good_points}"
+            );
+        }
+        // And the validation is wired into the shared structure path
+        // used by profiles, tournaments and imports.
+        let body = json!({
+            "levels":[{"big_blind":100,"duration_secs":1200}],
+            "payout_structure":{"mode":"custom","percents":["<svg onload=alert(1)>"]}
+        });
+        assert!(tournament_structure(&body, Settings::default(), vec![]).is_err());
+    }
+
+    #[test]
     fn reject_invalid_structures() {
         for body in [
             json!({"levels":[{"duration_secs":300,"is_break":true}]}),
@@ -3085,6 +3195,16 @@ mod tests {
         assert_eq!(csv_field("plain"), "plain");
         assert_eq!(csv_field("Doe, Jane"), "\"Doe, Jane\"");
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        // A4: formula injection — names that a spreadsheet would
+        // evaluate are forced to text with a leading single quote.
+        assert_eq!(csv_field("=2+5+cmd|calc"), "'=2+5+cmd|calc");
+        assert_eq!(csv_field("@SUM(1+1)"), "'@SUM(1+1)");
+        assert_eq!(csv_field("+2+2"), "'+2+2");
+        assert_eq!(csv_field("-2+2"), "'-2+2");
+        assert_eq!(csv_field("|calc"), "'|calc");
+        assert_eq!(csv_field("%2+2"), "'%2+2");
+        assert_eq!(csv_field("  =2+2"), "'  =2+2");
+        assert_eq!(csv_field("\t=2+2"), "'\t=2+2");
         assert_eq!(csv_money(12345), "123.45");
         assert_eq!(csv_money(-500), "-5.00");
         assert_eq!(csv_money(0), "0.00");

@@ -997,9 +997,7 @@ mod tests {
         .await
         .unwrap();
         let _ = finalize(State(from.clone()), Path(1)).await.unwrap();
-        from.db
-            .lock()
-            .unwrap()
+        from.lock_db()
             .execute(
                 "UPDATE players SET active=0,notes='test',email='bob@example.com' WHERE name='Bob'",
                 [],
@@ -1205,6 +1203,13 @@ mod tests {
         // Preview rolled back.
         let Json(list) = list_players(
             State(state.clone()),
+            // No PIN configured in this test state, so an empty
+            // session still counts as admin (see auth.rs).
+            tower_sessions::Session::new(
+                None,
+                std::sync::Arc::new(tower_sessions::MemoryStore::default()),
+                None,
+            ),
             Query(std::collections::HashMap::from([(
                 "all".into(),
                 "1".into(),

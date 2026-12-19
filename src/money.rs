@@ -27,8 +27,11 @@ fn check_number(v: &Value, what: &str, max: f64) -> Result<f64, String> {
 }
 
 /// Validate a payout-structure config at write time (profile, tournament,
-/// import). Runtime math additionally sanitizes, so a legacy row that
-/// predates validation still cannot produce negative payouts.
+/// import). The config is stored verbatim and rendered on the public
+/// structure sheet, so non-numeric values must never reach the database
+/// (stored XSS via a crafted import). Runtime math additionally
+/// sanitizes, so a legacy row that predates validation still cannot
+/// produce negative payouts.
 ///
 /// Strictest merged rules: no unknown fields; custom percents are
 /// finite, 0-100 each, 1..=MAX_PAYOUT_PLACES of them, summing to

@@ -12,6 +12,13 @@
 //! The private key is only ever read from disk by the TLS stack: it is
 //! never served over HTTP or the API. Only the public certificate is
 //! downloadable (Admin → HTTPS), which is what devices need to trust.
+//! That holds even when a bring-your-own cert file is a combined
+//! cert+key PEM bundle: only `CERTIFICATE` blocks are ever served.
+//!
+//! The generated CA is name-constrained to the names/IPs it is valid
+//! for (and path-length 0), so a leaked key cannot mint certificates
+//! for unrelated sites on devices that trust it — only for this
+//! server's own LAN names.
 
 use anyhow::{Context, Result};
 use axum::extract::State;
@@ -88,8 +95,31 @@ pub async fn setup(
         }
     };
     // Re-read: the corrupt-pair path above may have replaced the file.
-    let cert_pem = std::fs::read_to_string(&cert_path)
+    let raw_pem = std::fs::read_to_string(&cert_path)
         .with_context(|| format!("reading TLS certificate {}", cert_path.display()))?;
+    if raw_pem.contains("PRIVATE KEY") {
+        // A combined cert+key bundle is a common provider shape and
+        // rustls accepts it, but the key half must never reach the
+        // public /cert.pem download (see certificates_only_pem).
+        eprintln!(
+            "warning: TLS certificate file {} also contains a private key; \
+             only the certificate will be served for device trust, but \
+             consider splitting the bundle so the key lives in one place",
+            cert_path.display()
+        );
+    }
+    let cert_pem = certificates_only_pem(&raw_pem)
+        .ok_or_else(|| anyhow::anyhow!("no CERTIFICATE block found in {}", cert_path.display()))?;
+    if generated && !cert_has_name_constraints(&cert_pem) {
+        // Certificates generated before name constraints were added
+        // are unconstrained CAs on every device that trusts them.
+        eprintln!(
+            "warning: the stored self-signed certificate predates name \
+             constraints, so devices that trust it trust it for every \
+             site. Run once with --tls-regenerate to replace it with a \
+             constrained certificate (devices must re-trust it)."
+        );
+    }
 
     Ok(TlsSetup {
         config,
@@ -162,7 +192,7 @@ fn generate(dir: &Path, cert_path: &Path, key_path: &Path, bind: IpAddr) -> Resu
         .with_context(|| format!("creating TLS directory {}", dir.display()))?;
 
     let sans = subject_alt_names(bind);
-    let mut params = rcgen::CertificateParams::new(sans)
+    let mut params = rcgen::CertificateParams::new(sans.clone())
         .context("building self-signed certificate parameters")?;
     params
         .distinguished_name
@@ -173,7 +203,17 @@ fn generate(dir: &Path, cert_path: &Path, key_path: &Path, bind: IpAddr) -> Resu
     // A CA certificate: devices install/trust it once and the warning
     // goes away for every name above. Apple caps trusted-cert validity
     // at 825 days, so stay just under that.
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    //
+    // Constrained, though: path-length 0 (it cannot create sub-CAs)
+    // and X.509 name constraints permitting only its own SANs, so if
+    // the key ever leaks it can only mint certificates for this
+    // server's LAN names — not for banking/email/everything on the
+    // phones that trust it.
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.name_constraints = Some(rcgen::NameConstraints {
+        permitted_subtrees: sans.iter().map(|san| permitted_subtree(san)).collect(),
+        excluded_subtrees: Vec::new(),
+    });
     params.key_usages = vec![
         rcgen::KeyUsagePurpose::DigitalSignature,
         rcgen::KeyUsagePurpose::KeyCertSign,
@@ -193,6 +233,31 @@ fn generate(dir: &Path, cert_path: &Path, key_path: &Path, bind: IpAddr) -> Resu
         .with_context(|| format!("writing {}", cert_path.display()))?;
     write_private_key(key_path, &key_pair.serialize_pem())?;
     Ok(())
+}
+
+/// One permitted name-constraint subtree for a SAN: DNS names as-is
+/// (a constraint also covers subdomains, e.g. `hostname.local` covers
+/// `*.hostname.local`), IPs as single-address subnets.
+fn permitted_subtree(san: &str) -> rcgen::GeneralSubtree {
+    match san.parse::<IpAddr>() {
+        Ok(IpAddr::V4(addr)) => {
+            rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::V4(addr.octets(), [0xff; 4]))
+        }
+        Ok(IpAddr::V6(addr)) => {
+            rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::V6(addr.octets(), [0xff; 16]))
+        }
+        Err(_) => rcgen::GeneralSubtree::DnsName(san.to_string()),
+    }
+}
+
+/// Whether the first certificate carries a name-constraints
+/// extension (OID 2.5.29.30). Used only to warn about certificates
+/// generated before constraints existed, so a byte search of the DER
+/// is proportionate; a false positive merely skips the warning.
+fn cert_has_name_constraints(cert_pem: &str) -> bool {
+    pem_first_block_der(cert_pem)
+        .map(|der| der.windows(3).any(|w| w == [0x55, 0x1d, 0x1e]))
+        .unwrap_or(false)
 }
 
 fn write_private_key(path: &Path, pem: &str) -> Result<()> {
@@ -241,6 +306,41 @@ fn pem_first_block_der(pem: &str) -> Option<Vec<u8>> {
         .filter(|c| !c.is_whitespace())
         .collect();
     crate::api::branding::base64_decode(&body)
+}
+
+/// Re-encode only the `CERTIFICATE` blocks of a PEM file, dropping
+/// everything else — above all any `PRIVATE KEY` block in a combined
+/// cert+key bundle. This is the only form ever served at /cert.pem.
+/// Returns `None` when the file holds no decodable certificate.
+pub fn certificates_only_pem(pem: &str) -> Option<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut out = String::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after = &rest[start + BEGIN.len()..];
+        let end = after.find(END)?;
+        let body: String = after[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let der = crate::api::branding::base64_decode(&body)?;
+        out.push_str(BEGIN);
+        out.push('\n');
+        let encoded = crate::api::branding::base64_encode(&der);
+        for chunk in encoded.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+            out.push('\n');
+        }
+        out.push_str(END);
+        out.push('\n');
+        rest = &after[end + END.len()..];
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// GET /api/tls — status for the admin HTTPS card. Public details only.
@@ -295,5 +395,51 @@ mod tests {
     #[test]
     fn fingerprint_of_garbage_is_none() {
         assert!(fingerprint("not a pem").is_none());
+    }
+
+    #[test]
+    fn certificates_only_pem_strips_private_keys() {
+        // "AQID" is base64 for [1, 2, 3]; the content need not be a
+        // real certificate for the stripping logic.
+        let bundle = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
+                      -----BEGIN PRIVATE KEY-----\nBAUG\n-----END PRIVATE KEY-----\n\
+                      -----BEGIN CERTIFICATE-----\nBwgJ\n-----END CERTIFICATE-----\n";
+        let stripped = certificates_only_pem(bundle).unwrap();
+        assert!(!stripped.contains("PRIVATE KEY"), "{stripped}");
+        assert_eq!(stripped.matches("BEGIN CERTIFICATE").count(), 2);
+        assert!(certificates_only_pem("no pem here").is_none());
+        assert!(certificates_only_pem(
+            "-----BEGIN PRIVATE KEY-----\nBAUG\n-----END PRIVATE KEY-----\n"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn generated_cert_is_name_constrained_pathlen_zero_ca() {
+        let dir = std::env::temp_dir().join(format!(
+            "poker-clock-tls-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        generate(&dir, &cert_path, &key_path, IpAddr::from([127, 0, 0, 1])).unwrap();
+        let pem = std::fs::read_to_string(&cert_path).unwrap();
+        let der = pem_first_block_der(&pem).unwrap();
+        let contains = |needle: &[u8]| der.windows(needle.len()).any(|w| w == needle);
+        // Name-constraints extension present (OID 2.5.29.30)...
+        assert!(cert_has_name_constraints(&pem));
+        // ...permitting this server's own names...
+        assert!(contains(b"localhost"));
+        // ...and basic constraints CA:TRUE with path length 0:
+        // SEQUENCE { BOOLEAN TRUE, INTEGER 0 }.
+        assert!(
+            contains(&[0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00]),
+            "basic constraints must be CA:TRUE, pathlen 0"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

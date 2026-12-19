@@ -67,12 +67,23 @@ struct Args {
     #[arg(long)]
     tls_regenerate: bool,
 
-    /// With --tls, also serve plain HTTP on this port (same app).
-    /// TV displays (Chromecast / Fire Stick browsers) can't click
-    /// through self-signed warnings with a remote, so they use HTTP
-    /// while phones use HTTPS. 0 disables the HTTP listener.
+    /// With --tls, also serve plain HTTP on this port. TV displays
+    /// (Chromecast / Fire Stick browsers) can't click through
+    /// self-signed warnings with a remote, so they use HTTP while
+    /// phones use HTTPS. The HTTP listener is public/read-only
+    /// (clock, dashboard, standings) unless --http-admin is given.
+    /// 0 disables the HTTP listener.
     #[arg(long, env = "HTTP_PORT", default_value_t = 3001)]
     http_port: u16,
+
+    /// Also allow admin pages, login and mutations on the plain-HTTP
+    /// listener. Off by default with --tls: the admin PIN and session
+    /// cookie would cross the LAN in cleartext, and a sniffed session
+    /// is valid on the HTTPS side too. Only enable on a network you
+    /// fully trust. (Without --tls, HTTP is the only listener and
+    /// admin works there as before.)
+    #[arg(long, env = "HTTP_ADMIN")]
+    http_admin: bool,
 }
 
 /// Take the advisory single-instance lock next to the database file.
@@ -172,18 +183,6 @@ async fn main() -> anyhow::Result<()> {
         Some(acquire_instance_lock(&args.database_path)?)
     };
     let conn = db::open(db_path)?;
-    let app_state = AppState::builder()
-        .db(conn)
-        .maybe_db_path(if args.ephemeral {
-            None
-        } else {
-            Some(args.database_path.clone())
-        })
-        .auth(std::sync::Arc::new(auth::AdminAuth::new(
-            args.admin_pin.filter(|pin| !pin.is_empty()),
-        )))
-        .maybe_tls(tls_setup.as_ref().map(|setup| setup.info.clone()))
-        .build();
 
     // Admin sessions (tower-sessions) in the same SQLite file, so
     // logins survive restarts. Ephemeral mode gets its own in-memory
@@ -200,6 +199,28 @@ async fn main() -> anyhow::Result<()> {
         .await??;
     let session_store = tower_sessions_rusqlite_store::RusqliteStore::new(session_conn);
     session_store.migrate().await?;
+    if !args.ephemeral {
+        // The session store may have (re)created WAL/SHM sidecars.
+        db::tighten_permissions(&args.database_path);
+    }
+
+    // PIN epoch + verifier (see auth.rs): the verifier is HMACed
+    // under a secret kept outside the database, and a PIN change
+    // rotates the epoch and deletes stored sessions — which is why
+    // this loads after the session store has migrated.
+    let secret = auth::server_secret(db_path)?;
+    let admin_auth =
+        auth::AdminAuth::load(&conn, args.admin_pin.filter(|pin| !pin.is_empty()), &secret)?;
+    let app_state = AppState::builder()
+        .db(conn)
+        .maybe_db_path(if args.ephemeral {
+            None
+        } else {
+            Some(args.database_path.clone())
+        })
+        .auth(std::sync::Arc::new(admin_auth))
+        .maybe_tls(tls_setup.as_ref().map(|setup| setup.info.clone()))
+        .build();
     {
         let store = session_store.clone();
         tokio::spawn(async move {
@@ -222,8 +243,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/profiles/{id}/structure", get(pages::structure_sheet))
         .route("/players/{id}", get(pages::player))
         .route("/seasons/{id}", get(pages::season))
-        .route("/admin/login", get(pages::login).post(auth::login))
-        .route("/admin/logout", post(auth::logout))
         .route("/static/app.css", get(pages::app_css))
         .route("/static/app.js", get(pages::app_js))
         .route("/static/structure.js", get(pages::structure_js))
@@ -270,6 +289,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tournaments/{id}/deal", get(api::get_deal))
         .route("/api/branding", get(api::branding::branding_status))
         .route("/api/branding/logo", get(api::branding::serve_logo));
+
+    // Login/logout: public routes, but the POSTs are CSRF-guarded
+    // like every other mutation.
+    let auth_routes = Router::new()
+        .route("/admin/login", get(pages::login).post(auth::login))
+        .route("/admin/logout", post(auth::logout))
+        .route_layer(axum::middleware::from_fn(auth::csrf_guard));
 
     // Admin pages: redirect to /admin/login without a session.
     let admin_pages = Router::new()
@@ -345,9 +371,13 @@ async fn main() -> anyhow::Result<()> {
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             auth::require_admin,
-        ));
+        ))
+        // CSRF: cross-origin mutations are refused before auth, so a
+        // hostile page cannot ride the admin's cookie (see auth.rs).
+        .route_layer(axum::middleware::from_fn(auth::csrf_guard));
 
     let app = public
+        .merge(auth_routes)
         .merge(admin_pages)
         .merge(admin_api)
         .layer(axum::middleware::from_fn_with_state(
@@ -387,20 +417,43 @@ async fn main() -> anyhow::Result<()> {
             println!("  the certificate download and per-device instructions.");
         }
         if args.http_port != 0 {
-            // Dual publish: the same app over plain HTTP for TV
-            // browsers that can't handle self-signed warnings.
-            // No redirect — TVs must reach HTTP directly.
+            // Dual publish: plain HTTP for TV browsers that can't
+            // handle self-signed warnings. No redirect — TVs must
+            // reach HTTP directly. By default the HTTP side is
+            // public/read-only: admin, login and mutations are
+            // HTTPS-only so the PIN and session cookie never cross
+            // the LAN in cleartext (--http-admin opts back in).
             match tokio::net::TcpListener::bind((args.bind, args.http_port)).await {
                 Ok(http_listener) => {
                     let http_addr = http_listener.local_addr()?;
-                    println!("  also serving plain HTTP on http://{http_addr} (TV displays)");
+                    if args.http_admin {
+                        println!(
+                            "  also serving plain HTTP on http://{http_addr} (TV displays + admin)"
+                        );
+                        eprintln!(
+                            "warning: --http-admin allows admin login over plain HTTP; \
+                             the PIN and session cookie cross the network in cleartext \
+                             and a sniffed session is valid on HTTPS too"
+                        );
+                    } else {
+                        println!(
+                            "  also serving plain HTTP on http://{http_addr} \
+                             (TV displays, public/read-only; admin is HTTPS-only)"
+                        );
+                    }
+                    // Guard outside the session layer so it can strip
+                    // cookies before sessions are read. Disabled only
+                    // by the explicit --http-admin opt-in.
                     let http_app = app
                         .clone()
-                        .layer(auth::session_layer(session_store.clone(), false));
+                        .layer(auth::session_layer(session_store.clone(), false))
+                        .layer(axum::middleware::from_fn_with_state(
+                            (port, !args.http_admin),
+                            auth::http_public_only_guard,
+                        ))
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>();
                     tokio::spawn(async move {
-                        let service =
-                            http_app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-                        if let Err(err) = axum::serve(http_listener, service).await {
+                        if let Err(err) = axum::serve(http_listener, http_app).await {
                             eprintln!("warning: HTTP listener stopped: {err}");
                         }
                     });
