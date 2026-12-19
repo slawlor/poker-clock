@@ -1,7 +1,4 @@
 //! Poker tournament clock: single binary, SQLite, web UI + WebSocket clock.
-//!
-//! Env: PORT (default 3000), DATABASE_PATH (default ./poker-clock.db),
-//! ADMIN_PIN (optional; when set, /admin and mutating API calls need it).
 
 mod api;
 mod db;
@@ -11,24 +8,46 @@ mod state;
 
 use axum::routing::{get, post, put};
 use axum::Router;
+use clap::Parser;
 use state::AppState;
-use std::sync::{Arc, Mutex};
+use std::net::IpAddr;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    /// Network interface to listen on.
+    #[arg(long, env = "BIND_ADDRESS", default_value = "0.0.0.0")]
+    bind: IpAddr,
+
+    /// HTTP and WebSocket port.
+    #[arg(short, long, env = "PORT", default_value_t = 3000)]
+    port: u16,
+
+    /// SQLite file. The containing directory must be writable.
+    #[arg(long, env="DATABASE_PATH", default_value="./poker-clock.db", value_parser=clap::builder::NonEmptyStringValueParser::new())]
+    database_path: String,
+
+    /// Use in-memory SQLite and discard all data on exit.
+    #[arg(long, conflicts_with = "database_path")]
+    ephemeral: bool,
+
+    /// Require a PIN to access the admin pages and modify data.
+    #[arg(long, env = "ADMIN_PIN", hide_env_values = true)]
+    admin_pin: Option<String>,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(3000);
-    let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "./poker-clock.db".into());
-    let admin_pin = std::env::var("ADMIN_PIN").ok().filter(|p| !p.is_empty());
-
-    let conn = db::open(&db_path)?;
-    let app_state = AppState {
-        db: Arc::new(Mutex::new(conn)),
-        hub: Arc::new(state::Hub::default()),
-        admin_pin,
+    let args = Args::parse();
+    let db_path = if args.ephemeral {
+        ":memory:"
+    } else {
+        &args.database_path
     };
+    let app_state = AppState::builder()
+        .db(db::open(db_path)?)
+        .maybe_admin_pin(args.admin_pin.filter(|pin| !pin.is_empty()))
+        .build();
 
     tokio::spawn(state::run_engine(app_state.clone()));
 
@@ -118,8 +137,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/tournaments/{id}/finalize", post(api::finalize))
         .with_state(app_state);
 
-    let addr = format!("0.0.0.0:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;
+    let addr = listener.local_addr()?;
+    let port = addr.port();
     println!("poker-clock listening on http://{addr}  (db: {db_path})");
     println!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
     println!("  admin:          http://<this-machine>:{port}/admin");

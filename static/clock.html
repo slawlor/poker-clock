@@ -78,8 +78,12 @@
   body[data-theme="felt"] { --panel:#104638; --border:#286353; --muted:#b0cfbf; }
   body[data-theme="plum"] { --panel:#351944; --border:#563264; --muted:#cdb3da; }
   body[data-theme="light"] { --panel:white; --text:#131b2a; --border:#ced5df; --muted:#465066; --warn:#9a5100; --danger:#bb1731; }
+  #wall-clock { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  #wall-clock span { display:block; color:var(--muted); text-transform:uppercase; letter-spacing:.08em; font-size:.85rem; }
+  #current-time { font-size:clamp(1.2rem,2.1vw,2rem); font-weight:650; }
   #sound { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:2rem; padding:.5rem .9rem; cursor:pointer; white-space:nowrap; }
   #brand { color:var(--accent); font-size:clamp(.85rem,1.4vw,1.4rem); letter-spacing:.08em; }
+  #milestones { font-variant-numeric:tabular-nums; }
   #milestones, #chip-info { font-size:clamp(1rem,1.6vw,1.6rem); margin-top:.65rem; color:var(--muted); }
   #chip-info { color:var(--warn); }
   .top > div:first-child { flex:1; overflow-wrap:anywhere; }
@@ -91,6 +95,7 @@
 <div class="wrap">
   <div class="top">
     <div><div id="brand"></div><div class="tname" id="tname">Loading…</div></div>
+    <div id="wall-clock" hidden><span>Current time</span><time id="current-time"></time></div>
     <button id="sound" onclick="toggleSound()">Sound off</button>
     <div class="status" id="status">—</div>
   </div>
@@ -120,7 +125,7 @@
     <div class="stat"><div class="v" id="s-pool">—</div><div class="k">Prize pool</div></div>
     <div class="stat"><div class="v" id="s-avg">—</div><div class="k">Average stack</div></div>
     <div class="stat"><div class="v" id="s-chips">—</div><div class="k">Chips in play</div></div>
-    <div class="stat" id="s-bounty-wrap" style="display:none"><div class="v" id="s-bounty">—</div><div class="k">Bounty pool</div></div>
+    <div class="stat" id="s-bounty-wrap" style="display:none"><div class="v" id="s-bounty">—</div><div class="k" id="bounty-label">Bounty pool</div></div>
     <div class="stat" id="s-promo-wrap" style="display:none"><div class="v" id="s-promo">—</div><div class="k">Promo jackpot</div></div>
   </div>
 </div>
@@ -191,8 +196,9 @@ function render() {
   const bw = document.getElementById("s-bounty-wrap");
   if (t.bounty_cents > 0) {
     bw.style.display = "";
+    document.getElementById("bounty-label").textContent = lastDraw(t) || "Bounty pool";
     document.getElementById("s-bounty").textContent =
-      money(t.bounty_pool_cents) + (t.options.progressive ? " · PKO" : " (" + money(t.bounty_cents) + " ea)");
+      money(t.bounty_pool_cents) + (t.mystery ? " · Mystery" : t.options.progressive ? " · PKO" : " (" + money(t.bounty_cents) + " ea)");
   } else {
     bw.style.display = "none";
   }
@@ -259,9 +265,10 @@ function clockCues(seconds) {
 
 function tickCountdown() {
   if (!state) return;
+  const serverNowMs = Date.now() + serverSkewMs;
+  showCurrentTime(state.options, serverNowMs);
   let remaining = state.seconds_remaining;
   if (state.status === "running" && state.level_ends_at) {
-    const serverNowMs = Date.now() + serverSkewMs;
     remaining = Math.max(0, state.level_ends_at - serverNowMs / 1000);
   }
   clockCues(Math.ceil(remaining));

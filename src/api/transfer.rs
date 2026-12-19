@@ -266,17 +266,17 @@ impl Event {
         if t.status == "paused" && !matches!(t.paused_remaining_secs, Some(0..=2147483647)) {
             return Err(bad("Invalid paused clock duration"));
         }
-        let tid = insert_tournament(
-            conn,
-            profile,
-            season,
-            &t.name,
-            &t.scheduled_at,
-            &settings,
-            &levels,
-        )?;
-        conn.execute("UPDATE tournaments SET status=?1,current_level=?2,paused_remaining_secs=?3,created_at=?4,finished_at=?5 WHERE id=?6",
-            params![t.status,t.current_level,t.paused_remaining_secs,t.created_at,t.finished_at,tid])?;
+        let tid = insert_tournament(conn)
+            .maybe_profile_id(profile)
+            .maybe_season_id(season)
+            .name(&t.name)
+            .scheduled_at(&t.scheduled_at)
+            .settings(&settings)
+            .levels(&levels)
+            .created_at(t.created_at)
+            .call()?;
+        conn.execute("UPDATE tournaments SET status=?1,current_level=?2,paused_remaining_secs=?3,finished_at=?4 WHERE id=?5",
+            params![t.status,t.current_level,t.paused_remaining_secs,t.finished_at,tid])?;
         let mut registered = HashSet::new();
         let mut seats = HashSet::new();
         let mut places = HashSet::new();
@@ -337,6 +337,34 @@ impl Event {
             b.hunter_player_id = participant(b.hunter_player_id)?;
             b.victim_player_id = participant(b.victim_player_id)?;
             b.save(conn, tid)?;
+        }
+        if settings.options.mystery {
+            let entries = state::aggregates(conn, tid).map_err(internal)?.entries();
+            let draws = state::mystery_draws(conn, tid)?;
+            let pool = state::remaining_prizes(t, entries, &draws).map_err(bad)?;
+            let finished = t.status == "finished";
+            let expected = if finished { 1 } else { alive as i64 };
+            if pool.values().sum::<i64>() != expected
+                || self.bounty_events.iter().any(|b| b.carried_cents != 0)
+            {
+                return Err(bad("Invalid mystery knockout count or carry"));
+            }
+            if finished {
+                let mut cash = std::collections::HashMap::new();
+                for (hunter, amount) in draws {
+                    *cash.entry(hunter).or_insert(0i64) += amount;
+                }
+                for r in &self.results {
+                    let prize = if r.finish_position == Some(1) {
+                        *pool.keys().next().unwrap()
+                    } else {
+                        0
+                    };
+                    if r.bounty_cents != cash.get(&r.player_id).copied().unwrap_or(0) + prize {
+                        return Err(bad("Invalid mystery payout"));
+                    }
+                }
+            }
         }
         let mut pending = HashSet::new();
         for a in &mut self.arrivals {
@@ -467,14 +495,11 @@ pub async fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
     fn app() -> AppState {
-        AppState {
-            db: Arc::new(Mutex::new(db::open(":memory:").unwrap())),
-            hub: Default::default(),
-            admin_pin: None,
-        }
+        AppState::builder()
+            .db(db::open(":memory:").unwrap())
+            .build()
     }
     fn file(app: &AppState, scope: &str, id: Option<i64>) -> Vec<u8> {
         let data = archive(
@@ -489,6 +514,55 @@ mod tests {
     }
     fn read(bytes: &[u8]) -> Archive {
         serde_json::from_slice(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mystery_archive_preserves_the_draw_and_rejects_invalid_awards() {
+        let from = app();
+        let dest = app();
+        let _ = create_tournament(
+            State(from.clone()),
+            HeaderMap::new(),
+            Json(json!({"profile_id":1,"bounty_cents":2000,"options":{"mystery":true}})),
+        )
+        .await
+        .unwrap();
+        for name in ["A", "B"] {
+            let _ = register_player(
+                State(from.clone()),
+                HeaderMap::new(),
+                Path(1),
+                Json(json!({"name":name})),
+            )
+            .await
+            .unwrap();
+        }
+        let Json(before) = bust_player(
+            State(from.clone()),
+            HeaderMap::new(),
+            Path(1),
+            Json(json!({"player_id":2,"eliminated_by_player_id":1})),
+        )
+        .await
+        .unwrap();
+        let bytes = file(&from, "tournaments", Some(1));
+        {
+            let db = dest.db.lock().unwrap();
+            let mut invalid = read(&bytes);
+            invalid.tournaments[0].bounty_events[0].amount_cents += 1;
+            assert!(import_data(&db, invalid, true).is_err());
+            import_data(&db, read(&bytes), true).unwrap();
+            let t = db::get_tournament(&db, 1).unwrap().unwrap();
+            assert_eq!(
+                state::state_for(&db, &t).unwrap()["mystery"],
+                before["mystery"]
+            );
+        }
+        let _ = finalize(State(dest.clone()), HeaderMap::new(), Path(1))
+            .await
+            .unwrap();
+        let finished = file(&dest, "tournaments", Some(1));
+        import_data(&app().db.lock().unwrap(), read(&finished), true).unwrap();
     }
 
     #[tokio::test]

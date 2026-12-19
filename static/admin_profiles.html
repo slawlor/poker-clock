@@ -25,6 +25,7 @@ function rulesSummary(p) {
   if (p.registration_until_level === -1) bits.push("Registration closes at start");
   if (p.registration_until_level > 0) bits.push("Registration through L" + p.registration_until_level);
   if (p.options.seats_per_table) bits.push(p.options.seats_per_table + " seats per table");
+  if (p.options.mystery) bits.push("Mystery knockout");
   if (p.options.progressive) bits.push("Progressive knockout");
   if (p.bounty_cents > 0) bits.push(money(p.bounty_cents) + " bounty");
   if (p.promo_cents > 0) bits.push(money(p.promo_cents) + " promo");

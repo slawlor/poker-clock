@@ -8,14 +8,28 @@ document.getElementById("structure-editor").innerHTML = `
     </div>
     <p class="muted">A level cutoff includes the break that follows it. Re-entries have their own cutoff.</p>
     <details id="amount-settings">
-      <summary>Buy-in, starting stack and extra entries</summary>
+      <summary>Buy-in, bounties, starting stack and extra entries</summary>
       <div class="form-grid" style="margin-top:1rem">
         <div class="field"><label>Buy-in ($)</label><input id="f-buyin" type="number" step="0.01" min="0"></div>
         <div class="field"><label>Starting stack</label><input id="f-stack" type="number" step="1" min="0"></div>
         <div class="field"><label>Bounty portion of buy-in ($, 0 = none)</label><input id="f-bounty" type="number" step="0.01" min="0"></div>
         <div class="field"><label>Promo portion of buy-in ($, 0 = none)</label><input id="f-promo" type="number" step="0.01" min="0"></div>
       </div>
-      <div class="check"><input id="progressive" type="checkbox"><label for="progressive">Progressive knockout · half cash, half added to the winner’s bounty</label></div>
+      <div class="field">
+        <label for="bounty-mode">Bounty format</label>
+        <select id="bounty-mode" onchange="showBountySettings()">
+          <option value="fixed">Fixed (or none at $0)</option>
+          <option value="progressive">Progressive · 50% cash, 50% added to your bounty</option>
+          <option value="mystery">Mystery · draw a prize at each knockout</option>
+        </select>
+      </div>
+      <div id="mystery-settings" hidden>
+        <div class="field">
+          <label for="mystery-prizes">Mystery prizes ($, comma-separated)</label>
+          <input id="mystery-prizes" placeholder="Automatic · half and one-and-a-half times the bounty">
+        </div>
+        <p class="muted">Prizes must average the contribution per entry. For $25, try 10, 10, 20, 60. Each full group funds another set. Extra entries fund standard bounties. The champion gets the last prize.</p>
+      </div>
       <h2 style="margin-top:0">Re-entry / rebuy / add-on</h2>
       <div class="check"><input type="checkbox" id="f-reentry-on"><label for="f-reentry-on">Re-entries allowed</label></div>
       <div class="form-grid">
@@ -47,6 +61,7 @@ document.getElementById("structure-editor").innerHTML = `
       </select></div>
     </div>
     ${appearanceFields()}
+    <label class="check"><input type="checkbox" id="show-finish"> Show estimated finish</label>
     <p class="muted">Schedule colour-ups after a play level. Zero keeps the chip in play.</p>
     <div id="chip-rows"></div>
     <button class="small" type="button" onclick="addChip()">+ Denomination</button>
@@ -184,11 +199,18 @@ function addLevel(isBreak) {
   renderLevels();
 }
 
+function showBountySettings() {
+  document.getElementById("mystery-settings").hidden = document.getElementById("bounty-mode").value !== "mystery";
+}
+
 function loadStructure(p) {
   const set = (id, v) => document.getElementById(id).value = v;
   const check = (id, v) => document.getElementById(id).checked = !!v;
   const options = p.options || {};
-  check("progressive", options.progressive);
+  set("bounty-mode", options.mystery ? "mystery" : options.progressive ? "progressive" : "fixed");
+  set("mystery-prizes", (options.mystery_prizes_cents || []).map(centsToDollars).join(", "));
+  showBountySettings();
+  check("show-finish", !options.hide_finish);
   loadAppearance(options);
   set("seat-size", options.seats_per_table || 0);
   document.getElementById("chip-rows").innerHTML = "";
@@ -220,10 +242,17 @@ function structureValues() {
   const val = id => document.getElementById(id).value;
   const num = id => Number(val(id));
   const on = id => document.getElementById(id).checked;
+  const mystery = val("bounty-mode") === "mystery";
+  const prizes = val("mystery-prizes").trim();
   return {
     options: {
-      progressive: on("progressive"), seats_per_table: num("seat-size"),
+      progressive: val("bounty-mode") === "progressive",
+      mystery,
+      mystery_prizes_cents: mystery && prizes ? prizes.split(",").map(v =>
+        /^\d+(\.\d{1,2})?$/.test(v.trim()) ? dollarsToCents(v) : 0) : [],
+      seats_per_table: num("seat-size"),
       ...appearanceValues(),
+      hide_finish: !on("show-finish"),
       chips: Array.from(document.getElementById("chip-rows").children, row => {
         const [value, color, after] = row.querySelectorAll("input");
         return {value:value.valueAsNumber, color:color.value.trim(), remove_after:after.valueAsNumber};

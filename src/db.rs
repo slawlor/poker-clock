@@ -260,12 +260,19 @@ pub struct Level {
 #[serde(default)]
 pub struct Options {
     pub progressive: bool,
+    pub mystery: bool,
+    pub mystery_prizes_cents: Vec<i64>,
     pub seats_per_table: usize,
     pub brand: String,
     pub theme: String,
     pub accent: String,
     pub background: String,
     pub countdown: String,
+    /// Empty strings use the display browser's regional defaults.
+    pub locale: String,
+    pub time_zone: String,
+    pub time_format: String,
+    pub hide_finish: bool,
     pub chips: Vec<Denomination>,
 }
 
@@ -278,13 +285,17 @@ pub struct Denomination {
 }
 
 /// Settings shared by profiles and tournament snapshots.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[builder(on(_, default))]
 pub struct Settings {
     pub options: Options,
     /// -1 closes at start, 0 is unlimited, positive values count play levels.
     pub registration_until_level: i64,
+    #[builder(default = "NLHE".to_owned(), into)]
     pub game: String,
+    #[builder(default = 10_000)]
     pub buyin_cents: i64,
+    #[builder(default = 20_000)]
     pub starting_stack: i64,
     pub bounty_cents: i64,
     /// Portion of each buy-in / re-entry that goes to a promotions jackpot
@@ -303,36 +314,15 @@ pub struct Settings {
     pub addon_enabled: bool,
     pub addon_cost_cents: i64,
     pub addon_chips: i64,
+    #[builder(default = json!({"mode": "auto"}))]
     pub payout_structure: Value,
+    #[builder(default = json!({"type": "sqrt", "base": 10, "participation": 1}))]
     pub points_formula: Value,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings {
-            options: Options::default(),
-            registration_until_level: 0,
-            game: "NLHE".into(),
-            buyin_cents: 10_000,
-            starting_stack: 20_000,
-            bounty_cents: 0,
-            promo_cents: 0,
-            rebuy_enabled: false,
-            rebuy_cost_cents: 0,
-            rebuy_chips: 0,
-            rebuy_max: 0,
-            rebuy_until_level: 0,
-            reentry_enabled: false,
-            reentry_cost_cents: 0,
-            reentry_chips: 0,
-            reentry_max: 0,
-            reentry_until_level: 0,
-            addon_enabled: false,
-            addon_cost_cents: 0,
-            addon_chips: 0,
-            payout_structure: json!({"mode": "auto"}),
-            points_formula: json!({"type": "sqrt", "base": 10, "participation": 1}),
-        }
+        Self::builder().build()
     }
 }
 
@@ -741,15 +731,14 @@ fn pot_limit_structure() -> Vec<SeedLevel> {
 }
 
 fn insert_plo5(conn: &Connection) -> Result<()> {
-    let settings = Settings {
-        game: "PLO5".into(),
-        starting_stack: 25000,
-        reentry_enabled: true,
-        reentry_chips: 25000,
-        reentry_cost_cents: 10000,
-        reentry_until_level: 7,
-        ..Settings::default()
-    };
+    let settings = Settings::builder()
+        .game("PLO5")
+        .starting_stack(25000)
+        .reentry_enabled(true)
+        .reentry_chips(25000)
+        .reentry_cost_cents(10000)
+        .reentry_until_level(7)
+        .build();
     insert_profile(conn,"PLO5 $100","Five-card pot-limit Omaha. Equal blinds, no ante, 18-minute levels and re-entry through level 7.",&settings,&pot_limit_structure())?;
     Ok(())
 }
@@ -842,18 +831,17 @@ fn seed(conn: &Connection) -> Result<()> {
     let standard = standard_structure();
     let pot_limit = pot_limit_structure();
     for &(name, game, price, bounty, stack, notes) in DEFAULT_PROFILES {
-        let settings = Settings {
-            game: game.into(),
-            buyin_cents: price,
-            starting_stack: stack,
-            bounty_cents: bounty,
-            promo_cents: if game == "Drawmaha" { 0 } else { 500 },
-            reentry_enabled: true,
-            reentry_cost_cents: price,
-            reentry_chips: stack,
-            reentry_until_level: 7,
-            ..Settings::default()
-        };
+        let settings = Settings::builder()
+            .game(game)
+            .buyin_cents(price)
+            .starting_stack(stack)
+            .bounty_cents(bounty)
+            .promo_cents(if game == "Drawmaha" { 0 } else { 500 })
+            .reentry_enabled(true)
+            .reentry_cost_cents(price)
+            .reentry_chips(stack)
+            .reentry_until_level(7)
+            .build();
         let levels = if game == "NLHE" {
             &standard
         } else {
@@ -956,10 +944,7 @@ mod tests {
     fn upgrade_converts_only_original_schedules_once() {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
-        let settings = Settings {
-            game: "PLO".into(),
-            ..Default::default()
-        };
+        let settings = Settings::builder().game("PLO").build();
         let mut levels = standard_structure();
         let stock = insert_profile(&conn, "PLO $100 Re-Entry", "", &settings, &levels).unwrap();
         levels[0].3 = 900;

@@ -382,6 +382,20 @@ fn validate_appearance(options: &db::Options) -> Result<(), ApiError> {
     {
         return Err(bad("Check clock theme and branding"));
     }
+    if !matches!(options.time_format.as_str(), "" | "12h" | "24h" | "hidden")
+        || options.locale.len() > 48
+        || !options
+            .locale
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || options.time_zone.len() > 96
+        || !options
+            .time_zone
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b))
+    {
+        return Err(bad("Check the regional time settings"));
+    }
     for color in [&options.background, &options.accent, &options.countdown] {
         if !color.is_empty()
             && !(color.len() == 7
@@ -460,13 +474,17 @@ fn tournament_structure(
         return Err(bad("Choose a registration cutoff within the play levels"));
     }
     let options = &s.options;
-    if options.progressive
+    if options.mystery {
+        if options.progressive {
+            return Err(bad("Choose either mystery or progressive bounties"));
+        }
+        money::mystery_pool(s.bounty_cents, &options.mystery_prizes_cents, 0, &[]).map_err(bad)?;
+    }
+    if (options.progressive || options.mystery)
         && (s.bounty_cents == 0
             || (s.reentry_enabled && s.reentry_cost_cents < s.bounty_cents + s.promo_cents))
     {
-        return Err(bad(
-            "Progressive knockouts need a funded bounty on each entry",
-        ));
+        return Err(bad("Knockouts need a funded bounty on each entry"));
     }
     if !matches!(options.seats_per_table, 0 | 2..=12) {
         return Err(bad("Choose 2–12 seats per table or turn seating off"));
@@ -944,30 +962,30 @@ pub async fn create_tournament(
         None => s.points_formula.clone(),
     };
 
-    let tid = insert_tournament(
-        &conn,
-        Some(profile_id),
-        season_id,
-        &name,
-        &scheduled_at,
-        &s,
-        &levels,
-    )?;
+    let tid = insert_tournament(&conn)
+        .profile_id(profile_id)
+        .maybe_season_id(season_id)
+        .name(&name)
+        .scheduled_at(&scheduled_at)
+        .settings(&s)
+        .levels(&levels)
+        .call()?;
     let t = db::get_tournament(&conn, tid).map_err(internal)?;
     conn.commit().map_err(|e| internal(e.into()))?;
     Ok(Json(json!({"tournament": t})))
 }
 
+#[bon::builder]
 fn insert_tournament(
-    conn: &Connection,
+    #[builder(start_fn)] conn: &Connection,
     profile_id: Option<i64>,
     season_id: Option<i64>,
     name: &str,
     scheduled_at: &str,
-    s: &Settings,
+    #[builder(name = settings)] s: &Settings,
     levels: &[db::Level],
+    #[builder(default = db::now_secs())] created_at: i64,
 ) -> Result<i64, ApiError> {
-    let created_at = db::now_secs();
     conn.execute(
         "INSERT INTO tournaments (profile_id, season_id, name, scheduled_at, status, game, \
          buyin_cents, starting_stack, bounty_cents, promo_cents, rebuy_enabled, rebuy_cost_cents, \
@@ -1503,8 +1521,8 @@ pub async fn bust_player(
             Some(0) => return Err(conflict("player is already busted")),
             _ => {}
         }
-        if t.settings.options.progressive && hunter.is_none() {
-            return Err(bad("Choose the player who won the progressive bounty"));
+        if (t.settings.options.progressive || t.settings.options.mystery) && hunter.is_none() {
+            return Err(bad("Choose the player who won the bounty"));
         }
         if let Some(h) = hunter {
             if h == player_id {
@@ -1546,7 +1564,25 @@ pub async fn bust_player(
         .map_err(|e| internal(e.into()))?;
 
         if let Some(h) = hunter.filter(|_| t.settings.bounty_cents > 0) {
-            let (cash, carry) = if t.settings.options.progressive {
+            let (cash, carry) = if t.settings.options.mystery {
+                let entries = state::aggregates(&conn, id).map_err(internal)?.entries();
+                let draws = state::mystery_draws(&conn, id)?;
+                let pool = state::remaining_prizes(&t, entries, &draws).map_err(conflict)?;
+                let count = pool.values().sum::<i64>();
+                if count == 0 {
+                    return Err(conflict("No mystery prizes remain"));
+                }
+                let mut ticket = rand::random_range(0..count);
+                let prize = pool
+                    .into_iter()
+                    .find(|(_, copies)| {
+                        ticket -= copies;
+                        ticket < 0
+                    })
+                    .unwrap()
+                    .0;
+                (prize, 0)
+            } else if t.settings.options.progressive {
                 let head: i64 = conn.query_row(
                     "SELECT head_cents FROM results WHERE tournament_id=?1 AND player_id=?2",
                     params![id, player_id],
@@ -1645,10 +1681,8 @@ pub async fn set_finish(
             .map_err(internal)?
             .ok_or_else(|| not_found("tournament not found"))?;
         ensure_playable(&t)?;
-        if t.settings.options.progressive {
-            return Err(conflict(
-                "Record each knockout to settle progressive bounties",
-            ));
+        if t.settings.options.progressive || t.settings.options.mystery {
+            return Err(conflict("Record each knockout to settle bounties"));
         }
         let n = conn
             .execute(
@@ -1684,6 +1718,9 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| internal(e.into()))?
     };
+    if unpositioned.len() > 1 && (t.settings.options.mystery || t.settings.options.progressive) {
+        return Err(conflict("Record each knockout until one player remains"));
+    }
     if unpositioned.len() > 1 {
         return Err(conflict(format!(
             "{} players have no finish position yet; assign positions before finalizing",
@@ -1757,6 +1794,16 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
             .map_err(|e| internal(e.into()))?
     };
 
+    let final_envelope = if t.settings.options.mystery {
+        let draws = state::mystery_draws(&conn, t.id)?;
+        let pool = state::remaining_prizes(t, agg.entries(), &draws).map_err(conflict)?;
+        if pool.values().sum::<i64>() != 1 {
+            return Err(conflict("Expected one final mystery prize"));
+        }
+        *pool.keys().next().unwrap()
+    } else {
+        0
+    };
     for (player_id, place) in results {
         let payout = payouts.get((place - 1) as usize).copied().unwrap_or(0);
         let bounty_won: i64 = conn
@@ -1767,7 +1814,9 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
                 |r| r.get(0),
             )
             .map_err(|e| internal(e.into()))?;
-        let bounty_won = if t.settings.options.progressive && place == 1 {
+        let bounty_won = if t.settings.options.mystery && place == 1 {
+            bounty_won + final_envelope
+        } else if t.settings.options.progressive && place == 1 {
             bounty_won
                 + conn.query_row(
                     "SELECT head_cents FROM results WHERE tournament_id=?1 AND player_id=?2",
@@ -1817,14 +1866,11 @@ pub async fn finalize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
     fn app() -> AppState {
-        AppState {
-            db: Arc::new(Mutex::new(db::open(":memory:").unwrap())),
-            hub: Default::default(),
-            admin_pin: None,
-        }
+        AppState::builder()
+            .db(db::open(":memory:").unwrap())
+            .build()
     }
 
     async fn create(app: &AppState, body: Value) -> i64 {
@@ -1942,6 +1988,85 @@ mod tests {
         .await
         .unwrap()
         .0
+    }
+
+    #[tokio::test]
+    async fn mystery_undo_and_reentry_settle_every_envelope_once() {
+        let app = app();
+        let id = create(
+            &app,
+            json!({"profile_id":1,"bounty_cents":2500,"options":{
+                "mystery":true,"mystery_prizes_cents":[1000,1000,2000,6000]
+            }}),
+        )
+        .await;
+        for name in ["A", "B", "C", "D"] {
+            let _ = register(&app, id, name).await.unwrap();
+        }
+        assert!(bust_player(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"player_id":4}))
+        )
+        .await
+        .is_err());
+        let first = bust(&app, id, 4, 1).await;
+        assert_eq!(
+            first["mystery"]["last"]["amount_cents"],
+            first["players"][0]["bounty_cents"]
+        );
+        let Json(undo) = undo_bust(State(app.clone()), HeaderMap::new(), Path(id))
+            .await
+            .unwrap();
+        assert_eq!(
+            undo["mystery"]["remaining"],
+            json!({"1000":2,"2000":1,"6000":1})
+        );
+        assert!(undo["mystery"]["last"].is_null());
+        bust(&app, id, 4, 1).await;
+        let _ = add_entry_endpoint(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(id),
+            Json(json!({"player_id":4,"kind":"reentry"})),
+        )
+        .await
+        .unwrap();
+        bust(&app, id, 4, 3).await;
+        bust(&app, id, 3, 2).await;
+        let heads_up = bust(&app, id, 2, 1).await;
+        let mut prizes: Vec<_> = state::mystery_draws(&app.db.lock().unwrap(), id)
+            .unwrap()
+            .into_iter()
+            .map(|(_, amount)| amount)
+            .collect();
+        let last = heads_up["mystery"]["remaining"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+        prizes.push(last);
+        prizes.sort();
+        assert_eq!(prizes, [1000, 1000, 2000, 2500, 6000]);
+        let end = control(&app, id, "finish").await;
+        assert_eq!(end["mystery"]["remaining"], json!({}));
+        assert_eq!(
+            end["players"][0]["bounty_cents"],
+            heads_up["players"][0]["bounty_cents"].as_i64().unwrap() + last
+        );
+        assert_eq!(
+            end["players"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["bounty_cents"].as_i64().unwrap())
+                .sum::<i64>(),
+            12500
+        );
     }
 
     #[tokio::test]
@@ -2076,11 +2201,20 @@ mod tests {
         let start = control(&app, id, "start").await;
         let mut tv = app.hub.subscribe(id);
         let mut phone = app.hub.subscribe(id);
-        let Json(updated)=desk(&app,id,json!({"action":"appearance","theme":"plum","accent":"#BBCCFF","countdown":"#ffeeff","background":"#14254a","brand":"Club","seats_per_table":2})).await.unwrap();
+        assert_eq!(start["options"]["hide_finish"], false);
+        let Json(updated) = desk(&app,id,json!({
+            "action":"appearance","theme":"plum","accent":"#BBCCFF","countdown":"#ffeeff",
+            "background":"#14254a","brand":"Club","seats_per_table":2,
+            "time_zone":"America/Toronto","locale":"fr-CA","time_format":"24h","hide_finish":true
+        })).await.unwrap();
         for rx in [&mut tv, &mut phone] {
             let payload: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
             assert_eq!(payload["options"], updated["options"]);
             assert_eq!(payload["options"]["theme"], "plum");
+            assert_eq!(payload["options"]["hide_finish"], true);
+            assert_eq!(payload["options"]["time_zone"], "America/Toronto");
+            assert_eq!(payload["options"]["time_format"], "24h");
+            assert_eq!(payload["options"]["locale"], "fr-CA");
             assert_eq!(payload["options"]["countdown"], "#ffeeff");
             assert_eq!(payload["options"]["seats_per_table"], 8);
             assert_eq!(payload["level_ends_at"], start["level_ends_at"]);
@@ -2093,6 +2227,13 @@ mod tests {
         );
         let pause = control(&app, id, "pause").await;
         assert_eq!(pause["options"]["accent"], "#BBCCFF");
+        assert!(desk(
+            &app,
+            id,
+            json!({"action":"appearance","time_format":"invalid"})
+        )
+        .await
+        .is_err());
         let Json(reset) = desk(
             &app,
             id,
@@ -2105,6 +2246,12 @@ mod tests {
             pause["paused_remaining_secs"]
         );
         assert_eq!(reset["options"]["brand"], "Club");
+        assert_eq!(reset["options"]["hide_finish"], true);
+        let Json(shown) = desk(&app, id, json!({"action":"appearance","hide_finish":false}))
+            .await
+            .unwrap();
+        assert_eq!(shown["options"]["hide_finish"], false);
+        assert_eq!(shown["options"]["time_zone"], "America/Toronto");
         assert_eq!(reset["options"]["accent"], "");
         control(&app, id, "cancel").await;
         assert!(

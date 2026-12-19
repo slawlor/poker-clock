@@ -28,6 +28,11 @@ function mmss(totalSeconds) {
   return m + ":" + String(s).padStart(2, "0");
 }
 
+function hms(seconds) {
+  const whole = Math.max(0, Math.ceil(seconds));
+  return Math.floor(whole / 3600) + ":" + mmss(whole % 3600).padStart(5, "0");
+}
+
 function blindsText(level) {
   if (!level) return "—";
   if (level.is_break) return "Break";
@@ -67,6 +72,13 @@ function dollarsToCents(v) {
 }
 function centsToDollars(c) {
   return (c / 100).toString();
+}
+
+function lastDraw(t) {
+  const draw = t.mystery?.last;
+  if (!draw) return "";
+  const winner = t.players.find(p => p.player_id === draw.player_id);
+  return winner.name + " drew " + money(draw.amount_cents);
 }
 
 function pathId() {
@@ -113,6 +125,80 @@ function seatText(t, player) {
   return "T" + (Math.floor((player.seat - 1) / size) + 1) + " · S" + ((player.seat - 1) % size + 1);
 }
 
+// Keep the wall clock and estimated finish in the same region. The timer
+// sends frequent updates, so reuse the formatters until a setting changes.
+let regionalTime;
+function clockTime(options, instant, includeSeconds = false) {
+  const {locale = "", time_zone = "", time_format = ""} = options;
+  const key = [locale, time_zone, time_format].join("|");
+  if (regionalTime?.key !== key) {
+    const format = {hour:"numeric", minute:"2-digit"};
+    if (time_zone) format.timeZone = time_zone;
+    if (time_format === "12h") format.hourCycle = "h12";
+    if (time_format === "24h") format.hourCycle = "h23";
+    try {
+      regionalTime = {
+        key,
+        short: new Intl.DateTimeFormat(locale || undefined, format),
+        full: new Intl.DateTimeFormat(locale || undefined, {...format, second:"2-digit",
+          timeZoneName:time_zone ? "short" : undefined}),
+      };
+    } catch {
+      // An older TV may have different time zone data from the host.
+      regionalTime = {
+        key,
+        short: new Intl.DateTimeFormat(undefined, {hour:"numeric", minute:"2-digit", timeZone:"UTC", timeZoneName:"short"}),
+        full: new Intl.DateTimeFormat(undefined, {hour:"numeric", minute:"2-digit", second:"2-digit", timeZone:"UTC", timeZoneName:"short"}),
+      };
+    }
+  }
+  return (includeSeconds ? regionalTime.full : regionalTime.short).format(instant);
+}
+
+function showCurrentTime(options, now) {
+  const block = document.getElementById("wall-clock");
+  block.hidden = options.time_format === "hidden";
+  if (!block.hidden) {
+    const value = clockTime(options, now, true);
+    const time = document.getElementById("current-time");
+    if (time.textContent !== value) time.textContent = value;
+  }
+}
+
+function regionalFields() {
+  const zones = Intl.supportedValuesOf?.("timeZone") || [
+    "America/Toronto","America/Vancouver","America/New_York","America/Chicago",
+    "America/Denver","America/Los_Angeles","Europe/London","Europe/Paris","Asia/Tokyo","Australia/Sydney"
+  ];
+  const locales = {
+    "en-CA":"English (Canada)", "fr-CA":"Français (Canada)", "en-US":"English (US)",
+    "en-GB":"English (UK)", "en-AU":"English (Australia)", "fr-FR":"Français (France)",
+    "de-DE":"Deutsch", "es-ES":"Español", "pt-BR":"Português (Brasil)", "it-IT":"Italiano",
+    "ja-JP":"日本語", "zh-CN":"中文", "ar-EG":"العربية"
+  };
+  return `<div class="form-grid">
+    <div class="field"><label for="time-zone">Time zone</label>
+      <select id="time-zone" onchange="previewClock()">
+        <option value="">Display’s time zone</option>
+        ${[...new Set(["UTC", ...zones])].map(zone=>`<option value="${esc(zone)}">${esc(zone.replaceAll("_"," "))}</option>`).join("")}
+      </select>
+    </div>
+    <div class="field"><label for="time-locale">Time region</label>
+      <select id="time-locale" onchange="previewClock()">
+        <option value="">Display’s region</option>
+        ${Object.entries(locales).map(([key,label])=>`<option value="${key}">${label}</option>`).join("")}
+      </select>
+    </div>
+    <div class="field"><label for="time-format">Current time</label>
+      <select id="time-format" onchange="previewClock()">
+        <option value="">Regional default</option>
+        <option value="12h">12-hour</option><option value="24h">24-hour</option>
+        <option value="hidden">Hidden</option>
+      </select>
+    </div>
+  </div>`;
+}
+
 // Estimate the finish at the end of the level where the field has 20 BB
 // in total. Fall back to the end of the schedule when no level qualifies.
 function milestones(t, remaining) {
@@ -127,14 +213,15 @@ function milestones(t, remaining) {
     if (!level.is_break && t.total_chips && level.big_blind * 20 >= t.total_chips && finish == null) finish = seconds;
   }
   const parts = [];
-  if (nextBreak != null) parts.push("Break in " + mmss(nextBreak));
-  if (closes != null && t.registration_open) parts.push("Reg closes in " + mmss(closes));
+  if (nextBreak != null) parts.push("Break in " + hms(nextBreak));
+  if (closes != null && t.registration_open) parts.push("Reg closes in " + hms(closes));
+  if (t.options.hide_finish) return parts.join("  ·  ");
   const duration = finish ?? seconds;
   const label = finish == null ? "Schedule end" : "Est. finish";
   if (t.status === "running") {
     const end = new Date((t.level_ends_at + duration - Math.ceil(remaining)) * 1000);
-    parts.push(label + " " + end.toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}));
-  } else parts.push(label + " in " + mmss(duration));
+    parts.push(label + " " + clockTime(t.options, end));
+  } else parts.push(label + " in " + hms(duration));
   return parts.join("  ·  ");
 }
 
@@ -176,13 +263,14 @@ function appearanceFields() {
     <div class="field"><label for="brand">Club or sponsor name</label>
       <input id="brand" maxlength="48" oninput="previewClock()"></div>
   </div>
+  ${regionalFields()}
   <div class="row palette">
     <label>Background<input type="color" id="background" oninput="previewClock()"></label>
     <label>Countdown<input type="color" id="countdown-color" oninput="previewClock()"></label>
     <label>Accent<input type="color" id="accent" oninput="previewClock()"></label>
     <button type="button" class="small" onclick="resetColours()">Reset colours</button>
   </div>
-  <div id="clock-preview"><div id="preview-brand"></div><strong>18:00</strong></div>`;
+  <div id="clock-preview"><div id="preview-brand"></div><strong>18:00</strong><div id="preview-current"></div></div>`;
 }
 
 function loadAppearance(options) {
@@ -190,6 +278,11 @@ function loadAppearance(options) {
   const theme = clockThemes[key];
   document.getElementById("theme").value = key;
   document.getElementById("brand").value = options.brand || "";
+  for (const [id, value] of [["time-zone",options.time_zone],["time-locale",options.locale],["time-format",options.time_format]]) {
+    const select = document.getElementById(id);
+    if (value && !Array.from(select.options).some(o=>o.value===value)) select.add(new Option(value, value));
+    select.value = value || "";
+  }
   document.getElementById("background").value = options.background || theme.bg;
   document.getElementById("countdown-color").value = options.countdown || theme.timer;
   document.getElementById("accent").value = options.accent || theme.accent;
@@ -197,7 +290,7 @@ function loadAppearance(options) {
 }
 
 function resetColours() {
-  loadAppearance({theme:document.getElementById("theme").value,brand:document.getElementById("brand").value});
+  loadAppearance({...appearanceValues(), background:"", countdown:"", accent:""});
 }
 
 function appearanceValues() {
@@ -205,12 +298,15 @@ function appearanceValues() {
   const theme = value("theme");
   const preset = clockThemes[theme];
   const override = (id, original) => value(id) === original ? "" : value(id);
-  return {theme, brand:value("brand").trim(), background:override("background",preset.bg),
+  return {theme, brand:value("brand").trim(), locale:value("time-locale"),
+    time_zone:value("time-zone"), time_format:value("time-format"), background:override("background",preset.bg),
     countdown:override("countdown-color",preset.timer), accent:override("accent",preset.accent)};
 }
 
 function previewClock() {
   const options = appearanceValues();
   paintClock(document.getElementById("clock-preview"), options);
+  document.getElementById("preview-current").textContent = options.time_format === "hidden"
+    ? "" : "Current time · " + clockTime(options, Date.now(), true);
   document.getElementById("preview-brand").textContent = options.brand || clockThemes[options.theme].name;
 }

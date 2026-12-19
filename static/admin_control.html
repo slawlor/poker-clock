@@ -45,6 +45,7 @@
         <div class="muted" id="c-next"></div>
       </div>
       <div><span class="badge" id="c-status">—</span></div>
+      <div id="wall-clock" hidden><div class="muted">Current time</div><time class="big" id="current-time"></time></div>
     </div>
     <div class="row" style="margin-top:1rem" id="clock-controls">
       <button class="primary" onclick="clock('start')" data-show="scheduled">▶ Start clock</button>
@@ -64,7 +65,13 @@
       <div class="stat"><div class="v" id="s-avg">—</div><div class="k">Average stack</div></div>
       <div class="stat"><div class="v" id="s-paid">—</div><div class="k">Places paid</div></div>
     </div>
-    <p id="milestones"></p>
+    <div class="row" style="justify-content:space-between;margin-top:1rem">
+      <span id="milestones" style="font-variant-numeric:tabular-nums"></span>
+      <label class="check" id="finish-toggle" style="margin:0">
+        <input type="checkbox" id="show-finish" onchange="toggleFinish(this)"> Show estimated finish
+      </label>
+    </div>
+    <p id="mystery-info" hidden></p>
     <p id="chip-info" class="muted"></p>
     <p class="muted" id="windows" style="margin-bottom:0"></p>
   </section>
@@ -190,12 +197,12 @@ function openBust(playerId) {
   const amount = state.options.progressive ? player.head_cents : state.bounty_cents;
   bustVictim = playerId;
   document.getElementById("bust-title").textContent =
-    "Who busted " + name + "?" + (state.bounty_cents > 0 ? " (" + money(amount) + " bounty)" : "");
+    "Who busted " + name + "?" + (state.mystery ? " Draw a mystery prize" : state.bounty_cents > 0 ? " (" + money(amount) + " bounty)" : "");
   const hunters = state.players.filter(p => p.alive && p.player_id !== playerId);
   document.getElementById("hunter-list").innerHTML =
     hunters.map(p =>
       `<button onclick="confirmBust(${p.player_id})">${esc(p.name)}</button>`).join("") +
-    (state.options.progressive ? "" : `<button onclick="confirmBust(null)" style="color:var(--muted)">Nobody / split pot / unknown</button>`);
+    (state.options.progressive || state.mystery ? "" : `<button onclick="confirmBust(null)" style="color:var(--muted)">Nobody / split pot / unknown</button>`);
   document.getElementById("bust-modal").classList.add("open");
 }
 function closeBust() {
@@ -221,6 +228,13 @@ function setFinish(playerId, current) {
 const deskPath = `/api/tournaments/${id}/desk`;
 const deskAction = body => post(deskPath, body);
 let lastSize, arrivalKey, editing;
+
+async function toggleFinish(input) {
+  input.disabled = true;
+  await act(() => deskAction({action:"appearance", hide_finish:!input.checked}));
+  input.checked = !state.options.hide_finish;
+  input.disabled = false;
+}
 
 function drawSeats() {
   const size = document.getElementById("size").valueAsNumber;
@@ -319,7 +333,7 @@ function render() {
   document.getElementById("title").textContent = t.name;
   document.getElementById("subtitle").textContent =
     t.game + " · " + money(t.buyin_cents) + " buy-in · " + chips(t.starting_stack) + " stack" +
-    (t.bounty_cents > 0 ? " · " + money(t.bounty_cents) + " bounty" : "") +
+    (t.bounty_cents > 0 ? " · " + money(t.bounty_cents) + (t.mystery ? " mystery bounty" : t.options.progressive ? " progressive bounty" : " bounty") : "") +
     (t.promo_cents > 0 ? " · " + money(t.promo_cents) + " promo" : "") +
     (t.scheduled_at ? " · " + t.scheduled_at : "");
 
@@ -339,9 +353,18 @@ function render() {
   });
   const live = t.status !== "finished" && t.status !== "cancelled";
   document.getElementById("appearance-button").hidden = !live;
+  document.getElementById("finish-toggle").style.display = live ? "" : "none";
+  const showFinish = document.getElementById("show-finish");
+  if (!showFinish.disabled) showFinish.checked = !t.options.hide_finish;
   renderDesk(t, live);
   document.getElementById("chip-info").textContent = chipText(t);
-  document.getElementById("finish-help").hidden = t.options.progressive;
+  document.getElementById("finish-help").hidden = t.options.progressive || !!t.mystery;
+  const pool = document.getElementById("mystery-info");
+  pool.hidden = !t.mystery;
+  if (t.mystery) {
+    const prizes = Object.entries(t.mystery.remaining).map(([amount, count]) => count + " × " + money(Number(amount)));
+    pool.textContent = [lastDraw(t), prizes.length ? "Remaining prizes · " + prizes.join(" · ") : ""].filter(Boolean).join("  /  ");
+  }
   document.getElementById("register-card").style.display = t.registration_open ? "" : "none";
   document.getElementById("undo-btn").style.display = live ? "" : "none";
   document.getElementById("finalize-btn").style.display = live ? "" : "none";
@@ -386,7 +409,7 @@ function render() {
                 ${p.alive && t.addon_enabled && !p.addons ? `<button class="small" onclick="entry(${p.player_id},'addon')">Add-on</button>` : ""}
                 ${!p.alive && t.reentry_open ? `<button class="small primary" onclick="entry(${p.player_id},'reentry')">Re-enter</button>` : ""}
                 ${p.alive ? `<button class="small danger" onclick="openBust(${p.player_id})">Bust</button>` : ""}
-                ${t.options.progressive ? "" : `<button class="small" title="Set finish position" onclick="setFinish(${p.player_id}, ${p.finish_position || "null"})">✎</button>`}
+                ${t.options.progressive || t.mystery ? "" : `<button class="small" title="Set finish position" onclick="setFinish(${p.player_id}, ${p.finish_position || "null"})">✎</button>`}
               </td>`}
         </tr>`).join("")}
       </table>`;
@@ -414,6 +437,7 @@ function ordinal(n) {
 
 function tick() {
   if (!state) return;
+  showCurrentTime(state.options, Date.now() + serverSkewMs);
   let remaining = state.seconds_remaining;
   if (state.status === "running" && state.level_ends_at) {
     remaining = Math.max(0, state.level_ends_at - (Date.now() + serverSkewMs) / 1000);

@@ -41,9 +41,11 @@ impl Hub {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, bon::Builder)]
 pub struct AppState {
+    #[builder(with = |connection: Connection| Arc::new(Mutex::new(connection)))]
     pub db: Db,
+    #[builder(default)]
     pub hub: Arc<Hub>,
     pub admin_pin: Option<String>,
 }
@@ -192,6 +194,26 @@ pub fn tournament_state(conn: &Connection, tournament_id: i64) -> Result<Option<
     Ok(Some(state_for(conn, &t)?))
 }
 
+pub fn mystery_draws(conn: &Connection, id: i64) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut stmt = conn.prepare("SELECT hunter_player_id,amount_cents FROM bounty_events WHERE tournament_id=?1 ORDER BY id")?;
+    let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+pub fn remaining_prizes(
+    t: &Tournament,
+    entries: i64,
+    draws: &[(i64, i64)],
+) -> Result<std::collections::BTreeMap<i64, i64>, &'static str> {
+    let paid: Vec<_> = draws.iter().map(|&(_, amount)| amount).collect();
+    money::mystery_pool(
+        t.settings.bounty_cents,
+        &t.settings.options.mystery_prizes_cents,
+        entries,
+        &paid,
+    )
+}
+
 pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
     let levels = db::tournament_levels(conn, t.id)?;
     let agg = aggregates(conn, t.id)?;
@@ -246,6 +268,19 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
 
     // Players table for the control room / clock sidebar.
     let players = player_rows(conn, t.id)?;
+    let mystery = if t.settings.options.mystery {
+        let draws = mystery_draws(conn, t.id)?;
+        let mut remaining =
+            remaining_prizes(t, agg.entries(), &draws).map_err(anyhow::Error::msg)?;
+        if t.status == "finished" {
+            remaining.clear();
+        }
+        Some(
+            json!({"remaining":remaining,"last":draws.last().map(|(hunter,amount)|json!({"player_id":hunter,"amount_cents":amount}))}),
+        )
+    } else {
+        None
+    };
 
     Ok(json!({
         "id": t.id,
@@ -271,6 +306,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "rebuys": agg.rebuys,
         "addons": agg.addons,
         "prize_pool_cents": prize_pool,
+        "mystery": mystery,
         "bounty_pool_cents": bounty_pool,
         "bounty_cents": t.settings.bounty_cents,
         "promo_pool_cents": promo_pool,

@@ -1,6 +1,54 @@
 //! Prize-pool, payout and points math. Pure functions, unit-tested.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Rebuild the undrawn envelopes from funded entries and the knockout ledger.
+/// Only unclaimed standard envelopes may be combined into new prize sets.
+pub fn mystery_pool(
+    base: i64,
+    prizes: &[i64],
+    entries: i64,
+    paid: &[i64],
+) -> Result<BTreeMap<i64, i64>, &'static str> {
+    if base < 2 {
+        return Err("Mystery bounties require at least two cents per entry");
+    }
+    let pair = [
+        base / 2,
+        base.checked_add(base - base / 2)
+            .ok_or("Bounty too large")?,
+    ];
+    let prizes = if prizes.is_empty() { &pair[..] } else { prizes };
+    let varied = prizes.iter().filter(|&&p| p != base).count() as i64;
+    let size = prizes.len() as i64;
+    if varied == 0
+        || prizes.iter().any(|&p| p <= 0)
+        || prizes.iter().map(|&p| i128::from(p)).sum::<i128>()
+            != i128::from(base) * i128::from(size)
+    {
+        return Err("Use different positive mystery prizes averaging the bounty per entry");
+    }
+    let invalid = "Draws do not match the funded mystery pool";
+    if paid.len() as i64 > entries {
+        return Err(invalid);
+    }
+    let standard_paid = paid.iter().filter(|&&p| p == base).count() as i64;
+    let sets = (entries / size).min((entries - standard_paid) / varied);
+    let mut pool = BTreeMap::from([(base, entries - sets * size)]);
+    for &amount in prizes {
+        *pool.entry(amount).or_default() += sets;
+    }
+    for amount in paid {
+        let count = pool.get_mut(amount).ok_or(invalid)?;
+        if *count == 0 {
+            return Err(invalid);
+        }
+        *count -= 1;
+    }
+    pool.retain(|_, count| *count > 0);
+    Ok(pool)
+}
 
 /// Number of places paid and their percentages for the "auto" payout table.
 /// Roughly top ~15% of the field paid, standard home-game / small-field shape.
@@ -146,6 +194,30 @@ pub fn pools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mystery_sets_preserve_paid_prizes_when_entries_change() {
+        let prizes = [1000, 1000, 2000, 6000];
+        let pool = |n, paid: &[i64]| mystery_pool(2500, &prizes, n, paid);
+        assert_eq!(
+            pool(4, &[]).unwrap(),
+            BTreeMap::from([(1000, 2), (2000, 1), (6000, 1)])
+        );
+        assert_eq!(pool(4, &[2500]).unwrap(), BTreeMap::from([(2500, 3)]));
+        assert_eq!(pool(5, &[2500]).unwrap(), pool(4, &[]).unwrap());
+        assert!(pool(5, &[6000, 6000]).is_err());
+        assert!(pool(4, &[5000]).is_err());
+        assert!(mystery_pool(2500, &[0, 5000], 2, &[]).is_err());
+        assert!(mystery_pool(2500, &[2000, 2900], 2, &[]).is_err());
+        assert_eq!(
+            mystery_pool(2501, &[], 2, &[]).unwrap(),
+            BTreeMap::from([(1250, 1), (3752, 1)])
+        );
+        assert_eq!(
+            mystery_pool(25, &[10, 25, 40], 6, &[25, 25, 40]).unwrap(),
+            BTreeMap::from([(10, 2), (40, 1)])
+        );
+    }
     use serde_json::json;
 
     #[test]

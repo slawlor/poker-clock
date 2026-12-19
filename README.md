@@ -44,6 +44,44 @@ on the TV and drive from your phone.
 
 ## Running
 
+### Docker
+
+Build the image in the repository root.
+
+```sh
+docker build -t poker-clock .
+```
+
+**Persistent game** — use a named volume to keep the SQLite database when
+you replace the container. Repeat the run command with the same volume
+to reopen the game.
+
+```sh
+docker run --rm --name poker-clock -p 3000:3000 \
+  -v poker-clock-data:/data poker-clock
+```
+
+**Ephemeral game** — use an in-memory database for a demo or a one-off
+game. All records disappear when the process exits. Export any results
+you want to keep before stopping it.
+
+```sh
+docker run --rm -p 3000:3000 poker-clock --ephemeral
+```
+
+Open <http://localhost:3000>. The examples publish the port on all host
+interfaces for LAN access. Set `ADMIN_PIN` in your shell and pass
+`-e ADMIN_PIN` before the image name to protect the admin pages.
+For access from the host alone, use `-p 127.0.0.1:3000:3000`.
+
+The container runs as UID/GID `10001:10001` with working directory `/data`.
+To use a host directory, replace the volume argument with
+`-v "/absolute/path/to/game:/data"`. Make the directory writable by that
+user and mount the whole directory so SQLite can create its WAL and
+shared-memory files. The default file is `/data/poker-clock.db`. With no
+mount the file lives in the container's writable layer and disappears
+when the container is removed.
+
 ### Pre-built binaries
 
 Download the archive for your machine from [GitHub Releases](https://github.com/slawlor/poker-clock/releases).
@@ -72,16 +110,25 @@ Then open <http://localhost:3000>. On game night:
 - TV / big screen: `http://<host>:3000/clock/<tournament-id>`
 - Your phone: `http://<host>:3000/admin` → tournament → control room
 
-### Configuration (environment variables)
+### Command-line options and environment variables
 
-| Variable        | Default           | Meaning                                             |
-| --------------- | ----------------- | --------------------------------------------------- |
-| `PORT`          | `3000`            | Port to listen on (binds `0.0.0.0`)                 |
-| `DATABASE_PATH` | `./poker-clock.db`| SQLite database file                                |
-| `ADMIN_PIN`     | _(unset)_         | If set, admin UI + mutating API require this PIN    |
+Run `poker-clock --help` for all options. Command-line arguments take
+precedence over their corresponding environment variables.
+
+| Option | Environment variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `--bind` | `BIND_ADDRESS` | `0.0.0.0` | Listening address for HTTP and WebSockets |
+| `-p`, `--port` | `PORT` | `3000` | Listening port |
+| `--database-path` | `DATABASE_PATH` | `./poker-clock.db` | SQLite file in a writable directory |
+| `--ephemeral` | — | Off | In-memory SQLite for the lifetime of the process |
+| `--admin-pin` | `ADMIN_PIN` | Unset | PIN for the admin UI and protected API calls |
+
+Use either a database path or `--ephemeral`. Prefer `ADMIN_PIN` over a
+command-line PIN to keep it out of process listings.
 
 ```sh
-PORT=8080 DATABASE_PATH=/var/lib/poker-clock/game.db ADMIN_PIN=4242 ./poker-clock
+./poker-clock --port 8080 --database-path /var/lib/poker-clock/game.db
+./poker-clock --bind 127.0.0.1 --ephemeral
 ```
 
 No internet needed at runtime: the HTML/CSS/JS is embedded in the binary
@@ -159,6 +206,16 @@ Re-entry and rebuy windows are independent.
 - Under **Blind structure** in the control room, use **Edit** on a future
   row to change its duration, blinds or ante. Breaks have duration only.
   Current and elapsed rows are protected.
+- In **Buy-in, bounties, starting stack and extra entries**, set the bounty
+  contribution and choose **Fixed**, **Mystery** or **Progressive**.
+  Use Fixed with a zero contribution to disable bounties.
+- **Mystery** draws one random envelope per knockout without replacement.
+  Leave prizes blank for a low and high prize per pair of entries, or
+  enter a list such as `10, 10, 20, 60` for a $25 contribution. Each full
+  group funds another set. Extra entries fund standard envelopes, which
+  can form new sets as players join or re-enter. Paid prizes stay paid.
+  The control room shows remaining prizes, and the TV announces the last
+  draw. Undo reverses the award. The champion gets the last envelope.
 - **Progressive knockout** pays half of the eliminated player's current
   bounty in cash. The remainder, including any odd cent, increases the
   eliminator's bounty. Re-entry gives a fresh bounty. Identify the winner
@@ -167,6 +224,13 @@ Re-entry and rebuy windows are independent.
 - Configure **chip values, colours and removal levels** during setup. The
   clock and control room show colour-up reminders. Physical exchanges and
   chip races are handled by the host.
+- **Current time** appears on the TV and in the control room even when
+  the tournament is paused. Under **Clock appearance**, choose a time
+  zone, region and 12- or 24-hour display, or hide the clock. Leaving the
+  defaults uses each screen’s own regional settings. Choose a specific
+  zone and region to keep all screens consistent. The estimated finish
+  uses the same time zone and regional formatting. Set these preferences
+  in a profile or during setup under **Tables, chip colours and clock appearance**.
 - Choose a **TV theme** and optional club or sponsor name during setup.
   In the control room use **Clock appearance** to preview a theme and
   custom background, countdown and accent colours. **Apply to displays**
@@ -177,7 +241,10 @@ Re-entry and rebuy windows are independent.
   warnings at 60 seconds, 10 seconds and each of the final five seconds.
   Sound is local to each screen and starts off on reload.
 - The clock and control room show time to the next break and registration
-  cutoff. **Estimated finish** uses the end of the first remaining level
+  cutoff in `h:mm:ss`. Toggle **Show estimated finish** in the control
+  room to show or hide the estimate and schedule-end fallback on every
+  display. Break and registration countdowns stay visible either way.
+  **Estimated finish** uses the end of the first remaining level
   where all chips in play total 20 big blinds or less. It recalculates
   when chips or timing change. **Schedule end** is shown when there are
   no chips or the structure never reaches that threshold.
@@ -273,7 +340,7 @@ cargo build
 cargo test
 ```
 
-CI (`.github/workflows/ci.yml`) checks pushes and pull requests to `main`.
+CI (`.github/workflows/ci.yml`) tests both Docker storage modes and checks pushes and pull requests to `main`.
 Pushes to `main`, version tags and manual runs also build five platform
 archives. Pushing a `v*` tag publishes the archives and checksums as a
 GitHub Release after checks and builds pass.

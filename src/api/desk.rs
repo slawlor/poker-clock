@@ -68,6 +68,9 @@ pub async fn desk_action(
                     ("background", &mut options.background),
                     ("accent", &mut options.accent),
                     ("countdown", &mut options.countdown),
+                    ("locale", &mut options.locale),
+                    ("time_zone", &mut options.time_zone),
+                    ("time_format", &mut options.time_format),
                 ] {
                     if let Some(value) = body.get(key) {
                         *field = value
@@ -76,6 +79,11 @@ pub async fn desk_action(
                             .trim()
                             .to_owned();
                     }
+                }
+                if let Some(value) = body.get("hide_finish") {
+                    options.hide_finish = value
+                        .as_bool()
+                        .ok_or_else(|| bad("Expected a boolean for hide_finish"))?;
                 }
                 validate_appearance(&options)?;
                 tx.execute(

@@ -39,6 +39,14 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  docker:
+    name: Docker storage modes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t poker-clock .
+      - run: bash .github/test-docker.sh
+
   binaries:
     name: Package ${{ matrix.platform }}
     if: github.event_name != 'pull_request'
@@ -85,7 +93,7 @@ jobs:
   release:
     name: Publish tagged binaries
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, binaries]
+    needs: [build, docker, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
