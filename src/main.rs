@@ -9,12 +9,14 @@ mod money;
 mod pages;
 mod state;
 mod structure;
+mod tls;
 
 use axum::routing::{get, post, put};
 use axum::Router;
 use clap::Parser;
 use state::AppState;
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -38,6 +40,37 @@ struct Args {
     /// Require a PIN to access the admin pages and modify data.
     #[arg(long, env = "ADMIN_PIN", hide_env_values = true)]
     admin_pin: Option<String>,
+
+    /// Serve HTTPS instead of HTTP. Without --tls-cert/--tls-key a
+    /// self-signed certificate is generated on first run and reused.
+    /// Needed for the PWA install prompt on a LAN (secure context).
+    #[arg(long, env = "TLS")]
+    tls: bool,
+
+    /// TLS certificate PEM file (bring your own, e.g. mkcert).
+    /// Implies --tls; requires --tls-key.
+    #[arg(long, env = "TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// TLS private key PEM file. Implies --tls; requires --tls-cert.
+    #[arg(long, env = "TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+
+    /// Directory holding the generated self-signed cert.pem/key.pem.
+    /// Defaults to a `tls` directory next to the database file.
+    #[arg(long, env = "TLS_DIR")]
+    tls_dir: Option<PathBuf>,
+
+    /// Regenerate the self-signed certificate (devices must re-trust).
+    #[arg(long)]
+    tls_regenerate: bool,
+
+    /// With --tls, also serve plain HTTP on this port (same app).
+    /// TV displays (Chromecast / Fire Stick browsers) can't click
+    /// through self-signed warnings with a remote, so they use HTTP
+    /// while phones use HTTPS. 0 disables the HTTP listener.
+    #[arg(long, env = "HTTP_PORT", default_value_t = 3001)]
+    http_port: u16,
 }
 
 #[tokio::main]
@@ -48,9 +81,37 @@ async fn main() -> anyhow::Result<()> {
     } else {
         &args.database_path
     };
+    let tls_enabled = args.tls || args.tls_cert.is_some();
+    let tls_setup = if tls_enabled {
+        let dir = args.tls_dir.clone().unwrap_or_else(|| {
+            if args.ephemeral {
+                PathBuf::from("./poker-clock-tls")
+            } else {
+                PathBuf::from(&args.database_path)
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.join("tls"))
+                    .unwrap_or_else(|| PathBuf::from("./tls"))
+            }
+        });
+        Some(
+            tls::setup(
+                &dir,
+                args.tls_cert.clone(),
+                args.tls_key.clone(),
+                args.tls_regenerate,
+                args.bind,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     let app_state = AppState::builder()
         .db(db::open(db_path)?)
         .maybe_admin_pin(args.admin_pin.filter(|pin| !pin.is_empty()))
+        .maybe_tls(tls_setup.as_ref().map(|setup| setup.info.clone()))
         .build();
 
     tokio::spawn(state::run_engine(app_state.clone()));
@@ -91,6 +152,8 @@ async fn main() -> anyhow::Result<()> {
             get(pages::apple_touch_icon),
         )
         .route("/health", get(pages::health))
+        .route("/api/tls", get(tls::status))
+        .route("/cert.pem", get(tls::download_cert))
         .route("/favicon.ico", get(api::branding::favicon))
         // WebSocket clock feed
         .route("/ws/tournaments/{id}", get(pages::tournament_ws))
@@ -183,12 +246,71 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_state(app_state);
 
-    let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;
-    let addr = listener.local_addr()?;
-    let port = addr.port();
-    println!("poker-clock listening on http://{addr}  (db: {db_path})");
-    println!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
-    println!("  admin:          http://<this-machine>:{port}/admin");
-    axum::serve(listener, app).await?;
+    if let Some(setup) = tls_setup {
+        let listener = std::net::TcpListener::bind((args.bind, args.port))?;
+        let addr = listener.local_addr()?;
+        let port = addr.port();
+        println!("poker-clock listening on https://{addr}  (db: {db_path})");
+        for ip in tls::lan_ips() {
+            println!("  phones (installable app): https://{ip}:{port}/");
+            if args.http_port != 0 {
+                println!(
+                    "  TV displays (plain HTTP): http://{ip}:{}/clock/<tournament-id>",
+                    args.http_port
+                );
+            }
+        }
+        println!("  clock display:  https://<this-machine>:{port}/clock/<tournament-id>");
+        println!("  admin:          https://<this-machine>:{port}/admin");
+        println!(
+            "  certificate:    {} ({})",
+            setup.cert_path.display(),
+            if setup.info.generated {
+                "self-signed"
+            } else {
+                "provided"
+            }
+        );
+        println!("  SHA-256 fingerprint: {}", setup.info.fingerprint);
+        if setup.info.generated {
+            println!("  Devices warn until they trust it once: Admin -> HTTPS has");
+            println!("  the certificate download and per-device instructions.");
+        }
+        if args.http_port != 0 {
+            // Dual publish: the same app over plain HTTP for TV
+            // browsers that can't handle self-signed warnings.
+            // No redirect — TVs must reach HTTP directly.
+            match tokio::net::TcpListener::bind((args.bind, args.http_port)).await {
+                Ok(http_listener) => {
+                    let http_addr = http_listener.local_addr()?;
+                    println!("  also serving plain HTTP on http://{http_addr} (TV displays)");
+                    let http_app = app.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = axum::serve(http_listener, http_app).await {
+                            eprintln!("warning: HTTP listener stopped: {err}");
+                        }
+                    });
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warning: could not bind HTTP port {} ({err}); \
+                         HTTPS only — TV displays unavailable",
+                        args.http_port
+                    );
+                }
+            }
+        }
+        axum_server::from_tcp_rustls(listener, setup.config)
+            .serve(app.into_make_service())
+            .await?;
+    } else {
+        let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;
+        let addr = listener.local_addr()?;
+        let port = addr.port();
+        println!("poker-clock listening on http://{addr}  (db: {db_path})");
+        println!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
+        println!("  admin:          http://<this-machine>:{port}/admin");
+        axum::serve(listener, app).await?;
+    }
     Ok(())
 }
