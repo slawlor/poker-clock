@@ -74,6 +74,9 @@
       <label class="check" id="finish-toggle" style="margin:0">
         <input type="checkbox" id="show-finish" onchange="toggleFinish(this)"> Show estimated finish
       </label>
+      <label class="check" id="voice-toggle" style="margin:0">
+        <input type="checkbox" id="voice-announcements" onchange="toggleVoiceOption(this)"> Voice announcements
+      </label>
     </div>
     <p id="mystery-info" hidden></p>
     <p id="chip-info" class="muted"></p>
@@ -240,6 +243,13 @@ async function toggleFinish(input) {
   input.disabled = false;
 }
 
+async function toggleVoiceOption(input) {
+  input.disabled = true;
+  await act(() => deskAction({action:"appearance", voice_announcements:input.checked}));
+  input.checked = !!state.options.voice_announcements;
+  input.disabled = false;
+}
+
 function drawSeats() {
   const size = document.getElementById("size").valueAsNumber;
   if (state.options.seats_per_table && !confirm("Redraw all seats at random?")) return;
@@ -384,6 +394,8 @@ function render() {
   document.getElementById("finish-toggle").style.display = live ? "" : "none";
   const showFinish = document.getElementById("show-finish");
   if (!showFinish.disabled) showFinish.checked = !t.options.hide_finish;
+  const voiceBox = document.getElementById("voice-announcements");
+  if (!voiceBox.disabled) voiceBox.checked = !!t.options.voice_announcements;
   renderDesk(t, live);
   document.getElementById("chip-info").textContent = chipText(t);
   document.getElementById("finish-help").hidden = t.options.progressive || !!t.mystery;

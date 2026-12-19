@@ -262,7 +262,7 @@ pub struct Level {
     pub is_break: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub progressive: bool,
@@ -280,6 +280,39 @@ pub struct Options {
     pub time_format: String,
     pub hide_finish: bool,
     pub chips: Vec<Denomination>,
+    /// Ask clock screens to enable spoken announcements. Each screen
+    /// still needs one tap (browser autoplay rules) before it can speak.
+    pub voice_announcements: bool,
+    /// Default speech rate for announcements (0.5–2.0).
+    #[serde(default = "default_voice_rate")]
+    pub voice_rate: f64,
+}
+
+fn default_voice_rate() -> f64 {
+    1.0
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            progressive: false,
+            mystery: false,
+            mystery_prizes_cents: Vec::new(),
+            seats_per_table: 0,
+            brand: String::new(),
+            theme: String::new(),
+            accent: String::new(),
+            background: String::new(),
+            countdown: String::new(),
+            locale: String::new(),
+            time_zone: String::new(),
+            time_format: String::new(),
+            hide_finish: false,
+            chips: Vec::new(),
+            voice_announcements: false,
+            voice_rate: default_voice_rate(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

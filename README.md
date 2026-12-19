@@ -249,6 +249,15 @@ Re-entry and rebuy windows are independent.
   Click **Sound off** on the TV to enable tones for level changes and
   warnings at 60 seconds, 10 seconds and each of the final five seconds.
   Sound is local to each screen and starts off on reload.
+- **Voice announcements**: click **Voice off** on a clock screen to have
+  the browser speak level changes ("Level 8. Blinds 600, 1200. Ante
+  1200."), breaks, registration/re-entry closing, the bubble, in the
+  money, heads-up, hand-for-hand, and the winner. It uses the device's
+  built-in speech synthesis — no audio files, works offline. Enable
+  **Voice announcements** in a profile, during setup, or live in the
+  control room to highlight the button on every screen as a reminder;
+  each screen still needs one tap (browser autoplay rules). Speech rate
+  (0.5–2.0×) is set with the profile.
 - The clock and control room show time to the next break and registration
   cutoff in `h:mm:ss`. Toggle **Show estimated finish** in the control
   room to show or hide the estimate and schedule-end fallback on every

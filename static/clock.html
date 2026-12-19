@@ -87,7 +87,8 @@
   #wall-clock { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
   #wall-clock span { display:block; color:var(--muted); text-transform:uppercase; letter-spacing:.08em; font-size:.85rem; }
   #current-time { font-size:clamp(1.2rem,2.1vw,2rem); font-weight:650; }
-  #sound { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:2rem; padding:.5rem .9rem; cursor:pointer; white-space:nowrap; }
+  #sound, #voice { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:2rem; padding:.5rem .9rem; cursor:pointer; white-space:nowrap; }
+  #voice.wanted { border-color:var(--warn); color:var(--warn); }
   #brand { color:var(--accent); font-size:clamp(.85rem,1.4vw,1.4rem); letter-spacing:.08em; }
   #milestones { font-variant-numeric:tabular-nums; }
   #milestones, #chip-info { font-size:clamp(1rem,1.6vw,1.6rem); margin-top:.65rem; color:var(--muted); }
@@ -103,6 +104,7 @@
     <div><div id="brand"></div><div class="tname" id="tname">Loading…</div></div>
     <div id="wall-clock" hidden><span>Current time</span><time id="current-time"></time></div>
     <button id="sound" onclick="toggleSound()">Sound off</button>
+    <button id="voice" onclick="toggleVoice()">Voice off</button>
     <div class="status" id="status">—</div>
   </div>
   <div class="mid">
@@ -238,6 +240,7 @@ function render() {
     : `<tr><td style="color:var(--muted)">No players yet</td></tr>`;
 
   tickCountdown();
+  announce(t);
 }
 
 function ordinal(n) {
@@ -267,6 +270,98 @@ async function toggleSound() {
     tone(660, .3);
   } catch { button.textContent = "Audio unavailable"; }
 }
+// Spoken announcements via the browser's speech synthesis — no audio
+// files, works offline. Like sound, each screen opts in with one tap
+// (browsers require a user gesture). The tournament option
+// voice_announcements just highlights the button so the host remembers.
+let voice = false, voicePrev = null;
+function speak(text) {
+  if (!voice || !("speechSynthesis" in window)) return;
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.rate = state?.options?.voice_rate || 1;
+  const voices = speechSynthesis.getVoices();
+  const preferred = voices.find(v => v.lang && v.lang.startsWith("en") && v.default)
+    || voices.find(v => v.lang && v.lang.startsWith("en"));
+  if (preferred) utterance.voice = preferred;
+  speechSynthesis.speak(utterance);
+}
+function levelSpeech(lvl) {
+  if (!lvl) return "";
+  if (lvl.is_break) {
+    return "Break. " + Math.round(lvl.duration_secs / 60) + " minutes.";
+  }
+  let text = "Level " + lvl.play_level_no + ". Blinds " +
+    lvl.small_blind + ", " + lvl.big_blind + ".";
+  if (lvl.ante > 0) text += " Ante " + lvl.ante + ".";
+  return text;
+}
+function toggleVoice() {
+  const button = document.getElementById("voice");
+  if (!("speechSynthesis" in window)) {
+    button.textContent = "Voice unavailable";
+    return;
+  }
+  voice = !voice;
+  button.textContent = voice ? "Voice on" : "Voice off";
+  button.classList.remove("wanted");
+  if (voice) {
+    voicePrev = null; // re-baseline so enabling doesn't replay transitions
+    speak("Voice announcements on. " + (state ? levelSpeech(state.current_level) : ""));
+  } else {
+    speechSynthesis.cancel();
+  }
+}
+function announce(t) {
+  const button = document.getElementById("voice");
+  if (!voice && t.options.voice_announcements) {
+    button.textContent = "Voice off — tap to enable";
+    button.classList.add("wanted");
+  }
+  const snap = {
+    status: t.status,
+    level_no: t.current_level?.level_no,
+    hand_for_hand: t.hand_for_hand,
+    reentry_open: t.reentry_open,
+    registration_open: t.registration_open,
+    players: t.players_remaining,
+    places_paid: t.places_paid,
+  };
+  const prev = voicePrev;
+  voicePrev = snap;
+  if (!voice || !prev) return;
+  const live = ["running", "paused"].includes(t.status);
+  if (prev.status === "scheduled" && t.status === "running") {
+    speak("Shuffle up and deal. " + levelSpeech(t.current_level));
+  } else if (live && snap.level_no !== prev.level_no) {
+    speak(levelSpeech(t.current_level));
+  }
+  if (!prev.hand_for_hand && t.hand_for_hand) {
+    speak("Hand for hand. The clock is paused.");
+  } else if (prev.hand_for_hand && !t.hand_for_hand && live) {
+    speak("Hand for hand is over. " + levelSpeech(t.current_level));
+  }
+  if (live && prev.reentry_open && !t.reentry_open) {
+    speak("Re-entries are now closed.");
+  }
+  if (live && prev.registration_open && !t.registration_open) {
+    speak("Registration is now closed.");
+  }
+  if (live && snap.players < prev.players && snap.places_paid > 0) {
+    if (snap.players === 2) {
+      speak("Heads up." + (snap.places_paid >= 2 ? " In the money." : ""));
+    } else if (snap.players === snap.places_paid + 1) {
+      speak("On the bubble. " + snap.players + " players remain, " +
+        snap.places_paid + " places paid.");
+    } else if (snap.players === snap.places_paid) {
+      speak("In the money. " + snap.players + " players remain.");
+    }
+  }
+  if (prev.status !== "finished" && t.status === "finished") {
+    const winner = t.players.find(p => p.finish_position === 1);
+    speak("Tournament complete." + (winner ? " Winner: " + winner.name + "." : ""));
+  }
+}
+
 function clockCues(seconds) {
   const row = state.current_level?.level_no;
   if (state.status === "running" && previousRow !== undefined) {

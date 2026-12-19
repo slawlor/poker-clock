@@ -489,6 +489,9 @@ fn tournament_structure(
     if !matches!(options.seats_per_table, 0 | 2..=12) {
         return Err(bad("Choose 2–12 seats per table or turn seating off"));
     }
+    if !(0.5..=2.0).contains(&options.voice_rate) {
+        return Err(bad("Voice rate must be between 0.5 and 2.0"));
+    }
     validate_appearance(options)?;
     let mut values = std::collections::HashSet::new();
     for chip in &options.chips {
@@ -2252,6 +2255,33 @@ mod tests {
         assert!(desk(&app, id, body.clone()).await.is_err());
         control(&app, id, "next_level").await;
         assert!(desk(&app, id, body).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn voice_options_round_trip_and_validate() {
+        let app = app();
+        let id = create(
+            &app,
+            json!({"profile_id":1,
+                   "options":{"voice_announcements":true,"voice_rate":1.25}}),
+        )
+        .await;
+        let state = control(&app, id, "start").await;
+        assert_eq!(state["options"]["voice_announcements"], true);
+        assert_eq!(state["options"]["voice_rate"], 1.25);
+        // Defaults: off, rate 1.0.
+        let plain = create(&app, json!({"profile_id":1})).await;
+        let state = get_state(State(app.clone()), Path(plain)).await.unwrap().0;
+        assert_eq!(state["options"]["voice_announcements"], false);
+        assert_eq!(state["options"]["voice_rate"], 1.0);
+        // Out-of-range rate is rejected.
+        assert!(create_tournament(
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({"profile_id":1,"options":{"voice_rate":3.0}})),
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]

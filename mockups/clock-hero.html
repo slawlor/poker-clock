@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clock — Direction A: Hero</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#06231a;--bg2:#0a3527;--panel:rgba(255,255,255,.055);--line:rgba(255,255,255,.13);
+--text:#f4f8f5;--muted:#a9c6b8;--gold:#f5c542;--green:#2fbf71;--red:#ff5a52}
+body{font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#04150f;color:var(--text);
+display:flex;align-items:center;justify-content:center;min-height:100vh;padding:10px}
+.stage{width:min(1400px,100%);aspect-ratio:16/9;max-height:96vh;border-radius:18px;overflow:hidden;position:relative;
+background:radial-gradient(120% 130% at 50% 0%,#0d4530 0%,var(--bg2) 45%,var(--bg) 100%);
+box-shadow:0 24px 70px rgba(0,0,0,.6),inset 0 0 0 1px var(--line);display:flex;flex-direction:column;
+padding:2.2% 2.6% 1.8%}
+.stage::after{content:"";position:absolute;inset:0;pointer-events:none;
+background:radial-gradient(60% 45% at 50% 42%,rgba(245,197,66,.07),transparent 70%)}
+/* top bar */
+.top{display:flex;justify-content:space-between;align-items:flex-start;z-index:2}
+.club{font-size:clamp(9px,1.05vw,15px);letter-spacing:.34em;color:var(--gold);font-weight:700}
+h1{font-size:clamp(17px,2.5vw,36px);font-weight:800;letter-spacing:-.01em;margin-top:2px}
+h1 span{color:var(--muted);font-weight:600}
+.topright{display:flex;align-items:center;gap:10px}
+.wallclock{text-align:right}.wallclock small{display:block;font-size:clamp(7px,.75vw,10px);letter-spacing:.28em;color:var(--muted)}
+.wallclock b{font-size:clamp(14px,1.9vw,27px);font-variant-numeric:tabular-nums}
+.pill{border:1.5px solid var(--gold);color:var(--gold);border-radius:999px;padding:.35em 1em;
+font-size:clamp(9px,1vw,14px);font-weight:800;letter-spacing:.18em}
+.pill.urgent{border-color:var(--red);color:#fff;background:var(--red);animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.55}}
+/* hero */
+.hero{flex:1;display:grid;grid-template-columns:1fr 27%;gap:3%;align-items:center;z-index:2;min-height:0}
+.main{text-align:center}
+.eyebrow{display:flex;align-items:center;justify-content:center;gap:14px;color:var(--muted);
+font-size:clamp(11px,1.5vw,21px);font-weight:700;letter-spacing:.42em}
+.eyebrow::before,.eyebrow::after{content:"";height:1px;width:12%;background:var(--line)}
+.timer{font-size:clamp(72px,15.5vw,232px);font-weight:800;line-height:.98;letter-spacing:-.02em;
+font-variant-numeric:tabular-nums;text-shadow:0 10px 44px rgba(0,0,0,.45)}
+.timer.urgent{color:#ffb3ae}
+.progress{height:clamp(6px,.8vw,11px);background:rgba(255,255,255,.12);border-radius:99px;margin:1.2% auto 0;width:82%;overflow:hidden}
+.progress i{display:block;height:100%;width:30%;border-radius:99px;
+background:linear-gradient(90deg,var(--green),#7be3a8);transition:width 1s linear}
+.progress.urgent i{background:linear-gradient(90deg,#ff8a3d,var(--red))}
+.blinds{display:flex;align-items:center;justify-content:center;gap:.45em;margin-top:2.2%;
+font-size:clamp(30px,5.2vw,76px);font-weight:800;font-variant-numeric:tabular-nums}
+.blinds .slash{color:var(--muted);font-weight:400}
+.ante{background:rgba(245,197,66,.14);border:1px solid rgba(245,197,66,.45);color:var(--gold);
+font-size:.34em;font-weight:800;letter-spacing:.12em;border-radius:999px;padding:.42em .9em;align-self:center}
+.next{margin-top:1.6%;color:var(--muted);font-size:clamp(12px,1.55vw,22px)}
+.next b{color:var(--text)}
+.next .dot{margin:0 .5em;opacity:.5}
+.statusline{margin-top:.7%;font-size:clamp(11px,1.35vw,19px);color:var(--muted)}
+.statusline .closed{color:#ff9d97;font-weight:700}
+.statusline .break{color:var(--gold);font-weight:700}
+/* rotating panel */
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:6% 7%;
+backdrop-filter:blur(4px);align-self:stretch;display:flex;flex-direction:column}
+.panel h2{font-size:clamp(9px,1vw,14px);letter-spacing:.3em;color:var(--muted);margin-bottom:8%}
+.row{display:flex;justify-content:space-between;align-items:baseline;padding:.42em 0;
+border-bottom:1px solid rgba(255,255,255,.07);font-size:clamp(12px,1.5vw,21px)}
+.row:last-of-type{border-bottom:none}
+.row b{font-variant-numeric:tabular-nums}
+.row .place{color:var(--muted);width:2.2em}
+.row.first{font-size:1.22em}.row.first b{color:var(--gold)}
+.row .who{flex:1}.row .sub{color:var(--muted);font-size:.72em}
+.fade{animation:fade .45s ease}@keyframes fade{from{opacity:0;transform:translateY(6px)}}
+.dots{margin-top:auto;padding-top:8%;display:flex;gap:7px;justify-content:center}
+.dots button{width:9px;height:9px;border-radius:99px;border:none;background:rgba(255,255,255,.25);cursor:pointer;padding:0}
+.dots button.on{background:var(--gold);width:26px}
+/* stat strip */
+.strip{display:grid;grid-template-columns:repeat(5,1fr);gap:1.2%;z-index:2}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:14px;text-align:center;padding:3.2% 2%}
+.stat b{display:block;font-size:clamp(16px,2.6vw,38px);font-variant-numeric:tabular-nums}
+.stat small{font-size:clamp(7px,.8vw,11px);letter-spacing:.26em;color:var(--muted);font-weight:700}
+.stat.hot b{color:var(--gold)}
+/* mockup controls */
+.controls{position:absolute;right:12px;bottom:12px;z-index:5;display:flex;gap:6px}
+.controls button{background:rgba(0,0,0,.55);color:#cfe3d8;border:1px solid var(--line);border-radius:8px;
+padding:5px 10px;font-size:11px;cursor:pointer}
+.controls button:hover{border-color:var(--gold);color:var(--gold)}
+@media(max-width:640px){.hero{grid-template-columns:1fr}.panel{display:none}.stage{aspect-ratio:auto}}
+</style></head><body>
+<div class="stage">
+  <div class="top">
+    <div><div class="club">POKER CLOCK</div><h1>Saturday Bounty <span>NLHE</span></h1></div>
+    <div class="topright">
+      <div class="wallclock"><small>CURRENT TIME</small><b id="wall">21:47:03</b></div>
+      <div class="pill" id="statePill">RUNNING</div>
+    </div>
+  </div>
+
+  <div class="hero">
+    <div class="main">
+      <div class="eyebrow">LEVEL 8</div>
+      <div class="timer" id="timer">12:34</div>
+      <div class="progress" id="prog"><i id="progFill"></i></div>
+      <div class="blinds">600<span class="slash">/</span>1,200<span class="ante">ANTE 1,200</span></div>
+      <div class="next">Next <b>800 / 1,600</b> · ante 1,600<span class="dot">•</span>then <b>1,000 / 2,000</b></div>
+      <div class="statusline"><span class="break">Break in 2 levels</span> · <span class="closed">Re-entry closed</span> · Est. finish 12:40 AM</div>
+    </div>
+
+    <aside class="panel">
+      <h2 id="panelTitle">PAYOUTS · 5 PAID</h2>
+      <div id="panelBody"></div>
+      <div class="dots" id="dots"></div>
+    </aside>
+  </div>
+
+  <div class="strip">
+    <div class="stat"><b>14<span style="color:var(--muted);font-size:.6em"> / 20</span></b><small>PLAYERS LEFT</small></div>
+    <div class="stat"><b>53,571</b><small>AVERAGE STACK</small></div>
+    <div class="stat hot"><b>$1,330</b><small>PRIZE POOL</small></div>
+    <div class="stat"><b>$500</b><small>BOUNTY POOL</small></div>
+    <div class="stat"><b>750,000</b><small>CHIPS IN PLAY</small></div>
+  </div>
+
+  <div class="controls">
+    <button onclick="setUrgent(false)">Normal</button>
+    <button onclick="setUrgent(true)">Last minute</button>
+  </div>
+</div>
+
+<script>
+let secs=12*60+34,total=18*60,urgent=false;
+const timer=document.getElementById('timer'),fill=document.getElementById('progFill'),
+prog=document.getElementById('prog'),pill=document.getElementById('statePill');
+function fmt(s){return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+function tick(){
+  if(secs>0)secs--;
+  timer.textContent=fmt(secs);
+  fill.style.width=((total-secs)/total*100)+'%';
+  const u=secs<=60;
+  timer.classList.toggle('urgent',u);prog.classList.toggle('urgent',u);
+  pill.classList.toggle('urgent',u);
+  pill.textContent=u?'FINAL MINUTE':'RUNNING';
+  const d=new Date();
+  document.getElementById('wall').textContent=d.toTimeString().slice(0,8);
+}
+setInterval(tick,1000);tick();
+function setUrgent(u){secs=u?47:12*60+34;tick()}
+
+/* rotating panel: payouts -> bounty leaders -> structure ahead */
+const panels=[
+ {title:'PAYOUTS · 5 PAID',html:
+  [['1st','','$532','first'],['2nd','','$319',''],['3rd','','$213',''],['4th','','$133',''],['5th','','$80','']]
+  .map(r=>`<div class="row ${r[3]}"><span class="place">${r[0]}</span><span class="who"></span><b>${r[2]}</b></div>`).join('')},
+ {title:'BOUNTY LEADERS',html:
+  [['Maya','3 knockouts','$75'],['Alex','2 knockouts','$50'],['Sam','2 knockouts','$50'],['Robin','1 knockout','$25'],['Casey','1 knockout','$25']]
+  .map(r=>`<div class="row"><span class="who">${r[0]}<div class="sub">${r[1]}</div></span><b>${r[2]}</b></div>`).join('')},
+ {title:'STRUCTURE AHEAD',html:
+  [['L9','800 / 1,600','12:34'],['L10','1,000 / 2,000','+18:00'],['—','☕ Break · 10 min','+36:00'],['L11','1,500 / 3,000','+46:00'],['L12','2,000 / 4,000','+64:00']]
+  .map(r=>`<div class="row"><span class="place">${r[0]}</span><span class="who">${r[1]}</span><b style="color:var(--muted)">${r[2]}</b></div>`).join('')}
+];
+let pi=0,ptimer;
+const body=document.getElementById('panelBody'),title=document.getElementById('panelTitle'),dots=document.getElementById('dots');
+panels.forEach((_,i)=>{const b=document.createElement('button');b.onclick=()=>show(i,true);dots.appendChild(b)});
+function show(i,manual){
+  pi=i;title.textContent=panels[i].title;
+  body.innerHTML=panels[i].html;body.classList.remove('fade');void body.offsetWidth;body.classList.add('fade');
+  [...dots.children].forEach((d,j)=>d.classList.toggle('on',j===i));
+  clearInterval(ptimer);ptimer=setInterval(()=>show((pi+1)%panels.length),manual?15000:8000);
+}
+show(0);
+</script>
+</body></html>

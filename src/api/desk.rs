@@ -85,6 +85,18 @@ pub async fn desk_action(
                         .as_bool()
                         .ok_or_else(|| bad("Expected a boolean for hide_finish"))?;
                 }
+                if let Some(value) = body.get("voice_announcements") {
+                    options.voice_announcements = value
+                        .as_bool()
+                        .ok_or_else(|| bad("Expected a boolean for voice_announcements"))?;
+                }
+                if let Some(value) = body.get("voice_rate") {
+                    let rate = value
+                        .as_f64()
+                        .filter(|r| (0.5..=2.0).contains(r))
+                        .ok_or_else(|| bad("Voice rate must be between 0.5 and 2.0"))?;
+                    options.voice_rate = rate;
+                }
                 validate_appearance(&options)?;
                 tx.execute(
                     "UPDATE tournaments SET options=?1 WHERE id=?2",
