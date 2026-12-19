@@ -6,6 +6,7 @@ pub mod branding;
 mod desk;
 pub mod transfer;
 use crate::db::{self, Settings};
+use crate::limits;
 use crate::money;
 use crate::state::{self, AppState};
 use crate::structure;
@@ -49,10 +50,88 @@ fn internal(e: anyhow::Error) -> ApiError {
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
 
+/// Validate the payout-structure JSON at the boundary (it used to be
+/// arbitrary JSON end-to-end: negative/huge percents produced
+/// negative or wrapped payouts). Custom percents are weights that
+/// money::payout_percents normalizes, so each must be a finite
+/// percentage and the table a sane length.
+fn validate_payout_structure(config: &Value) -> Result<(), ApiError> {
+    let mode = config
+        .get("mode")
+        .and_then(|m| m.as_str())
+        .unwrap_or("auto");
+    match mode {
+        "auto" => Ok(()),
+        "custom" => {
+            let arr = config
+                .get("percents")
+                .and_then(|p| p.as_array())
+                .ok_or_else(|| bad("Custom payouts need a percents list"))?;
+            if arr.is_empty() || arr.len() > limits::MAX_PAYOUT_PLACES {
+                return Err(bad(format!(
+                    "Custom payouts need 1–{} places",
+                    limits::MAX_PAYOUT_PLACES
+                )));
+            }
+            if arr.iter().any(|v| {
+                v.as_f64()
+                    .is_none_or(|p| !p.is_finite() || p <= 0.0 || p > 100.0)
+            }) {
+                return Err(bad("Each payout percent must be between 0 and 100"));
+            }
+            Ok(())
+        }
+        _ => Err(bad("Payout mode must be auto or custom")),
+    }
+}
+
+/// Validate the points-formula JSON at the boundary: known type,
+/// finite non-negative bounded inputs.
+fn validate_points_formula(config: &Value) -> Result<(), ApiError> {
+    let kind = config
+        .get("type")
+        .and_then(|t| t.as_str())
+        .unwrap_or("sqrt");
+    if !matches!(kind, "sqrt" | "inverse" | "table" | "linear") {
+        return Err(bad("Unknown points formula type"));
+    }
+    for key in ["participation", "base", "first", "decay"] {
+        if let Some(v) = config.get(key) {
+            if v.as_f64()
+                .is_none_or(|n| !n.is_finite() || !(0.0..=limits::MAX_POINTS).contains(&n))
+            {
+                return Err(bad(format!("Points {key} is out of range")));
+            }
+        }
+    }
+    if let Some(points) = config.get("points") {
+        let arr = points
+            .as_array()
+            .ok_or_else(|| bad("Points table must be a list"))?;
+        if arr.len() > limits::MAX_PLAYERS_PER_TOURNAMENT
+            || arr.iter().any(|v| {
+                v.as_f64()
+                    .is_none_or(|n| !n.is_finite() || !(0.0..=limits::MAX_POINTS).contains(&n))
+            })
+        {
+            return Err(bad("Points table values are out of range"));
+        }
+    }
+    Ok(())
+}
+
+fn check_len(value: &str, max: usize, what: &str) -> Result<(), ApiError> {
+    if limits::str_ok(value, max) {
+        Ok(())
+    } else {
+        Err(bad(format!("{what} is too long (max {max} characters)")))
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let tournaments = db::list_tournaments(&conn).map_err(internal)?;
     let mut live = Vec::new();
     let mut upcoming = Vec::new();
@@ -174,7 +253,7 @@ pub async fn list_players(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let include_inactive = q.get("all").map(|v| v == "1").unwrap_or(false);
     let players = db::list_players(&conn, include_inactive).map_err(internal)?;
     Ok(Json(json!({"players": players})))
@@ -197,12 +276,25 @@ fn player_fields(body: &Value) -> (String, String, String, String, bool) {
     )
 }
 
-pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
-    let (name, nickname, email, notes, active) = player_fields(&body);
+fn validate_player_fields(
+    name: &str,
+    nickname: &str,
+    email: &str,
+    notes: &str,
+) -> Result<(), ApiError> {
     if name.is_empty() {
         return Err(bad("name is required"));
     }
-    let conn = state.db.lock().unwrap();
+    check_len(name, limits::MAX_NAME_CHARS, "Name")?;
+    check_len(nickname, limits::MAX_NAME_CHARS, "Nickname")?;
+    check_len(email, limits::MAX_EMAIL_CHARS, "Email")?;
+    check_len(notes, limits::MAX_NOTES_CHARS, "Notes")
+}
+
+pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
+    let (name, nickname, email, notes, active) = player_fields(&body);
+    validate_player_fields(&name, &nickname, &email, &notes)?;
+    let conn = state.lock_db();
     conn.execute(
         "INSERT INTO players (name, nickname, email, notes, active, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![name, nickname, email, notes, active as i64, db::now_secs()],
@@ -210,11 +302,13 @@ pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value
     .map_err(|e| internal(e.into()))?;
     let id = conn.last_insert_rowid();
     let player = db::get_player(&conn, id).map_err(internal)?;
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"player": player})))
 }
 
 pub async fn get_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     match db::get_player(&conn, id).map_err(internal)? {
         Some(p) => Ok(Json(json!({"player": p}))),
         None => Err(not_found("player not found")),
@@ -227,10 +321,8 @@ pub async fn update_player(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let (name, nickname, email, notes, active) = player_fields(&body);
-    if name.is_empty() {
-        return Err(bad("name is required"));
-    }
-    let conn = state.db.lock().unwrap();
+    validate_player_fields(&name, &nickname, &email, &notes)?;
+    let conn = state.lock_db();
     let n = conn
         .execute(
             "UPDATE players SET name=?1, nickname=?2, email=?3, notes=?4, active=?5 WHERE id=?6",
@@ -241,11 +333,13 @@ pub async fn update_player(
         return Err(not_found("player not found"));
     }
     let player = db::get_player(&conn, id).map_err(internal)?;
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"player": player})))
 }
 
 pub async fn delete_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     // Deactivate rather than delete: history must survive.
     let n = conn
         .execute("UPDATE players SET active = 0 WHERE id = ?1", params![id])
@@ -253,11 +347,13 @@ pub async fn delete_player(State(state): State<AppState>, Path(id): Path<i64>) -
     if n == 0 {
         return Err(not_found("player not found"));
     }
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"ok": true})))
 }
 
 pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let player = db::get_player(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("player not found"))?;
@@ -266,7 +362,7 @@ pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) ->
         .prepare(
             "SELECT t.id, t.name, t.game, t.scheduled_at, t.status, t.season_id, \
                     r.finish_position, r.payout_cents, r.bounty_cents, r.points, \
-                    (SELECT COALESCE(SUM(amount_cents),0) FROM entries e \
+                    (SELECT COALESCE(SUM(MIN(MAX(amount_cents,0),10000000000)),0) FROM entries e \
                      WHERE e.tournament_id = t.id AND e.player_id = ?1) AS spent, \
                     (SELECT COUNT(*) FROM entries e \
                      WHERE e.tournament_id = t.id AND e.player_id = ?1 AND e.kind IN ('buyin','reentry','surrender')) AS entries \
@@ -312,14 +408,17 @@ pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) ->
         .iter()
         .map(|h| h["points"].as_f64().unwrap_or(0.0))
         .sum();
-    let spent: i64 = finished
-        .iter()
-        .map(|h| h["spent_cents"].as_i64().unwrap_or(0))
-        .sum();
-    let won: i64 = finished
-        .iter()
-        .map(|h| h["payout_cents"].as_i64().unwrap_or(0) + h["bounty_cents"].as_i64().unwrap_or(0))
-        .sum();
+    let spent: i64 = finished.iter().fold(0i64, |acc, h| {
+        acc.saturating_add(h["spent_cents"].as_i64().unwrap_or(0))
+    });
+    let won: i64 = finished.iter().fold(0i64, |acc, h| {
+        acc.saturating_add(
+            h["payout_cents"]
+                .as_i64()
+                .unwrap_or(0)
+                .saturating_add(h["bounty_cents"].as_i64().unwrap_or(0)),
+        )
+    });
     let bounties: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM bounty_events WHERE hunter_player_id = ?1",
@@ -337,7 +436,7 @@ pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) ->
             "points": points,
             "spent_cents": spent,
             "won_cents": won,
-            "net_cents": won - spent,
+            "net_cents": won.saturating_sub(spent),
             "bounties_won": bounties,
         },
         "history": history,
@@ -349,13 +448,13 @@ pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) ->
 // ---------------------------------------------------------------------------
 
 pub async fn list_profiles(State(state): State<AppState>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let profiles = db::list_profiles(&conn).map_err(internal)?;
     Ok(Json(json!({"profiles": profiles})))
 }
 
 pub async fn get_profile(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     match db::get_profile(&conn, id).map_err(internal)? {
         Some(p) => Ok(Json(json!({"profile": p}))),
         None => Err(not_found("profile not found")),
@@ -411,40 +510,78 @@ fn tournament_structure(
         }
     }
     let s: Settings = serde_json::from_value(settings).map_err(|e| bad(e.to_string()))?;
-    if [
+    // Magnitude caps, not just signs (C4): unbounded amounts/chips
+    // overflowed SQL SUM and permanently 500'd state/list/dashboard.
+    // See limits.rs for the (generous) ceilings and the math.
+    let amounts = [
         s.buyin_cents,
-        s.starting_stack,
         s.promo_cents,
         s.bounty_cents,
         s.reentry_cost_cents,
-        s.reentry_chips,
-        s.reentry_max,
-        s.reentry_until_level,
         s.rebuy_cost_cents,
-        s.rebuy_chips,
-        s.rebuy_max,
-        s.rebuy_until_level,
         s.addon_cost_cents,
+    ];
+    let chip_amounts = [
+        s.starting_stack,
+        s.reentry_chips,
+        s.rebuy_chips,
         s.addon_chips,
-    ]
-    .iter()
-    .any(|&v| v < 0)
-        || s.promo_cents > s.buyin_cents - s.bounty_cents
+    ];
+    if amounts
+        .iter()
+        .any(|&v| !(0..=limits::MAX_AMOUNT_CENTS).contains(&v))
+        || chip_amounts
+            .iter()
+            .any(|&v| !(0..=limits::MAX_CHIPS).contains(&v))
+        || !(0..=limits::MAX_ENTRY_CAP).contains(&s.reentry_max)
+        || !(0..=limits::MAX_ENTRY_CAP).contains(&s.rebuy_max)
+        || !(0..=limits::MAX_LEVELS as i64).contains(&s.reentry_until_level)
+        || !(0..=limits::MAX_LEVELS as i64).contains(&s.rebuy_until_level)
+        || s.promo_cents > s.buyin_cents.saturating_sub(s.bounty_cents)
     {
-        return Err(bad(
-            "Check amounts, stacks and limits. Bounty and promo must fit within the buy-in.",
-        ));
+        return Err(bad(format!(
+            "Check amounts, stacks and limits (amounts up to {} cents, stacks up to {} chips). \
+             Bounty and promo must fit within the buy-in.",
+            limits::MAX_AMOUNT_CENTS,
+            limits::MAX_CHIPS
+        )));
+    }
+    check_len(&s.game, limits::MAX_GAME_CHARS, "Game")?;
+    validate_payout_structure(&s.payout_structure)?;
+    validate_points_formula(&s.points_formula)?;
+    if s.options.mystery_prizes_cents.len() > limits::MAX_MYSTERY_PRIZES
+        || s.options
+            .mystery_prizes_cents
+            .iter()
+            .any(|&v| !(0..=limits::MAX_AMOUNT_CENTS).contains(&v))
+    {
+        return Err(bad("Mystery prizes are out of range"));
+    }
+    if s.options.chips.len() > limits::MAX_DENOMINATIONS {
+        return Err(bad(format!(
+            "At most {} chip denominations",
+            limits::MAX_DENOMINATIONS
+        )));
     }
     let mut levels = match body.get("levels") {
         Some(value) => serde_json::from_value(value.clone())
             .map_err(|e| bad(format!("Invalid levels: {e}")))?,
         None => inherited_levels,
     };
+    if levels.len() > limits::MAX_LEVELS {
+        return Err(bad(format!(
+            "A structure can have at most {} rows",
+            limits::MAX_LEVELS
+        )));
+    }
     let mut play_count = 0;
     for (i, l) in levels.iter_mut().enumerate() {
         l.level_no = i as i64 + 1;
-        if !(1..=i32::MAX as i64).contains(&l.duration_secs) {
-            return Err(bad(format!("Row {} needs a positive duration", l.level_no)));
+        if !(1..=limits::MAX_LEVEL_DURATION_SECS).contains(&l.duration_secs) {
+            return Err(bad(format!(
+                "Row {} needs a duration between 1 second and 7 days",
+                l.level_no
+            )));
         }
         if l.is_break {
             l.small_blind = 0;
@@ -452,7 +589,13 @@ fn tournament_structure(
             l.ante = 0;
         } else {
             play_count += 1;
-            if l.small_blind < 0 || l.big_blind <= 0 || l.big_blind < l.small_blind || l.ante < 0 {
+            if l.small_blind < 0
+                || l.big_blind <= 0
+                || l.big_blind < l.small_blind
+                || l.ante < 0
+                || l.big_blind > limits::MAX_CHIPS
+                || l.ante > limits::MAX_CHIPS
+            {
                 return Err(bad(format!("Check blinds and ante at level {play_count}")));
             }
         }
@@ -472,7 +615,8 @@ fn tournament_structure(
     }
     if (options.progressive || options.mystery)
         && (s.bounty_cents == 0
-            || (s.reentry_enabled && s.reentry_cost_cents < s.bounty_cents + s.promo_cents))
+            || (s.reentry_enabled
+                && s.reentry_cost_cents < s.bounty_cents.saturating_add(s.promo_cents)))
     {
         return Err(bad("Knockouts need a funded bounty on each entry"));
     }
@@ -489,6 +633,7 @@ fn tournament_structure(
     let mut values = std::collections::HashSet::new();
     for chip in &options.chips {
         if chip.value <= 0
+            || chip.value > limits::MAX_CHIPS
             || !values.insert(chip.value)
             || chip.color.trim().is_empty()
             || chip.color.len() > 40
@@ -519,11 +664,13 @@ fn save_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
     if name.is_empty() {
         return Err(bad("profile name is required"));
     }
+    check_len(&name, limits::MAX_NAME_CHARS, "Profile name")?;
     let notes = body
         .get("notes")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    check_len(&notes, limits::MAX_NOTES_CHARS, "Profile notes")?;
     let (s, levels) = tournament_structure(body, Settings::default(), Vec::new())?;
     let profile_id = match id {
         Some(pid) => {
@@ -588,9 +735,11 @@ fn save_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
 }
 
 pub async fn create_profile(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let id = write_profile(&conn, None, &body)?;
     let profile = db::get_profile(&conn, id).map_err(internal)?;
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"profile": profile})))
 }
 
@@ -599,14 +748,16 @@ pub async fn update_profile(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     write_profile(&conn, Some(id), &body)?;
     let profile = db::get_profile(&conn, id).map_err(internal)?;
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"profile": profile})))
 }
 
 pub async fn duplicate_profile(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let profile = db::get_profile(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("profile not found"))?;
@@ -614,17 +765,21 @@ pub async fn duplicate_profile(State(state): State<AppState>, Path(id): Path<i64
     body["name"] = json!(format!("{} (copy)", profile.name));
     let new_id = write_profile(&conn, None, &body)?;
     let profile = db::get_profile(&conn, new_id).map_err(internal)?;
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"profile": profile})))
 }
 
 pub async fn delete_profile(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let n = conn
         .execute("DELETE FROM profiles WHERE id = ?1", params![id])
         .map_err(|e| internal(e.into()))?;
     if n == 0 {
         return Err(not_found("profile not found"));
     }
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"ok": true})))
 }
 
@@ -633,7 +788,7 @@ pub async fn delete_profile(State(state): State<AppState>, Path(id): Path<i64>) 
 // ---------------------------------------------------------------------------
 
 pub async fn list_seasons(State(state): State<AppState>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let seasons = db::list_seasons(&conn).map_err(internal)?;
     Ok(Json(json!({"seasons": seasons})))
 }
@@ -666,6 +821,15 @@ fn write_season(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
         .get("best_n_results")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    check_len(&name, limits::MAX_NAME_CHARS, "Season name")?;
+    check_len(&starts_on, limits::MAX_DATE_CHARS, "Season start")?;
+    check_len(&ends_on, limits::MAX_DATE_CHARS, "Season end")?;
+    if !(0..=10_000).contains(&best_n) {
+        return Err(bad("Best-N results must be between 0 and 10,000"));
+    }
+    if let Some(formula) = body.get("points_formula").filter(|v| !v.is_null()) {
+        validate_points_formula(formula)?;
+    }
     match id {
         Some(sid) => {
             let n = conn
@@ -691,9 +855,11 @@ fn write_season(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
 }
 
 pub async fn create_season(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let id = write_season(&conn, None, &body)?;
     let season = db::get_season(&conn, id).map_err(internal)?;
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"season": season})))
 }
 
@@ -702,20 +868,24 @@ pub async fn update_season(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     write_season(&conn, Some(id), &body)?;
     let season = db::get_season(&conn, id).map_err(internal)?;
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"season": season})))
 }
 
 pub async fn delete_season(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let n = conn
         .execute("DELETE FROM seasons WHERE id = ?1", params![id])
         .map_err(|e| internal(e.into()))?;
     if n == 0 {
         return Err(not_found("season not found"));
     }
+    drop(conn);
+    state.broadcast_watched();
     Ok(Json(json!({"ok": true})))
 }
 
@@ -738,7 +908,7 @@ pub fn season_standings_excluding(
     let mut stmt = conn.prepare(
         "SELECT r.player_id, p.name, p.nickname, r.finish_position, r.payout_cents, \
                 r.bounty_cents, r.points, \
-                (SELECT COALESCE(SUM(amount_cents),0) FROM entries e \
+                (SELECT COALESCE(SUM(MIN(MAX(amount_cents,0),10000000000)),0) FROM entries e \
                  WHERE e.tournament_id = r.tournament_id AND e.player_id = r.player_id) AS spent \
          FROM results r \
          JOIN tournaments t ON t.id = r.tournament_id \
@@ -789,8 +959,8 @@ pub fn season_standings_excluding(
         if payout > 0 {
             a.cashes += 1;
         }
-        a.spent += spent;
-        a.won += payout + bounty;
+        a.spent = a.spent.saturating_add(spent);
+        a.won = a.won.saturating_add(payout.saturating_add(bounty));
     }
 
     let mut standings: Vec<Value> = by_player
@@ -815,7 +985,7 @@ pub fn season_standings_excluding(
                 "cashes": a.cashes,
                 "spent_cents": a.spent,
                 "won_cents": a.won,
-                "net_cents": a.won - a.spent,
+                "net_cents": a.won.saturating_sub(a.spent),
             })
         })
         .collect();
@@ -846,7 +1016,7 @@ pub fn season_standings_excluding(
 }
 
 pub async fn get_standings(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let season = db::get_season(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("season not found"))?;
@@ -963,7 +1133,7 @@ pub async fn tournament_results_csv(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Response, ApiError> {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let t = db::get_tournament(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("tournament not found"))?;
@@ -1001,7 +1171,7 @@ pub async fn season_standings_csv(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Response, ApiError> {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let season = db::get_season(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("season not found"))?;
@@ -1019,22 +1189,52 @@ pub async fn season_standings_csv(
 // ---------------------------------------------------------------------------
 
 pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let tournaments = db::list_tournaments(&conn).map_err(internal)?;
-    let mut out = Vec::new();
-    for t in &tournaments {
-        let agg = state::aggregates(&conn, t.id).map_err(internal)?;
-        out.push(json!({
-            "id": t.id, "name": t.name, "game": t.settings.game,
-            "scheduled_at": t.scheduled_at, "status": t.status,
-            "season_id": t.season_id, "profile_id": t.profile_id,
-            "buyin_cents": t.settings.buyin_cents,
-            "bounty_cents": t.settings.bounty_cents,
-            "promo_cents": t.settings.promo_cents,
-            "entries": agg.entries(),
-            "players_remaining": agg.players_remaining,
-        }));
+    // Entry/remaining counts for every tournament in one query
+    // (was an aggregates() call per tournament under the lock).
+    let mut counts: HashMap<i64, (i64, i64)> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.id, \
+                        (SELECT COUNT(*) FROM entries e WHERE e.tournament_id = t.id \
+                          AND e.kind IN ('buyin','reentry','surrender')), \
+                        (SELECT COUNT(*) FROM results r WHERE r.tournament_id = t.id \
+                          AND r.alive = 1) \
+                 FROM tournaments t",
+            )
+            .map_err(|e| internal(e.into()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| internal(e.into()))?;
+        for row in rows {
+            let (id, entries, remaining) = row.map_err(|e| internal(e.into()))?;
+            counts.insert(id, (entries, remaining));
+        }
     }
+    let out: Vec<Value> = tournaments
+        .iter()
+        .map(|t| {
+            let (entries, players_remaining) = counts.get(&t.id).copied().unwrap_or((0, 0));
+            json!({
+                "id": t.id, "name": t.name, "game": t.settings.game,
+                "scheduled_at": t.scheduled_at, "status": t.status,
+                "season_id": t.season_id, "profile_id": t.profile_id,
+                "buyin_cents": t.settings.buyin_cents,
+                "bounty_cents": t.settings.bounty_cents,
+                "promo_cents": t.settings.promo_cents,
+                "entries": entries,
+                "players_remaining": players_remaining,
+            })
+        })
+        .collect();
     Ok(Json(json!({"tournaments": out})))
 }
 
@@ -1053,7 +1253,7 @@ pub async fn create_tournament(
         .unwrap_or("")
         .to_string();
 
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let profile = db::get_profile(&conn, profile_id)
         .map_err(internal)?
         .ok_or_else(|| not_found("profile not found"))?;
@@ -1068,8 +1268,12 @@ pub async fn create_tournament(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| profile.name.clone());
+    check_len(&name, limits::MAX_NAME_CHARS, "Tournament name")?;
+    check_len(&scheduled_at, limits::MAX_SCHEDULED_CHARS, "Scheduled time")?;
     let (mut s, levels) = tournament_structure(&body, profile.settings, profile.levels)?;
-    let conn = conn
+    // Season formula may override the profile's; validate the result.
+    let guard = conn;
+    let conn = guard
         .unchecked_transaction()
         .map_err(|e| internal(e.into()))?;
 
@@ -1081,6 +1285,7 @@ pub async fn create_tournament(
             .unwrap_or_else(|| s.points_formula.clone()),
         None => s.points_formula.clone(),
     };
+    validate_points_formula(&s.points_formula)?;
 
     let tid = insert_tournament(&conn)
         .profile_id(profile_id)
@@ -1092,6 +1297,8 @@ pub async fn create_tournament(
         .call()?;
     let t = db::get_tournament(&conn, tid).map_err(internal)?;
     conn.commit().map_err(|e| internal(e.into()))?;
+    drop(guard);
+    state.broadcast(tid);
     Ok(Json(json!({"tournament": t})))
 }
 
@@ -1139,7 +1346,7 @@ fn insert_tournament(
 }
 
 pub async fn get_tournament(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let t = db::get_tournament(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("tournament not found"))?;
@@ -1148,7 +1355,7 @@ pub async fn get_tournament(State(state): State<AppState>, Path(id): Path<i64>) 
 }
 
 pub async fn get_state(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     match state::tournament_state(&conn, id).map_err(internal)? {
         Some(s) => Ok(Json(s)),
         None => Err(not_found("tournament not found")),
@@ -1156,7 +1363,7 @@ pub async fn get_state(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
 }
 
 pub async fn delete_tournament(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let t = db::get_tournament(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("tournament not found"))?;
@@ -1165,6 +1372,8 @@ pub async fn delete_tournament(State(state): State<AppState>, Path(id): Path<i64
     }
     conn.execute("DELETE FROM tournaments WHERE id = ?1", params![id])
         .map_err(|e| internal(e.into()))?;
+    drop(conn);
+    state.broadcast_gone(id);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1179,6 +1388,7 @@ fn level_duration(conn: &Connection, tournament_id: i64, level_no: i64) -> i64 {
         |r| r.get(0),
     )
     .unwrap_or(1200)
+    .clamp(1, limits::MAX_LEVEL_DURATION_SECS)
 }
 
 fn max_level(conn: &Connection, tournament_id: i64) -> i64 {
@@ -1188,6 +1398,29 @@ fn max_level(conn: &Connection, tournament_id: i64) -> i64 {
         |r| r.get(0),
     )
     .unwrap_or(1)
+}
+
+/// Persist any expired-level advance, then reload. Clock/entry
+/// handlers run this first so they never act on a stale level
+/// (pause-after-expiry, re-entry window already closed, …) even if
+/// the engine tick is delayed.
+fn advance_and_reload(conn: &Connection, id: i64, now: i64) -> Result<db::Tournament, ApiError> {
+    let t = db::get_tournament(conn, id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("tournament not found"))?;
+    if state::advance_clock(conn, &t, now).map_err(internal)? {
+        db::get_tournament(conn, id)
+            .map_err(internal)?
+            .ok_or_else(|| not_found("tournament not found"))
+    } else {
+        Ok(t)
+    }
+}
+
+fn clamped_remaining(t: &db::Tournament, conn: &Connection, id: i64) -> i64 {
+    t.paused_remaining_secs
+        .unwrap_or_else(|| level_duration(conn, id, t.current_level))
+        .clamp(0, limits::MAX_LEVEL_DURATION_SECS)
 }
 
 pub async fn clock_control(
@@ -1203,15 +1436,34 @@ pub async fn clock_control(
     let now = db::now_secs();
 
     {
-        let conn = state.db.lock().unwrap();
-        let t = db::get_tournament(&conn, id)
+        let conn = state.lock_db();
+        let prior_notice = db::get_tournament(&conn, id)
             .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+            .map(|t| t.clock_notice)
+            .unwrap_or_default();
+        let t = advance_and_reload(&conn, id, now)?;
         if t.status == "finished" || t.status == "cancelled" {
             return Err(conflict(format!("tournament is {}", t.status)));
         }
+        // Any manual clock action acknowledges a pre-existing
+        // downtime notice (but not one this request's advance just
+        // created — the admin still needs to see that one).
+        if action != "next_hand" && !prior_notice.is_empty() && t.clock_notice == prior_notice {
+            conn.execute(
+                "UPDATE tournaments SET clock_notice='' WHERE id=?1",
+                params![id],
+            )
+            .map_err(|e| internal(e.into()))?;
+        }
 
         match action.as_str() {
+            "dismiss_clock_notice" => {
+                conn.execute(
+                    "UPDATE tournaments SET clock_notice='' WHERE id=?1",
+                    params![id],
+                )
+                .map_err(|e| internal(e.into()))?;
+            }
             "hand_for_hand_on" => {
                 // Bubble mode: freeze the level timer while every table
                 // plays the same hand. The clock stays paused for the whole
@@ -1224,7 +1476,11 @@ pub async fn clock_control(
                 }
                 match t.status.as_str() {
                     "running" => {
-                        let remaining = t.level_ends_at.map(|e| (e - now).max(0)).unwrap_or(0);
+                        let remaining = t
+                            .level_ends_at
+                            .map(|e| e.saturating_sub(now).max(0))
+                            .unwrap_or(0)
+                            .min(limits::MAX_LEVEL_DURATION_SECS);
                         conn.execute(
                             "UPDATE tournaments SET status='paused', paused_remaining_secs=?1, \
                              level_ends_at=NULL, hand_for_hand=1, h4h_hands=0 WHERE id=?2",
@@ -1244,13 +1500,11 @@ pub async fn clock_control(
                     return Err(conflict("hand-for-hand is not on"));
                 }
                 if t.hand_for_hand == 1 && t.status == "paused" {
-                    let remaining = t
-                        .paused_remaining_secs
-                        .unwrap_or_else(|| level_duration(&conn, id, t.current_level));
+                    let remaining = clamped_remaining(&t, &conn, id);
                     conn.execute(
                         "UPDATE tournaments SET status='running', level_ends_at=?1, \
                          paused_remaining_secs=NULL, hand_for_hand=0 WHERE id=?2",
-                        params![now + remaining, id],
+                        params![now.saturating_add(remaining), id],
                     )
                 } else {
                     conn.execute(
@@ -1265,8 +1519,8 @@ pub async fn clock_control(
                     return Err(conflict("hand-for-hand is not on"));
                 }
                 conn.execute(
-                    "UPDATE tournaments SET h4h_hands=h4h_hands+1 WHERE id=?1",
-                    params![id],
+                    "UPDATE tournaments SET h4h_hands=MIN(h4h_hands+1, ?1) WHERE id=?2",
+                    params![limits::MAX_H4H_HANDS, id],
                 )
                 .map_err(|e| internal(e.into()))?;
             }
@@ -1277,12 +1531,17 @@ pub async fn clock_control(
                 if t.status == "running" {
                     return Err(conflict("clock already running"));
                 }
-                let remaining = t
-                    .paused_remaining_secs
-                    .unwrap_or_else(|| level_duration(&conn, id, t.current_level));
+                // From scheduled, a paused remainder is impossible
+                // state (only a crafted import could set it): always
+                // start the level fresh. From paused, honour it.
+                let remaining = if t.status == "paused" {
+                    clamped_remaining(&t, &conn, id)
+                } else {
+                    level_duration(&conn, id, t.current_level)
+                };
                 conn.execute(
                     "UPDATE tournaments SET status='running', level_ends_at=?1, paused_remaining_secs=NULL WHERE id=?2",
-                    params![now + remaining, id],
+                    params![now.saturating_add(remaining), id],
                 )
                 .map_err(|e| internal(e.into()))?;
             }
@@ -1290,7 +1549,11 @@ pub async fn clock_control(
                 if t.status != "running" {
                     return Err(conflict("clock is not running"));
                 }
-                let remaining = t.level_ends_at.map(|e| (e - now).max(0)).unwrap_or(0);
+                let remaining = t
+                    .level_ends_at
+                    .map(|e| e.saturating_sub(now).max(0))
+                    .unwrap_or(0)
+                    .min(limits::MAX_LEVEL_DURATION_SECS);
                 conn.execute(
                     "UPDATE tournaments SET status='paused', paused_remaining_secs=?1, level_ends_at=NULL WHERE id=?2",
                     params![remaining, id],
@@ -1304,60 +1567,82 @@ pub async fn clock_control(
                 if t.status != "paused" {
                     return Err(conflict("clock is not paused"));
                 }
-                let remaining = t
-                    .paused_remaining_secs
-                    .unwrap_or_else(|| level_duration(&conn, id, t.current_level));
+                let remaining = clamped_remaining(&t, &conn, id);
                 conn.execute(
                     "UPDATE tournaments SET status='running', level_ends_at=?1, paused_remaining_secs=NULL WHERE id=?2",
-                    params![now + remaining, id],
+                    params![now.saturating_add(remaining), id],
                 )
                 .map_err(|e| internal(e.into()))?;
             }
             "next_level" | "prev_level" | "set_level" => {
                 let target = match action.as_str() {
-                    "next_level" => (t.current_level + 1).min(max_level(&conn, id)),
-                    "prev_level" => (t.current_level - 1).max(1),
+                    "next_level" => t.current_level.saturating_add(1).min(max_level(&conn, id)),
+                    "prev_level" => t.current_level.saturating_sub(1).max(1),
                     _ => body
                         .get("level")
                         .and_then(|v| v.as_i64())
                         .ok_or_else(|| bad("level is required"))?
                         .clamp(1, max_level(&conn, id)),
                 };
-                let duration = level_duration(&conn, id, target);
-                match t.status.as_str() {
-                    "running" => conn.execute(
-                        "UPDATE tournaments SET current_level=?1, level_ends_at=?2 WHERE id=?3",
-                        params![target, now + duration, id],
-                    ),
-                    "paused" => conn.execute(
-                        "UPDATE tournaments SET current_level=?1, paused_remaining_secs=?2 WHERE id=?3",
-                        params![target, duration, id],
-                    ),
-                    _ => conn.execute(
-                        "UPDATE tournaments SET current_level=?1 WHERE id=?2",
-                        params![target, id],
-                    ),
+                // At the boundary (or set to the current level) this
+                // is a no-op: it must not reset the timer, or repeated
+                // taps keep re-arming the final/first level.
+                if target != t.current_level {
+                    let duration = level_duration(&conn, id, target);
+                    match t.status.as_str() {
+                        "running" => conn.execute(
+                            "UPDATE tournaments SET current_level=?1, level_ends_at=?2 WHERE id=?3",
+                            params![target, now.saturating_add(duration), id],
+                        ),
+                        // During hand-for-hand the frozen remainder is
+                        // the bubble clock: changing level must not
+                        // silently reset it to a full duration.
+                        "paused" if t.hand_for_hand != 0 => conn.execute(
+                            "UPDATE tournaments SET current_level=?1 WHERE id=?2",
+                            params![target, id],
+                        ),
+                        "paused" => conn.execute(
+                            "UPDATE tournaments SET current_level=?1, paused_remaining_secs=?2 WHERE id=?3",
+                            params![target, duration, id],
+                        ),
+                        _ => conn.execute(
+                            "UPDATE tournaments SET current_level=?1, paused_remaining_secs=NULL WHERE id=?2",
+                            params![target, id],
+                        ),
+                    }
+                    .map_err(|e| internal(e.into()))?;
                 }
-                .map_err(|e| internal(e.into()))?;
             }
             "adjust_seconds" => {
                 let delta = body
                     .get("seconds")
                     .and_then(|v| v.as_i64())
                     .ok_or_else(|| bad("seconds is required"))?;
+                if !(-limits::MAX_ADJUST_SECS..=limits::MAX_ADJUST_SECS).contains(&delta) {
+                    return Err(bad(format!(
+                        "Adjust by at most {} seconds at a time",
+                        limits::MAX_ADJUST_SECS
+                    )));
+                }
                 match t.status.as_str() {
                     "running" => {
                         let ends = t.level_ends_at.unwrap_or(now);
+                        let new_ends = ends
+                            .saturating_add(delta)
+                            .clamp(now, now.saturating_add(limits::MAX_LEVEL_DURATION_SECS));
                         conn.execute(
                             "UPDATE tournaments SET level_ends_at=?1 WHERE id=?2",
-                            params![(ends + delta).max(now), id],
+                            params![new_ends, id],
                         )
                     }
                     "paused" => {
                         let remaining = t.paused_remaining_secs.unwrap_or(0);
+                        let new_remaining = remaining
+                            .saturating_add(delta)
+                            .clamp(0, limits::MAX_LEVEL_DURATION_SECS);
                         conn.execute(
                             "UPDATE tournaments SET paused_remaining_secs=?1 WHERE id=?2",
-                            params![(remaining + delta).max(0), id],
+                            params![new_remaining, id],
                         )
                     }
                     _ => return Err(conflict("clock is not running or paused")),
@@ -1366,7 +1651,8 @@ pub async fn clock_control(
             }
             "cancel" => {
                 conn.execute(
-                    "UPDATE tournaments SET status='cancelled', level_ends_at=NULL, hand_for_hand=0 WHERE id=?1",
+                    "UPDATE tournaments SET status='cancelled', level_ends_at=NULL, \
+                     paused_remaining_secs=NULL, hand_for_hand=0 WHERE id=?1",
                     params![id],
                 )
                 .map_err(|e| internal(e.into()))?;
@@ -1401,6 +1687,21 @@ fn add_entry(
     amount_cents: i64,
     chips: i64,
 ) -> Result<(), ApiError> {
+    if !(0..=limits::MAX_AMOUNT_CENTS).contains(&amount_cents)
+        || !(-limits::MAX_CHIPS..=limits::MAX_CHIPS).contains(&chips)
+    {
+        return Err(bad("Entry amount or chips out of range"));
+    }
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE tournament_id = ?1",
+            params![tournament_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| internal(e.into()))?;
+    if total >= limits::MAX_ENTRIES_PER_TOURNAMENT as i64 {
+        return Err(conflict("Tournament entry limit reached"));
+    }
     conn.execute(
         "INSERT INTO entries (tournament_id, player_id, kind, amount_cents, chips, created_at) \
          VALUES (?1,?2,?3,?4,?5,?6)",
@@ -1446,6 +1747,7 @@ fn resolve_player(conn: &Connection, id: i64, body: &Value) -> Result<i64, ApiEr
         if name.is_empty() {
             return Err(bad("name is required"));
         }
+        check_len(name, limits::MAX_NAME_CHARS, "Name")?;
         // Reuse an existing player with the same name (case-insensitive).
         let existing: Option<i64> = conn
             .query_row(
@@ -1489,14 +1791,22 @@ pub async fn register_player(
     Json(body): Json<Value>,
 ) -> ApiResult {
     {
-        let mut db = state.db.lock().unwrap();
+        let mut db = state.lock_db();
         let conn = db.transaction()?;
-        let t = db::get_tournament(&conn, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let t = advance_and_reload(&conn, id, db::now_secs())?;
         ensure_playable(&t)?;
 
         ensure_registration(&conn, &t)?;
+        let registered: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM results WHERE tournament_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|e| internal(e.into()))?;
+        if registered >= limits::MAX_PLAYERS_PER_TOURNAMENT as i64 {
+            return Err(conflict("Tournament player limit reached"));
+        }
         let player_id = resolve_player(&conn, id, &body)?;
         conn.execute(
             "DELETE FROM arrivals WHERE tournament_id=?1 AND player_id=?2",
@@ -1540,11 +1850,9 @@ pub async fn add_entry_endpoint(
         .to_string();
 
     {
-        let mut db = state.db.lock().unwrap();
+        let mut db = state.lock_db();
         let conn = db.transaction()?;
-        let t = db::get_tournament(&conn, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let t = advance_and_reload(&conn, id, db::now_secs())?;
         ensure_playable(&t)?;
         let s = &t.settings;
 
@@ -1688,7 +1996,7 @@ pub async fn add_entry_endpoint(
                     player_id,
                     "surrender",
                     s.reentry_cost_cents,
-                    s.reentry_chips - surrendered,
+                    s.reentry_chips.saturating_sub(surrendered),
                 )?;
                 conn.execute(
                     "UPDATE results SET head_cents=?1, chip_count=?2 \
@@ -1737,11 +2045,9 @@ pub async fn bust_player(
     let hunter = body.get("eliminated_by_player_id").and_then(|v| v.as_i64());
 
     {
-        let mut db = state.db.lock().unwrap();
+        let mut db = state.lock_db();
         let conn = db.transaction()?;
-        let t = db::get_tournament(&conn, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let t = advance_and_reload(&conn, id, db::now_secs())?;
         ensure_playable(&t)?;
 
         let alive: Option<i64> = conn
@@ -1839,11 +2145,9 @@ pub async fn bust_player(
 
 pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     {
-        let mut db = state.db.lock().unwrap();
+        let mut db = state.lock_db();
         let conn = db.transaction()?;
-        let t = db::get_tournament(&conn, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let t = advance_and_reload(&conn, id, db::now_secs())?;
         ensure_playable(&t)?;
 
         // Most recent bust that hasn't been undone / re-entered.
@@ -1899,15 +2203,13 @@ pub async fn set_finish(
         .get("position")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| bad("position is required"))?;
-    if position < 1 {
-        return Err(bad("position must be >= 1"));
+    if !(1..=limits::MAX_PLAYERS_PER_TOURNAMENT as i64).contains(&position) {
+        return Err(bad("position is out of range"));
     }
     {
-        let mut db = state.db.lock().unwrap();
+        let mut db = state.lock_db();
         let conn = db.transaction()?;
-        let t = db::get_tournament(&conn, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let t = advance_and_reload(&conn, id, db::now_secs())?;
         ensure_playable(&t)?;
         if t.settings.options.progressive || t.settings.options.mystery {
             return Err(conflict("Record each knockout to settle bounties"));
@@ -2048,7 +2350,7 @@ fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiE
         };
         let bounty_won: i64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(amount_cents),0) FROM bounty_events \
+                "SELECT COALESCE(SUM(MIN(MAX(amount_cents,0),10000000000)),0) FROM bounty_events \
                  WHERE tournament_id = ?1 AND hunter_player_id = ?2",
                 params![t.id, player_id],
                 |r| r.get(0),
@@ -2095,16 +2397,17 @@ pub async fn set_chip_counts(
     Json(body): Json<Value>,
 ) -> ApiResult {
     {
-        let mut db = state.db.lock().unwrap();
+        let mut db = state.lock_db();
         let conn = db.transaction()?;
-        let t = db::get_tournament(&conn, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let t = advance_and_reload(&conn, id, db::now_secs())?;
         ensure_playable(&t)?;
         let counts = body
             .get("counts")
             .and_then(|v| v.as_array())
             .ok_or_else(|| bad("counts array is required"))?;
+        if counts.len() > limits::MAX_PLAYERS_PER_TOURNAMENT {
+            return Err(bad("Too many chip counts"));
+        }
         for entry in counts {
             let player_id = entry
                 .get("player_id")
@@ -2113,8 +2416,8 @@ pub async fn set_chip_counts(
             let chips = entry
                 .get("chips")
                 .and_then(|v| v.as_i64())
-                .filter(|c| *c >= 0)
-                .ok_or_else(|| bad("chips must be zero or more"))?;
+                .filter(|c| (0..=limits::MAX_CHIPS).contains(c))
+                .ok_or_else(|| bad(format!("chips must be between 0 and {}", limits::MAX_CHIPS)))?;
             let updated = conn
                 .execute(
                     "UPDATE results SET chip_count=?1 \
@@ -2208,7 +2511,7 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
 }
 
 pub async fn get_deal(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let t = db::get_tournament(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("tournament not found"))?;
@@ -2236,10 +2539,8 @@ pub async fn apply_deal(
         _ => return Err(bad("method must be icm, chip_chop or even")),
     };
     {
-        let conn = state.db.lock().unwrap();
-        let t = db::get_tournament(&conn, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let conn = state.lock_db();
+        let t = advance_and_reload(&conn, id, db::now_secs())?;
         ensure_playable(&t)?;
         if t.settings.options.progressive || t.settings.options.mystery {
             return Err(conflict(
@@ -2281,7 +2582,21 @@ pub async fn apply_deal(
 }
 
 pub async fn generate_structure(Json(params): Json<structure::GenerateParams>) -> ApiResult {
-    let generated = structure::generate(&params).map_err(bad)?;
+    // Compute off the async workers, with a timeout, so even a
+    // pathological parameter set cannot starve the clock engine.
+    let generated = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || structure::generate(&params)),
+    )
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::REQUEST_TIMEOUT,
+            "structure generation timed out".into(),
+        )
+    })?
+    .map_err(|e| internal(e.into()))?
+    .map_err(bad)?;
     Ok(Json(
         serde_json::to_value(generated).map_err(|e| internal(e.into()))?,
     ))
@@ -2289,10 +2604,8 @@ pub async fn generate_structure(Json(params): Json<structure::GenerateParams>) -
 
 pub async fn finalize(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     {
-        let conn = state.db.lock().unwrap();
-        let t = db::get_tournament(&conn, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let conn = state.lock_db();
+        let t = advance_and_reload(&conn, id, db::now_secs())?;
         ensure_playable(&t)?;
         finalize_tournament(&conn, &t)?;
     }
@@ -2361,7 +2674,7 @@ mod tests {
             register(&app, id, "Too late").await.unwrap_err().0,
             StatusCode::CONFLICT
         );
-        let conn = app.db.lock().unwrap();
+        let conn = app.lock_db();
         assert_eq!(db::list_players(&conn, true).unwrap().len(), 1);
         let profile = db::get_profile(&conn, 1).unwrap().unwrap();
         assert_eq!(profile.settings.registration_until_level, 0);
@@ -2374,10 +2687,10 @@ mod tests {
         let app = app();
         let mut body = json!({"name":"Test","registration_until_level":-1,
             "levels":[{"big_blind":100,"duration_secs":1200}]});
-        let pid = write_profile(&app.db.lock().unwrap(), None, &body).unwrap();
+        let pid = write_profile(&app.lock_db(), None, &body).unwrap();
         let id = create(&app, json!({"profile_id":pid})).await;
         body["registration_until_level"] = json!(0);
-        write_profile(&app.db.lock().unwrap(), Some(pid), &body).unwrap();
+        write_profile(&app.lock_db(), Some(pid), &body).unwrap();
         let _ = register(&app, id, "Early").await.unwrap();
         assert_eq!(control(&app, id, "start").await["registration_open"], false);
         assert!(register(&app, id, "Late").await.is_err());
@@ -2455,7 +2768,7 @@ mod tests {
         bust(&app, id, 4, 3).await;
         bust(&app, id, 3, 2).await;
         let heads_up = bust(&app, id, 2, 1).await;
-        let mut prizes: Vec<_> = state::mystery_draws(&app.db.lock().unwrap(), id)
+        let mut prizes: Vec<_> = state::mystery_draws(&app.lock_db(), id)
             .unwrap()
             .into_iter()
             .map(|(_, amount)| amount)
@@ -2536,7 +2849,7 @@ mod tests {
     async fn christmas_surrender_reentry_resets_bounty_and_pools() {
         let app = app();
         let christmas = {
-            let conn = app.db.lock().unwrap();
+            let conn = app.lock_db();
             db::list_profiles(&conn)
                 .unwrap()
                 .into_iter()
@@ -2607,7 +2920,7 @@ mod tests {
         bust(&app, id, 2, 1).await;
         control(&app, id, "finish").await;
 
-        let conn = app.db.lock().unwrap();
+        let conn = app.lock_db();
         let results = results_csv(&conn, id).unwrap().unwrap();
         let lines: Vec<&str> = results.lines().collect();
         assert_eq!(
@@ -3010,7 +3323,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            db::get_profile(&app.db.lock().unwrap(), 1)
+            db::get_profile(&app.lock_db(), 1)
                 .unwrap()
                 .unwrap()
                 .settings
@@ -3045,5 +3358,131 @@ mod tests {
         assert!(profiles[0]["buyin_cents"].as_i64().unwrap() > 0);
         assert!(profiles[0].get("bounty_cents").is_some());
         assert!(profiles[0].get("promo_cents").is_some());
+    }
+    #[test]
+    fn settings_caps_reject_overflow_values() {
+        // Regression (C4): magnitude, not just sign.
+        for body in [
+            json!({"levels":[{"big_blind":100,"duration_secs":60}],"buyin_cents":i64::MAX}),
+            json!({"levels":[{"big_blind":100,"duration_secs":60}],"starting_stack":i64::MAX}),
+            json!({"levels":[{"big_blind":i64::MAX,"duration_secs":60}]}),
+            json!({"levels":[{"big_blind":100,"duration_secs":i64::MAX}]}),
+            json!({"levels":[{"big_blind":100,"duration_secs":60}],
+                   "payout_structure":{"mode":"custom","percents":[50,-10,60]}}),
+            json!({"levels":[{"big_blind":100,"duration_secs":60}],
+                   "payout_structure":{"mode":"custom","percents":[1e30]}}),
+            json!({"levels":[{"big_blind":100,"duration_secs":60}],
+                   "points_formula":{"type":"sqrt","base":-5}}),
+            json!({"levels":vec![json!({"big_blind":100,"duration_secs":60}); limits::MAX_LEVELS+1]}),
+        ] {
+            assert!(
+                tournament_structure(&body, Settings::default(), vec![]).is_err(),
+                "{body}"
+            );
+        }
+        // Boundary values pass.
+        assert!(tournament_structure(
+            &json!({"levels":[{"big_blind":limits::MAX_CHIPS,"duration_secs":limits::MAX_LEVEL_DURATION_SECS}],
+                    "buyin_cents":limits::MAX_AMOUNT_CENTS,"starting_stack":limits::MAX_CHIPS}),
+            Settings::default(),
+            vec![]
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn clock_boundaries_do_not_reset_or_overflow() {
+        // Regression (C9): next_level at the final level and
+        // prev_level at level 1 used to reset the timer; adjust and
+        // start could overflow now+remaining.
+        let app = app();
+        let id = create(
+            &app,
+            json!({"profile_id":1,"levels":[
+                {"small_blind":50,"big_blind":100,"duration_secs":600},
+                {"small_blind":100,"big_blind":200,"duration_secs":600}]}),
+        )
+        .await;
+        let _ = register(&app, id, "A").await.unwrap();
+        // Scheduled with a crafted paused remainder: start ignores it.
+        app.lock_db()
+            .execute(
+                "UPDATE tournaments SET paused_remaining_secs=?1 WHERE id=?2",
+                params![i64::MAX, id],
+            )
+            .unwrap();
+        let started = control(&app, id, "start").await;
+        assert_eq!(started["seconds_remaining"], 600);
+        // prev at level 1: no-op, timer preserved (not reset to 600
+        // after an adjust down).
+        let adjusted = clock_control(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"action":"adjust_seconds","seconds":-300})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(adjusted["seconds_remaining"], 300);
+        let prev = control(&app, id, "prev_level").await;
+        assert_eq!(prev["current_level"]["level_no"], 1);
+        assert_eq!(prev["seconds_remaining"], 300);
+        // Huge adjust rejected; saturating adjust clamps.
+        assert!(clock_control(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"action":"adjust_seconds","seconds":i64::MAX})),
+        )
+        .await
+        .is_err());
+        // Move to final level, adjust down, next is a no-op.
+        let _ = control(&app, id, "next_level").await;
+        let _ = clock_control(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"action":"adjust_seconds","seconds":-500})),
+        )
+        .await
+        .unwrap();
+        let next = control(&app, id, "next_level").await;
+        assert_eq!(next["current_level"]["level_no"], 2);
+        assert_eq!(next["seconds_remaining"], 100);
+        // Pause after expiry advances first instead of freezing 0 in
+        // the old level: expire level 2 long ago, pause lands paused
+        // on the final level with the snap remainder.
+        app.lock_db()
+            .execute(
+                "UPDATE tournaments SET level_ends_at=?1 WHERE id=?2",
+                params![db::now_secs() - 10_000, id],
+            )
+            .unwrap();
+        let paused = control(&app, id, "pause").await;
+        assert_eq!(paused["status"], "paused");
+        assert_eq!(paused["current_level"]["level_no"], 2);
+        assert!(paused["seconds_remaining"].as_i64().unwrap() > 0);
+        assert!(paused["clock_notice"].is_string());
+        let dismissed = control(&app, id, "dismiss_clock_notice").await;
+        assert!(dismissed["clock_notice"].is_null());
+    }
+
+    #[tokio::test]
+    async fn chip_counts_capped() {
+        let app = app();
+        let id = create(&app, json!({"profile_id":1})).await;
+        let _ = register(&app, id, "A").await.unwrap();
+        assert!(set_chip_counts(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"counts":[{"player_id":1,"chips":i64::MAX}]})),
+        )
+        .await
+        .is_err());
+        assert!(set_chip_counts(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"counts":[{"player_id":1,"chips":limits::MAX_CHIPS}]})),
+        )
+        .await
+        .is_ok());
     }
 }

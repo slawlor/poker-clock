@@ -83,7 +83,27 @@ pub struct Selection {
     id: Option<i64>,
 }
 
+#[cfg(test)]
 fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError> {
+    let (mut data, logo) = archive_snapshot(conn, selection)?;
+    if let Some((bytes, content_type)) = logo {
+        data.branding = Some(BrandingExport {
+            content_type,
+            data_base64: super::branding::base64_encode(&bytes),
+        });
+    }
+    Ok(data)
+}
+
+type RawLogo = Option<(Vec<u8>, String)>;
+
+/// Snapshot rows under the caller's lock/connection; the logo is
+/// returned raw so base64 encoding (and JSON serialization by the
+/// caller) happen after the lock is released.
+fn archive_snapshot(
+    conn: &Connection,
+    selection: Selection,
+) -> Result<(Archive, RawLogo), ApiError> {
     let mut data = Archive {
         format: FORMAT.into(),
         version: VERSION,
@@ -159,14 +179,13 @@ fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError>
             })
             .collect();
     }
-    if scope == "all" {
-        if let Some((bytes, content_type, _)) = super::branding::get_logo(conn).map_err(internal)? {
-            data.branding = Some(BrandingExport {
-                content_type,
-                data_base64: super::branding::base64_encode(&bytes),
-            });
-        }
-    }
+    let logo = if scope == "all" {
+        super::branding::get_logo(conn)
+            .map_err(internal)?
+            .map(|(bytes, content_type, _)| (bytes, content_type))
+    } else {
+        None
+    };
     if id.is_some()
         && data.players.is_empty()
         && data.profiles.is_empty()
@@ -175,7 +194,23 @@ fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError>
     {
         return Err(not_found("Export selection no longer exists"));
     }
-    Ok(data)
+    Ok((data, logo))
+}
+
+/// A second connection to the same database file, for bulk
+/// import/export work that must not hold the global DB mutex.
+/// WAL lets readers on the main connection proceed during an import
+/// write transaction; busy_timeout makes writers queue briefly
+/// instead of failing with SQLITE_BUSY.
+fn second_connection(path: &str) -> Result<Connection, ApiError> {
+    let conn = Connection::open(path).map_err(|e| internal(e.into()))?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA synchronous = FULL;",
+    )
+    .map_err(|e| internal(e.into()))?;
+    Ok(conn)
 }
 
 pub async fn export(
@@ -183,7 +218,34 @@ pub async fn export(
     Query(selection): Query<Selection>,
 ) -> Result<Response, ApiError> {
     let scope = selection.scope.clone();
-    let data = archive(&state.db.lock().unwrap(), selection)?;
+    // Snapshot + encode + (later) serialize off the async workers;
+    // with a file-backed DB the snapshot runs on a second connection
+    // inside a read transaction, so the global mutex — and with it
+    // the clock engine and every other request — is never held for
+    // the duration of a large export.
+    let job_state = state.clone();
+    let data = tokio::task::spawn_blocking(move || -> Result<Archive, ApiError> {
+        let (mut data, logo) = match &job_state.db_path {
+            Some(path) => {
+                let conn = second_connection(path)?;
+                conn.execute_batch("BEGIN")
+                    .map_err(|e| internal(e.into()))?;
+                let snapshot = archive_snapshot(&conn, selection);
+                let _ = conn.execute_batch("ROLLBACK");
+                snapshot?
+            }
+            None => archive_snapshot(&job_state.lock_db(), selection)?,
+        };
+        if let Some((bytes, content_type)) = logo {
+            data.branding = Some(BrandingExport {
+                content_type,
+                data_base64: super::branding::base64_encode(&bytes),
+            });
+        }
+        Ok(data)
+    })
+    .await
+    .map_err(|e| internal(e.into()))??;
     let attachment = format!(
         "attachment; filename=\"poker-clock-{scope}-{}.json\"",
         data.exported_at
@@ -259,7 +321,7 @@ impl Event {
         players: &IdMap,
         profiles: &IdMap,
         seasons: &IdMap,
-    ) -> Result<(), ApiError> {
+    ) -> Result<i64, ApiError> {
         let t = &mut self.tournament;
         let profile = t.profile_id.map(|i| mapped(profiles, i)).transpose()?;
         let season = t.season_id.map(|i| mapped(seasons, i)).transpose()?;
@@ -282,10 +344,20 @@ impl Event {
             let end = t
                 .level_ends_at
                 .ok_or_else(|| bad("Running clock has no end time"))?;
+            let remaining = end.saturating_sub(exported);
+            if !(0..=limits::MAX_LEVEL_DURATION_SECS).contains(&remaining) {
+                return Err(bad("Invalid running clock end time"));
+            }
             t.status = "paused".into();
-            t.paused_remaining_secs = Some(end.saturating_sub(exported).max(0));
+            t.paused_remaining_secs = Some(remaining);
+            t.level_ends_at = None;
         }
-        if t.status == "paused" && !matches!(t.paused_remaining_secs, Some(0..=2147483647)) {
+        if t.status == "paused"
+            && !matches!(
+                t.paused_remaining_secs,
+                Some(0..=limits::MAX_LEVEL_DURATION_SECS)
+            )
+        {
             return Err(bad("Invalid paused clock duration"));
         }
         let tid = insert_tournament(conn)
@@ -400,7 +472,7 @@ impl Event {
             a.player_id = mapped(players, a.player_id)?;
             a.save(conn, tid)?;
         }
-        Ok(())
+        Ok(tid)
     }
 }
 
@@ -415,10 +487,24 @@ struct Report {
     results: usize,
     bounties: usize,
     arrivals: usize,
+    /// The file carries a club logo that will replace the current one.
+    branding: bool,
     skipped: Vec<String>,
+    /// Local IDs of tournaments added by an applied import, for
+    /// broadcasting to watching screens. Not part of the API report.
+    #[serde(skip)]
+    added_tournament_ids: Vec<i64>,
 }
 
-fn import_data(conn: &Connection, mut data: Archive, apply: bool) -> Result<Report, ApiError> {
+/// Validate an archive completely *before* any database lock or
+/// transaction: counts, string lengths, magnitude caps, clock-state
+/// invariants, duplicate positions, entry caps, references, and the
+/// branding logo (decode + sniff). Returns the decoded logo.
+///
+/// This is the feeder fix for C4/C11: imported rows must satisfy the
+/// same invariants the live code maintains, or state the rest of the
+/// code assumes impossible gets in.
+fn validate_archive(data: &Archive) -> Result<Option<(Vec<u8>, &'static str)>, ApiError> {
     if data.format != FORMAT || data.version != VERSION {
         return Err(bad(
             "Unsupported file. Choose a Poker Clock version 1 export.",
@@ -432,8 +518,264 @@ fn import_data(conn: &Connection, mut data: Archive, apply: bool) -> Result<Repo
     {
         return Err(bad("The file contains no records"));
     }
+    if !limits::timestamp_ok(data.exported_at)
+        || data.players.len() > limits::MAX_IMPORT_PLAYERS
+        || data.profiles.len() > limits::MAX_IMPORT_PROFILES
+        || data.seasons.len() > limits::MAX_IMPORT_SEASONS
+        || data.tournaments.len() > limits::MAX_IMPORT_TOURNAMENTS
+    {
+        return Err(bad("The file contains too many records"));
+    }
+    let mut player_ids = HashSet::new();
+    for p in &data.players {
+        if p.id <= 0
+            || !player_ids.insert(p.id)
+            || p.name.trim().is_empty()
+            || !limits::timestamp_ok(p.created_at)
+        {
+            return Err(bad("Invalid or duplicate player in file"));
+        }
+        check_len(&p.name, limits::MAX_NAME_CHARS, "Player name")?;
+        check_len(&p.nickname, limits::MAX_NAME_CHARS, "Player nickname")?;
+        check_len(&p.email, limits::MAX_EMAIL_CHARS, "Player email")?;
+        check_len(&p.notes, limits::MAX_NOTES_CHARS, "Player notes")?;
+    }
+    let mut profile_ids = HashSet::new();
+    for p in &data.profiles {
+        if p.id <= 0 || !profile_ids.insert(p.id) {
+            return Err(bad("Invalid or duplicate profile in file"));
+        }
+        check_len(&p.name, limits::MAX_NAME_CHARS, "Profile name")?;
+        check_len(&p.notes, limits::MAX_NOTES_CHARS, "Profile notes")?;
+        // Same settings/levels validation as the live profile API.
+        tournament_structure(&json!(p), Settings::default(), Vec::new())?;
+    }
+    let mut season_ids = HashSet::new();
+    for season in &data.seasons {
+        if season.id <= 0
+            || !season_ids.insert(season.id)
+            || season.name.trim().is_empty()
+            || !(0..=10_000).contains(&season.best_n_results)
+        {
+            return Err(bad("Invalid or duplicate season in file"));
+        }
+        check_len(&season.name, limits::MAX_NAME_CHARS, "Season name")?;
+        check_len(&season.starts_on, limits::MAX_DATE_CHARS, "Season start")?;
+        check_len(&season.ends_on, limits::MAX_DATE_CHARS, "Season end")?;
+        if let Some(formula) = &season.points_formula {
+            validate_points_formula(formula)?;
+        }
+    }
+    let mut tournament_ids = HashSet::new();
+    for event in &data.tournaments {
+        validate_event(event, &player_ids, &profile_ids, &season_ids)?;
+        if event.tournament.id <= 0 || !tournament_ids.insert(event.tournament.id) {
+            return Err(bad("Duplicate or invalid tournament ID"));
+        }
+    }
+    match &data.branding {
+        None => Ok(None),
+        Some(branding) => {
+            let bytes = super::branding::base64_decode(&branding.data_base64)
+                .ok_or_else(|| bad("Logo in file is not valid base64"))?;
+            if bytes.len() > super::branding::MAX_LOGO_BYTES {
+                return Err(bad("Logo in file is larger than 2 MiB"));
+            }
+            // Trust the content, not the file's claimed type.
+            let content_type = super::branding::sniff_image(&bytes)
+                .ok_or_else(|| bad("Logo in file is not a PNG, JPEG, WebP or SVG image"))?;
+            Ok(Some((bytes, content_type)))
+        }
+    }
+}
+
+fn validate_event(
+    event: &Event,
+    player_ids: &HashSet<i64>,
+    profile_ids: &HashSet<i64>,
+    season_ids: &HashSet<i64>,
+) -> Result<(), ApiError> {
+    let t = &event.tournament;
+    if event.levels.len() > limits::MAX_LEVELS
+        || event.results.len() > limits::MAX_PLAYERS_PER_TOURNAMENT
+        || event.entries.len() > limits::MAX_ENTRIES_PER_TOURNAMENT
+        || event.bounty_events.len() > limits::MAX_EVENTS_PER_TOURNAMENT
+        || event.arrivals.len() > limits::MAX_PLAYERS_PER_TOURNAMENT
+    {
+        return Err(bad("Tournament in file has too many rows"));
+    }
+    if t.name.trim().is_empty()
+        || t.current_level < 1
+        || t.current_level as usize > event.levels.len()
+        || !matches!(
+            t.status.as_str(),
+            "scheduled" | "running" | "paused" | "cancelled" | "finished"
+        )
+        || !limits::timestamp_ok(t.created_at)
+        || t.finished_at.is_some_and(|f| !limits::timestamp_ok(f))
+        || t.profile_id.is_some_and(|id| !profile_ids.contains(&id))
+        || t.season_id.is_some_and(|id| !season_ids.contains(&id))
+    {
+        return Err(bad("Invalid tournament in file"));
+    }
+    check_len(&t.name, limits::MAX_NAME_CHARS, "Tournament name")?;
+    check_len(
+        &t.scheduled_at,
+        limits::MAX_SCHEDULED_CHARS,
+        "Scheduled time",
+    )?;
+    let (settings, _levels) =
+        tournament_structure(&Value::Null, t.settings.clone(), event.levels.clone())?;
+
+    // Clock-state invariants the live code maintains.
+    if !(0..=2).contains(&t.hand_for_hand)
+        || !(0..=limits::MAX_H4H_HANDS).contains(&t.h4h_hands)
+        || (t.hand_for_hand != 0 && t.status != "paused")
+    {
+        return Err(bad("Invalid hand-for-hand state in file"));
+    }
+    match t.status.as_str() {
+        "running" => {
+            let end = t
+                .level_ends_at
+                .ok_or_else(|| bad("Running clock has no end time"))?;
+            // Remainder vs exported_at is bounded in restore; here
+            // bound the absolute end time.
+            if t.paused_remaining_secs.is_some() || !limits::timestamp_ok(end) {
+                return Err(bad("Invalid running clock end time"));
+            }
+        }
+        "paused" => {
+            if t.level_ends_at.is_some()
+                || !matches!(
+                    t.paused_remaining_secs,
+                    Some(0..=limits::MAX_LEVEL_DURATION_SECS)
+                )
+            {
+                return Err(bad("Invalid paused clock duration"));
+            }
+        }
+        _ => {
+            // Scheduled/finished/cancelled clocks carry no remainder:
+            // a scheduled tournament with paused_remaining_secs set
+            // used to overflow `now + remaining` on start.
+            if t.level_ends_at.is_some() || t.paused_remaining_secs.is_some() {
+                return Err(bad("Invalid clock state for tournament status"));
+            }
+        }
+    }
+
+    // Results: ranges, duplicate positions in any status, no
+    // alive-with-position.
+    let mut registered = HashSet::new();
+    let mut places = HashSet::new();
+    for r in &event.results {
+        if !player_ids.contains(&r.player_id)
+            || !registered.insert(r.player_id)
+            || r.finish_position.is_some_and(|p| {
+                p < 1 || p > limits::MAX_PLAYERS_PER_TOURNAMENT as i64 || !places.insert(p)
+            })
+            || (r.alive && r.finish_position.is_some())
+            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&r.payout_cents)
+            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&r.bounty_cents)
+            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&r.head_cents)
+            || !(0..=limits::MAX_CHIPS).contains(&r.chip_count)
+            || !(r.deal_payout_cents == -1
+                || (0..=limits::MAX_AMOUNT_CENTS).contains(&r.deal_payout_cents))
+            || !r.points.is_finite()
+            || !(0.0..=limits::MAX_POINTS).contains(&r.points)
+            || !(0..=limits::MAX_PLAYERS_PER_TOURNAMENT as i64).contains(&r.seat)
+            || !(0..=limits::MAX_EVENTS_PER_TOURNAMENT as i64).contains(&r.bust_order)
+            || r.busted_at.is_some_and(|b| !limits::timestamp_ok(b))
+            || r.eliminated_by_player_id
+                .is_some_and(|id| !player_ids.contains(&id) || id == r.player_id)
+        {
+            return Err(bad("Invalid result in file"));
+        }
+    }
+
+    // Entries: kinds, magnitude caps, per-player caps/enabled kinds.
+    let mut buyins = HashSet::new();
+    let mut per_player: HashMap<i64, HashMap<&str, i64>> = HashMap::new();
+    for e in &event.entries {
+        if !matches!(
+            e.kind.as_str(),
+            "buyin" | "reentry" | "addon" | "rebuy" | "surrender"
+        ) || !registered.contains(&e.player_id)
+            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&e.amount_cents)
+            || (e.kind == "surrender"
+                && !(-limits::MAX_CHIPS..=limits::MAX_CHIPS).contains(&e.chips))
+            || (e.kind != "surrender" && !(0..=limits::MAX_CHIPS).contains(&e.chips))
+            || !limits::timestamp_ok(e.created_at)
+            || (e.kind == "buyin" && !buyins.insert(e.player_id))
+            || (e.kind == "rebuy" && !settings.rebuy_enabled)
+            || (matches!(e.kind.as_str(), "reentry" | "surrender") && !settings.reentry_enabled)
+            || (e.kind == "addon" && !settings.addon_enabled)
+        {
+            return Err(bad("Invalid entry in file"));
+        }
+        *per_player
+            .entry(e.player_id)
+            .or_default()
+            .entry(e.kind.as_str())
+            .or_default() += 1;
+    }
+    if buyins != registered {
+        return Err(bad("Each participant needs one buy-in"));
+    }
+    for counts in per_player.values() {
+        let get = |k: &str| counts.get(k).copied().unwrap_or(0);
+        if get("addon") > 1
+            || (settings.rebuy_max > 0 && get("rebuy") > settings.rebuy_max)
+            || (settings.reentry_max > 0
+                && get("reentry") + get("surrender") > settings.reentry_max)
+        {
+            return Err(bad("Entries in file exceed the tournament limits"));
+        }
+    }
+
+    for b in &event.bounty_events {
+        if b.hunter_player_id == b.victim_player_id
+            || !registered.contains(&b.hunter_player_id)
+            || !registered.contains(&b.victim_player_id)
+            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&b.amount_cents)
+            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&b.carried_cents)
+            || !limits::timestamp_ok(b.created_at)
+        {
+            return Err(bad("Invalid bounty event in file"));
+        }
+    }
+    let mut pending = HashSet::new();
+    for a in &event.arrivals {
+        if !player_ids.contains(&a.player_id)
+            || registered.contains(&a.player_id)
+            || !pending.insert(a.player_id)
+        {
+            return Err(bad("Invalid check-in in file"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn import_data(conn: &Connection, data: Archive, apply: bool) -> Result<Report, ApiError> {
+    let branding = validate_archive(&data)?;
+    import_validated(conn, data, apply, branding)
+}
+
+/// Merge/insert an already-validated archive in one transaction
+/// (preview = same work, rolled back).
+fn import_validated(
+    conn: &Connection,
+    mut data: Archive,
+    apply: bool,
+    branding: Option<(Vec<u8>, &'static str)>,
+) -> Result<Report, ApiError> {
     let tx = conn.unchecked_transaction()?;
-    let mut report = Report::default();
+    let mut report = Report {
+        branding: branding.is_some(),
+        ..Report::default()
+    };
     let players = merge(
         &data.players,
         db::list_players(&tx, true).map_err(internal)?,
@@ -483,18 +825,11 @@ fn import_data(conn: &Connection, mut data: Archive, apply: bool) -> Result<Repo
         report.results += event.results.len();
         report.bounties += event.bounty_events.len();
         report.arrivals += event.arrivals.len();
-        event.restore(&tx, data.exported_at, &players, &profiles, &seasons)?;
+        let tid = event.restore(&tx, data.exported_at, &players, &profiles, &seasons)?;
+        report.added_tournament_ids.push(tid);
     }
-    if let Some(branding) = &data.branding {
-        let bytes = super::branding::base64_decode(&branding.data_base64)
-            .ok_or_else(|| bad("Logo in file is not valid base64"))?;
-        if bytes.len() > super::branding::MAX_LOGO_BYTES {
-            return Err(bad("Logo in file is larger than 2 MiB"));
-        }
-        // Trust the content, not the file's claimed type.
-        let content_type = super::branding::sniff_image(&bytes)
-            .ok_or_else(|| bad("Logo in file is not a PNG, JPEG, WebP or SVG image"))?;
-        super::branding::set_logo(&tx, &bytes, content_type).map_err(internal)?;
+    if let Some((bytes, content_type)) = &branding {
+        super::branding::set_logo(&tx, bytes, content_type).map_err(internal)?;
     }
     if apply {
         tx.commit()?;
@@ -523,9 +858,36 @@ pub async fn import(
     {
         return Err(bad("Upload a JSON file"));
     }
-    let data: Archive =
-        serde_json::from_slice(&body).map_err(|e| bad(format!("Invalid Poker Clock file: {e}")))?;
-    let report = import_data(&state.db.lock().unwrap(), data, mode.apply)?;
+    // Parse + validate + merge on the blocking pool. With a
+    // file-backed DB the merge runs on a second connection, so a
+    // large preview/apply never holds the global DB mutex: clock,
+    // broadcasts and other requests keep running (WAL readers are
+    // unaffected by the import write transaction; writers queue on
+    // busy_timeout). In-memory installs fall back to the mutex.
+    let job_state = state.clone();
+    let apply = mode.apply;
+    let report = tokio::task::spawn_blocking(move || -> Result<Report, ApiError> {
+        let data: Archive = serde_json::from_slice(&body)
+            .map_err(|e| bad(format!("Invalid Poker Clock file: {e}")))?;
+        let branding = validate_archive(&data)?;
+        match &job_state.db_path {
+            Some(path) => {
+                let conn = second_connection(path)?;
+                import_validated(&conn, data, apply, branding)
+            }
+            None => import_validated(&job_state.lock_db(), data, apply, branding),
+        }
+    })
+    .await
+    .map_err(|e| internal(e.into()))??;
+    if apply {
+        for id in &report.added_tournament_ids {
+            state.broadcast(*id);
+        }
+        if report.branding {
+            state.broadcast_watched();
+        }
+    }
     Ok(Json(json!(report)))
 }
 
@@ -540,7 +902,7 @@ mod tests {
     }
     fn file(app: &AppState, scope: &str, id: Option<i64>) -> Vec<u8> {
         let data = archive(
-            &app.db.lock().unwrap(),
+            &app.lock_db(),
             Selection {
                 scope: scope.to_owned(),
                 id,
@@ -577,7 +939,7 @@ mod tests {
         .unwrap();
         let bytes = file(&from, "tournaments", Some(1));
         {
-            let db = dest.db.lock().unwrap();
+            let db = dest.lock_db();
             let mut invalid = read(&bytes);
             invalid.tournaments[0].bounty_events[0].amount_cents += 1;
             assert!(import_data(&db, invalid, true).is_err());
@@ -590,7 +952,7 @@ mod tests {
         }
         let _ = finalize(State(dest.clone()), Path(1)).await.unwrap();
         let finished = file(&dest, "tournaments", Some(1));
-        import_data(&app().db.lock().unwrap(), read(&finished), true).unwrap();
+        import_data(&app().lock_db(), read(&finished), true).unwrap();
     }
 
     #[tokio::test]
@@ -598,7 +960,7 @@ mod tests {
         let from = app();
         let dest = app();
         {
-            let db = from.db.lock().unwrap();
+            let db = from.lock_db();
             write_season(
                 &db,
                 None,
@@ -645,7 +1007,7 @@ mod tests {
             .unwrap();
         let bytes = file(&from, "season", Some(1));
         assert_eq!(read(&bytes).players.len(), 3);
-        let db = dest.db.lock().unwrap();
+        let db = dest.lock_db();
         db.execute(
             "INSERT INTO players(name,created_at) VALUES('Local',1),('Another',1),('Third',1)",
             [],
@@ -730,6 +1092,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_rejects_overflow_and_impossible_state() {
+        // Regression (C4/C11): unbounded chips/amounts used to import
+        // fine, then SQL SUM overflow permanently 500'd every
+        // state/list/dashboard endpoint.
+        let source = app();
+        let _ = create_tournament(State(source.clone()), Json(json!({"profile_id":1})))
+            .await
+            .unwrap();
+        for name in ["A", "B"] {
+            let _ = register_player(State(source.clone()), Path(1), Json(json!({"name":name})))
+                .await
+                .unwrap();
+        }
+        let bytes = file(&source, "tournaments", Some(1));
+        let dest = app();
+        let conn = dest.lock_db();
+        let mut huge_chips = read(&bytes);
+        for e in &mut huge_chips.tournaments[0].entries {
+            e.chips = 9_000_000_000_000_000_000;
+        }
+        assert!(import_data(&conn, huge_chips, true).is_err());
+        let mut huge_amount = read(&bytes);
+        huge_amount.tournaments[0].entries[0].amount_cents = i64::MAX;
+        assert!(import_data(&conn, huge_amount, true).is_err());
+        // Impossible clock/result state.
+        let mut scheduled_remainder = read(&bytes);
+        scheduled_remainder.tournaments[0]
+            .tournament
+            .paused_remaining_secs = Some(i64::MAX);
+        assert!(import_data(&conn, scheduled_remainder, true).is_err());
+        let mut bad_h4h = read(&bytes);
+        bad_h4h.tournaments[0].tournament.hand_for_hand = 99;
+        bad_h4h.tournaments[0].tournament.h4h_hands = i64::MAX;
+        assert!(import_data(&conn, bad_h4h, true).is_err());
+        let mut alive_position = read(&bytes);
+        alive_position.tournaments[0].results[0].finish_position = Some(1);
+        assert!(import_data(&conn, alive_position, true).is_err());
+        let mut dupe_position = read(&bytes);
+        for r in &mut dupe_position.tournaments[0].results {
+            r.alive = false;
+            r.finish_position = Some(1);
+            r.seat = 0;
+        }
+        assert!(import_data(&conn, dupe_position, true).is_err());
+        let mut negative_payout = read(&bytes);
+        negative_payout.tournaments[0].results[0].payout_cents = -1;
+        assert!(import_data(&conn, negative_payout, true).is_err());
+        let mut long_name = read(&bytes);
+        long_name.players[0].name = "x".repeat(limits::MAX_NAME_CHARS + 1);
+        assert!(import_data(&conn, long_name, true).is_err());
+        // Nothing landed, and the clean file still imports.
+        assert!(db::list_tournaments(&conn).unwrap().is_empty());
+        import_data(&conn, read(&bytes), true).unwrap();
+        assert_eq!(db::list_tournaments(&conn).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn large_import_preview_does_not_block_other_requests() {
+        // Regression (C5): preview used to hold the global DB mutex
+        // for the whole merge (18 s for 60k players in the audit), so
+        // a concurrent list request queued behind it. With a
+        // file-backed DB the import runs on a second connection.
+        let dir = std::env::temp_dir().join(format!(
+            "poker-clock-c5-{}-{}",
+            std::process::id(),
+            db::now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let path_str = path.to_string_lossy().into_owned();
+        let state = AppState::builder()
+            .db(db::open(&path_str).unwrap())
+            .maybe_db_path(Some(path_str))
+            .build();
+        // 30,000-player archive (preview only; nothing is applied).
+        let players: Vec<Value> = (1..=30_000)
+            .map(|i| {
+                json!({"id":i,"name":format!("Player {i}"),"nickname":"","email":"",
+                       "notes":"","active":true,"created_at":1})
+            })
+            .collect();
+        let archive = json!({"format":"poker-clock","version":1,"exported_at":1,
+                             "players":players,"seasons":[],"profiles":[],"tournaments":[]});
+        let body = axum::body::Bytes::from(serde_json::to_vec(&archive).unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        let import_state = state.clone();
+        let import_task = tokio::spawn(async move {
+            import(
+                State(import_state),
+                headers,
+                Query(ImportMode { apply: false }),
+                body,
+            )
+            .await
+        });
+        // The probe must complete promptly while the preview is
+        // still merging — on the old code it waited for the mutex.
+        let probe = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            list_tournaments(State(state.clone())),
+        )
+        .await;
+        assert!(probe.is_ok(), "concurrent request blocked behind import");
+        assert!(
+            !import_task.is_finished(),
+            "import finished before probe; test data too small to prove concurrency"
+        );
+        let report = import_task.await.unwrap().unwrap().0;
+        assert_eq!(report["players"]["added"], 30_000);
+        // Preview rolled back.
+        let Json(list) = list_players(
+            State(state.clone()),
+            Query(std::collections::HashMap::from([(
+                "all".into(),
+                "1".into(),
+            )])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list["players"].as_array().unwrap().len(), 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn version_checked() {
         // Admin gating for export/import is middleware now (auth.rs),
         // covered end-to-end in tests/api_flows.rs.
@@ -738,6 +1226,6 @@ mod tests {
         assert_eq!(read(&bytes).profiles.len(), 1);
         let mut bad_file = read(&bytes);
         bad_file.version = 99;
-        assert!(import_data(&app.db.lock().unwrap(), bad_file, true).is_err());
+        assert!(import_data(&app.lock_db(), bad_file, true).is_err());
     }
 }
