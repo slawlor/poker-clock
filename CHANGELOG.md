@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- mDNS/Bonjour name registration: the server advertises
+  `pokerclock.local` on the LAN by default (`--mdns-name` to
+  customize, `--no-mdns` to disable), for both the HTTPS phone
+  port and the plain-HTTP TV port, and the generated TLS
+  certificate covers the name. Best effort: blocked multicast
+  logs one warning and the IP URLs keep working. The server now
+  also shuts down gracefully on Ctrl-C/SIGTERM, unregistering the
+  name so it stops resolving promptly.
+
 - Robustness hardening (audit Area C): a crafted import/logo can no
   longer panic or poison the database lock; the structure generator
   rejects extreme parameters instead of hanging; amounts, stacks,

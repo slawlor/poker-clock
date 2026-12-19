@@ -18,6 +18,7 @@ fn help_describes_storage_and_hides_pin() {
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--database-path") && help.contains("--ephemeral"));
+    assert!(help.contains("--mdns-name") && help.contains("--no-mdns"));
     assert!(help.contains("ADMIN_PIN") && !help.contains("private-test-pin"));
 }
 
@@ -28,6 +29,9 @@ fn invalid_configuration_exits_before_opening_the_database() {
         &["--bind", "invalid"],
         &["--database-path", ""],
         &["--database-path", ":memory:", "--ephemeral"],
+        &["--mdns-name", "bad name!"],
+        &["--mdns-name", "two.labels"],
+        &["--mdns-name", "-leading-hyphen"],
     ] {
         let result = command().args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(2), "{args:?}");

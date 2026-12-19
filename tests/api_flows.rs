@@ -1864,3 +1864,121 @@ fn websocket_broadcasts_are_isolated_per_tournament() {
     let state = screen_b.read_state_until("B registration", |s| s["players_remaining"] == 1);
     assert_eq!(state["status"], "scheduled");
 }
+
+// ---------------------------------------------------------------------------
+// mDNS name registration (best effort)
+// ---------------------------------------------------------------------------
+
+/// Spawn with a LAN bind (loopback skips mDNS) and collect startup
+/// output from both streams. Returns (child, port, output lines).
+fn spawn_mdns(extra_args: &[&str]) -> (Child, u16, Vec<String>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
+    command
+        .args(["--ephemeral", "--bind", "0.0.0.0", "--port", "0"])
+        .args(extra_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in [
+        "ADMIN_PIN",
+        "PORT",
+        "BIND_ADDRESS",
+        "DATABASE_PATH",
+        "MDNS_NAME",
+        "NO_MDNS",
+    ] {
+        command.env_remove(key);
+    }
+    let mut child = command.spawn().expect("spawn poker-clock (mDNS)");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    for stream in [
+        Box::new(child.stdout.take().expect("stdout piped")) as Box<dyn Read + Send>,
+        Box::new(child.stderr.take().expect("stderr piped")) as Box<dyn Read + Send>,
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+    // Collect until the mDNS outcome is known (name line, skip note
+    // or failure warning) or a generous deadline passes. Multicast
+    // itself is not asserted: CI sandboxes may block it, and the
+    // contract is that startup and serving are unaffected either way.
+    let mut lines = Vec::new();
+    let mut port = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if port.is_none() {
+                    if let Some(rest) = line.split("0.0.0.0:").nth(1) {
+                        port = rest.split_whitespace().next().and_then(|p| p.parse().ok());
+                    }
+                }
+                let settled = line.contains(".local") || line.contains("mDNS registration failed");
+                lines.push(line);
+                if settled && port.is_some() {
+                    break;
+                }
+            }
+            Err(_) => {
+                if port.is_some() && !lines.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    (child, port.expect("port in startup output"), lines)
+}
+
+fn assert_serves(port: u16) {
+    for _ in 0..100 {
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ =
+                stream.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            let mut response = String::new();
+            if stream.read_to_string(&mut response).is_ok() && response.contains("200") {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("server did not serve /health on port {port}");
+}
+
+#[test]
+fn mdns_default_and_custom_name_do_not_block_startup() {
+    for (args, expected) in [
+        (&[][..], "pokerclock.local"),
+        (&["--mdns-name", "game-night"][..], "game-night.local"),
+        (&["--mdns-name", "game-night.local"][..], "game-night.local"),
+    ] {
+        let (mut child, port, lines) = spawn_mdns(args);
+        assert_serves(port);
+        let output = lines.join("\n");
+        assert!(
+            output.contains(expected) || output.contains("mDNS registration failed"),
+            "expected {expected} or a best-effort failure warning, got:\n{output}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[test]
+fn no_mdns_serves_without_advertising() {
+    let (mut child, port, lines) = spawn_mdns(&["--no-mdns"]);
+    assert_serves(port);
+    let output = lines.join("\n");
+    assert!(
+        !output.contains(".local"),
+        "--no-mdns must not advertise a name, got:\n{output}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
