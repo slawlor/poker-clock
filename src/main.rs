@@ -8,6 +8,7 @@ mod db;
 mod money;
 mod pages;
 mod state;
+mod structure;
 
 use axum::routing::{get, post, put};
 use axum::Router;
@@ -154,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/tournaments/{id}/deal", get(api::get_deal))
         .route("/api/tournaments/{id}/deal/apply", post(api::apply_deal))
+        .route("/api/structure/generate", post(api::generate_structure))
         .with_state(app_state);
 
     let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;

@@ -298,6 +298,14 @@ Re-entry and rebuy windows are independent.
   payouts. With progressive or mystery bounties the calculator is a
   guide only — unsettled heads/envelopes can't be split cleanly, so
   applying is refused. ICM is exact up to 12 players.
+- **Blind structure calculator**: **Generate structure…** in the blind
+  structure editor builds levels from starting stack, expected entries,
+  level length, an optional target duration, starting big blind, ante
+  style and break cadence. Blinds grow geometrically to the level where
+  the field holds ~20 big blinds in total, snapped to chip-friendly
+  values (and multiples of your smallest denomination, with colour-up
+  suggestions filled in). Generated levels stay fully editable and save
+  with the profile like any hand-written structure.
 - The clock and control room show time to the next break and registration
   cutoff in `h:mm:ss`. Toggle **Show estimated finish** in the control
   room to show or hide the estimate and schedule-end fallback on every
@@ -357,6 +365,7 @@ POST   /api/tournaments/:id/finalize
 POST   /api/tournaments/:id/chip_counts {counts: [{player_id, chips}]}
 GET    /api/tournaments/:id/deal       ICM / chip-chop / even proposal
 POST   /api/tournaments/:id/deal/apply {method: icm|chip_chop|even}
+POST   /api/structure/generate         {starting_stack, entries, ...} → levels
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
 ```

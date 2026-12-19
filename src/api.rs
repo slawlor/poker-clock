@@ -5,6 +5,7 @@ pub mod transfer;
 use crate::db::{self, Settings};
 use crate::money;
 use crate::state::{self, AppState};
+use crate::structure;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -2332,6 +2333,18 @@ pub async fn apply_deal(
     }
     state.broadcast(id);
     get_state(State(state), Path(id)).await
+}
+
+pub async fn generate_structure(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(params): Json<structure::GenerateParams>,
+) -> ApiResult {
+    require_admin(&state, &headers)?;
+    let generated = structure::generate(&params).map_err(bad)?;
+    Ok(Json(
+        serde_json::to_value(generated).map_err(|e| internal(e.into()))?,
+    ))
 }
 
 pub async fn finalize(
