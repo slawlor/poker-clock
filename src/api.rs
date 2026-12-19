@@ -3731,8 +3731,19 @@ mod tests {
                 params![i64::MAX, id],
             )
             .unwrap();
+        // Assert on level_ends_at, not seconds_remaining: the clock
+        // is running against the wall clock, so an exact remaining
+        // value flakes whenever a second ticks between the action
+        // and the state read (600 -> 599 under parallel load). The
+        // end timestamp is the exact invariant each action sets.
+        let ends = |state: &Value| state["level_ends_at"].as_i64().unwrap();
+        let before = db::now_secs();
         let started = control(&app, id, "start").await;
-        assert_eq!(started["seconds_remaining"], 600);
+        assert!(
+            (before + 600..=db::now_secs() + 600).contains(&ends(&started)),
+            "start arms a fresh 600s level, ends_at={}",
+            ends(&started)
+        );
         // prev at level 1: no-op, timer preserved (not reset to 600
         // after an adjust down).
         let adjusted = clock_control(
@@ -3743,10 +3754,10 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(adjusted["seconds_remaining"], 300);
+        assert_eq!(ends(&adjusted), ends(&started) - 300);
         let prev = control(&app, id, "prev_level").await;
         assert_eq!(prev["current_level"]["level_no"], 1);
-        assert_eq!(prev["seconds_remaining"], 300);
+        assert_eq!(ends(&prev), ends(&adjusted), "prev at level 1 is a no-op");
         // Huge adjust rejected; saturating adjust clamps.
         assert!(clock_control(
             State(app.clone()),
@@ -3756,17 +3767,30 @@ mod tests {
         .await
         .is_err());
         // Move to final level, adjust down, next is a no-op.
-        let _ = control(&app, id, "next_level").await;
-        let _ = clock_control(
+        let before = db::now_secs();
+        let final_level = control(&app, id, "next_level").await;
+        assert_eq!(final_level["current_level"]["level_no"], 2);
+        assert!(
+            (before + 600..=db::now_secs() + 600).contains(&ends(&final_level)),
+            "next_level arms a fresh 600s level, ends_at={}",
+            ends(&final_level)
+        );
+        let adjusted = clock_control(
             State(app.clone()),
             Path(id),
             Json(json!({"action":"adjust_seconds","seconds":-500})),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .0;
+        assert_eq!(ends(&adjusted), ends(&final_level) - 500);
         let next = control(&app, id, "next_level").await;
         assert_eq!(next["current_level"]["level_no"], 2);
-        assert_eq!(next["seconds_remaining"], 100);
+        assert_eq!(
+            ends(&next),
+            ends(&adjusted),
+            "next at final level is a no-op"
+        );
         // Pause after expiry advances first instead of freezing 0 in
         // the old level: expire level 2 long ago, pause lands paused
         // on the final level with the snap remainder.

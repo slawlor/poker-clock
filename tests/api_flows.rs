@@ -33,7 +33,23 @@ impl Server {
             .args(["--ephemeral", "--bind", "127.0.0.1", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for key in ["ADMIN_PIN", "PORT", "BIND_ADDRESS", "DATABASE_PATH"] {
+        // Scrub every env var the binary reads, so a developer/CI
+        // environment cannot change what a test spawns (e.g. TLS=1
+        // would turn this plain-HTTP harness into an HTTPS server).
+        for key in [
+            "ADMIN_PIN",
+            "PORT",
+            "BIND_ADDRESS",
+            "DATABASE_PATH",
+            "TLS",
+            "TLS_CERT",
+            "TLS_KEY",
+            "TLS_DIR",
+            "HTTP_PORT",
+            "HTTP_ADMIN",
+            "MDNS_NAME",
+            "NO_MDNS",
+        ] {
             command.env_remove(key);
         }
         if let Some(pin) = admin_pin {
@@ -60,13 +76,22 @@ impl Server {
             port,
             cookie: None,
         };
-        for _ in 0..100 {
-            if server.raw("GET", "/health", None, "application/json").0 == 200 {
+        // Poll to a deadline, tolerating connect/read failures: the
+        // listening line is printed after bind but before serve, and
+        // under parallel CI load startup can take far longer than a
+        // fixed iteration count allows. A probe must never panic —
+        // panicking on the first refused connection defeats polling.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some((200, _, _)) = server.try_raw("GET", "/health", None, "application/json") {
                 return server;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server did not become healthy on port {port} within 30s"
+            );
+            std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("server did not become healthy on port {port}");
     }
 
     /// Raw HTTP request. Returns (status, headers, body bytes).
@@ -80,6 +105,18 @@ impl Server {
         self.raw_headers(method, path, body, content_type, &[])
     }
 
+    /// Non-panicking raw request for readiness polling: `None` on
+    /// any connect/write/read/parse failure.
+    fn try_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_type: &str,
+    ) -> Option<(u16, HashMap<String, String>, Vec<u8>)> {
+        self.try_raw_headers(method, path, body, content_type, &[])
+    }
+
     /// Raw HTTP request with extra headers (a `Host` entry overrides
     /// the default). Returns (status, headers, body bytes).
     fn raw_headers(
@@ -90,10 +127,22 @@ impl Server {
         content_type: &str,
         extra: &[(&str, &str)],
     ) -> (u16, HashMap<String, String>, Vec<u8>) {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
+        self.try_raw_headers(method, path, body, content_type, extra)
+            .unwrap_or_else(|| panic!("{method} {path} on port {} failed", self.port))
+    }
+
+    fn try_raw_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_type: &str,
+        extra: &[(&str, &str)],
+    ) -> Option<(u16, HashMap<String, String>, Vec<u8>)> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+            .ok()?;
         let host = extra
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("host"))
@@ -116,24 +165,20 @@ impl Server {
             ));
         }
         request.push_str("\r\n");
-        stream.write_all(request.as_bytes()).unwrap();
+        stream.write_all(request.as_bytes()).ok()?;
         if let Some(body) = body {
-            stream.write_all(body).unwrap();
+            stream.write_all(body).ok()?;
         }
         let mut response = Vec::new();
-        stream.read_to_end(&mut response).expect("read response");
-        let split = response
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .expect("response has headers");
+        stream.read_to_end(&mut response).ok()?;
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n")?;
         let head = String::from_utf8_lossy(&response[..split]).into_owned();
         let mut body = response[split + 4..].to_vec();
         let mut lines = head.lines();
         let status: u16 = lines
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse().ok())
-            .expect("status line");
+            .and_then(|code| code.parse().ok())?;
         let mut headers = HashMap::new();
         for line in lines {
             if let Some((name, value)) = line.split_once(':') {
@@ -146,7 +191,7 @@ impl Server {
         {
             body = decode_chunked(&body);
         }
-        (status, headers, body)
+        Some((status, headers, body))
     }
 
     fn json(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
@@ -999,6 +1044,8 @@ fn spawn_tls(extra_args: &[&str]) -> TlsServer {
         "TLS_DIR",
         "HTTP_PORT",
         "HTTP_ADMIN",
+        "MDNS_NAME",
+        "NO_MDNS",
     ] {
         command.env_remove(key);
     }
@@ -1020,11 +1067,62 @@ fn spawn_tls(extra_args: &[&str]) -> TlsServer {
         }
     }
     std::thread::spawn(move || for _ in lines {});
-    TlsServer {
+    let server = TlsServer {
         child,
         https_port: https_port.expect("https port in startup output"),
         fingerprint: fingerprint.expect("fingerprint in startup output"),
+    };
+    // The fingerprint line is printed before either listener serves
+    // (the HTTP bind and mDNS registration happen after it), so
+    // returning here raced the first request against startup.
+    // Poll HTTPS health to a deadline instead. An HTTPS response
+    // also proves the HTTP bind was already attempted (main binds
+    // HTTP before serving HTTPS), which spawn_tls_dual relies on.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some((200, _, _)) =
+            try_https_request(server.https_port, "GET", "/health", None, None)
+        {
+            return server;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "HTTPS server did not become healthy on port {} within 30s",
+            server.https_port
+        );
+        std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Spawn dual-publish (HTTPS + plain HTTP) and return the HTTP port.
+///
+/// The HTTP port cannot be ephemeral (`--http-port 0` disables the
+/// listener), so it comes from a probe-bind-release `free_port()`.
+/// That is a TOCTOU race: a parallel test (or any process) can grab
+/// the port before this server binds it, the bind then fails with
+/// only a stderr warning, and the first HTTP request is refused —
+/// the observed flake. Detect the lost race and respawn on a fresh
+/// port: once HTTPS answers, the HTTP bind has been attempted, so
+/// HTTP either serves this server's fingerprint, serves someone
+/// else, or refuses — the latter two mean respawn. Bounded attempts;
+/// this retries process spawn only, never test assertions.
+fn spawn_tls_dual(extra_args: &[&str]) -> (TlsServer, u16) {
+    for _ in 0..8 {
+        let http_port = free_port();
+        let http_arg = http_port.to_string();
+        let mut args: Vec<&str> = extra_args.to_vec();
+        args.extend(["--http-port", &http_arg]);
+        let server = spawn_tls(&args);
+        match try_http_request(http_port, "GET", "/api/tls", None, None) {
+            Some((200, _, body)) if body.contains(&server.fingerprint) => {
+                return (server, http_port);
+            }
+            // Wrong server on the port, or bind lost and refused:
+            // drop (kills) this instance and try a fresh port.
+            _ => drop(server),
+        }
+    }
+    panic!("could not claim an HTTP port for dual publish after 8 attempts");
 }
 
 #[derive(Debug)]
@@ -1073,7 +1171,6 @@ fn https_get(port: u16, path: &str) -> (u16, String) {
 
 /// HTTPS request accepting the self-signed cert.
 /// Returns (status, lowercase headers, body).
-#[allow(deprecated)] // ring provider helpers
 fn https_request(
     port: u16,
     method: &str,
@@ -1081,6 +1178,19 @@ fn https_request(
     body: Option<&[u8]>,
     cookie: Option<&str>,
 ) -> (u16, HashMap<String, String>, String) {
+    try_https_request(port, method, path, body, cookie)
+        .unwrap_or_else(|| panic!("{method} {path} on HTTPS port {port} failed"))
+}
+
+/// Non-panicking variant for readiness/port-race probing.
+#[allow(deprecated)] // ring provider helpers
+fn try_https_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    cookie: Option<&str>,
+) -> Option<(u16, HashMap<String, String>, String)> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = rustls::ClientConfig::builder()
@@ -1088,10 +1198,9 @@ fn https_request(
         .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyCert))
         .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name).unwrap();
-    let sock = TcpStream::connect(("127.0.0.1", port)).expect("connect https");
-    sock.set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name).ok()?;
+    let sock = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    sock.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
     let mut stream = rustls::StreamOwned::new(conn, sock);
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
@@ -1105,19 +1214,16 @@ fn https_request(
         ));
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(request.as_bytes()).ok()?;
     if let Some(body) = body {
-        stream.write_all(body).unwrap();
+        stream.write_all(body).ok()?;
     }
     let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .expect("read https response");
+    stream.read_to_string(&mut response).ok()?;
     let status: u16 = response
         .split_whitespace()
         .nth(1)
-        .and_then(|code| code.parse().ok())
-        .expect("https status line");
+        .and_then(|code| code.parse().ok())?;
     let (head, body) = response
         .split_once("\r\n\r\n")
         .map(|(h, b)| (h.to_string(), b.to_string()))
@@ -1128,7 +1234,7 @@ fn https_request(
             headers.insert(name.trim().to_lowercase(), value.trim().to_string());
         }
     }
-    (status, headers, body)
+    Some((status, headers, body))
 }
 
 fn http_get(port: u16, path: &str) -> (u16, String) {
@@ -1143,10 +1249,22 @@ fn http_request(
     body: Option<&[u8]>,
     cookie: Option<&str>,
 ) -> (u16, HashMap<String, String>, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect http");
+    try_http_request(port, method, path, body, cookie)
+        .unwrap_or_else(|| panic!("{method} {path} on HTTP port {port} failed"))
+}
+
+/// Non-panicking variant for readiness/port-race probing.
+fn try_http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    cookie: Option<&str>,
+) -> Option<(u16, HashMap<String, String>, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+        .ok()?;
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     if let Some(cookie) = cookie {
@@ -1159,19 +1277,16 @@ fn http_request(
         ));
     }
     request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(request.as_bytes()).ok()?;
     if let Some(body) = body {
-        stream.write_all(body).unwrap();
+        stream.write_all(body).ok()?;
     }
     let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .expect("read http response");
+    stream.read_to_string(&mut response).ok()?;
     let status: u16 = response
         .split_whitespace()
         .nth(1)
-        .and_then(|code| code.parse().ok())
-        .expect("http status line");
+        .and_then(|code| code.parse().ok())?;
     let (head, body) = response
         .split_once("\r\n\r\n")
         .map(|(h, b)| (h.to_string(), b.to_string()))
@@ -1182,9 +1297,11 @@ fn http_request(
             headers.insert(name.trim().to_lowercase(), value.trim().to_string());
         }
     }
-    (status, headers, body)
+    Some((status, headers, body))
 }
 
+/// Probe-bind-release a port. Racy by construction — only used via
+/// spawn_tls_dual, which detects a lost race and respawns.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -1204,11 +1321,9 @@ fn tls_self_signed_dual_publish_and_persistence() {
             .as_nanos()
     ));
     let dir_arg = dir.to_string_lossy().into_owned();
-    let http_port = free_port();
-    let http_arg = http_port.to_string();
 
     // First run: generates the cert, serves HTTPS + HTTP (dual publish).
-    let server = spawn_tls(&["--tls-dir", &dir_arg, "--http-port", &http_arg]);
+    let (server, http_port) = spawn_tls_dual(&["--tls-dir", &dir_arg]);
     assert_eq!(
         server.fingerprint.split(':').count(),
         32,
@@ -1286,16 +1401,7 @@ fn http_listener_is_public_only_unless_http_admin() {
             .as_nanos()
     ));
     let dir_arg = dir.to_string_lossy().into_owned();
-    let http_port = free_port();
-    let http_arg = http_port.to_string();
-    let server = spawn_tls(&[
-        "--tls-dir",
-        &dir_arg,
-        "--http-port",
-        &http_arg,
-        "--admin-pin",
-        "4242",
-    ]);
+    let (server, http_port) = spawn_tls_dual(&["--tls-dir", &dir_arg, "--admin-pin", "4242"]);
 
     // Login over HTTPS: Secure session cookie, PIN not inside.
     let (status, headers, _) = https_request(
@@ -1358,17 +1464,8 @@ fn http_listener_is_public_only_unless_http_admin() {
 
     // --http-admin is the explicit opt-in to the old behaviour:
     // full admin over plain HTTP, non-Secure cookie and all.
-    let http_port = free_port();
-    let http_arg = http_port.to_string();
-    let server = spawn_tls(&[
-        "--tls-dir",
-        &dir_arg,
-        "--http-port",
-        &http_arg,
-        "--admin-pin",
-        "4242",
-        "--http-admin",
-    ]);
+    let (server, http_port) =
+        spawn_tls_dual(&["--tls-dir", &dir_arg, "--admin-pin", "4242", "--http-admin"]);
     let (status, headers, _) = http_request(
         http_port,
         "POST",
@@ -1419,16 +1516,7 @@ fn cert_download_never_serves_private_key_from_combined_bundle() {
     std::fs::write(&bundle_path, format!("{cert}{key}")).unwrap();
     let bundle = bundle_path.to_string_lossy().into_owned();
     let key_arg = dir.join("key.pem").to_string_lossy().into_owned();
-    let http_port = free_port();
-    let http_arg = http_port.to_string();
-    let server = spawn_tls(&[
-        "--tls-cert",
-        &bundle,
-        "--tls-key",
-        &key_arg,
-        "--http-port",
-        &http_arg,
-    ]);
+    let (server, http_port) = spawn_tls_dual(&["--tls-cert", &bundle, "--tls-key", &key_arg]);
     assert_eq!(server.fingerprint, fingerprint);
     for (label, (status, body)) in [
         ("https", https_get(server.https_port, "/cert.pem")),
@@ -1937,8 +2025,13 @@ fn spawn_mdns(extra_args: &[&str]) -> (Child, u16, Vec<String>) {
 }
 
 fn assert_serves(port: u16) {
-    for _ in 0..100 {
+    // Deadline-based (not a fixed iteration count), and each probe
+    // has a read timeout: a socket that accepts but never answers
+    // must not hang the suite.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ =
                 stream.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
             let mut response = String::new();
@@ -1946,9 +2039,12 @@ fn assert_serves(port: u16) {
                 return;
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server did not serve /health on port {port} within 30s"
+        );
+        std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("server did not serve /health on port {port}");
 }
 
 #[test]
