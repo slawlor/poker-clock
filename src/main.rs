@@ -77,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/static/app.js", get(pages::app_js))
         .route("/static/structure.js", get(pages::structure_js))
         .route("/health", get(pages::health))
+        .route("/favicon.ico", get(api::branding::favicon))
         // WebSocket clock feed
         .route("/ws/tournaments/{id}", get(pages::tournament_ws))
         // JSON API

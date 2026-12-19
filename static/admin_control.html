@@ -18,12 +18,80 @@
            padding: 1.3rem; max-width: 440px; width: 100%; }
   .modal h2 { margin-top: 0; }
   .hunter-list { display: flex; flex-direction: column; gap: 0.45rem; max-height: 50vh; overflow-y: auto; }
-  .hunter-list button { text-align: left; }
+  .hunter-list button { text-align: left; min-height: 52px; font-size: 1.05rem; }
+
+  /* Phone-first control room layer (desktop keeps the table). */
+  #pinned, #thumbbar, #player-cards-card { display: none; }
+  #summary-chips { margin: 0 0 1rem; }
+  #undo-strip {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: 5.2rem; z-index: 60; display: none; align-items: center; gap: 1rem;
+    background: var(--panel2); border: 1px solid var(--accent); border-radius: 999px;
+    padding: 0.55rem 0.6rem 0.55rem 1.2rem; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    max-width: calc(100vw - 2rem); font-variant-numeric: tabular-nums;
+  }
+  #undo-strip.show { display: flex; }
+  #undo-strip button { border-radius: 999px; min-height: 44px; padding: 0.4rem 1.1rem; }
+  .filter-row { display: flex; gap: 0.5rem; margin-bottom: 0.8rem; }
+  .filter-row button { border-radius: 999px; min-height: 44px; padding: 0.4rem 1.1rem; }
+  .filter-row button.on { background: var(--accent); color: #0d1117; font-weight: 700; border-color: var(--accent); }
+  .player-card {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 14px;
+    padding: 0.8rem; margin-bottom: 0.7rem;
+  }
+  .player-card.out { opacity: 0.62; }
+  .player-card .pc-top { display: flex; justify-content: space-between; align-items: baseline; gap: 0.6rem; }
+  .player-card .pc-name { font-size: 1.15rem; font-weight: 700; }
+  .player-card .pc-stack { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--accent); }
+  .player-card .pc-sub { color: var(--muted); font-size: 0.9rem; margin: 0.15rem 0 0.6rem; font-variant-numeric: tabular-nums; }
+  .pc-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.55rem; }
+  .pc-actions button { min-height: 52px; font-size: 1rem; border-radius: 12px; }
+  .pc-actions button:disabled { opacity: 0.45; }
+  @media (max-width: 860px) {
+    body { padding-bottom: 5.6rem; }
+    #players-table-wrap { display: none; }
+    #player-cards-card { display: block; }
+    #pinned {
+      display: flex; position: sticky; top: 0; z-index: 40; align-items: center;
+      gap: 0.8rem; background: var(--panel); border-bottom: 1px solid var(--border);
+      padding: 0.55rem 0.9rem; margin: 0 -0.8rem 1rem;
+    }
+    #pinned .p-time { font-size: 2rem; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
+    #pinned .p-blinds { color: var(--muted); font-variant-numeric: tabular-nums; }
+    #pinned .spacer { flex: 1; }
+    #pinned button { min-height: 52px; min-width: 52px; border-radius: 12px; font-size: 1.05rem; }
+    #thumbbar {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.55rem;
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 55;
+      background: var(--panel); border-top: 1px solid var(--border);
+      padding: 0.55rem 0.7rem calc(0.55rem + env(safe-area-inset-bottom));
+    }
+    #thumbbar button { min-height: 56px; border-radius: 12px; font-size: 0.98rem; }
+    #thumbbar button.h4h-on { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 800; }
+    .modal-bg { align-items: flex-end; padding: 0; }
+    .modal {
+      max-width: none; border-radius: 18px 18px 0 0;
+      padding-bottom: calc(1.3rem + env(safe-area-inset-bottom));
+      animation: sheet-up 0.25s ease;
+    }
+    @keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } }
+    .hunter-list { flex-direction: row; flex-wrap: wrap; }
+    .hunter-list button { flex: 1 1 40%; text-align: center; border-radius: 12px; }
+  }
 </style>
 </head>
 <body>
 <div id="nav"></div>
 <main>
+  <div id="pinned">
+    <img class="brand-logo" src="/api/branding/logo" alt="" onerror="this.remove()">
+    <div>
+      <div class="p-time" id="p-time">--:--</div>
+      <div class="p-blinds" id="p-blinds">—</div>
+    </div>
+    <div class="spacer"></div>
+    <button id="p-main" class="primary" onclick="pinnedMain()">▶</button>
+  </div>
   <div class="row" style="justify-content:space-between">
     <h1 id="title" style="margin-bottom:0">Tournament</h1>
     <div class="row">
@@ -35,6 +103,7 @@
   </div>
   <p class="muted" id="subtitle"></p>
   <p class="error" id="error"></p>
+  <div class="chips" id="summary-chips"></div>
 
   <section class="card" id="clock-card">
     <div class="clockbar">
@@ -118,11 +187,23 @@
         <button class="small danger" onclick="cancelTournament()" id="cancel-btn">Cancel</button>
       </div>
     </div>
+    <div id="players-table-wrap">
     <div id="players" class="muted" style="margin-top:0.6rem;overflow:auto">Loading…</div>
     <p class="muted" id="finish-help" style="margin-bottom:0">
       Busts record finish positions automatically. To end early (chop / chip count),
       set finish positions manually with the ✎ button, then finalize.
     </p>
+    </div>
+  </section>
+
+  <section class="card" id="player-cards-card">
+    <h2 style="margin-top:0">Players</h2>
+    <div class="filter-row" role="group" aria-label="Filter players">
+      <button id="filter-alive" onclick="setFilter('alive')">Alive</button>
+      <button id="filter-busted" onclick="setFilter('busted')">Busted</button>
+      <button id="filter-all" onclick="setFilter('all')">All</button>
+    </div>
+    <div id="player-cards" class="muted">Loading…</div>
   </section>
 
   <section class="card" id="deal-card">
@@ -178,6 +259,18 @@
   </form>
 </dialog>
 
+<div id="undo-strip" role="status">
+  <span id="undo-text"></span>
+  <button id="undo-action" class="primary" onclick="runUndo()">Undo</button>
+  <button onclick="hideUndo()" aria-label="Dismiss">✕</button>
+</div>
+<div id="thumbbar">
+  <button onclick="thumbAdjust()">+1 min</button>
+  <button onclick="thumbNext()">Next level</button>
+  <button id="thumb-h4h" onclick="thumbH4h()">Hand-for-hand</button>
+  <button id="thumb-add" onclick="thumbAdd()">Add player</button>
+</div>
+
 <div class="modal-bg" id="bust-modal">
   <div class="modal">
     <h2 id="bust-title">Who busted them?</h2>
@@ -204,8 +297,11 @@ function clearErr() { document.getElementById("error").textContent = ""; }
 
 async function act(fn) {
   clearErr();
-  try { const s = await fn(); if (s && s.id) { state = s; render(); } }
-  catch (e) { err(e); }
+  try {
+    const s = await fn();
+    if (s && s.id) { state = s; render(); }
+    return true;
+  } catch (e) { err(e); return false; }
 }
 function clock(action) { return act(() => post(`/api/tournaments/${id}/clock`, { action })); }
 function adjust(seconds) { return act(() => post(`/api/tournaments/${id}/clock`, { action: "adjust_seconds", seconds })); }
@@ -306,9 +402,167 @@ function closeBust() {
 }
 function confirmBust(hunterId) {
   const victim = bustVictim;
+  const victimName = state.players.find(p => p.player_id === victim)?.name || "Player";
+  const hunterName = hunterId
+    ? state.players.find(p => p.player_id === hunterId)?.name : null;
   closeBust();
   return act(() => post(`/api/tournaments/${id}/bust`,
-    { player_id: victim, eliminated_by_player_id: hunterId }));
+    { player_id: victim, eliminated_by_player_id: hunterId }))
+    .then(ok => {
+      if (ok) showUndo(
+        victimName + " busted" + (hunterName ? " by " + hunterName : "") +
+        (state.bounty_cents > 0 && hunterName ? " · bounty credited" : ""),
+        () => undoBust());
+    });
+}
+
+// 12-second undo strip: faster than confirm dialogs at the table.
+let undoFn = null, undoTimer = null;
+function showUndo(text, fn) {
+  document.getElementById("undo-text").textContent = text;
+  undoFn = fn || null;
+  document.getElementById("undo-action").style.display = fn ? "" : "none";
+  document.getElementById("undo-strip").classList.add("show");
+  clearTimeout(undoTimer);
+  undoTimer = setTimeout(hideUndo, 12000);
+}
+function hideUndo() {
+  document.getElementById("undo-strip").classList.remove("show");
+  undoFn = null;
+  clearTimeout(undoTimer);
+}
+function runUndo() {
+  const fn = undoFn;
+  hideUndo();
+  if (fn) fn();
+}
+
+// Thumb bar + pinned header (phone).
+function thumbAdjust() {
+  adjust(60).then(ok => { if (ok) showUndo("Added 1 minute", () => adjust(-60)); });
+}
+function thumbNext() {
+  clock("next_level").then(ok => {
+    if (ok) showUndo("Advanced to next level", () => clock("prev_level"));
+  });
+}
+function thumbH4h() {
+  if (!state) return;
+  if (state.hand_for_hand) clock("next_hand");
+  else clock("hand_for_hand_on");
+}
+function thumbAdd() {
+  const card = document.getElementById("register-card");
+  card.scrollIntoView({ behavior: "smooth", block: "center" });
+  document.getElementById("reg-new").focus();
+}
+function pinnedMain() {
+  if (!state || state.hand_for_hand) return;
+  if (state.status === "scheduled") clock("start");
+  else if (state.status === "running") clock("pause");
+  else if (state.status === "paused") clock("resume");
+}
+
+let playerFilter = "alive";
+function setFilter(f) {
+  playerFilter = f;
+  if (state) renderCards(state);
+}
+
+function renderCards(t) {
+  for (const f of ["alive", "busted", "all"]) {
+    document.getElementById("filter-" + f).classList.toggle("on", f === playerFilter);
+  }
+  const finished = t.status === "finished";
+  const sorted = [...t.players].sort((a, b) => {
+    if (a.alive !== b.alive) return a.alive ? -1 : 1;
+    if (a.alive) return (b.chip_count || 0) - (a.chip_count || 0) || a.name.localeCompare(b.name);
+    return (a.finish_position || 999) - (b.finish_position || 999);
+  });
+  const shown = sorted.filter(p =>
+    playerFilter === "all" || (playerFilter === "alive") === p.alive);
+  document.getElementById("player-cards").innerHTML = shown.length === 0
+    ? `<div class="empty"><span class="glyph">♠</span><p>No ${playerFilter} players.</p></div>`
+    : shown.map(p => {
+      const stack = p.alive && p.chip_count ? chips(p.chip_count)
+        : p.alive ? "" : (p.finish_position ? ordinal(p.finish_position) : "out");
+      const sub = [
+        seatText(t, p),
+        p.entries + (p.entries === 1 ? " entry" : " entries"),
+        "spent " + money(p.spent_cents),
+        p.bounties_won ? "🎯×" + p.bounties_won + " " + money(p.bounty_cents) : "",
+        p.alive && t.options.progressive ? money(p.head_cents) + " bounty" : "",
+        finished ? "won " + money(p.payout_cents + p.bounty_cents) + " · " + p.points + " pts" : "",
+      ].filter(Boolean).join(" · ");
+      let actions = "";
+      if (!finished && t.status !== "cancelled") {
+        if (p.alive) {
+          const third = t.rebuy_open
+            ? `<button onclick="entry(${p.player_id},'rebuy')">Rebuy</button>`
+            : t.addon_enabled && !p.addons
+              ? `<button onclick="entry(${p.player_id},'addon')">Add-on</button>`
+              : t.reentry_open && !t.mystery
+                ? `<button onclick="surrender(${p.player_id}, ${esc(JSON.stringify(p.name))})">Surrender</button>`
+                : `<button disabled title="No rebuy, add-on or surrender available">Rebuy</button>`;
+          actions = `<div class="pc-actions">
+            <button class="danger" onclick="openBust(${p.player_id})">Bust out</button>
+            ${third}
+            <button disabled title="Still in — bust out first">Re-entry</button>
+          </div>`;
+        } else {
+          actions = `<div class="pc-actions">
+            <button disabled title="Already out">Bust out</button>
+            <button disabled title="Already out">Rebuy</button>
+            ${t.reentry_open
+              ? `<button class="primary" onclick="reenter(${p.player_id}, ${esc(JSON.stringify(p.name))})">Re-entry</button>`
+              : `<button disabled title="Re-entry is closed">Re-entry</button>`}
+          </div>`;
+        }
+      }
+      return `<div class="player-card${p.alive ? "" : " out"}">
+        <div class="pc-top">
+          <span class="pc-name"><a href="/players/${p.player_id}">${esc(p.name)}</a></span>
+          <span class="pc-stack">${stack}</span>
+        </div>
+        <div class="pc-sub">${sub}</div>
+        ${actions}
+      </div>`;
+    }).join("");
+}
+function reenter(playerId, name) {
+  entry(playerId, "reentry").then(ok => {
+    if (ok) showUndo(name + " re-entered", null);
+  });
+}
+
+function renderChips(t) {
+  const toBreak = (() => {
+    const lvl = t.current_level;
+    if (!lvl) return null;
+    if (lvl.is_break) return "on break";
+    let count = 1;
+    for (const l of t.levels.slice(lvl.level_no)) {
+      if (l.is_break) return count === 1 ? "break after level" : "break in " + count + " levels";
+      count += 1;
+    }
+    return null;
+  })();
+  const bubble = t.places_paid > 0 && t.players_remaining === t.places_paid + 1
+    ? `<span class="chip warn">bubble · ${t.players_remaining} left, ${t.places_paid} paid</span>`
+    : t.places_paid > 0 && t.players_remaining > t.places_paid
+      ? `<span class="chip">${t.players_remaining - t.places_paid} from the money</span>`
+      : t.places_paid > 0 && t.players_remaining > 0
+        ? `<span class="chip">in the money</span>` : "";
+  document.getElementById("summary-chips").innerHTML = [
+    `<span class="chip">pool <b>${money(t.prize_pool_cents)}</b></span>`,
+    t.bounty_cents > 0 ? `<span class="chip">bounties <b>${money(t.bounty_pool_cents)}</b></span>` : "",
+    t.promo_cents > 0 ? `<span class="chip">promo <b>${money(t.promo_pool_cents)}</b></span>` : "",
+    `<span class="chip">avg <b>${chips(t.average_stack)}</b></span>`,
+    `<span class="chip">${t.players_remaining} / ${t.unique_players} left</span>`,
+    toBreak ? `<span class="chip">${toBreak}</span>` : "",
+    bubble,
+    t.hand_for_hand ? `<span class="chip danger">hand for hand · hand ${t.h4h_hands + 1}</span>` : "",
+  ].filter(Boolean).join("");
 }
 
 function setFinish(playerId, current) {
@@ -553,6 +807,26 @@ function render() {
       </table>`;
 
   renderChipCounts(t);
+  renderCards(t);
+  renderChips(t);
+  const thumbH4h = document.getElementById("thumb-h4h");
+  thumbH4h.classList.toggle("h4h-on", t.hand_for_hand);
+  thumbH4h.textContent = t.hand_for_hand
+    ? "Next hand (" + (t.h4h_hands + 1) + ")" : "Hand-for-hand";
+  thumbH4h.disabled = !t.hand_for_hand && !["running", "paused"].includes(t.status);
+  const thumbAdd = document.getElementById("thumb-add");
+  thumbAdd.disabled = !t.registration_open;
+  thumbAdd.title = t.registration_open ? "" : "Registration is closed";
+  document.getElementById("p-blinds").textContent =
+    (lvl ? (lvl.is_break ? "Break" : "Level " + lvl.play_level_no) : "—") +
+    " · " + blindsText(lvl);
+  const pMain = document.getElementById("p-main");
+  pMain.textContent = t.hand_for_hand ? "🤚"
+    : t.status === "scheduled" ? "▶ Start"
+    : t.status === "running" ? "⏸ Pause"
+    : t.status === "paused" ? "▶ Resume" : "—";
+  pMain.disabled = t.hand_for_hand || !["scheduled", "running", "paused"].includes(t.status);
+  pMain.title = t.hand_for_hand ? "Hand for hand — clock paused" : "";
   document.getElementById("payouts").innerHTML = t.payouts.length === 0
     ? "No entries yet."
     : `<table>${t.payouts.map(p =>
@@ -583,6 +857,7 @@ function tick() {
   }
   document.getElementById("milestones").textContent = milestones(state, remaining);
   document.getElementById("c-time").textContent = mmss(Math.ceil(remaining));
+  document.getElementById("p-time").textContent = mmss(Math.ceil(remaining));
 }
 setInterval(tick, 250);
 

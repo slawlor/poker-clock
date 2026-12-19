@@ -225,6 +225,34 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Favicon = the uploaded club logo when there is one; otherwise a
+/// designed fallback (accent tile + spade) so unbranded installs still
+/// look intentional in tabs and bookmarks.
+pub async fn favicon(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let has_logo = {
+        let conn = state.db.lock().unwrap();
+        matches!(get_logo(&conn), Ok(Some(_)))
+    };
+    if has_logo {
+        return serve_logo(State(state), headers).await;
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml".to_string()),
+            (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox".to_string(),
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\
+         <rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#2fbf71\"/>\
+         <text x=\"32\" y=\"45\" font-size=\"36\" text-anchor=\"middle\" fill=\"#0d1117\">♠</text></svg>",
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

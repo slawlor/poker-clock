@@ -92,7 +92,11 @@ function renderSheet(title, s, levels, payouts, notes) {
         : "auto table (~top 15% paid), finalized from the entry count"}.</p>`;
   document.title = title + " — Structure sheet";
   document.getElementById("content").innerHTML = `
-    <h1>${esc(title)}</h1>
+    <div class="row" style="align-items:center">
+      <img src="/api/branding/logo" alt="" style="height:3.2rem;width:auto;max-width:12rem;object-fit:contain"
+        onerror="this.remove()">
+      <h1 style="margin:0">${esc(title)}</h1>
+    </div>
     <p class="muted" style="margin-top:0">${esc(s.game)}${notes ? " · " + esc(notes) : ""}</p>
     <div class="breakdown">${stats.map(([v, k]) =>
       `<div class="stat card"><div class="v">${v}</div><div class="k">${k}</div></div>`).join("")}</div>

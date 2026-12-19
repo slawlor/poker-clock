@@ -304,6 +304,9 @@ pub struct Options {
     pub seats_per_table: usize,
     pub brand: String,
     pub theme: String,
+    /// Clock display layout: "" / "hero" (default) or "broadcast".
+    #[serde(default)]
+    pub layout: String,
     pub accent: String,
     pub background: String,
     pub countdown: String,
@@ -349,6 +352,7 @@ impl Default for Options {
             seats_per_table: 0,
             brand: String::new(),
             theme: String::new(),
+            layout: String::new(),
             accent: String::new(),
             background: String::new(),
             countdown: String::new(),

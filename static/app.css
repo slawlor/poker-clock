@@ -93,3 +93,37 @@ label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 
 #clock-preview { margin:.75rem 0; text-align:center; border:1px solid var(--border); border-radius:12px; padding:1rem; background:var(--bg); color:var(--accent); overflow-wrap:anywhere; }
 #clock-preview strong { color:var(--timer); font-size:3.6rem; line-height:1.15; font-variant-numeric:tabular-nums; }
 dialog::backdrop { background:#000a; }
+
+/* Layout refresh: branding fallback, focus, empty states, chips */
+.logo-fallback {
+  display: inline-grid; place-items: center; width: 1.6rem; height: 1.6rem;
+  border-radius: 22%; background: var(--accent); color: #0d1117;
+  font-weight: 900; margin-right: 0.5rem; vertical-align: middle;
+}
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.empty {
+  text-align: center; color: var(--muted); padding: 1.4rem 1rem;
+}
+.empty .glyph { font-size: 2rem; display: block; margin-bottom: 0.4rem; opacity: 0.7; }
+.empty p { margin: 0.2rem 0 0.8rem; }
+.chips { display: flex; gap: 0.5rem; overflow-x: auto; padding-bottom: 0.3rem;
+  scrollbar-width: none; }
+.chips::-webkit-scrollbar { display: none; }
+.chip {
+  flex: none; background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 999px; padding: 0.35rem 0.8rem; font-size: 0.9rem;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.chip b { color: var(--text); }
+.chip.warn { border-color: var(--accent2); color: var(--accent2); }
+.chip.danger { border-color: var(--danger); color: var(--danger); }
+.move-up { color: var(--accent); font-weight: 700; }
+.move-down { color: var(--danger); font-weight: 700; }
+.move-flat { color: var(--muted); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

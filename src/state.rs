@@ -338,6 +338,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "registration_until_level": t.settings.registration_until_level,
         "rebuy_open": window_open(t.settings.rebuy_enabled, t.settings.rebuy_until_level, play_level),
         "reentry_open": window_open(t.settings.reentry_enabled, t.settings.reentry_until_level, play_level),
+        "reentry_enabled": t.settings.reentry_enabled,
         "addon_enabled": t.settings.addon_enabled,
         "levels": levels.iter().zip(&play_nos).map(|(l, n)| level_json(l, *n)).collect::<Vec<_>>(),
         "players": players,

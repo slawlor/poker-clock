@@ -16,12 +16,27 @@ on the TV and drive from your phone.
   level, players left, entries, prize pool, average stack, payout table,
   break state. Open it on as many screens as you like — every screen stays
   in sync over WebSocket, server-authoritative, auto-reconnecting.
+  Two layouts, switchable live per tournament under **Clock appearance**
+  (or set on the profile): **Hero** (default) — giant timer with a level
+  progress bar, next-then preview, rotating side panel (payouts, bounty
+  leaders, structure ahead, players, info) and a five-stat strip; and
+  **Broadcast** — sports-TV scorebug, segmented per-minute progress,
+  chip/bounty leader rail, scrolling payout ticker and full-width state
+  banners. Colour always means something in both: red is the final
+  minute or hand-for-hand, amber is the bubble or a break coming, blue
+  is a break. Themes and custom colours apply to either layout.
+- **Dashboard** (`/`): a "Happening now" hero card for the live
+  tournament, one-tap quick-start cards for every profile (buy-in split
+  shown up front), upcoming tournaments, season standings with movement
+  arrows, recent results, and the club branding card.
 - **Control room** (`/admin/tournaments/<id>`): start/pause/resume, skip
   levels, adjust time, hand-for-hand bubble mode, register players (or
   quick-add by name), record rebuys / re-entries / add-ons, bust players
   (with "who busted them" for bounties), undo a bust, set finish
   positions manually for chops, and finalize to lock payouts, bounties
-  and points.
+  and points. On a phone it becomes a one-thumb remote: pinned clock
+  header, summary chips, stack-sorted player cards with big actions, a
+  bust-out bottom sheet, a 12-second undo strip, and a bottom thumb bar.
 - **Profiles**: reusable tournament templates — game (NLHE, PLO, Drawmaha,
   Omaha Hi-Lo, Mixed…), buy-in, starting stack, bounty portion, promo
   portion, rebuy / re-entry / add-on rules (cost, chips, max per player,
@@ -56,12 +71,14 @@ on the TV and drive from your phone.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
   handy on a home LAN.
-- **Club logo**: upload a PNG, JPEG, WebP or SVG (up to 2 MiB, checked by
-  content) under **Admin → Club logo**. It shows on the clock display,
-  dashboard and admin header, is stored in the database (survives
+- **Club logo**: drag-and-drop a PNG, JPEG, WebP or SVG (up to 2 MiB,
+  checked by content) onto the **Club branding** card on the dashboard
+  (or **Admin → Club logo**). It shows on the clock display (both
+  layouts), dashboard and admin header, the printable structure sheet
+  and the browser favicon, is stored in the database (survives
   restarts and the Docker volume), and travels in all-data JSON exports.
-  Replace or remove it from the same card; no logo means the plain
-  wordmark, as before.
+  Replace or remove it from the same card; no logo means a designed
+  spade tile fallback.
 
 ## Running
 

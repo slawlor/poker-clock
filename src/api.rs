@@ -150,13 +150,66 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
 
     // Current season = most recent by start date.
     let seasons = db::list_seasons(&conn).map_err(internal)?;
-    let (season_json, standings) = match seasons.first() {
+    let (season_json, mut standings) = match seasons.first() {
         Some(s) => (
             json!({"id": s.id, "name": s.name}),
             season_standings(&conn, s.id).map_err(internal)?,
         ),
         None => (Value::Null, Vec::new()),
     };
+    // Movement since the season's most recent finished tournament:
+    // positive = climbed that many places, null = first result.
+    if let Some(s) = seasons.first() {
+        let latest: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM tournaments WHERE season_id = ?1 \
+                 AND status = 'finished' ORDER BY id DESC LIMIT 1",
+                params![s.id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(latest_id) = latest {
+            let before =
+                season_standings_excluding(&conn, s.id, Some(latest_id)).map_err(internal)?;
+            let prev_rank: HashMap<i64, i64> = before
+                .iter()
+                .filter_map(|row| Some((row["player_id"].as_i64()?, row["rank"].as_i64()?)))
+                .collect();
+            for row in standings.iter_mut() {
+                let movement = row["player_id"]
+                    .as_i64()
+                    .and_then(|pid| prev_rank.get(&pid))
+                    .map(|prev| prev - row["rank"].as_i64().unwrap_or(0));
+                row["movement"] = json!(movement);
+            }
+        }
+    }
+
+    // Quick-start cards: enough of each profile to show the price split
+    // and format at a glance. Full settings stay on /api/profiles.
+    let profiles: Vec<Value> = db::list_profiles(&conn)
+        .map_err(internal)?
+        .iter()
+        .map(|p| {
+            let level_mins = p
+                .levels
+                .iter()
+                .find(|l| !l.is_break)
+                .map(|l| l.duration_secs / 60)
+                .unwrap_or(0);
+            json!({
+                "id": p.id, "name": p.name, "game": p.settings.game,
+                "buyin_cents": p.settings.buyin_cents,
+                "bounty_cents": p.settings.bounty_cents,
+                "promo_cents": p.settings.promo_cents,
+                "starting_stack": p.settings.starting_stack,
+                "level_mins": level_mins,
+                "reentry_enabled": p.settings.reentry_enabled,
+                "progressive": p.settings.options.progressive,
+                "mystery": p.settings.options.mystery,
+            })
+        })
+        .collect();
 
     Ok(Json(json!({
         "live": live,
@@ -164,6 +217,7 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
         "recent": recent,
         "season": season_json,
         "standings_top": standings.into_iter().take(10).collect::<Vec<_>>(),
+        "profiles": profiles,
     })))
 }
 
@@ -381,6 +435,7 @@ fn validate_appearance(options: &db::Options) -> Result<(), ApiError> {
             options.theme.as_str(),
             "" | "midnight" | "felt" | "plum" | "light"
         )
+        || !matches!(options.layout.as_str(), "" | "hero" | "broadcast")
     {
         return Err(bad("Check clock theme and branding"));
     }
@@ -763,6 +818,16 @@ pub async fn delete_season(
 /// Season standings: points (best-N aware), tie-breakers wins → top-3 →
 /// total payouts. Also events, cashes, buy-ins, won, net.
 pub fn season_standings(conn: &Connection, season_id: i64) -> anyhow::Result<Vec<Value>> {
+    season_standings_excluding(conn, season_id, None)
+}
+
+/// Standings as if one finished tournament had not happened yet — used
+/// for the dashboard's movement arrows (rank change since last event).
+pub fn season_standings_excluding(
+    conn: &Connection,
+    season_id: i64,
+    exclude_tournament_id: Option<i64>,
+) -> anyhow::Result<Vec<Value>> {
     let season = db::get_season(conn, season_id)?;
     let best_n = season.map(|s| s.best_n_results).unwrap_or(0);
 
@@ -774,10 +839,11 @@ pub fn season_standings(conn: &Connection, season_id: i64) -> anyhow::Result<Vec
          FROM results r \
          JOIN tournaments t ON t.id = r.tournament_id \
          JOIN players p ON p.id = r.player_id \
-         WHERE t.season_id = ?1 AND t.status = 'finished'",
+         WHERE t.season_id = ?1 AND t.status = 'finished' \
+           AND (?2 IS NULL OR t.id != ?2)",
     )?;
     let rows = stmt
-        .query_map(params![season_id], |r| {
+        .query_map(params![season_id, exclude_tournament_id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -3139,5 +3205,32 @@ mod tests {
                 .brand,
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn clock_layout_switches_live_and_dashboard_lists_profiles() {
+        let app = app();
+        let id = create(&app, json!({"profile_id": 1})).await;
+        let Json(updated) = desk(
+            &app,
+            id,
+            json!({"action": "appearance", "layout": "broadcast"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["options"]["layout"], "broadcast");
+        assert!(desk(
+            &app,
+            id,
+            json!({"action": "appearance", "layout": "jumbotron"})
+        )
+        .await
+        .is_err());
+        let Json(dash) = dashboard(State(app.clone())).await.unwrap();
+        let profiles = dash["profiles"].as_array().unwrap();
+        assert!(!profiles.is_empty());
+        assert!(profiles[0]["buyin_cents"].as_i64().unwrap() > 0);
+        assert!(profiles[0].get("bounty_cents").is_some());
+        assert!(profiles[0].get("promo_cents").is_some());
     }
 }
