@@ -894,7 +894,7 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(proto + "//" + location.host + "/ws/tournaments/" + id);
   const conn = document.getElementById("conn");
-  ws.onopen = () => { conn.textContent = ""; conn.className = "conn"; reconnectMs = 1000; };
+  ws.onopen = () => { window.__rev = 0; conn.textContent = ""; conn.className = "conn"; reconnectMs = 1000; };
   ws.onmessage = (ev) => {
     try {
       const data = JSON.parse(ev.data);
@@ -902,6 +902,17 @@ function connect() {
         document.getElementById("tname").textContent = data.error;
         return;
       }
+      if (data.revision && data.revision < (window.__rev || 0)) return;
+      window.__rev = data.revision || window.__rev;
+      if (data.branding_updated_at !== undefined &&
+          window.__branding !== undefined &&
+          data.branding_updated_at !== window.__branding) {
+        for (const img of document.querySelectorAll("#logo, .bug-brand img")) {
+          img.src = "/api/branding/logo?v=" + data.branding_updated_at;
+          img.style.display = "";
+        }
+      }
+      window.__branding = data.branding_updated_at;
       state = data;
       receivedAt = Date.now();
       serverSkewMs = data.server_now * 1000 - receivedAt;

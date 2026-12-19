@@ -17,7 +17,13 @@ pub fn open(path: &str) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;",
+         PRAGMA foreign_keys = ON;
+         -- Wait for a concurrent writer (sessions/import connection)
+         -- instead of failing instantly with SQLITE_BUSY.
+         PRAGMA busy_timeout = 5000;
+         -- A power cut must not lose the last bust/buy-in; the write
+         -- rate of a home game makes FULL essentially free.
+         PRAGMA synchronous = FULL;",
     )?;
     migrate(&conn)?;
     let tx = conn.unchecked_transaction()?;
@@ -233,6 +239,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "tournaments", "arrival_revision")?;
     add_column_if_missing(conn, "tournaments", "hand_for_hand")?;
     add_column_if_missing(conn, "tournaments", "h4h_hands")?;
+    add_column_if_missing(conn, "tournaments", "clock_notice")?;
     conn.execute_batch("CREATE TRIGGER IF NOT EXISTS arrival_insert AFTER INSERT ON arrivals BEGIN
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=NEW.tournament_id; END;
         CREATE TRIGGER IF NOT EXISTS arrival_update AFTER UPDATE ON arrivals BEGIN
@@ -252,6 +259,8 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
     if !names.iter().any(|n| n == column) {
         let definition = if column == "options" {
             "TEXT NOT NULL DEFAULT '{}'"
+        } else if column == "clock_notice" {
+            "TEXT NOT NULL DEFAULT ''"
         } else if column == "deal_payout_cents" {
             // -1 = no deal override; finalize uses the payout table.
             "INTEGER NOT NULL DEFAULT -1"
@@ -459,6 +468,11 @@ pub struct Tournament {
     /// Hands completed since hand-for-hand was turned on.
     #[serde(default)]
     pub h4h_hands: i64,
+    /// Set when the clock had to snap after downtime/sleep (see
+    /// state::advance_clock); empty = nothing to surface. Not part of
+    /// the portable archive semantics: imports reset it.
+    #[serde(default, skip_serializing)]
+    pub clock_notice: String,
     pub created_at: i64,
     pub finished_at: Option<i64>,
 }
@@ -582,34 +596,76 @@ pub fn tournament_levels(conn: &Connection, tournament_id: i64) -> Result<Vec<Le
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+fn profile_from_row(r: &rusqlite::Row) -> rusqlite::Result<Profile> {
+    Ok(Profile {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        notes: r.get(2)?,
+        settings: settings_from_row(r, 3)?,
+        levels: Vec::new(),
+    })
+}
+
 pub fn get_profile(conn: &Connection, id: i64) -> Result<Option<Profile>> {
     let sql = format!("SELECT id, name, notes, {SETTINGS_COLS} FROM profiles WHERE id = ?1");
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![id])?;
     match rows.next()? {
-        Some(r) => Ok(Some(Profile {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            notes: r.get(2)?,
-            settings: settings_from_row(r, 3)?,
-            levels: profile_levels(conn, id)?,
-        })),
+        Some(r) => {
+            let mut profile = profile_from_row(r)?;
+            profile.levels = profile_levels(conn, id)?;
+            Ok(Some(profile))
+        }
         None => Ok(None),
     }
 }
 
+/// All profiles with levels in two queries total (was 1 + 2 per
+/// profile — public/dashboard/export paths paid that under the lock).
 pub fn list_profiles(conn: &Connection) -> Result<Vec<Profile>> {
-    let mut stmt = conn.prepare("SELECT id FROM profiles ORDER BY name")?;
-    let ids: Vec<i64> = stmt
-        .query_map([], |r| r.get(0))?
+    let sql = format!("SELECT id, name, notes, {SETTINGS_COLS} FROM profiles ORDER BY name");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut profiles = stmt
+        .query_map([], profile_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = Vec::new();
-    for id in ids {
-        if let Some(p) = get_profile(conn, id)? {
-            out.push(p);
-        }
+    let mut stmt = conn.prepare(
+        "SELECT profile_id, level_no, small_blind, big_blind, ante, duration_secs, is_break \
+         FROM profile_levels ORDER BY profile_id, level_no",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            Level {
+                level_no: r.get(1)?,
+                small_blind: r.get(2)?,
+                big_blind: r.get(3)?,
+                ante: r.get(4)?,
+                duration_secs: r.get(5)?,
+                is_break: r.get::<_, i64>(6)? != 0,
+            },
+        ))
+    })?;
+    let mut by_id: std::collections::HashMap<i64, Vec<Level>> = Default::default();
+    for row in rows {
+        let (pid, level) = row?;
+        by_id.entry(pid).or_default().push(level);
     }
-    Ok(out)
+    for profile in &mut profiles {
+        profile.levels = by_id.remove(&profile.id).unwrap_or_default();
+    }
+    Ok(profiles)
+}
+
+fn season_from_row(r: &rusqlite::Row) -> rusqlite::Result<Season> {
+    let pf: Option<String> = r.get(4)?;
+    Ok(Season {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        starts_on: r.get(2)?,
+        ends_on: r.get(3)?,
+        points_formula: pf.and_then(|s| serde_json::from_str(&s).ok()),
+        best_n_results: r.get(5)?,
+    })
 }
 
 pub fn get_season(conn: &Connection, id: i64) -> Result<Option<Season>> {
@@ -618,81 +674,80 @@ pub fn get_season(conn: &Connection, id: i64) -> Result<Option<Season>> {
     )?;
     let mut rows = stmt.query(params![id])?;
     match rows.next()? {
-        Some(r) => {
-            let pf: Option<String> = r.get(4)?;
-            Ok(Some(Season {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                starts_on: r.get(2)?,
-                ends_on: r.get(3)?,
-                points_formula: pf.and_then(|s| serde_json::from_str(&s).ok()),
-                best_n_results: r.get(5)?,
-            }))
-        }
+        Some(r) => Ok(Some(season_from_row(r)?)),
         None => Ok(None),
     }
 }
 
 pub fn list_seasons(conn: &Connection) -> Result<Vec<Season>> {
-    let mut stmt = conn.prepare("SELECT id FROM seasons ORDER BY starts_on DESC, id DESC")?;
-    let ids: Vec<i64> = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = Vec::new();
-    for id in ids {
-        if let Some(s) = get_season(conn, id)? {
-            out.push(s);
-        }
-    }
-    Ok(out)
+    let mut stmt = conn.prepare(
+        "SELECT id, name, starts_on, ends_on, points_formula, best_n_results \
+         FROM seasons ORDER BY starts_on DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([], season_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn tournament_from_row(r: &rusqlite::Row) -> rusqlite::Result<Tournament> {
+    Ok(Tournament {
+        id: r.get(0)?,
+        profile_id: r.get(1)?,
+        season_id: r.get(2)?,
+        name: r.get(3)?,
+        scheduled_at: r.get(4)?,
+        status: r.get(5)?,
+        settings: settings_from_row(r, 6)?,
+        current_level: r.get(28)?,
+        level_ends_at: r.get(29)?,
+        paused_remaining_secs: r.get(30)?,
+        created_at: r.get(31)?,
+        finished_at: r.get(32)?,
+        hand_for_hand: r.get(33)?,
+        h4h_hands: r.get(34)?,
+        clock_notice: r.get(35)?,
+    })
+}
+
+const TOURNAMENT_COLS: &str = "id, profile_id, season_id, name, scheduled_at, status";
+
+fn tournament_sql(where_clause: &str, order: &str) -> String {
+    format!(
+        "SELECT {TOURNAMENT_COLS}, {SETTINGS_COLS}, \
+         current_level, level_ends_at, paused_remaining_secs, created_at, finished_at, \
+         hand_for_hand, h4h_hands, clock_notice \
+         FROM tournaments {where_clause} {order}"
+    )
 }
 
 pub fn get_tournament(conn: &Connection, id: i64) -> Result<Option<Tournament>> {
-    let sql = format!(
-        "SELECT id, profile_id, season_id, name, scheduled_at, status, {SETTINGS_COLS}, \
-         current_level, level_ends_at, paused_remaining_secs, created_at, finished_at, \
-         hand_for_hand, h4h_hands \
-         FROM tournaments WHERE id = ?1"
-    );
+    let sql = tournament_sql("WHERE id = ?1", "");
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![id])?;
     match rows.next()? {
-        Some(r) => Ok(Some(Tournament {
-            id: r.get(0)?,
-            profile_id: r.get(1)?,
-            season_id: r.get(2)?,
-            name: r.get(3)?,
-            scheduled_at: r.get(4)?,
-            status: r.get(5)?,
-            settings: settings_from_row(r, 6)?,
-            current_level: r.get(28)?,
-            level_ends_at: r.get(29)?,
-            paused_remaining_secs: r.get(30)?,
-            created_at: r.get(31)?,
-            finished_at: r.get(32)?,
-            hand_for_hand: r.get(33)?,
-            h4h_hands: r.get(34)?,
-        })),
+        Some(r) => Ok(Some(tournament_from_row(r)?)),
         None => Ok(None),
     }
 }
 
+/// One query for every tournament (was 1 + 1 per tournament).
 pub fn list_tournaments(conn: &Connection) -> Result<Vec<Tournament>> {
-    let mut stmt = conn.prepare(
-        "SELECT id FROM tournaments ORDER BY \
-         CASE status WHEN 'running' THEN 0 WHEN 'paused' THEN 1 WHEN 'scheduled' THEN 2 ELSE 3 END, \
-         scheduled_at, id DESC",
-    )?;
-    let ids: Vec<i64> = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = Vec::new();
-    for id in ids {
-        if let Some(t) = get_tournament(conn, id)? {
-            out.push(t);
-        }
-    }
-    Ok(out)
+    let sql = tournament_sql(
+        "",
+        "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'paused' THEN 1 \
+         WHEN 'scheduled' THEN 2 ELSE 3 END, scheduled_at, id DESC",
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], tournament_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Only live tournaments, for the 250 ms clock engine: years of
+/// finished events must not tax every tick.
+pub fn list_live_tournaments(conn: &Connection) -> Result<Vec<Tournament>> {
+    let sql = tournament_sql("WHERE status IN ('running', 'paused')", "ORDER BY id");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], tournament_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 // ---------------------------------------------------------------------------
