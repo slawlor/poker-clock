@@ -49,7 +49,14 @@ function entryRules(s) {
   if (s.reentry_enabled) bits.push("Re-entry " + money(s.reentry_cost_cents) + " for " +
     chips(s.reentry_chips) + (s.reentry_max ? ", max " + s.reentry_max : "") +
     (s.reentry_until_level ? ", through level " + s.reentry_until_level : "") +
-    "; surrender-and-re-enter allowed while the window is open");
+    "; surrender-and-re-enter allowed while the window is open" +
+    (s.bounty_cents > 0 && !s.options?.mystery
+      ? " (surrendered bounty: " + ({
+          prize_pool: "added to the prize pool",
+          winner: "unclaimed, collected by the winner",
+          removed: "removed from play",
+        }[s.options?.surrender_bounty || "prize_pool"]) + ")"
+      : ""));
   if (s.rebuy_enabled) bits.push("Rebuy " + money(s.rebuy_cost_cents) + " for " +
     chips(s.rebuy_chips) + (s.rebuy_max ? ", max " + s.rebuy_max : "") +
     (s.rebuy_until_level ? ", through level " + s.rebuy_until_level : ""));

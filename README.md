@@ -59,8 +59,16 @@ on the TV and drive from your phone.
   player's **Surrender + re-enter** button in the control room gives up
   their stack and buys a fresh entry — handy at the first break of the
   Christmas format. It counts as a re-entry for the per-player cap,
-  pools and points; a progressive bounty resets to its starting head
-  value and the surrendered head value leaves play. Chips in play assume
+  pools and points; the bounty resets to its starting head value, and
+  the surrendered head value (the grown head in progressive games) is
+  disposed of per the tournament's **Surrendered bounty goes to**
+  setting: **prize pool** (default — added to the pot), **winner**
+  (stays unclaimed and the champion collects it), or **removed**
+  (leaves play and the bounty pool shrinks). The setting lives on the
+  profile and is snapshotted into each tournament; pool displays
+  reflect it live. Tournaments created before this option keep their
+  old behaviour (fixed bounties to the winner, progressive heads
+  removed) until edited. Chips in play assume
   the surrendered stack was a starting stack unless a chip count was
   recorded for the player. Not available in mystery bounty tournaments
   (it would strand an envelope).
@@ -81,7 +89,9 @@ on the TV and drive from your phone.
   finish in; payouts rounded to whole dollars with the remainder to 1st
   place. In fixed-bounty games the winner collects their own bounty plus
   any unclaimed heads (no-hunter busts, manual finishes), so the bounty
-  pool always pays out in full. Finalize refuses to run unless finish
+  pool always pays out in full; surrendered heads follow the
+  tournament's surrender disposition (above), and finalize conserves
+  money exactly in every mode. Finalize refuses to run unless finish
   positions are exactly 1st..last and payouts add up to the pool.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —

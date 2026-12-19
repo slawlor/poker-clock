@@ -23,6 +23,17 @@ document.getElementById("structure-editor").innerHTML = `
           <option value="mystery">Mystery · draw a prize at each knockout</option>
         </select>
       </div>
+      <div id="surrender-bounty-settings">
+        <div class="field">
+          <label for="surrender-bounty">Surrendered bounty goes to</label>
+          <select id="surrender-bounty">
+            <option value="prize_pool">Prize pool · added to the pot</option>
+            <option value="winner">Winner · unclaimed, champion collects it</option>
+            <option value="removed">Removed · leaves play, bounty pool shrinks</option>
+          </select>
+        </div>
+        <p class="muted">When a live player surrenders their stack and re-enters, their current bounty (the grown head in progressive games) is disposed of this way. Not applicable to mystery bounties, where surrender is unavailable.</p>
+      </div>
       <div id="mystery-settings" hidden>
         <div class="field">
           <label for="mystery-prizes">Mystery prizes ($, comma-separated)</label>
@@ -279,7 +290,9 @@ function addLevel(isBreak) {
 }
 
 function showBountySettings() {
-  document.getElementById("mystery-settings").hidden = document.getElementById("bounty-mode").value !== "mystery";
+  const mystery = document.getElementById("bounty-mode").value === "mystery";
+  document.getElementById("mystery-settings").hidden = !mystery;
+  document.getElementById("surrender-bounty-settings").hidden = mystery;
 }
 
 function loadStructure(p) {
@@ -288,6 +301,7 @@ function loadStructure(p) {
   const options = p.options || {};
   set("bounty-mode", options.mystery ? "mystery" : options.progressive ? "progressive" : "fixed");
   set("mystery-prizes", (options.mystery_prizes_cents || []).map(centsToDollars).join(", "));
+  set("surrender-bounty", options.surrender_bounty || "prize_pool");
   showBountySettings();
   check("show-finish", !options.hide_finish);
   check("voice-announcements", options.voice_announcements);
@@ -335,6 +349,7 @@ function structureValues() {
       mystery,
       mystery_prizes_cents: mystery && prizes ? prizes.split(",").map(v =>
         /^\d+(\.\d{1,2})?$/.test(v.trim()) ? dollarsToCents(v) : 0) : [],
+      surrender_bounty: val("surrender-bounty"),
       seats_per_table: num("seat-size"),
       ...appearanceValues(),
       hide_finish: !on("show-finish"),

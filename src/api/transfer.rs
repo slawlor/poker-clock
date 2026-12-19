@@ -68,7 +68,11 @@ macro_rules! records {
 fn minus_one() -> i64 {
     -1
 }
-records!(Entry, entries, player_id:i64, kind:String, amount_cents:i64, chips:i64, created_at:i64);
+// surrendered_bounty_cents is Option so files exported before the
+// surrender disposition option (field absent) can be told apart from
+// a recorded zero and backfilled on restore.
+records!(Entry, entries, player_id:i64, kind:String, amount_cents:i64, chips:i64,
+    surrendered_bounty_cents:Option<i64>, created_at:i64);
 records!(Finish, results, player_id:i64, alive:bool, finish_position:Option<i64>,
     payout_cents:i64, bounty_cents:i64, points:f64, eliminated_by_player_id:Option<i64>,
     busted_at:Option<i64>, seat:i64, head_cents:i64, bust_order:i64,
@@ -421,6 +425,17 @@ impl Event {
             {
                 return Err(bad("Invalid entry or duplicate buy-in"));
             }
+            if e.surrendered_bounty_cents.is_none() {
+                // Older export: the surrendered head was not recorded.
+                // Fixed bounties surrender exactly the standard head;
+                // progressive heads had grown by an unrecorded amount,
+                // so only the starting head value is restored.
+                e.surrendered_bounty_cents = Some(if e.kind == "surrender" {
+                    settings.bounty_cents
+                } else {
+                    0
+                });
+            }
             e.player_id = participant(e.player_id)?;
             e.save(conn, tid)?;
         }
@@ -718,7 +733,13 @@ fn validate_event(
             || (e.kind == "buyin" && !buyins.insert(e.player_id))
             || (e.kind == "rebuy" && !settings.rebuy_enabled)
             || (matches!(e.kind.as_str(), "reentry" | "surrender") && !settings.reentry_enabled)
+            || (e.kind == "surrender" && settings.options.mystery)
             || (e.kind == "addon" && !settings.addon_enabled)
+            || e.surrendered_bounty_cents.is_some_and(|v| {
+                !(0..=limits::MAX_AMOUNT_CENTS).contains(&v)
+                    || (e.kind != "surrender" && v != 0)
+                    || (v > 0 && settings.bounty_cents == 0)
+            })
         {
             return Err(bad("Invalid entry in file"));
         }
@@ -961,6 +982,74 @@ mod tests {
         let _ = finalize(State(dest.clone()), Path(1)).await.unwrap();
         let finished = file(&dest, "tournaments", Some(1));
         import_data(&app().lock_db(), read(&finished), true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_export_without_surrender_fields_imports_with_default() {
+        // Files exported before the surrender disposition option have
+        // no surrender_bounty in options and no surrendered amount on
+        // entries. They import with the prize-pool default and the
+        // surrendered head backfilled at the standard bounty value.
+        let from = app();
+        let _ = create_tournament(
+            State(from.clone()),
+            Json(
+                json!({"profile_id":1,"buyin_cents":10000,"bounty_cents":2500,
+                        "promo_cents":0,"reentry_enabled":true,
+                        "reentry_cost_cents":10000,"reentry_chips":25000}),
+            ),
+        )
+        .await
+        .unwrap();
+        for name in ["A", "B"] {
+            let _ = register_player(State(from.clone()), Path(1), Json(json!({"name":name})))
+                .await
+                .unwrap();
+        }
+        let _ = add_entry_endpoint(
+            State(from.clone()),
+            Path(1),
+            Json(json!({"player_id":2,"kind":"surrender"})),
+        )
+        .await
+        .unwrap();
+        let mut value: Value =
+            serde_json::from_slice(&file(&from, "tournaments", Some(1))).unwrap();
+        for profile in value["profiles"].as_array_mut().unwrap() {
+            profile["options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("surrender_bounty");
+        }
+        let event = &mut value["tournaments"][0];
+        event["tournament"]["options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("surrender_bounty");
+        for entry in event["entries"].as_array_mut().unwrap() {
+            entry
+                .as_object_mut()
+                .unwrap()
+                .remove("surrendered_bounty_cents");
+        }
+        let dest = app();
+        let db = dest.lock_db();
+        import_data(&db, read(&serde_json::to_vec(&value).unwrap()), true).unwrap();
+        let t = db::get_tournament(&db, 1).unwrap().unwrap();
+        assert_eq!(
+            t.settings.options.surrender_bounty,
+            db::SurrenderBounty::PrizePool
+        );
+        let state = state::state_for(&db, &t).unwrap();
+        // 3 entries: base prize 22500 + surrendered 2500; bounty
+        // 7500 - 2500.
+        assert_eq!(state["surrendered_bounty_cents"], 2500);
+        assert_eq!(state["prize_pool_cents"], 25_000);
+        assert_eq!(state["bounty_pool_cents"], 5_000);
+        // A bogus disposition in the file is rejected, not defaulted.
+        let mut bogus = value.clone();
+        bogus["tournaments"][0]["tournament"]["options"]["surrender_bounty"] = json!("house");
+        assert!(serde_json::from_value::<Archive>(bogus).is_err());
     }
 
     #[tokio::test]

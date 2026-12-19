@@ -466,7 +466,9 @@ fn christmas_pko_surrender_and_mystery_rejection() {
     assert_eq!(cents(&ann_state["bounty_cents"]), 1_200);
     assert_eq!(cents(&ann_state["head_cents"]), 3_600);
 
-    // Ben surrenders in the window: fresh stack, another entry in the pools.
+    // Ben surrenders in the window: fresh stack, another entry in the
+    // pools, and his $24 head moves to the prize pool (the seeded
+    // profile's default surrender disposition).
     server.post(
         &format!("/api/tournaments/{tid}/entries"),
         json!({ "player_id": ben, "kind": "surrender" }),
@@ -474,8 +476,8 @@ fn christmas_pko_surrender_and_mystery_rejection() {
     let state = server.state(tid);
     assert_eq!(state["total_entries"], 5);
     assert_eq!(state["surrenders"], 1);
-    assert_eq!(cents(&state["prize_pool_cents"]), 18_500);
-    assert_eq!(cents(&state["bounty_pool_cents"]), 12_000);
+    assert_eq!(cents(&state["prize_pool_cents"]), 20_900);
+    assert_eq!(cents(&state["bounty_pool_cents"]), 9_600);
     assert_eq!(cents(&state["promo_pool_cents"]), 19_500);
     let ben_state = player(&state, ben);
     assert_eq!(ben_state["entries"], 2);
@@ -483,7 +485,7 @@ fn christmas_pko_surrender_and_mystery_rejection() {
     assert_eq!(ben_state["chip_count"], 25_000);
 
     // Ann surrenders her grown head: it resets to the $24 base, and the
-    // surrendered head leaves play (bounty pool grows only by the new entry).
+    // surrendered $36 head joins Ben's in the prize pool.
     server.post(
         &format!("/api/tournaments/{tid}/entries"),
         json!({ "player_id": ann, "kind": "surrender" }),
@@ -495,7 +497,9 @@ fn christmas_pko_surrender_and_mystery_rejection() {
         1_200,
         "cash kept"
     );
-    assert_eq!(cents(&state["bounty_pool_cents"]), 14_400);
+    assert_eq!(cents(&state["surrendered_bounty_cents"]), 6_000);
+    assert_eq!(cents(&state["prize_pool_cents"]), 28_200);
+    assert_eq!(cents(&state["bounty_pool_cents"]), 8_400);
 
     // Outside the window, surrender is rejected.
     server.clock(tid, json!({ "action": "set_level", "level": 10 }));

@@ -91,6 +91,8 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
                     agg.entries(),
                     t.settings.bounty_cents,
                     t.settings.promo_cents,
+                    agg.surrendered_bounty_cents,
+                    t.settings.options.surrender_bounty,
                 );
                 recent.push(json!({
                     "id": t.id, "name": t.name, "game": t.settings.game,
@@ -473,6 +475,19 @@ fn tournament_structure(
     {
         if let Some(v) = body.get(key) {
             *value = v.clone();
+        }
+    }
+    // A partial options overlay inherits the surrender disposition
+    // from the defaults (profile / existing tournament) instead of
+    // silently resetting a legacy tournament to the new default.
+    if let Some(options) = body.get("options").and_then(Value::as_object) {
+        if !options.contains_key("surrender_bounty") {
+            if let Some(target) = settings.get_mut("options").and_then(Value::as_object_mut) {
+                target.insert(
+                    "surrender_bounty".into(),
+                    json!(defaults.options.surrender_bounty),
+                );
+            }
         }
     }
     let s: Settings = serde_json::from_value(settings).map_err(|e| bad(e.to_string()))?;
@@ -1711,8 +1726,10 @@ fn add_entry(
     kind: &str,
     amount_cents: i64,
     chips: i64,
+    surrendered_bounty_cents: i64,
 ) -> Result<(), ApiError> {
     if !(0..=limits::MAX_AMOUNT_CENTS).contains(&amount_cents)
+        || surrendered_bounty_cents < 0
         || !(-limits::MAX_CHIPS..=limits::MAX_CHIPS).contains(&chips)
     {
         return Err(bad("Entry amount or chips out of range"));
@@ -1728,14 +1745,16 @@ fn add_entry(
         return Err(conflict("Tournament entry limit reached"));
     }
     conn.execute(
-        "INSERT INTO entries (tournament_id, player_id, kind, amount_cents, chips, created_at) \
-         VALUES (?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO entries (tournament_id, player_id, kind, amount_cents, chips, \
+                              surrendered_bounty_cents, created_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
             tournament_id,
             player_id,
             kind,
             amount_cents,
             chips,
+            surrendered_bounty_cents,
             db::now_secs()
         ],
     )
@@ -1852,6 +1871,7 @@ pub async fn register_player(
             "buyin",
             t.settings.buyin_cents,
             t.settings.starting_stack,
+            0,
         )?;
         desk::balance(&conn, id, t.settings.options.seats_per_table, false)?;
         conn.commit()?;
@@ -1930,6 +1950,7 @@ pub async fn add_entry_endpoint(
                     "rebuy",
                     s.rebuy_cost_cents,
                     s.rebuy_chips,
+                    0,
                 )?;
                 refresh_chip_count(&conn, id, player_id, s.rebuy_chips)?;
             }
@@ -1957,6 +1978,7 @@ pub async fn add_entry_endpoint(
                     "reentry",
                     s.reentry_cost_cents,
                     s.reentry_chips,
+                    0,
                 )?;
                 conn.execute("UPDATE results SET finish_position=finish_position+1 WHERE tournament_id=?1 AND busted_at IS NOT NULL AND finish_position < (SELECT finish_position FROM results WHERE tournament_id=?1 AND player_id=?2)",params![id,player_id])?;
                 conn.execute(
@@ -1978,9 +2000,10 @@ pub async fn add_entry_endpoint(
                 // points. The old stack leaves play: the entry records
                 // the net chip change, assuming the surrendered stack
                 // was a starting stack (recorded chip counts refine
-                // this). A progressive bounty resets to the starting
-                // head value; the surrendered head value leaves play
-                // with the old stack.
+                // this). The bounty head resets to the starting value;
+                // the surrendered head value is recorded on the entry
+                // and disposed of per the tournament's surrender_bounty
+                // option (prize pool / winner / removed).
                 if !s.reentry_enabled {
                     return Err(conflict("re-entries are not enabled in this tournament"));
                 }
@@ -2005,18 +2028,28 @@ pub async fn add_entry_endpoint(
                 // The surrendered stack leaves play. Use the recorded
                 // chip count when there is one; otherwise assume a
                 // starting stack. The entry records the net chip change.
-                let recorded: i64 = conn
+                let (recorded, head_cents): (i64, i64) = conn
                     .query_row(
-                        "SELECT chip_count FROM results \
+                        "SELECT chip_count, head_cents FROM results \
                          WHERE tournament_id = ?1 AND player_id = ?2",
                         params![id, player_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .map_err(|e| internal(e.into()))?;
                 let surrendered = if recorded > 0 {
                     recorded
                 } else {
                     s.starting_stack
+                };
+                // Fixed bounties surrender the standard head;
+                // progressive bounties surrender the grown head.
+                let surrendered_bounty = if s.options.progressive {
+                    if head_cents < 0 {
+                        return Err(conflict("player's bounty head is negative"));
+                    }
+                    head_cents
+                } else {
+                    s.bounty_cents
                 };
                 add_entry(
                     &conn,
@@ -2025,6 +2058,7 @@ pub async fn add_entry_endpoint(
                     "surrender",
                     s.reentry_cost_cents,
                     s.reentry_chips.saturating_sub(surrendered),
+                    surrendered_bounty,
                 )?;
                 conn.execute(
                     "UPDATE results SET head_cents=?1, chip_count=?2 \
@@ -2050,6 +2084,7 @@ pub async fn add_entry_endpoint(
                     "addon",
                     s.addon_cost_cents,
                     s.addon_chips,
+                    0,
                 )?;
                 refresh_chip_count(&conn, id, player_id, s.addon_chips)?;
             }
@@ -2362,9 +2397,9 @@ pub async fn set_finish(
 /// Everything is validated and computed before any row is written, and
 /// the caller owns the transaction: a rejected finalize (or deal-apply)
 /// leaves the tournament exactly as it was. Conservation is asserted,
-/// not assumed: prize payouts sum to the prize pool, and bounty
-/// payouts sum to the bounty pool except for progressive surrendered
-/// heads, which leave play by design.
+/// not assumed: prize payouts sum to the prize pool and bounty
+/// payouts sum to the bounty pool, both already adjusted for the
+/// tournament's surrender_bounty disposition.
 fn finalize_tournament(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError> {
     let tx = conn.unchecked_transaction()?;
     finalize_in_tx(&tx, t)?;
@@ -2446,6 +2481,8 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
         agg.entries(),
         t.settings.bounty_cents,
         t.settings.promo_cents,
+        agg.surrendered_bounty_cents,
+        t.settings.options.surrender_bounty,
     );
     if prize_pool < 0 {
         return Err(conflict(
@@ -2516,7 +2553,7 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
             .map_err(|e| internal(e.into()))?
     };
     let events_total: i128 = bounty_won.values().map(|v| *v as i128).sum();
-    if events_total < 0 || events_total > bounty_pool as i128 {
+    if bounty_pool < 0 || events_total < 0 || events_total > bounty_pool as i128 {
         return Err(conflict(
             "recorded bounty payouts exceed the bounty pool; refusing to invent money",
         ));
@@ -2539,8 +2576,10 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
             .checked_add(final_envelope)
             .ok_or_else(|| conflict("bounty total is too large"))?;
     } else if t.settings.options.progressive {
-        // Winner collects their own head. Surrendered heads left play
-        // by design, so the bounty total may be under the pool.
+        // Winner collects their own head. In `winner` mode they also
+        // collect every surrendered head; in the other modes those
+        // heads already left the bounty pool (prize pool / removed),
+        // which the adjusted bounty_pool reflects.
         let head = results
             .iter()
             .find(|r| r.0 == winner)
@@ -2549,15 +2588,22 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
         if head < 0 {
             return Err(conflict("winner's bounty head is negative"));
         }
+        let surrendered = match t.settings.options.surrender_bounty {
+            db::SurrenderBounty::Winner => agg.surrendered_bounty_cents,
+            _ => 0,
+        };
         let total = bounty_won.entry(winner).or_default();
         *total = total
             .checked_add(head)
+            .and_then(|v| v.checked_add(surrendered))
             .ok_or_else(|| conflict("bounty total is too large"))?;
     } else if t.settings.bounty_cents > 0 {
         // Fixed bounty: the winner collects their own head plus any
-        // unclaimed heads (no-hunter busts, manual finishes, surrendered
-        // stacks), so the displayed bounty pool always pays out in full
-        // instead of the house silently keeping the last head.
+        // unclaimed heads (no-hunter busts, manual finishes), so the
+        // displayed bounty pool always pays out in full instead of
+        // the house silently keeping the last head. Surrendered heads
+        // are in that unclaimed remainder only in `winner` mode; the
+        // adjusted bounty_pool already excludes them otherwise.
         let unclaimed = bounty_pool as i128 - events_total;
         let total = bounty_won.entry(winner).or_default();
         *total = (*total as i128 + unclaimed) as i64;
@@ -2663,6 +2709,8 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
         agg.entries(),
         t.settings.bounty_cents,
         t.settings.promo_cents,
+        agg.surrendered_bounty_cents,
+        t.settings.options.surrender_bounty,
     );
     if prize_pool < 0 {
         return Err(conflict(
@@ -3191,8 +3239,12 @@ mod tests {
         assert_eq!(after["total_entries"], 4);
         assert_eq!(after["surrenders"], 1);
         // Each entry funds $37 prize + $39 promos; chips unchanged
-        // (fresh 25k replaces an assumed 25k surrendered stack).
-        assert_eq!(after["prize_pool_cents"], 4 * 3700);
+        // (fresh 25k replaces an assumed 25k surrendered stack). The
+        // seeded profile defaults to prize_pool disposition, so B's
+        // grown $36 head moves from the bounty pool to the prize pool.
+        assert_eq!(after["surrendered_bounty_cents"], 3600);
+        assert_eq!(after["prize_pool_cents"], 4 * 3700 + 3600);
+        assert_eq!(after["bounty_pool_cents"], 4 * 2400 - 3600);
         assert_eq!(after["promo_pool_cents"], 4 * 3900);
         assert_eq!(after["total_chips"], 3 * 25000);
         // Busted players cannot surrender.
@@ -3203,6 +3255,74 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn surrender_bounty_disposition_modes_conserve_money() {
+        // Every mode x fixed/progressive: live pools reflect the
+        // disposition immediately and finalize pays out exactly the
+        // displayed pools.
+        for mode in ["prize_pool", "winner", "removed"] {
+            for progressive in [false, true] {
+                let app = app();
+                let id = create(
+                    &app,
+                    json!({"profile_id":1,"buyin_cents":10000,"bounty_cents":2500,
+                           "promo_cents":0,"reentry_enabled":true,
+                           "reentry_cost_cents":10000,"reentry_chips":25000,
+                           "options":{"progressive":progressive,
+                                      "surrender_bounty":mode}}),
+                )
+                .await;
+                for name in ["A", "B", "C"] {
+                    let _ = register(&app, id, name).await.unwrap();
+                }
+                // B busts C, then surrenders. Progressive: B's head has
+                // grown to 3750; fixed: the standard 2500 head.
+                bust(&app, id, 3, 2).await;
+                let Json(after) = add_entry_endpoint(
+                    State(app.clone()),
+                    Path(id),
+                    Json(json!({"player_id":2,"kind":"surrender"})),
+                )
+                .await
+                .unwrap();
+                let surrendered = if progressive { 3750 } else { 2500 };
+                // 4 entries x $100: base prize 30000, base bounty 10000.
+                let prize = 30000 + if mode == "prize_pool" { surrendered } else { 0 };
+                let bounty = 10000 - if mode == "winner" { 0 } else { surrendered };
+                assert_eq!(
+                    after["surrendered_bounty_cents"], surrendered,
+                    "{mode} prog={progressive}"
+                );
+                assert_eq!(
+                    after["prize_pool_cents"], prize,
+                    "{mode} prog={progressive}"
+                );
+                assert_eq!(
+                    after["bounty_pool_cents"], bounty,
+                    "{mode} prog={progressive}"
+                );
+                assert_eq!(after["options"]["surrender_bounty"], mode);
+                // A busts B and wins.
+                bust(&app, id, 2, 1).await;
+                let done = finalize(State(app.clone()), Path(id)).await.unwrap().0;
+                let sum = |field: &str| {
+                    done["players"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| p[field].as_i64().unwrap())
+                        .sum::<i64>()
+                };
+                assert_eq!(sum("payout_cents"), prize, "{mode} prog={progressive}");
+                assert_eq!(sum("bounty_cents"), bounty, "{mode} prog={progressive}");
+            }
+        }
+        // Invalid disposition values are rejected at the API boundary.
+        let body = json!({"levels":[{"big_blind":100,"duration_secs":1200}],
+            "options":{"surrender_bounty":"house"}});
+        assert!(tournament_structure(&body, Settings::default(), vec![]).is_err());
     }
 
     #[tokio::test]
@@ -4286,10 +4406,12 @@ mod tests {
             let app = app();
             let bounty = [0, 2500, 1000][(rng() % 3) as usize];
             let promo = [0, 500][(rng() % 2) as usize];
+            let mode = ["prize_pool", "winner", "removed"][case % 3];
             let id = create(
                 &app,
                 json!({"profile_id":1,"buyin_cents":10000,"bounty_cents":bounty,
                        "promo_cents":promo,"reentry_enabled":true,
+                       "options":{"surrender_bounty":mode},
                        "reentry_cost_cents":10000,"reentry_chips":25000,
                        "rebuy_enabled":true,"rebuy_cost_cents":5000,
                        "rebuy_chips":10000,"addon_enabled":true,
@@ -4386,10 +4508,18 @@ mod tests {
                 before["bounty_pool_cents"].as_i64().unwrap(),
                 "case {case}: bounty pool"
             );
+            // Removed-mode surrendered heads leave play; every other
+            // cent collected is in exactly one displayed pool.
+            let removed = if mode == "removed" {
+                before["surrendered_bounty_cents"].as_i64().unwrap()
+            } else {
+                0
+            };
             assert_eq!(
                 before["prize_pool_cents"].as_i64().unwrap()
                     + before["bounty_pool_cents"].as_i64().unwrap()
-                    + before["promo_pool_cents"].as_i64().unwrap(),
+                    + before["promo_pool_cents"].as_i64().unwrap()
+                    + removed,
                 collected,
                 "case {case}: pools = collected"
             );

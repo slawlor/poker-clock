@@ -82,6 +82,10 @@ pub fn open(path: &str) -> Result<Connection> {
         }
         tx.pragma_update(None, "user_version", 3)?;
     }
+    if version < 4 {
+        migrate_surrender_bounty(&tx)?;
+        tx.pragma_update(None, "user_version", 4)?;
+    }
     tx.commit()?;
     if path != ":memory:" {
         // WAL/SHM sidecars appeared during migration; tighten them too.
@@ -274,6 +278,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         add_column_if_missing(conn, "results", col)?;
     }
     add_column_if_missing(conn, "bounty_events", "carried_cents")?;
+    add_column_if_missing(conn, "entries", "surrendered_bounty_cents")?;
     add_column_if_missing(conn, "tournaments", "arrival_revision")?;
     add_column_if_missing(conn, "tournaments", "hand_for_hand")?;
     add_column_if_missing(conn, "tournaments", "h4h_hands")?;
@@ -342,11 +347,35 @@ pub struct Level {
     pub is_break: bool,
 }
 
+/// What happens to a surrendered player's bounty head value when
+/// they surrender-and-re-enter. Recorded per surrender entry
+/// (`entries.surrendered_bounty_cents`) so pool displays and finalize
+/// conserve money exactly in every mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SurrenderBounty {
+    /// Added to the prize pool (the house default for new games).
+    #[default]
+    PrizePool,
+    /// Stays in the bounty pool as unclaimed; the winner collects it
+    /// at finalize (pre-option fixed-bounty behaviour).
+    Winner,
+    /// Leaves play; the bounty pool shrinks by the surrendered head
+    /// (pre-option progressive behaviour).
+    Removed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub progressive: bool,
     pub mystery: bool,
+    /// Disposition of the bounty head on surrender-and-re-enter.
+    /// Absent in older profiles/exports: defaults to the prize pool.
+    /// (Pre-existing tournaments are migrated explicitly in
+    /// `migrate_surrender_bounty` to preserve their old behaviour.)
+    #[serde(default)]
+    pub surrender_bounty: SurrenderBounty,
     pub mystery_prizes_cents: Vec<i64>,
     pub seats_per_table: usize,
     pub brand: String,
@@ -395,6 +424,7 @@ impl Default for Options {
         Self {
             progressive: false,
             mystery: false,
+            surrender_bounty: SurrenderBounty::PrizePool,
             mystery_prizes_cents: Vec::new(),
             seats_per_table: 0,
             brand: String::new(),
@@ -788,6 +818,58 @@ pub fn list_live_tournaments(conn: &Connection) -> Result<Vec<Tournament>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Pre-option tournaments keep the behaviour they started under:
+/// fixed-bounty surrendered heads went to the winner, progressive
+/// heads left play. Stamp that choice into their options JSON so an
+/// in-flight (or finished) game never silently changes disposition.
+/// Profiles are left unstamped: they only seed future tournaments,
+/// which get the new prize-pool default.
+///
+/// Fixed-bounty surrender entries are backfilled with the exact head
+/// value (the fixed bounty). Progressive surrendered heads were
+/// never recorded and cannot be reconstructed exactly, so those rows
+/// stay 0: in `removed` mode the displays/finalize match the old
+/// behaviour, and switching such a tournament to another mode only
+/// applies to surrenders recorded from then on.
+fn migrate_surrender_bounty(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT id, options FROM tournaments")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (id, options) in rows {
+        let mut value: Value = serde_json::from_str(&options).unwrap_or_else(|_| json!({}));
+        let Some(obj) = value.as_object_mut() else {
+            continue;
+        };
+        if obj.contains_key("surrender_bounty") {
+            continue;
+        }
+        let progressive = obj
+            .get("progressive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        obj.insert(
+            "surrender_bounty".into(),
+            json!(if progressive { "removed" } else { "winner" }),
+        );
+        conn.execute(
+            "UPDATE tournaments SET options = ?1 WHERE id = ?2",
+            params![value.to_string(), id],
+        )?;
+        if !progressive {
+            conn.execute(
+                "UPDATE entries SET surrendered_bounty_cents = \
+                     (SELECT bounty_cents FROM tournaments WHERE id = ?1) \
+                 WHERE tournament_id = ?1 AND kind = 'surrender' \
+                   AND surrendered_bounty_cents = 0",
+                params![id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Built-in tournament templates
 // ---------------------------------------------------------------------------
@@ -1127,6 +1209,75 @@ mod tests {
     }
 
     #[test]
+    fn surrender_bounty_migration_preserves_legacy_tournaments() {
+        let conn = open(":memory:").unwrap();
+        // Pre-option tournaments: fixed (no progressive flag) and
+        // progressive, each with a surrender entry already recorded.
+        for (name, options) in [("Fixed", "{}"), ("Progressive", "{\"progressive\":true}")] {
+            conn.execute(
+                "INSERT INTO tournaments (name, bounty_cents, options, created_at) \
+                 VALUES (?1, 2500, ?2, 1)",
+                params![name, options],
+            )
+            .unwrap();
+            let tid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO players (name, created_at) VALUES (?1, 1)",
+                params![name],
+            )
+            .unwrap();
+            let pid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO entries (tournament_id, player_id, kind, amount_cents, chips, created_at) \
+                 VALUES (?1, ?2, 'surrender', 10000, 0, 1)",
+                params![tid, pid],
+            )
+            .unwrap();
+        }
+        migrate_surrender_bounty(&conn).unwrap();
+        let tournaments = list_tournaments(&conn).unwrap();
+        let fixed = tournaments.iter().find(|t| t.name == "Fixed").unwrap();
+        let progressive = tournaments
+            .iter()
+            .find(|t| t.name == "Progressive")
+            .unwrap();
+        // Legacy behaviour preserved, not the new prize-pool default.
+        assert_eq!(
+            fixed.settings.options.surrender_bounty,
+            SurrenderBounty::Winner
+        );
+        assert_eq!(
+            progressive.settings.options.surrender_bounty,
+            SurrenderBounty::Removed
+        );
+        // Fixed surrender backfilled exactly; progressive head was
+        // never recorded and stays 0.
+        let backfilled: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT surrendered_bounty_cents FROM entries ORDER BY tournament_id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(backfilled, [2500, 0]);
+        // Idempotent: a second run changes nothing.
+        migrate_surrender_bounty(&conn).unwrap();
+        assert_eq!(
+            list_tournaments(&conn)
+                .unwrap()
+                .iter()
+                .find(|t| t.name == "Fixed")
+                .unwrap()
+                .settings
+                .options
+                .surrender_bounty,
+            SurrenderBounty::Winner
+        );
+    }
+
+    #[test]
     fn seed_profiles_match_defaults() {
         let conn = open(":memory:").unwrap();
         let profiles = list_profiles(&conn).unwrap();
@@ -1158,6 +1309,10 @@ mod tests {
             ),
         ];
         assert_eq!(profiles.len(), expected.len());
+        // Seeded profiles default surrendered bounties to the prize pool.
+        assert!(profiles
+            .iter()
+            .all(|p| p.settings.options.surrender_bounty == SurrenderBounty::PrizePool));
         for (name, game, buyin, bounty, promo, stack) in expected {
             let p = by_name(name);
             let s = &p.settings;
