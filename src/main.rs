@@ -142,11 +142,8 @@ async fn main() -> anyhow::Result<()> {
     // rotates the epoch and deletes stored sessions — which is why
     // this loads after the session store has migrated.
     let secret = auth::server_secret(db_path)?;
-    let admin_auth = auth::AdminAuth::load(
-        &conn,
-        args.admin_pin.filter(|pin| !pin.is_empty()),
-        &secret,
-    )?;
+    let admin_auth =
+        auth::AdminAuth::load(&conn, args.admin_pin.filter(|pin| !pin.is_empty()), &secret)?;
     let app_state = AppState::builder()
         .db(conn)
         .auth(std::sync::Arc::new(admin_auth))

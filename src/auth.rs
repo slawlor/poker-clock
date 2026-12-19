@@ -158,12 +158,14 @@ pub fn server_secret(database_path: &str) -> anyhow::Result<Vec<u8>> {
     let path = format!("{database_path}.secret");
     match std::fs::read_to_string(&path) {
         Ok(text) => {
-            let secret = unhex(text.trim()).filter(|s| s.len() >= 16).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{path} is not a valid server secret; delete it to regenerate \
+            let secret = unhex(text.trim())
+                .filter(|s| s.len() >= 16)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{path} is not a valid server secret; delete it to regenerate \
                      (this signs every device out)"
-                )
-            })?;
+                    )
+                })?;
             tighten_file(&path);
             Ok(secret)
         }
@@ -228,7 +230,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     (0..text.len())
@@ -528,7 +530,7 @@ mod tests {
         let verifier: String = conn
             .query_row("SELECT pin_verifier FROM auth_state", [], |r| r.get(0))
             .unwrap();
-        let bare = hex(&Sha256::digest(b"poker-clock admin pin\04242"));
+        let bare = hex(&Sha256::digest(b"poker-clock admin pin\x004242"));
         assert_ne!(verifier, bare);
         assert_ne!(verifier, hex(&Sha256::digest(b"4242")));
         // Rotating the PIN rotates the epoch...
@@ -563,16 +565,37 @@ mod tests {
 
     #[test]
     fn origin_must_match_host() {
-        assert!(origin_matches_host("http://192.168.1.5:3001", "192.168.1.5:3001"));
-        assert!(origin_matches_host("https://clock.local:3000", "clock.local:3000"));
+        assert!(origin_matches_host(
+            "http://192.168.1.5:3001",
+            "192.168.1.5:3001"
+        ));
+        assert!(origin_matches_host(
+            "https://clock.local:3000",
+            "clock.local:3000"
+        ));
         assert!(origin_matches_host("https://clock.local", "clock.local"));
-        assert!(origin_matches_host("https://clock.local", "clock.local:443"));
+        assert!(origin_matches_host(
+            "https://clock.local",
+            "clock.local:443"
+        ));
         assert!(origin_matches_host("http://[::1]:3000", "[::1]:3000"));
         // Cross-site, same-site-other-port, and sibling subdomain.
-        assert!(!origin_matches_host("https://evil.example", "192.168.1.5:3000"));
-        assert!(!origin_matches_host("http://192.168.1.5:9999", "192.168.1.5:3000"));
-        assert!(!origin_matches_host("https://evil.clock.local:3000", "clock.local:3000"));
+        assert!(!origin_matches_host(
+            "https://evil.example",
+            "192.168.1.5:3000"
+        ));
+        assert!(!origin_matches_host(
+            "http://192.168.1.5:9999",
+            "192.168.1.5:3000"
+        ));
+        assert!(!origin_matches_host(
+            "https://evil.clock.local:3000",
+            "clock.local:3000"
+        ));
         assert!(!origin_matches_host("null", "clock.local:3000"));
-        assert!(!origin_matches_host("https://clock.local@evil.example", "clock.local"));
+        assert!(!origin_matches_host(
+            "https://clock.local@evil.example",
+            "clock.local"
+        ));
     }
 }

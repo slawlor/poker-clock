@@ -441,7 +441,10 @@ fn validate_payout_structure(value: &Value) -> Result<(), ApiError> {
     let obj = value
         .as_object()
         .ok_or_else(|| bad("payout_structure must be an object"))?;
-    if obj.keys().any(|k| !matches!(k.as_str(), "mode" | "percents")) {
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "mode" | "percents"))
+    {
         return Err(bad("payout_structure has unknown fields"));
     }
     let mode = match obj.get("mode") {
@@ -450,9 +453,7 @@ fn validate_payout_structure(value: &Value) -> Result<(), ApiError> {
         Some(_) => return Err(bad("payout_structure.mode must be \"auto\" or \"custom\"")),
     };
     match obj.get("percents") {
-        None if mode == "custom" => {
-            Err(bad("custom payout_structure needs a percents list"))
-        }
+        None if mode == "custom" => Err(bad("custom payout_structure needs a percents list")),
         None => Ok(()),
         Some(percents) => {
             let percents = percents
@@ -465,9 +466,10 @@ fn validate_payout_structure(value: &Value) -> Result<(), ApiError> {
             }
             let mut sum = 0.0;
             for percent in percents {
-                let percent = percent.as_f64().filter(|p| p.is_finite()).ok_or_else(|| {
-                    bad("payout_structure.percents must be a list of numbers")
-                })?;
+                let percent = percent
+                    .as_f64()
+                    .filter(|p| p.is_finite())
+                    .ok_or_else(|| bad("payout_structure.percents must be a list of numbers"))?;
                 if !(0.0..=100.0).contains(&percent) {
                     return Err(bad("payout percentages must be between 0 and 100"));
                 }
@@ -534,9 +536,7 @@ fn validate_points_formula(value: &Value) -> Result<(), ApiError> {
                 .as_array()
                 .ok_or_else(|| bad("points_formula.points must be a list of numbers"))?;
             if points.is_empty() || points.len() > 100 {
-                return Err(bad(
-                    "points_formula.points needs between 1 and 100 places",
-                ));
+                return Err(bad("points_formula.points needs between 1 and 100 places"));
             }
             if points.iter().any(|p| {
                 !matches!(p.as_f64().filter(|n| n.is_finite()), Some(n) if (0.0..=1_000_000.0).contains(&n))

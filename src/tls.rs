@@ -108,12 +108,8 @@ pub async fn setup(
             cert_path.display()
         );
     }
-    let cert_pem = certificates_only_pem(&raw_pem).ok_or_else(|| {
-        anyhow::anyhow!(
-            "no CERTIFICATE block found in {}",
-            cert_path.display()
-        )
-    })?;
+    let cert_pem = certificates_only_pem(&raw_pem)
+        .ok_or_else(|| anyhow::anyhow!("no CERTIFICATE block found in {}", cert_path.display()))?;
     if generated && !cert_has_name_constraints(&cert_pem) {
         // Certificates generated before name constraints were added
         // are unconstrained CAs on every device that trusts them.
@@ -324,7 +320,10 @@ pub fn certificates_only_pem(pem: &str) -> Option<String> {
     while let Some(start) = rest.find(BEGIN) {
         let after = &rest[start + BEGIN.len()..];
         let end = after.find(END)?;
-        let body: String = after[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        let body: String = after[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         let der = crate::api::branding::base64_decode(&body)?;
         out.push_str(BEGIN);
         out.push('\n');

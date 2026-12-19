@@ -1456,11 +1456,7 @@ fn player_contact_details_require_admin_and_csrf_guard_blocks_cross_origin() {
         "application/json",
     );
     assert_eq!(status, 200);
-    let cookie = headers["set-cookie"]
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let cookie = headers["set-cookie"].split(';').next().unwrap().to_string();
     server.cookie = Some(cookie.clone());
     let created = server.post(
         "/api/players",
@@ -1507,15 +1503,9 @@ fn player_contact_details_require_admin_and_csrf_guard_blocks_cross_origin() {
     // refused even for body-less mutations (duplicate, logout)...
     let host = format!("127.0.0.1:{}", server.port);
     for extra in [
-        vec![
-            ("Host", host.as_str()),
-            ("Origin", "https://evil.example"),
-        ],
+        vec![("Host", host.as_str()), ("Origin", "https://evil.example")],
         // Same host, different port = same-site attacker service.
-        vec![
-            ("Host", host.as_str()),
-            ("Origin", "http://127.0.0.1:9999"),
-        ],
+        vec![("Host", host.as_str()), ("Origin", "http://127.0.0.1:9999")],
         vec![("Host", host.as_str()), ("Sec-Fetch-Site", "cross-site")],
         vec![("Host", host.as_str()), ("Sec-Fetch-Site", "same-site")],
     ] {
