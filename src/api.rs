@@ -169,13 +169,11 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
             )
             .ok();
         if let Some(latest_id) = latest {
-            let before = season_standings_excluding(&conn, s.id, Some(latest_id))
-                .map_err(internal)?;
+            let before =
+                season_standings_excluding(&conn, s.id, Some(latest_id)).map_err(internal)?;
             let prev_rank: HashMap<i64, i64> = before
                 .iter()
-                .filter_map(|row| {
-                    Some((row["player_id"].as_i64()?, row["rank"].as_i64()?))
-                })
+                .filter_map(|row| Some((row["player_id"].as_i64()?, row["rank"].as_i64()?)))
                 .collect();
             for row in standings.iter_mut() {
                 let movement = row["player_id"]
