@@ -398,6 +398,125 @@ fn validate_appearance(options: &db::Options) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Validate the untyped `payout_structure` JSON. It is stored verbatim
+/// and later rendered on the public structure sheet, so anything that
+/// is not a plain number must never reach the database (stored XSS
+/// via a crafted import file). Custom percents are percentages by
+/// place: finite, 0–100 each, at least one positive, summing to at
+/// most 100 (the payout math normalizes a smaller sum to 100).
+fn validate_payout_structure(value: &Value) -> Result<(), ApiError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| bad("payout_structure must be an object"))?;
+    if obj.keys().any(|k| !matches!(k.as_str(), "mode" | "percents")) {
+        return Err(bad("payout_structure has unknown fields"));
+    }
+    let mode = match obj.get("mode") {
+        None => "auto",
+        Some(Value::String(mode)) if matches!(mode.as_str(), "auto" | "custom") => mode.as_str(),
+        Some(_) => return Err(bad("payout_structure.mode must be \"auto\" or \"custom\"")),
+    };
+    match obj.get("percents") {
+        None if mode == "custom" => {
+            Err(bad("custom payout_structure needs a percents list"))
+        }
+        None => Ok(()),
+        Some(percents) => {
+            let percents = percents
+                .as_array()
+                .ok_or_else(|| bad("payout_structure.percents must be a list of numbers"))?;
+            if percents.is_empty() || percents.len() > 100 {
+                return Err(bad(
+                    "payout_structure.percents needs between 1 and 100 places",
+                ));
+            }
+            let mut sum = 0.0;
+            for percent in percents {
+                let percent = percent.as_f64().filter(|p| p.is_finite()).ok_or_else(|| {
+                    bad("payout_structure.percents must be a list of numbers")
+                })?;
+                if !(0.0..=100.0).contains(&percent) {
+                    return Err(bad("payout percentages must be between 0 and 100"));
+                }
+                sum += percent;
+            }
+            if sum <= 0.0 || sum > 100.0 + 1e-9 {
+                return Err(bad(
+                    "payout percentages must add up to more than 0 and at most 100",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validate the untyped `points_formula` JSON the same way: a known
+/// `type` and finite, non-negative numeric parameters only. The cap
+/// keeps points arithmetic finite (a huge `base` used to produce
+/// infinite points that serialized as JSON null).
+fn validate_points_formula(value: &Value) -> Result<(), ApiError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| bad("points_formula must be an object"))?;
+    if obj.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "type" | "participation" | "base" | "points" | "first" | "decay"
+        )
+    }) {
+        return Err(bad("points_formula has unknown fields"));
+    }
+    let kind = match obj.get("type") {
+        None => "sqrt",
+        Some(Value::String(kind))
+            if matches!(kind.as_str(), "sqrt" | "inverse" | "table" | "linear") =>
+        {
+            kind.as_str()
+        }
+        Some(_) => {
+            return Err(bad(
+                "points_formula.type must be \"sqrt\", \"inverse\", \"table\" or \"linear\"",
+            ))
+        }
+    };
+    let number = |key: &str| -> Result<(), ApiError> {
+        match obj.get(key) {
+            None => Ok(()),
+            Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+                Some(n) if (0.0..=1_000_000.0).contains(&n) => Ok(()),
+                _ => Err(bad(format!(
+                    "points_formula.{key} must be a number between 0 and 1000000"
+                ))),
+            },
+        }
+    };
+    for key in ["participation", "base", "first", "decay"] {
+        number(key)?;
+    }
+    match obj.get("points") {
+        None if kind == "table" => Err(bad("table points_formula needs a points list")),
+        None => Ok(()),
+        Some(points) => {
+            let points = points
+                .as_array()
+                .ok_or_else(|| bad("points_formula.points must be a list of numbers"))?;
+            if points.is_empty() || points.len() > 100 {
+                return Err(bad(
+                    "points_formula.points needs between 1 and 100 places",
+                ));
+            }
+            if points.iter().any(|p| {
+                !matches!(p.as_f64().filter(|n| n.is_finite()), Some(n) if (0.0..=1_000_000.0).contains(&n))
+            }) {
+                return Err(bad(
+                    "points_formula.points must be numbers between 0 and 1000000",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn tournament_structure(
     body: &Value,
     defaults: Settings,
@@ -411,6 +530,8 @@ fn tournament_structure(
         }
     }
     let s: Settings = serde_json::from_value(settings).map_err(|e| bad(e.to_string()))?;
+    validate_payout_structure(&s.payout_structure)?;
+    validate_points_formula(&s.points_formula)?;
     if [
         s.buyin_cents,
         s.starting_stack,
@@ -660,7 +781,10 @@ fn write_season(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
         .to_string();
     let points_formula = match body.get("points_formula") {
         Some(Value::Null) | None => None,
-        Some(v) => Some(v.to_string()),
+        Some(v) => {
+            validate_points_formula(v)?;
+            Some(v.to_string())
+        }
     };
     let best_n = body
         .get("best_n_results")
@@ -875,10 +999,22 @@ pub async fn get_standings(State(state): State<AppState>, Path(id): Path<i64>) -
 // ---------------------------------------------------------------------------
 
 fn csv_field(value: &str) -> String {
+    // Formula injection: a player named "=2+5+cmd|…" or "@SUM(…)" must
+    // not become a live formula when the CSV is opened in a
+    // spreadsheet. Prefixing a single quote forces text, mirroring
+    // the client-side player CSV in admin_data.html. Leading
+    // whitespace/tab/CR are stripped by some importers before they
+    // check for a formula, so look past them too.
+    let trimmed = value.trim_start_matches([' ', '\t', '\r', '\n']);
+    let value = if trimmed.starts_with(['=', '+', '-', '@', '|', '%']) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    };
     if value.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
-        value.to_string()
+        value
     }
 }
 
@@ -2389,6 +2525,71 @@ mod tests {
     }
 
     #[test]
+    fn payout_and_points_configs_are_validated() {
+        // A2: string percents were stored verbatim and rendered
+        // unescaped on the public structure sheet (stored XSS).
+        for bad_payout in [
+            json!({"mode":"custom","percents":["<img src=x onerror=alert(1)>",50]}),
+            json!({"mode":"custom","percents":[-50,-50]}),
+            json!({"mode":"custom","percents":[0,0]}),
+            json!({"mode":"custom","percents":[60,60]}),
+            json!({"mode":"custom","percents":[]}),
+            json!({"mode":"custom"}),
+            json!({"mode":"winner-take-all"}),
+            json!({"mode":"custom","percents":[50,50],"extra":1}),
+            json!("custom"),
+        ] {
+            assert!(
+                validate_payout_structure(&bad_payout).is_err(),
+                "{bad_payout}"
+            );
+        }
+        for good_payout in [
+            json!({"mode":"auto"}),
+            json!({"mode":"custom","percents":[50,30,20]}),
+            json!({"mode":"custom","percents":[65,35]}),
+            json!({"mode":"custom","percents":[100]}),
+        ] {
+            assert!(
+                validate_payout_structure(&good_payout).is_ok(),
+                "{good_payout}"
+            );
+        }
+        for bad_points in [
+            json!({"type":"sqrt","base":"<script>"}),
+            json!({"type":"sqrt","base":1.5e308}),
+            json!({"type":"linear","first":50,"decay":-5}),
+            json!({"type":"table","points":[-100,50]}),
+            json!({"type":"table"}),
+            json!({"type":"exponential"}),
+            json!({"type":"inverse","participation":-5}),
+        ] {
+            assert!(
+                validate_points_formula(&bad_points).is_err(),
+                "{bad_points}"
+            );
+        }
+        for good_points in [
+            json!({"type":"sqrt","base":10,"participation":1}),
+            json!({"type":"inverse","participation":1}),
+            json!({"type":"table","points":[100,70,50],"participation":1}),
+            json!({"type":"linear","first":50,"decay":5,"participation":1}),
+        ] {
+            assert!(
+                validate_points_formula(&good_points).is_ok(),
+                "{good_points}"
+            );
+        }
+        // And the validation is wired into the shared structure path
+        // used by profiles, tournaments and imports.
+        let body = json!({
+            "levels":[{"big_blind":100,"duration_secs":1200}],
+            "payout_structure":{"mode":"custom","percents":["<svg onload=alert(1)>"]}
+        });
+        assert!(tournament_structure(&body, Settings::default(), vec![]).is_err());
+    }
+
+    #[test]
     fn reject_invalid_structures() {
         for body in [
             json!({"levels":[{"duration_secs":300,"is_break":true}]}),
@@ -2587,6 +2788,16 @@ mod tests {
         assert_eq!(csv_field("plain"), "plain");
         assert_eq!(csv_field("Doe, Jane"), "\"Doe, Jane\"");
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        // A4: formula injection — names that a spreadsheet would
+        // evaluate are forced to text with a leading single quote.
+        assert_eq!(csv_field("=2+5+cmd|calc"), "'=2+5+cmd|calc");
+        assert_eq!(csv_field("@SUM(1+1)"), "'@SUM(1+1)");
+        assert_eq!(csv_field("+2+2"), "'+2+2");
+        assert_eq!(csv_field("-2+2"), "'-2+2");
+        assert_eq!(csv_field("|calc"), "'|calc");
+        assert_eq!(csv_field("%2+2"), "'%2+2");
+        assert_eq!(csv_field("  =2+2"), "'  =2+2");
+        assert_eq!(csv_field("\t=2+2"), "'\t=2+2");
         assert_eq!(csv_money(12345), "123.45");
         assert_eq!(csv_money(-500), "-5.00");
         assert_eq!(csv_money(0), "0.00");

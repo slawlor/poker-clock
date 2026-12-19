@@ -95,7 +95,7 @@ function renderSheet(title, s, levels, payouts, notes) {
       payouts.map(p => `<tr><td>${ordinal(p.place)}</td><td>${money(p.amount_cents)}</td></tr>`).join("") +
       `</table>`
     : `<p class="muted">Payouts: ${s.payout_structure?.mode === "custom"
-        ? "custom — " + (s.payout_structure.percents || []).join("%, ") + "%"
+        ? "custom — " + esc((s.payout_structure.percents || []).join("%, ")) + "%"
         : "auto table (~top 15% paid), finalized from the entry count"}.</p>`;
   document.title = title + " — Structure sheet";
   document.getElementById("content").innerHTML = `
