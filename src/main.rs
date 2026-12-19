@@ -58,6 +58,8 @@ async fn main() -> anyhow::Result<()> {
         // Pages
         .route("/", get(pages::index))
         .route("/clock/{id}", get(pages::clock))
+        .route("/tournaments/{id}/structure", get(pages::structure_sheet))
+        .route("/profiles/{id}/structure", get(pages::structure_sheet))
         .route("/players/{id}", get(pages::player))
         .route("/seasons/{id}", get(pages::season))
         .route("/admin", get(pages::admin_home))
@@ -116,6 +118,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/seasons/{id}/standings", get(api::get_standings))
         .route(
+            "/api/seasons/{id}/standings.csv",
+            get(api::season_standings_csv),
+        )
+        .route(
             "/api/tournaments",
             get(api::list_tournaments).post(api::create_tournament),
         )
@@ -128,6 +134,10 @@ async fn main() -> anyhow::Result<()> {
             get(api::arrivals).post(api::desk_action),
         )
         .route("/api/tournaments/{id}/state", get(api::get_state))
+        .route(
+            "/api/tournaments/{id}/results.csv",
+            get(api::tournament_results_csv),
+        )
         .route("/api/tournaments/{id}/clock", post(api::clock_control))
         .route("/api/tournaments/{id}/register", post(api::register_player))
         .route(

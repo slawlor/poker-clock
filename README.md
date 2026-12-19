@@ -170,6 +170,16 @@ the same name, scheduled date and creation timestamp is skipped, even if
 its results have changed. Running clocks arrive paused with the time left
 at export. Imports are additive and limited to 64 MiB per request.
 
+### CSV downloads and printable structure sheet
+
+**Results CSV** in the control room downloads one row per player
+(finish, entries, spent, prize, bounties, points, net; money as plain
+decimals for spreadsheets). **Standings CSV** on a season page does the
+same for the season table. **Structure sheet** (control room, or next to
+each profile) opens a print-friendly page with the buy-in breakdown,
+entry rules, points formula, full blind structure and current payouts —
+print it for the table or save as PDF.
+
 **Player CSV** supports UTF-8 with a header row. Only `name` is required.
 Optional columns are `nickname,email,notes,active,created_at`. Use true or
 false for active and Unix seconds for creation time. The Data page offers
@@ -309,9 +319,11 @@ DELETE /api/profiles/:id               POST /api/profiles/:id/duplicate
 GET    /api/seasons                    POST /api/seasons
 PUT    /api/seasons/:id                DELETE /api/seasons/:id
 GET    /api/seasons/:id/standings
+GET    /api/seasons/:id/standings.csv  standings spreadsheet download
 GET    /api/tournaments                POST /api/tournaments
 GET    /api/tournaments/:id            DELETE /api/tournaments/:id
 GET    /api/tournaments/:id/state
+GET    /api/tournaments/:id/results.csv  results spreadsheet download
 POST   /api/tournaments/:id/clock      {action: start|pause|resume|next_level|
                                         prev_level|set_level|adjust_seconds|
                                         hand_for_hand_on|hand_for_hand_off|
@@ -321,7 +333,7 @@ POST   /api/data/import?apply=false    admin JSON preview (true to save)
 GET    /api/tournaments/:id/desk       admin check-in and waitlist
 POST   /api/tournaments/:id/desk       {action: checkin|wait|remove|draw|appearance|edit_level, ...}
 POST   /api/tournaments/:id/register   {player_id} or {name} (quick-add)
-POST   /api/tournaments/:id/entries    {player_id, kind: rebuy|reentry|addon}
+POST   /api/tournaments/:id/entries    {player_id, kind: rebuy|reentry|surrender|addon}
 POST   /api/tournaments/:id/bust       {player_id, eliminated_by_player_id?}
 POST   /api/tournaments/:id/undo_bust
 POST   /api/tournaments/:id/set_finish {player_id, position}

@@ -28,6 +28,8 @@
     <h1 id="title" style="margin-bottom:0">Tournament</h1>
     <div class="row">
       <button id="appearance-button" onclick="editAppearance()" hidden>Clock appearance</button>
+      <a class="btn" id="structure-link" target="_blank">Structure sheet</a>
+      <a class="btn" id="results-csv-link">Results CSV</a>
       <a class="btn" id="clock-link" target="_blank">Open clock display ↗</a>
     </div>
   </div>
@@ -172,6 +174,8 @@
 document.getElementById("nav").innerHTML = nav("Tournaments");
 const id = pathId();
 document.getElementById("clock-link").href = "/clock/" + id;
+document.getElementById("structure-link").href = "/tournaments/" + id + "/structure";
+document.getElementById("results-csv-link").href = "/api/tournaments/" + id + "/results.csv";
 let state = null;
 let serverSkewMs = 0;
 let bustVictim = null;

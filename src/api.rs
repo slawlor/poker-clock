@@ -896,6 +896,150 @@ pub async fn get_standings(State(state): State<AppState>, Path(id): Path<i64>) -
 }
 
 // ---------------------------------------------------------------------------
+// CSV exports (public, like the standings/results they mirror)
+// ---------------------------------------------------------------------------
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// Cents as a plain decimal for spreadsheets: 12345 -> "123.45".
+fn csv_money(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.abs();
+    format!("{sign}{}.{:02}", abs / 100, abs % 100)
+}
+
+fn csv_response(filename: String, body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn slug(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    slug.trim_matches('-').to_string()
+}
+
+/// One row per player: finish, entries, money in/out, points.
+/// Alive players (tournament not finished) have a blank finish.
+pub fn results_csv(conn: &Connection, tournament_id: i64) -> anyhow::Result<Option<String>> {
+    if db::get_tournament(conn, tournament_id)?.is_none() {
+        return Ok(None);
+    }
+    let players = state::player_rows(conn, tournament_id)?;
+    let mut rows: Vec<&Value> = players.iter().collect();
+    rows.sort_by(|a, b| {
+        let finish = |p: &Value| p["finish_position"].as_i64().unwrap_or(i64::MAX);
+        finish(a).cmp(&finish(b)).then_with(|| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        })
+    });
+    let mut out =
+        String::from("finish,player,entries,spent,prize,bounties_won,bounty_amount,points,net\n");
+    for p in rows {
+        let spent = p["spent_cents"].as_i64().unwrap_or(0);
+        let prize = p["payout_cents"].as_i64().unwrap_or(0);
+        let bounty = p["bounty_cents"].as_i64().unwrap_or(0);
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            p["finish_position"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            csv_field(p["name"].as_str().unwrap_or("")),
+            p["entries"].as_i64().unwrap_or(0),
+            csv_money(spent),
+            csv_money(prize),
+            p["bounties_won"].as_i64().unwrap_or(0),
+            csv_money(bounty),
+            p["points"].as_f64().unwrap_or(0.0),
+            csv_money(prize + bounty - spent),
+        ));
+    }
+    Ok(Some(out))
+}
+
+pub async fn tournament_results_csv(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let conn = state.db.lock().unwrap();
+    let t = db::get_tournament(&conn, id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("tournament not found"))?;
+    let body = results_csv(&conn, id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("tournament not found"))?;
+    Ok(csv_response(format!("{}-results.csv", slug(&t.name)), body))
+}
+
+pub fn standings_csv(conn: &Connection, season_id: i64) -> anyhow::Result<Option<String>> {
+    let Some(_season) = db::get_season(conn, season_id)? else {
+        return Ok(None);
+    };
+    let standings = season_standings(conn, season_id)?;
+    let mut out = String::from("rank,player,points,events,wins,top3,cashes,spent,won,net\n");
+    for s in &standings {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{}\n",
+            s["rank"].as_i64().unwrap_or(0),
+            csv_field(s["name"].as_str().unwrap_or("")),
+            s["points"].as_f64().unwrap_or(0.0),
+            s["events"].as_i64().unwrap_or(0),
+            s["wins"].as_i64().unwrap_or(0),
+            s["top3"].as_i64().unwrap_or(0),
+            s["cashes"].as_i64().unwrap_or(0),
+            csv_money(s["spent_cents"].as_i64().unwrap_or(0)),
+            csv_money(s["won_cents"].as_i64().unwrap_or(0)),
+            csv_money(s["net_cents"].as_i64().unwrap_or(0)),
+        ));
+    }
+    Ok(Some(out))
+}
+
+pub async fn season_standings_csv(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let conn = state.db.lock().unwrap();
+    let season = db::get_season(&conn, id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("season not found"))?;
+    let body = standings_csv(&conn, id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("season not found"))?;
+    Ok(csv_response(
+        format!("{}-standings.csv", slug(&season.name)),
+        body,
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Tournaments
 // ---------------------------------------------------------------------------
 
@@ -2282,6 +2426,73 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn csv_exports_results_and_standings() {
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("Doe, Jane"), "\"Doe, Jane\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_money(12345), "123.45");
+        assert_eq!(csv_money(-500), "-5.00");
+        assert_eq!(csv_money(0), "0.00");
+
+        let app = app();
+        let Json(season) = create_season(
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({"name":"Winter"})),
+        )
+        .await
+        .unwrap();
+        let season_id = season["season"]["id"].as_i64().unwrap();
+        let id = create(
+            &app,
+            json!({"profile_id":1, "season_id":season_id, "name":"Friday, Night"}),
+        )
+        .await;
+        for name in ["Doe, Jane", "Bob"] {
+            let _ = register(&app, id, name).await.unwrap();
+        }
+        bust(&app, id, 2, 1).await;
+        control(&app, id, "finish").await;
+
+        let conn = app.db.lock().unwrap();
+        let results = results_csv(&conn, id).unwrap().unwrap();
+        let lines: Vec<&str> = results.lines().collect();
+        assert_eq!(
+            lines[0],
+            "finish,player,entries,spent,prize,bounties_won,bounty_amount,points,net"
+        );
+        // Winner first; comma in the name is quoted. $190 prize pool
+        // (2 x $95 after the $5 promo) split 65/35 by the auto table.
+        assert!(
+            lines[1].starts_with("1,\"Doe, Jane\",1,100.00,123.00,"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].ends_with(",23.00"), "{}", lines[1]);
+        assert!(
+            lines[2].starts_with("2,Bob,1,100.00,67.00,"),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[2].ends_with(",-33.00"), "{}", lines[2]);
+
+        let standings = standings_csv(&conn, season_id).unwrap().unwrap();
+        let lines: Vec<&str> = standings.lines().collect();
+        assert_eq!(
+            lines[0],
+            "rank,player,points,events,wins,top3,cashes,spent,won,net"
+        );
+        assert!(lines[1].starts_with("1,\"Doe, Jane\","), "{}", lines[1]);
+        assert!(
+            lines[1].contains(",1,1,1,1,100.00,123.00,23.00"),
+            "{}",
+            lines[1]
+        );
+        assert!(results_csv(&conn, 9999).unwrap().is_none());
+        assert!(standings_csv(&conn, 9999).unwrap().is_none());
     }
 
     #[tokio::test]
