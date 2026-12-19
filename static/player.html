@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Player — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1 id="title">Player</h1>
+  <section class="card"><div class="stat-row" id="summary">Loading…</div></section>
+  <section class="card">
+    <h2 style="margin-top:0">Tournament history</h2>
+    <div id="history" class="muted">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Players");
+const id = pathId();
+
+api("/api/players/" + id + "/stats").then(d => {
+  const p = d.player, s = d.summary;
+  document.title = p.name + " — Poker Clock";
+  document.getElementById("title").textContent =
+    p.name + (p.nickname ? ' "' + p.nickname + '"' : "");
+  const stat = (v, k, cls) =>
+    `<div class="stat"><div class="v ${cls || ""}">${v}</div><div class="k">${k}</div></div>`;
+  document.getElementById("summary").innerHTML =
+    stat(s.events, "Events") +
+    stat(s.wins, "Wins") +
+    stat(s.cashes, "Cashes") +
+    stat(s.points, "Points") +
+    stat(s.bounties_won, "Bounties won") +
+    stat(money(s.spent_cents), "Buy-ins") +
+    stat(money(s.won_cents), "Won") +
+    stat(money(s.net_cents), "Net", s.net_cents >= 0 ? "pos" : "neg");
+
+  document.getElementById("history").innerHTML = d.history.length === 0
+    ? "No tournaments yet."
+    : `<table>
+        <tr><th>Tournament</th><th>Date</th><th class="num">Finish</th>
+            <th class="num">Points</th><th class="num">Spent</th>
+            <th class="num">Won</th><th class="num">Net</th></tr>
+        ${d.history.map(h => {
+          const won = h.payout_cents + h.bounty_cents;
+          const net = won - h.spent_cents;
+          return `<tr>
+            <td><a href="/admin/tournaments/${h.tournament_id}">${esc(h.name)}</a>
+                <span class="muted">${esc(h.game)}</span>
+                ${h.status !== "finished" ? `<span class="badge ${esc(h.status)}">${esc(h.status)}</span>` : ""}</td>
+            <td>${esc(h.scheduled_at || "—")}</td>
+            <td class="num">${h.finish_position || "—"}</td>
+            <td class="num">${h.status === "finished" ? h.points : "—"}</td>
+            <td class="num">${money(h.spent_cents)}</td>
+            <td class="num">${money(won)}</td>
+            <td class="num ${net >= 0 ? "pos" : "neg"}">${money(net)}</td>
+          </tr>`;
+        }).join("")}
+      </table>`;
+}).catch(e => {
+  document.querySelector("main").innerHTML = `<p class="error">${esc(e.message)}</p>`;
+});
+</script>
+</body>
+</html>

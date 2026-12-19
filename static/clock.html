@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tournament Clock</title>
+<style>
+  :root {
+    --bg: #0a0e13; --panel: #12181f; --border: #232d3a;
+    --text: #f2f6fb; --muted: #93a3b5; --accent: #2fbf71;
+    --warn: #f5c542; --danger: #e5534b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    overflow: hidden;
+  }
+  .wrap {
+    height: 100vh; display: grid;
+    grid-template-rows: auto 1fr auto;
+    padding: 2.2vh 3vw; gap: 1.5vh;
+  }
+  .top { display: flex; justify-content: space-between; align-items: baseline; gap: 2rem; }
+  .tname { font-size: clamp(1.4rem, 3.4vw, 2.6rem); font-weight: 700; }
+  .tname .game { color: var(--muted); font-weight: 500; }
+  .status {
+    font-size: clamp(1rem, 2vw, 1.5rem); font-weight: 700; letter-spacing: 0.08em;
+    text-transform: uppercase; padding: 0.25rem 1rem; border-radius: 999px;
+    border: 2px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .status.running { color: var(--accent); border-color: var(--accent); }
+  .status.paused { color: var(--warn); border-color: var(--warn); }
+  .mid { display: grid; grid-template-columns: 1fr 340px; gap: 3vw; min-height: 0; }
+  @media (max-width: 900px) { .mid { grid-template-columns: 1fr; } .side { display: none; } }
+  .main { display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; }
+  .level { font-size: clamp(1.3rem, 3vw, 2.4rem); color: var(--muted); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+  .countdown {
+    font-size: clamp(6rem, 22vw, 19rem); font-weight: 800; line-height: 1.02;
+    font-variant-numeric: tabular-nums; letter-spacing: -0.01em;
+  }
+  .countdown.low { color: var(--warn); }
+  .countdown.critical { color: var(--danger); }
+  .blinds { font-size: clamp(2.2rem, 6vw, 4.6rem); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .ante { font-size: clamp(1.2rem, 2.6vw, 2rem); color: var(--muted); margin-top: 0.4vh; }
+  .next { font-size: clamp(1.1rem, 2.2vw, 1.7rem); color: var(--muted); margin-top: 2.2vh; }
+  .next b { color: var(--text); }
+  .break-note { font-size: clamp(1.4rem, 3vw, 2.4rem); color: var(--warn); font-weight: 700; }
+  .side {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 1.2rem 1.3rem; overflow-y: auto;
+  }
+  .side h3 {
+    margin: 0 0 0.7rem; font-size: 0.95rem; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--muted);
+  }
+  .side table { width: 100%; border-collapse: collapse; font-size: 1.15rem; }
+  .side td { padding: 0.32rem 0; border-bottom: 1px solid var(--border); }
+  .side td.amt { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .side .players { margin-top: 1.2rem; }
+  .side .players td { font-size: 1.02rem; }
+  .side tr.busted td { color: var(--muted); }
+  .bottom {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 1rem;
+  }
+  .stat {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 0.9rem 1.1rem; text-align: center;
+  }
+  .stat .v { font-size: clamp(1.5rem, 3vw, 2.4rem); font-weight: 800; font-variant-numeric: tabular-nums; }
+  .stat .k { color: var(--muted); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.07em; margin-top: 0.15rem; }
+  .conn { position: fixed; bottom: 10px; right: 14px; color: var(--muted); font-size: 0.85rem; }
+  .conn.bad { color: var(--danger); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="tname" id="tname">Loading…</div>
+    <div class="status" id="status">—</div>
+  </div>
+  <div class="mid">
+    <div class="main">
+      <div class="level" id="level">Level —</div>
+      <div class="countdown" id="countdown">--:--</div>
+      <div id="break-note" class="break-note" style="display:none"></div>
+      <div class="blinds" id="blinds">—</div>
+      <div class="ante" id="ante"></div>
+      <div class="next" id="next"></div>
+    </div>
+    <aside class="side">
+      <h3>Payouts</h3>
+      <table id="payouts"><tbody></tbody></table>
+      <div class="players">
+        <h3>Players</h3>
+        <table id="players"><tbody></tbody></table>
+      </div>
+    </aside>
+  </div>
+  <div class="bottom">
+    <div class="stat"><div class="v" id="s-players">—</div><div class="k">Players left</div></div>
+    <div class="stat"><div class="v" id="s-entries">—</div><div class="k">Entries</div></div>
+    <div class="stat"><div class="v" id="s-pool">—</div><div class="k">Prize pool</div></div>
+    <div class="stat"><div class="v" id="s-avg">—</div><div class="k">Average stack</div></div>
+    <div class="stat"><div class="v" id="s-chips">—</div><div class="k">Chips in play</div></div>
+    <div class="stat" id="s-bounty-wrap" style="display:none"><div class="v" id="s-bounty">—</div><div class="k">Bounty pool</div></div>
+  </div>
+</div>
+<div class="conn" id="conn"></div>
+<script src="/static/app.js"></script>
+<script>
+const id = pathId();
+let state = null;
+let receivedAt = 0;      // local ms when state arrived
+let serverSkewMs = 0;    // server_now - local now, in ms
+
+function render() {
+  if (!state) return;
+  const t = state;
+  document.title = t.name + " — Clock";
+  document.getElementById("tname").innerHTML =
+    esc(t.name) + ' <span class="game">' + esc(t.game) + "</span>";
+  const statusEl = document.getElementById("status");
+  statusEl.textContent = t.status;
+  statusEl.className = "status " + t.status;
+
+  const lvl = t.current_level;
+  document.getElementById("level").textContent =
+    lvl ? (lvl.is_break ? "Break" : "Level " + lvl.level_no) : "—";
+
+  const breakNote = document.getElementById("break-note");
+  const blindsEl = document.getElementById("blinds");
+  const anteEl = document.getElementById("ante");
+  if (lvl && lvl.is_break) {
+    breakNote.style.display = "";
+    breakNote.textContent = "☕ On break";
+    blindsEl.textContent = t.next_play_level
+      ? "Back at " + chips(t.next_play_level.small_blind) + " / " + chips(t.next_play_level.big_blind)
+      : "";
+    anteEl.textContent = t.next_play_level && t.next_play_level.ante > 0
+      ? "ante " + chips(t.next_play_level.ante) : "";
+  } else {
+    breakNote.style.display = "none";
+    blindsEl.textContent = lvl ? chips(lvl.small_blind) + " / " + chips(lvl.big_blind) : "—";
+    anteEl.textContent = lvl && lvl.ante > 0 ? "ante " + chips(lvl.ante) : "";
+  }
+
+  const nextEl = document.getElementById("next");
+  if (t.next_level) {
+    nextEl.innerHTML = "Next: <b>" + (t.next_level.is_break
+      ? "Break (" + Math.round(t.next_level.duration_secs / 60) + " min)"
+      : blindsText(t.next_level)) + "</b>";
+  } else {
+    nextEl.innerHTML = "Final level";
+  }
+  const extras = [];
+  if (t.reentry_open) extras.push("re-entry open");
+  if (t.rebuy_open) extras.push("rebuys open");
+  if (extras.length) nextEl.innerHTML += ' <span style="color:var(--accent)">· ' + extras.join(" · ") + "</span>";
+
+  document.getElementById("s-players").textContent = t.players_remaining;
+  document.getElementById("s-entries").textContent =
+    t.total_entries + (t.reentries ? " (" + t.reentries + " re)" : "");
+  document.getElementById("s-pool").textContent = money(t.prize_pool_cents);
+  document.getElementById("s-avg").textContent = chips(t.average_stack);
+  document.getElementById("s-chips").textContent = chips(t.total_chips);
+  const bw = document.getElementById("s-bounty-wrap");
+  if (t.bounty_cents > 0) {
+    bw.style.display = "";
+    document.getElementById("s-bounty").textContent =
+      money(t.bounty_pool_cents) + " (" + money(t.bounty_cents) + " ea)";
+  } else {
+    bw.style.display = "none";
+  }
+
+  document.querySelector("#payouts tbody").innerHTML = t.payouts.length
+    ? t.payouts.map(p =>
+        `<tr><td>${ordinal(p.place)}</td><td class="amt">${money(p.amount_cents)}</td></tr>`).join("")
+    : `<tr><td colspan="2" style="color:var(--muted)">No entries yet</td></tr>`;
+
+  document.querySelector("#players tbody").innerHTML = t.players.length
+    ? t.players.map(p => `<tr class="${p.alive ? "" : "busted"}">
+        <td>${p.finish_position ? ordinal(p.finish_position) + " · " : ""}${esc(p.name)}${p.bounties_won ? " 🎯×" + p.bounties_won : ""}</td>
+        <td class="amt">${p.alive ? "" : (p.payout_cents ? money(p.payout_cents) : "")}</td>
+      </tr>`).join("")
+    : `<tr><td style="color:var(--muted)">No players yet</td></tr>`;
+
+  tickCountdown();
+}
+
+function ordinal(n) {
+  const s = ["th", "st", "nd", "rd"], v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+
+function tickCountdown() {
+  if (!state) return;
+  let remaining = state.seconds_remaining;
+  if (state.status === "running" && state.level_ends_at) {
+    const serverNowMs = Date.now() + serverSkewMs;
+    remaining = Math.max(0, state.level_ends_at - serverNowMs / 1000);
+  }
+  const el = document.getElementById("countdown");
+  el.textContent = mmss(Math.ceil(remaining));
+  el.className = "countdown" +
+    (state.status === "running" && remaining <= 10 ? " critical"
+      : state.status === "running" && remaining <= 60 ? " low" : "");
+}
+setInterval(tickCountdown, 200);
+
+let ws = null;
+let reconnectMs = 1000;
+function connect() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(proto + "//" + location.host + "/ws/tournaments/" + id);
+  const conn = document.getElementById("conn");
+  ws.onopen = () => { conn.textContent = ""; conn.className = "conn"; reconnectMs = 1000; };
+  ws.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      if (data.error) {
+        document.getElementById("tname").textContent = data.error;
+        return;
+      }
+      state = data;
+      receivedAt = Date.now();
+      serverSkewMs = data.server_now * 1000 - receivedAt;
+      render();
+    } catch (_) { /* ignore */ }
+  };
+  ws.onclose = () => {
+    conn.textContent = "reconnecting…";
+    conn.className = "conn bad";
+    setTimeout(connect, reconnectMs);
+    reconnectMs = Math.min(reconnectMs * 2, 10000);
+  };
+  ws.onerror = () => { try { ws.close(); } catch (_) {} };
+}
+connect();
+</script>
+</body>
+</html>

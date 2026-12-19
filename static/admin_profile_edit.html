@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Profile editor — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1 id="title">Profile</h1>
+  <form id="form">
+    <section class="card">
+      <h2 style="margin-top:0">Basics</h2>
+      <div class="form-grid">
+        <div class="field"><label>Name *</label><input id="f-name" required></div>
+        <div class="field"><label>Game</label>
+          <input id="f-game" list="games" placeholder="NLHE">
+          <datalist id="games">
+            <option>NLHE</option><option>PLO</option><option>Drawmaha</option>
+            <option>Omaha Hi-Lo</option><option>Mixed</option><option>NL 2-7 Single Draw</option>
+          </datalist>
+        </div>
+        <div class="field"><label>Buy-in ($)</label><input id="f-buyin" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Starting stack</label><input id="f-stack" type="number" step="100" min="0"></div>
+        <div class="field"><label>Bounty portion of buy-in ($, 0 = none)</label><input id="f-bounty" type="number" step="0.01" min="0"></div>
+      </div>
+      <div class="field"><label>Notes</label><input id="f-notes"></div>
+    </section>
+
+    <section class="card">
+      <h2 style="margin-top:0">Re-entry / rebuy / add-on</h2>
+      <div class="check"><input type="checkbox" id="f-reentry-on"><label for="f-reentry-on">Re-entries allowed</label></div>
+      <div class="form-grid">
+        <div class="field"><label>Re-entry cost ($)</label><input id="f-reentry-cost" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Re-entry chips</label><input id="f-reentry-chips" type="number" step="100" min="0"></div>
+        <div class="field"><label>Max re-entries per player (0 = unlimited)</label><input id="f-reentry-max" type="number" min="0"></div>
+        <div class="field"><label>Re-entry through level (0 = no limit)</label><input id="f-reentry-until" type="number" min="0"></div>
+      </div>
+      <div class="check"><input type="checkbox" id="f-rebuy-on"><label for="f-rebuy-on">Rebuys allowed</label></div>
+      <div class="form-grid">
+        <div class="field"><label>Rebuy cost ($)</label><input id="f-rebuy-cost" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Rebuy chips</label><input id="f-rebuy-chips" type="number" step="100" min="0"></div>
+        <div class="field"><label>Max rebuys per player (0 = unlimited)</label><input id="f-rebuy-max" type="number" min="0"></div>
+        <div class="field"><label>Rebuy through level (0 = no limit)</label><input id="f-rebuy-until" type="number" min="0"></div>
+      </div>
+      <div class="check"><input type="checkbox" id="f-addon-on"><label for="f-addon-on">Add-on allowed (once per player)</label></div>
+      <div class="form-grid">
+        <div class="field"><label>Add-on cost ($)</label><input id="f-addon-cost" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Add-on chips</label><input id="f-addon-chips" type="number" step="100" min="0"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 style="margin-top:0">Payouts &amp; points</h2>
+      <div class="form-grid">
+        <div class="field"><label>Payout structure</label>
+          <select id="f-payout-mode">
+            <option value="auto">Auto (by field size, ~top 15%)</option>
+            <option value="custom">Custom percentages</option>
+          </select>
+        </div>
+        <div class="field" id="payout-custom-wrap" style="display:none">
+          <label>Percentages by place (comma separated)</label>
+          <input id="f-payout-percents" placeholder="50, 30, 20">
+        </div>
+        <div class="field"><label>Points formula</label>
+          <select id="f-points-type">
+            <option value="sqrt">Square root: base × √(entries ÷ place)</option>
+            <option value="inverse">Inverse: entries − place + 1</option>
+            <option value="table">Fixed table by place</option>
+            <option value="linear">Linear: first place minus decay</option>
+          </select>
+        </div>
+        <div class="field"><label>Participation points (everyone)</label><input id="f-points-part" type="number" step="0.5" min="0"></div>
+        <div class="field" data-points="sqrt"><label>Base</label><input id="f-points-base" type="number" step="1" min="0"></div>
+        <div class="field" data-points="table" style="display:none"><label>Points by place (comma separated)</label>
+          <input id="f-points-table" placeholder="100, 70, 50, 35, 25"></div>
+        <div class="field" data-points="linear" style="display:none"><label>First-place points</label><input id="f-points-first" type="number" step="1" min="0"></div>
+        <div class="field" data-points="linear" style="display:none"><label>Decay per place</label><input id="f-points-decay" type="number" step="1" min="0"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 style="margin-top:0">Blind structure</h2>
+      <table>
+        <thead><tr><th>#</th><th>Small blind</th><th>Big blind</th><th>Ante</th><th>Minutes</th><th>Break</th><th></th></tr></thead>
+        <tbody id="levels"></tbody>
+      </table>
+      <div class="row" style="margin-top:0.8rem">
+        <button type="button" class="small" onclick="addLevel(false)">+ Level</button>
+        <button type="button" class="small" onclick="addLevel(true)">+ Break</button>
+        <span class="muted" id="structure-summary"></span>
+      </div>
+    </section>
+
+    <p class="error" id="error"></p>
+    <div class="row">
+      <button class="primary" type="submit">Save profile</button>
+      <a class="btn" href="/admin/profiles">Back to profiles</a>
+    </div>
+  </form>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Profiles");
+const id = pathId();
+const isNew = id === "new";
+let levels = [];
+
+function levelRow(l, i) {
+  const dis = l.is_break ? "disabled" : "";
+  return `<tr data-i="${i}">
+    <td>${i + 1}</td>
+    <td><input type="number" min="0" step="50" value="${l.small_blind}" ${dis} onchange="upd(${i},'small_blind',this.value)"></td>
+    <td><input type="number" min="0" step="50" value="${l.big_blind}" ${dis} onchange="upd(${i},'big_blind',this.value)"></td>
+    <td><input type="number" min="0" step="50" value="${l.ante}" ${dis} onchange="upd(${i},'ante',this.value)"></td>
+    <td><input type="number" min="1" step="1" value="${Math.round(l.duration_secs / 60)}" onchange="upd(${i},'minutes',this.value)"></td>
+    <td><input type="checkbox" ${l.is_break ? "checked" : ""} onchange="upd(${i},'is_break',this.checked)" style="width:auto"></td>
+    <td class="num" style="white-space:nowrap">
+      <button type="button" class="small" onclick="move(${i},-1)" ${i === 0 ? "disabled" : ""}>↑</button>
+      <button type="button" class="small" onclick="move(${i},1)" ${i === levels.length - 1 ? "disabled" : ""}>↓</button>
+      <button type="button" class="small danger" onclick="removeLevel(${i})">✕</button>
+    </td>
+  </tr>`;
+}
+
+function renderLevels() {
+  document.getElementById("levels").innerHTML = levels.map(levelRow).join("");
+  const totalMin = levels.reduce((a, l) => a + l.duration_secs, 0) / 60;
+  const playLevels = levels.filter(l => !l.is_break).length;
+  document.getElementById("structure-summary").textContent =
+    playLevels + " levels · " + Math.floor(totalMin / 60) + "h " + Math.round(totalMin % 60) + "m if it runs to the end";
+}
+
+function upd(i, field, value) {
+  if (field === "is_break") levels[i].is_break = value;
+  else if (field === "minutes") levels[i].duration_secs = Math.max(1, parseInt(value) || 20) * 60;
+  else levels[i][field] = parseInt(value) || 0;
+  renderLevels();
+}
+function move(i, dir) {
+  const j = i + dir;
+  if (j < 0 || j >= levels.length) return;
+  [levels[i], levels[j]] = [levels[j], levels[i]];
+  renderLevels();
+}
+function removeLevel(i) { levels.splice(i, 1); renderLevels(); }
+function addLevel(isBreak) {
+  const lastPlay = [...levels].reverse().find(l => !l.is_break);
+  levels.push(isBreak
+    ? { small_blind: 0, big_blind: 0, ante: 0, duration_secs: 600, is_break: true }
+    : {
+        small_blind: lastPlay ? lastPlay.big_blind : 100,
+        big_blind: lastPlay ? lastPlay.big_blind * 2 : 200,
+        ante: lastPlay ? lastPlay.ante : 0,
+        duration_secs: lastPlay ? lastPlay.duration_secs : 1200,
+        is_break: false,
+      });
+  renderLevels();
+}
+
+function fillForm(p) {
+  const set = (id, v) => document.getElementById(id).value = v;
+  const check = (id, v) => document.getElementById(id).checked = !!v;
+  set("f-name", p.name); set("f-game", p.game); set("f-notes", p.notes || "");
+  set("f-buyin", centsToDollars(p.buyin_cents));
+  set("f-stack", p.starting_stack);
+  set("f-bounty", centsToDollars(p.bounty_cents));
+  check("f-reentry-on", p.reentry_enabled);
+  set("f-reentry-cost", centsToDollars(p.reentry_cost_cents));
+  set("f-reentry-chips", p.reentry_chips);
+  set("f-reentry-max", p.reentry_max);
+  set("f-reentry-until", p.reentry_until_level);
+  check("f-rebuy-on", p.rebuy_enabled);
+  set("f-rebuy-cost", centsToDollars(p.rebuy_cost_cents));
+  set("f-rebuy-chips", p.rebuy_chips);
+  set("f-rebuy-max", p.rebuy_max);
+  set("f-rebuy-until", p.rebuy_until_level);
+  check("f-addon-on", p.addon_enabled);
+  set("f-addon-cost", centsToDollars(p.addon_cost_cents));
+  set("f-addon-chips", p.addon_chips);
+
+  const payout = p.payout_structure || { mode: "auto" };
+  set("f-payout-mode", payout.mode || "auto");
+  if (payout.percents) set("f-payout-percents", payout.percents.join(", "));
+  const points = p.points_formula || {};
+  set("f-points-type", points.type || "sqrt");
+  set("f-points-part", points.participation ?? 1);
+  set("f-points-base", points.base ?? 10);
+  if (points.points) set("f-points-table", points.points.join(", "));
+  set("f-points-first", points.first ?? 50);
+  set("f-points-decay", points.decay ?? 5);
+  syncConditional();
+  levels = p.levels.map(l => ({ ...l }));
+  renderLevels();
+}
+
+function syncConditional() {
+  const mode = document.getElementById("f-payout-mode").value;
+  document.getElementById("payout-custom-wrap").style.display = mode === "custom" ? "" : "none";
+  const type = document.getElementById("f-points-type").value;
+  document.querySelectorAll("[data-points]").forEach(el => {
+    el.style.display = el.dataset.points === type ? "" : "none";
+  });
+}
+document.getElementById("f-payout-mode").addEventListener("change", syncConditional);
+document.getElementById("f-points-type").addEventListener("change", syncConditional);
+
+function parseList(v) {
+  return v.split(",").map(x => parseFloat(x.trim())).filter(x => !isNaN(x));
+}
+
+document.getElementById("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const val = (id) => document.getElementById(id).value;
+  const num = (id) => parseInt(val(id)) || 0;
+  const on = (id) => document.getElementById(id).checked;
+
+  const payoutMode = val("f-payout-mode");
+  const payout_structure = payoutMode === "custom"
+    ? { mode: "custom", percents: parseList(val("f-payout-percents")) }
+    : { mode: "auto" };
+
+  const pointsType = val("f-points-type");
+  const points_formula = { type: pointsType, participation: parseFloat(val("f-points-part")) || 0 };
+  if (pointsType === "sqrt") points_formula.base = parseFloat(val("f-points-base")) || 10;
+  if (pointsType === "table") points_formula.points = parseList(val("f-points-table"));
+  if (pointsType === "linear") {
+    points_formula.first = parseFloat(val("f-points-first")) || 50;
+    points_formula.decay = parseFloat(val("f-points-decay")) || 5;
+  }
+
+  const body = {
+    name: val("f-name"), game: val("f-game") || "NLHE", notes: val("f-notes"),
+    buyin_cents: dollarsToCents(val("f-buyin")),
+    starting_stack: num("f-stack"),
+    bounty_cents: dollarsToCents(val("f-bounty")),
+    reentry_enabled: on("f-reentry-on"),
+    reentry_cost_cents: dollarsToCents(val("f-reentry-cost")),
+    reentry_chips: num("f-reentry-chips"),
+    reentry_max: num("f-reentry-max"),
+    reentry_until_level: num("f-reentry-until"),
+    rebuy_enabled: on("f-rebuy-on"),
+    rebuy_cost_cents: dollarsToCents(val("f-rebuy-cost")),
+    rebuy_chips: num("f-rebuy-chips"),
+    rebuy_max: num("f-rebuy-max"),
+    rebuy_until_level: num("f-rebuy-until"),
+    addon_enabled: on("f-addon-on"),
+    addon_cost_cents: dollarsToCents(val("f-addon-cost")),
+    addon_chips: num("f-addon-chips"),
+    payout_structure, points_formula,
+    levels,
+  };
+  try {
+    if (isNew) await post("/api/profiles", body);
+    else await put("/api/profiles/" + id, body);
+    location.href = "/admin/profiles";
+  } catch (e) { showError(document.getElementById("error"), e); }
+});
+
+(async () => {
+  if (isNew) {
+    document.getElementById("title").textContent = "New profile";
+    fillForm({
+      name: "", game: "NLHE", notes: "", buyin_cents: 10000, starting_stack: 20000,
+      bounty_cents: 0, reentry_enabled: true, reentry_cost_cents: 10000,
+      reentry_chips: 20000, reentry_max: 2, reentry_until_level: 6,
+      rebuy_enabled: false, rebuy_cost_cents: 10000, rebuy_chips: 20000,
+      rebuy_max: 0, rebuy_until_level: 6,
+      addon_enabled: false, addon_cost_cents: 5000, addon_chips: 10000,
+      payout_structure: { mode: "auto" },
+      points_formula: { type: "sqrt", base: 10, participation: 1 },
+      levels: [
+        { small_blind: 100, big_blind: 200, ante: 0, duration_secs: 1200, is_break: false },
+        { small_blind: 200, big_blind: 400, ante: 0, duration_secs: 1200, is_break: false },
+        { small_blind: 300, big_blind: 600, ante: 600, duration_secs: 1200, is_break: false },
+      ],
+    });
+  } else {
+    const d = await api("/api/profiles/" + id);
+    document.getElementById("title").textContent = "Edit profile";
+    fillForm(d.profile);
+  }
+})().catch(e => showError(document.getElementById("error"), e));
+</script>
+</body>
+</html>

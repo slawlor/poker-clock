@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <div id="live"></div>
+  <div class="grid">
+    <section class="card">
+      <h2 style="margin-top:0">Upcoming</h2>
+      <div id="upcoming" class="muted">Loading…</div>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0" id="standings-title">Season standings</h2>
+      <div id="standings" class="muted">Loading…</div>
+    </section>
+  </div>
+  <section class="card">
+    <h2 style="margin-top:0">Recent results</h2>
+    <div id="recent" class="muted">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Dashboard");
+
+async function load() {
+  const d = await api("/api/dashboard");
+
+  const live = document.getElementById("live");
+  if (d.live.length === 0) {
+    live.innerHTML = `<section class="card"><span class="muted">No tournament running right now.</span>
+      <a href="/admin/tournaments">Start one →</a></section>`;
+  } else {
+    live.innerHTML = d.live.map(t => `
+      <section class="card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <span class="big">${esc(t.name)}</span>
+            <span class="badge ${esc(t.status)}">${esc(t.status)}</span>
+            <span class="muted">${esc(t.game)} · Level ${t.current_level ? t.current_level.level_no : "—"}
+              · ${blindsText(t.current_level)}</span>
+          </div>
+          <div class="row">
+            <a class="btn primary" href="/clock/${t.id}">Clock display</a>
+            <a class="btn" href="/admin/tournaments/${t.id}">Control room</a>
+          </div>
+        </div>
+        <div class="stat-row" style="margin-top:0.8rem">
+          <div class="stat"><div class="v" data-countdown="${t.id}">${mmss(t.seconds_remaining)}</div><div class="k">Time left</div></div>
+          <div class="stat"><div class="v">${t.players_remaining} / ${t.total_entries}</div><div class="k">Players / entries</div></div>
+          <div class="stat"><div class="v">${money(t.prize_pool_cents)}</div><div class="k">Prize pool</div></div>
+          <div class="stat"><div class="v">${chips(t.average_stack)}</div><div class="k">Average stack</div></div>
+        </div>
+      </section>`).join("");
+    // Local countdown tick between reloads.
+    window._live = d.live.map(t => ({
+      id: t.id, endsAt: t.level_ends_at, remaining: t.seconds_remaining,
+      status: t.status, fetchedAt: Date.now(),
+    }));
+  }
+
+  document.getElementById("upcoming").innerHTML = d.upcoming.length === 0
+    ? "Nothing scheduled."
+    : `<table>${d.upcoming.map(t => `<tr>
+        <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a></td>
+        <td>${esc(t.game)}</td>
+        <td>${esc(t.scheduled_at || "—")}</td>
+        <td class="num">${money(t.buyin_cents)}</td>
+        <td class="num"><a href="/clock/${t.id}">clock</a></td>
+      </tr>`).join("")}</table>`;
+
+  if (d.season) {
+    document.getElementById("standings-title").innerHTML =
+      `<a href="/seasons/${d.season.id}">${esc(d.season.name)}</a> standings`;
+  }
+  document.getElementById("standings").innerHTML = d.standings_top.length === 0
+    ? "No finished tournaments in the current season yet."
+    : `<table>
+        <tr><th>#</th><th>Player</th><th class="num">Points</th><th class="num">Wins</th><th class="num">Net</th></tr>
+        ${d.standings_top.map(s => `<tr>
+          <td>${s.rank}</td>
+          <td><a href="/players/${s.player_id}">${esc(s.name)}</a></td>
+          <td class="num">${s.points}</td>
+          <td class="num">${s.wins}</td>
+          <td class="num ${s.net_cents >= 0 ? "pos" : "neg"}">${money(s.net_cents)}</td>
+        </tr>`).join("")}
+      </table>`;
+
+  document.getElementById("recent").innerHTML = d.recent.length === 0
+    ? "No finished tournaments yet."
+    : `<table>
+        <tr><th>Tournament</th><th>Date</th><th>Winner</th><th class="num">Entries</th><th class="num">Prize pool</th></tr>
+        ${d.recent.map(t => `<tr>
+          <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a> <span class="muted">${esc(t.game)}</span></td>
+          <td>${esc(t.scheduled_at || "—")}</td>
+          <td>${esc(t.winner || "—")}</td>
+          <td class="num">${t.entries}</td>
+          <td class="num">${money(t.prize_pool_cents)}</td>
+        </tr>`).join("")}
+      </table>`;
+}
+
+setInterval(() => {
+  (window._live || []).forEach(t => {
+    const el = document.querySelector(`[data-countdown="${t.id}"]`);
+    if (!el) return;
+    let remaining = t.remaining;
+    if (t.status === "running") {
+      remaining = Math.max(0, t.remaining - (Date.now() - t.fetchedAt) / 1000);
+    }
+    el.textContent = mmss(remaining);
+  });
+}, 500);
+
+load().catch(e => {
+  document.querySelector("main").innerHTML = `<p class="error">${esc(e.message)}</p>`;
+});
+setInterval(() => load().catch(() => {}), 15000);
+</script>
+</body>
+</html>

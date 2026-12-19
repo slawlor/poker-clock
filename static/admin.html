@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Admin</h1>
+  <div class="grid">
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/tournaments">Tournaments</a></h2>
+      <p class="muted">Create tournaments from profiles, run the clock, register players, record busts and re-entries, finalize results.</p>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/players">Players</a></h2>
+      <p class="muted">The roster: names, nicknames, contact info. Player pages show career stats.</p>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/profiles">Profiles</a></h2>
+      <p class="muted">Tournament templates: game, buy-in, stack, blind structure, bounty / rebuy / re-entry / add-on rules, payouts, points.</p>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0"><a href="/admin/seasons">Seasons</a></h2>
+      <p class="muted">Series of tournaments with points standings across the season.</p>
+    </section>
+  </div>
+  <section class="card">
+    <h2 style="margin-top:0">Running now</h2>
+    <div id="live" class="muted">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Admin");
+api("/api/dashboard").then(d => {
+  document.getElementById("live").innerHTML = d.live.length === 0
+    ? "Nothing running."
+    : d.live.map(t => `<p><b>${esc(t.name)}</b>
+        <span class="badge ${esc(t.status)}">${esc(t.status)}</span>
+        <span class="muted">Level ${t.current_level ? t.current_level.level_no : "—"} · ${blindsText(t.current_level)} · ${t.players_remaining} left</span><br>
+        <a class="btn small primary" href="/admin/tournaments/${t.id}">Control room</a>
+        <a class="btn small" href="/clock/${t.id}">Clock display</a></p>`).join("");
+}).catch(e => showError(document.getElementById("live"), e));
+</script>
+</body>
+</html>

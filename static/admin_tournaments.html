@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tournaments — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Tournaments</h1>
+  <section class="card">
+    <h2 style="margin-top:0">New tournament</h2>
+    <form id="form">
+      <div class="form-grid">
+        <div class="field"><label>Profile *</label><select id="f-profile" required></select></div>
+        <div class="field"><label>Season (optional)</label><select id="f-season"></select></div>
+        <div class="field"><label>Name (blank = profile name)</label><input id="f-name"></div>
+        <div class="field"><label>Date</label><input id="f-date" type="date"></div>
+      </div>
+      <p class="error" id="error"></p>
+      <button class="primary" type="submit">Create tournament</button>
+    </form>
+  </section>
+  <section class="card">
+    <h2 style="margin-top:0">All tournaments</h2>
+    <div id="list" class="muted">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Tournaments");
+
+async function loadForm() {
+  const [profiles, seasons] = await Promise.all([api("/api/profiles"), api("/api/seasons")]);
+  document.getElementById("f-profile").innerHTML = profiles.profiles.map(p =>
+    `<option value="${p.id}">${esc(p.name)} — ${money(p.buyin_cents)} ${esc(p.game)}</option>`).join("");
+  document.getElementById("f-season").innerHTML =
+    `<option value="">No season</option>` + seasons.seasons.map(s =>
+      `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  document.getElementById("f-date").value = new Date().toISOString().slice(0, 10);
+}
+
+async function load() {
+  const d = await api("/api/tournaments");
+  document.getElementById("list").innerHTML = d.tournaments.length === 0
+    ? "No tournaments yet."
+    : `<table>
+        <tr><th>Tournament</th><th>Date</th><th>Status</th><th class="num">Entries</th><th class="num">Left</th><th></th><th></th></tr>
+        ${d.tournaments.map(t => `<tr>
+          <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a>
+              <span class="muted">${esc(t.game)} · ${money(t.buyin_cents)}${t.bounty_cents ? " · " + money(t.bounty_cents) + " bounty" : ""}</span></td>
+          <td>${esc(t.scheduled_at || "—")}</td>
+          <td><span class="badge ${esc(t.status)}">${esc(t.status)}</span></td>
+          <td class="num">${t.entries}</td>
+          <td class="num">${t.players_remaining}</td>
+          <td class="num"><a class="btn small" href="/clock/${t.id}">Clock</a></td>
+          <td class="num">${t.status !== "running" && t.status !== "paused"
+            ? `<button class="small danger" onclick="remove(${t.id})">Delete</button>` : ""}</td>
+        </tr>`).join("")}
+      </table>`;
+}
+
+async function remove(id) {
+  if (!confirm("Delete this tournament and all its entries/results?")) return;
+  try { await del("/api/tournaments/" + id); await load(); }
+  catch (e) { alert(e.message); }
+}
+
+document.getElementById("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const seasonVal = document.getElementById("f-season").value;
+  const body = {
+    profile_id: parseInt(document.getElementById("f-profile").value),
+    season_id: seasonVal ? parseInt(seasonVal) : null,
+    name: document.getElementById("f-name").value,
+    scheduled_at: document.getElementById("f-date").value,
+  };
+  try {
+    const d = await post("/api/tournaments", body);
+    location.href = "/admin/tournaments/" + d.tournament.id;
+  } catch (e) { showError(document.getElementById("error"), e); }
+});
+
+Promise.all([loadForm(), load()]).catch(e => showError(document.getElementById("list"), e));
+</script>
+</body>
+</html>

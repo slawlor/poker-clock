@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Control room — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+  .clockbar { display: flex; align-items: center; gap: 1.4rem; flex-wrap: wrap; }
+  .clockbar .time { font-size: 3.2rem; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
+  .clockbar .blinds { font-size: 1.5rem; font-weight: 700; }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.65);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 1rem;
+  }
+  .modal-bg.open { display: flex; }
+  .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+           padding: 1.3rem; max-width: 440px; width: 100%; }
+  .modal h2 { margin-top: 0; }
+  .hunter-list { display: flex; flex-direction: column; gap: 0.45rem; max-height: 50vh; overflow-y: auto; }
+  .hunter-list button { text-align: left; }
+</style>
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <div class="row" style="justify-content:space-between">
+    <h1 id="title" style="margin-bottom:0">Tournament</h1>
+    <a class="btn" id="clock-link" target="_blank">Open clock display ↗</a>
+  </div>
+  <p class="muted" id="subtitle"></p>
+  <p class="error" id="error"></p>
+
+  <section class="card" id="clock-card">
+    <div class="clockbar">
+      <div>
+        <div class="time" id="c-time">--:--</div>
+        <div class="muted" id="c-level">Level —</div>
+      </div>
+      <div>
+        <div class="blinds" id="c-blinds">—</div>
+        <div class="muted" id="c-next"></div>
+      </div>
+      <div><span class="badge" id="c-status">—</span></div>
+    </div>
+    <div class="row" style="margin-top:1rem" id="clock-controls">
+      <button class="primary" onclick="clock('start')" data-show="scheduled">▶ Start clock</button>
+      <button class="primary" onclick="clock('resume')" data-show="paused">▶ Resume</button>
+      <button onclick="clock('pause')" data-show="running">⏸ Pause</button>
+      <button onclick="clock('prev_level')" data-show="running paused scheduled">⏮ Prev level</button>
+      <button onclick="clock('next_level')" data-show="running paused scheduled">Next level ⏭</button>
+      <button onclick="adjust(-60)" data-show="running paused">−1 min</button>
+      <button onclick="adjust(60)" data-show="running paused">+1 min</button>
+      <button onclick="adjust(-10)" data-show="running paused">−10s</button>
+      <button onclick="adjust(10)" data-show="running paused">+10s</button>
+    </div>
+    <div class="stat-row" style="margin-top:1.1rem">
+      <div class="stat"><div class="v" id="s-left">—</div><div class="k">Players left</div></div>
+      <div class="stat"><div class="v" id="s-entries">—</div><div class="k">Entries</div></div>
+      <div class="stat"><div class="v" id="s-pool">—</div><div class="k">Prize pool</div></div>
+      <div class="stat"><div class="v" id="s-avg">—</div><div class="k">Average stack</div></div>
+      <div class="stat"><div class="v" id="s-paid">—</div><div class="k">Places paid</div></div>
+    </div>
+    <p class="muted" id="windows" style="margin-bottom:0"></p>
+  </section>
+
+  <section class="card" id="register-card">
+    <h2 style="margin-top:0">Register player</h2>
+    <form id="register-form" class="row">
+      <select id="reg-player" style="flex:2;min-width:180px"></select>
+      <input id="reg-new" placeholder="…or quick-add new player name" style="flex:2;min-width:180px">
+      <button class="primary" type="submit">Register (buy-in)</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Players</h2>
+      <div class="row">
+        <button class="small" onclick="undoBust()" id="undo-btn">↩ Undo last bust</button>
+        <button class="small primary" onclick="finalize()" id="finalize-btn">Finalize tournament</button>
+        <button class="small danger" onclick="cancelTournament()" id="cancel-btn">Cancel</button>
+      </div>
+    </div>
+    <div id="players" class="muted" style="margin-top:0.6rem">Loading…</div>
+    <p class="muted" style="margin-bottom:0">
+      Busts record finish positions automatically. To end early (chop / chip count),
+      set finish positions manually with the ✎ button, then finalize.
+    </p>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <h2 style="margin-top:0">Payouts</h2>
+      <div id="payouts" class="muted">—</div>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0">Blind structure</h2>
+      <div id="levels" class="muted">—</div>
+    </section>
+  </div>
+</main>
+
+<div class="modal-bg" id="bust-modal">
+  <div class="modal">
+    <h2 id="bust-title">Who busted them?</h2>
+    <div class="hunter-list" id="hunter-list"></div>
+    <div class="row" style="margin-top:1rem">
+      <button onclick="closeBust()">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Tournaments");
+const id = pathId();
+document.getElementById("clock-link").href = "/clock/" + id;
+let state = null;
+let serverSkewMs = 0;
+let bustVictim = null;
+
+function err(e) { showError(document.getElementById("error"), e); }
+function clearErr() { document.getElementById("error").textContent = ""; }
+
+async function act(fn) {
+  clearErr();
+  try { const s = await fn(); if (s && s.id) { state = s; render(); } }
+  catch (e) { err(e); }
+}
+function clock(action) { return act(() => post(`/api/tournaments/${id}/clock`, { action })); }
+function adjust(seconds) { return act(() => post(`/api/tournaments/${id}/clock`, { action: "adjust_seconds", seconds })); }
+function entry(playerId, kind) { return act(() => post(`/api/tournaments/${id}/entries`, { player_id: playerId, kind })); }
+function undoBust() { return act(() => post(`/api/tournaments/${id}/undo_bust`)); }
+
+function finalize() {
+  if (!confirm("Finalize? Payouts, bounties and points are calculated and locked.")) return;
+  return act(() => post(`/api/tournaments/${id}/finalize`));
+}
+function cancelTournament() {
+  if (!confirm("Cancel this tournament? No points or payouts will be recorded.")) return;
+  return act(() => post(`/api/tournaments/${id}/clock`, { action: "cancel" }));
+}
+
+function openBust(playerId, name) {
+  bustVictim = playerId;
+  document.getElementById("bust-title").textContent =
+    "Who busted " + name + "?" + (state.bounty_cents > 0 ? " (" + money(state.bounty_cents) + " bounty)" : "");
+  const hunters = state.players.filter(p => p.alive && p.player_id !== playerId);
+  document.getElementById("hunter-list").innerHTML =
+    hunters.map(p =>
+      `<button onclick="confirmBust(${p.player_id})">${esc(p.name)}</button>`).join("") +
+    `<button onclick="confirmBust(null)" style="color:var(--muted)">Nobody / split pot / unknown</button>`;
+  document.getElementById("bust-modal").classList.add("open");
+}
+function closeBust() {
+  document.getElementById("bust-modal").classList.remove("open");
+  bustVictim = null;
+}
+function confirmBust(hunterId) {
+  const victim = bustVictim;
+  closeBust();
+  return act(() => post(`/api/tournaments/${id}/bust`,
+    { player_id: victim, eliminated_by_player_id: hunterId }));
+}
+
+function setFinish(playerId, name, current) {
+  const v = prompt("Finish position for " + name + ":", current || "");
+  if (v === null) return;
+  const pos = parseInt(v);
+  if (!pos || pos < 1) { alert("Enter a position number (1 = winner)."); return; }
+  return act(() => post(`/api/tournaments/${id}/set_finish`, { player_id: playerId, position: pos }));
+}
+
+function render() {
+  if (!state) return;
+  const t = state;
+  document.title = t.name + " — Control room";
+  document.getElementById("title").textContent = t.name;
+  document.getElementById("subtitle").textContent =
+    t.game + " · " + money(t.buyin_cents) + " buy-in · " + chips(t.starting_stack) + " stack" +
+    (t.bounty_cents > 0 ? " · " + money(t.bounty_cents) + " bounty" : "") +
+    (t.scheduled_at ? " · " + t.scheduled_at : "");
+
+  const lvl = t.current_level;
+  document.getElementById("c-level").textContent =
+    lvl ? (lvl.is_break ? "Break" : "Level " + lvl.level_no) : "—";
+  document.getElementById("c-blinds").textContent = blindsText(lvl);
+  document.getElementById("c-next").textContent = t.next_level
+    ? "Next: " + (t.next_level.is_break ? "Break" : blindsText(t.next_level))
+    : "Final level";
+  const statusEl = document.getElementById("c-status");
+  statusEl.textContent = t.status;
+  statusEl.className = "badge " + t.status;
+
+  document.querySelectorAll("#clock-controls button").forEach(b => {
+    b.style.display = (b.dataset.show || "").split(" ").includes(t.status) ? "" : "none";
+  });
+  const live = t.status !== "finished" && t.status !== "cancelled";
+  document.getElementById("register-card").style.display = live ? "" : "none";
+  document.getElementById("undo-btn").style.display = live ? "" : "none";
+  document.getElementById("finalize-btn").style.display = live ? "" : "none";
+  document.getElementById("cancel-btn").style.display = live ? "" : "none";
+
+  document.getElementById("s-left").textContent = t.players_remaining + " / " + t.unique_players;
+  document.getElementById("s-entries").textContent =
+    t.total_entries + (t.reentries ? " (" + t.reentries + " re)" : "") +
+    (t.rebuys ? " +" + t.rebuys + " rb" : "") + (t.addons ? " +" + t.addons + " ao" : "");
+  document.getElementById("s-pool").textContent = money(t.prize_pool_cents) +
+    (t.bounty_cents > 0 ? " + " + money(t.bounty_pool_cents) + " bounties" : "");
+  document.getElementById("s-avg").textContent = chips(t.average_stack);
+  document.getElementById("s-paid").textContent = t.places_paid;
+
+  const windows = [];
+  if (t.reentry_open) windows.push("re-entry open");
+  if (t.rebuy_open) windows.push("rebuys open");
+  document.getElementById("windows").textContent = live && windows.length
+    ? "🟢 " + windows.join(" · ") : "";
+
+  // Players table
+  const finished = t.status === "finished";
+  document.getElementById("players").innerHTML = t.players.length === 0
+    ? "No players registered yet."
+    : `<table>
+        <tr><th>Player</th><th class="num">Finish</th><th class="num">Entries</th>
+            <th class="num">Spent</th><th class="num">Bounties</th>
+            ${finished ? '<th class="num">Payout</th><th class="num">Points</th>' : "<th></th>"}</tr>
+        ${t.players.map(p => `<tr class="${p.alive ? "" : "busted"}">
+          <td><a href="/players/${p.player_id}">${esc(p.name)}</a>
+              ${p.alive ? "" : '<span class="badge">out</span>'}</td>
+          <td class="num">${p.finish_position || "—"}</td>
+          <td class="num">${p.entries}${p.reentries ? " (" + p.reentries + " re)" : ""}${p.rebuys ? " +" + p.rebuys + " rb" : ""}${p.addons ? " +ao" : ""}</td>
+          <td class="num">${money(p.spent_cents)}</td>
+          <td class="num">${p.bounties_won ? "🎯×" + p.bounties_won + " " + money(p.bounty_cents) : "—"}</td>
+          ${finished
+            ? `<td class="num">${money(p.payout_cents + p.bounty_cents)}</td><td class="num">${p.points}</td>`
+            : `<td class="num" style="white-space:nowrap">
+                ${p.alive && t.rebuy_open ? `<button class="small" onclick="entry(${p.player_id},'rebuy')">Rebuy</button>` : ""}
+                ${p.alive && t.addon_enabled && !p.addons ? `<button class="small" onclick="entry(${p.player_id},'addon')">Add-on</button>` : ""}
+                ${!p.alive && t.reentry_open ? `<button class="small primary" onclick="entry(${p.player_id},'reentry')">Re-enter</button>` : ""}
+                ${p.alive ? `<button class="small danger" onclick="openBust(${p.player_id}, ${JSON.stringify(p.name)})">Bust</button>` : ""}
+                <button class="small" title="Set finish position" onclick="setFinish(${p.player_id}, ${JSON.stringify(p.name)}, ${p.finish_position || "null"})">✎</button>
+              </td>`}
+        </tr>`).join("")}
+      </table>`;
+
+  document.getElementById("payouts").innerHTML = t.payouts.length === 0
+    ? "No entries yet."
+    : `<table>${t.payouts.map(p =>
+        `<tr><td>${ordinal(p.place)}</td><td class="num">${money(p.amount_cents)}</td></tr>`).join("")}</table>`;
+
+  document.getElementById("levels").innerHTML =
+    `<table>${t.levels.map(l => `<tr${lvl && l.level_no === lvl.level_no ? ' style="color:var(--accent);font-weight:700"' : ""}>
+        <td>${l.is_break ? "☕" : "L" + l.level_no}</td>
+        <td>${l.is_break ? "Break" : blindsText(l)}</td>
+        <td class="num">${Math.round(l.duration_secs / 60)} min</td>
+      </tr>`).join("")}</table>`;
+
+  tick();
+}
+
+function ordinal(n) {
+  const s = ["th", "st", "nd", "rd"], v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+
+function tick() {
+  if (!state) return;
+  let remaining = state.seconds_remaining;
+  if (state.status === "running" && state.level_ends_at) {
+    remaining = Math.max(0, state.level_ends_at - (Date.now() + serverSkewMs) / 1000);
+  }
+  document.getElementById("c-time").textContent = mmss(Math.ceil(remaining));
+}
+setInterval(tick, 250);
+
+async function loadRegisterOptions() {
+  const d = await api("/api/players");
+  const registered = new Set((state ? state.players : []).map(p => p.player_id));
+  document.getElementById("reg-player").innerHTML =
+    `<option value="">— existing player —</option>` +
+    d.players.filter(p => !registered.has(p.id))
+      .map(p => `<option value="${p.id}">${esc(p.name)}${p.nickname ? " (" + esc(p.nickname) + ")" : ""}</option>`)
+      .join("");
+}
+
+document.getElementById("register-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const pid = document.getElementById("reg-player").value;
+  const name = document.getElementById("reg-new").value.trim();
+  if (!pid && !name) { err(new Error("Pick a player or type a new name.")); return; }
+  await act(() => post(`/api/tournaments/${id}/register`,
+    name ? { name } : { player_id: parseInt(pid) }));
+  document.getElementById("reg-new").value = "";
+  loadRegisterOptions().catch(() => {});
+});
+
+// Live sync over WebSocket so multiple admins/screens agree.
+let ws, reconnectMs = 1000;
+function connect() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(proto + "//" + location.host + "/ws/tournaments/" + id);
+  ws.onopen = () => { reconnectMs = 1000; };
+  ws.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      if (data.error) { err(new Error(data.error)); return; }
+      state = data;
+      serverSkewMs = data.server_now * 1000 - Date.now();
+      render();
+      loadRegisterOptions().catch(() => {});
+    } catch (_) {}
+  };
+  ws.onclose = () => { setTimeout(connect, reconnectMs); reconnectMs = Math.min(reconnectMs * 2, 10000); };
+  ws.onerror = () => { try { ws.close(); } catch (_) {} };
+}
+connect();
+</script>
+</body>
+</html>

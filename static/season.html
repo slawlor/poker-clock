@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Season standings — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1 id="title">Season</h1>
+  <p class="muted" id="subtitle"></p>
+  <section class="card">
+    <h2 style="margin-top:0">Standings</h2>
+    <div id="standings" class="muted">Loading…</div>
+  </section>
+  <section class="card">
+    <h2 style="margin-top:0">Tournaments</h2>
+    <div id="tournaments" class="muted">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Seasons");
+const id = pathId();
+
+api("/api/seasons/" + id + "/standings").then(d => {
+  const s = d.season;
+  document.title = s.name + " standings — Poker Clock";
+  document.getElementById("title").textContent = s.name;
+  document.getElementById("subtitle").textContent =
+    (s.starts_on || "") + (s.ends_on ? " → " + s.ends_on : "") +
+    (s.best_n_results ? " · best " + s.best_n_results + " results count" : " · all results count");
+
+  document.getElementById("standings").innerHTML = d.standings.length === 0
+    ? "No finished tournaments in this season yet."
+    : `<table>
+        <tr><th>#</th><th>Player</th><th class="num">Points</th><th class="num">Events</th>
+            <th class="num">Wins</th><th class="num">Top 3</th><th class="num">Cashes</th>
+            <th class="num">Buy-ins</th><th class="num">Won</th><th class="num">Net</th></tr>
+        ${d.standings.map(r => `<tr>
+          <td>${r.rank}</td>
+          <td><a href="/players/${r.player_id}">${esc(r.name)}</a></td>
+          <td class="num"><b>${r.points}</b></td>
+          <td class="num">${r.events}</td>
+          <td class="num">${r.wins}</td>
+          <td class="num">${r.top3}</td>
+          <td class="num">${r.cashes}</td>
+          <td class="num">${money(r.spent_cents)}</td>
+          <td class="num">${money(r.won_cents)}</td>
+          <td class="num ${r.net_cents >= 0 ? "pos" : "neg"}">${money(r.net_cents)}</td>
+        </tr>`).join("")}
+      </table>`;
+
+  document.getElementById("tournaments").innerHTML = d.tournaments.length === 0
+    ? "No tournaments in this season yet."
+    : `<table>
+        <tr><th>Tournament</th><th>Date</th><th>Status</th><th></th></tr>
+        ${d.tournaments.map(t => `<tr>
+          <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a> <span class="muted">${esc(t.game)}</span></td>
+          <td>${esc(t.scheduled_at || "—")}</td>
+          <td><span class="badge ${esc(t.status)}">${esc(t.status)}</span></td>
+          <td class="num"><a href="/clock/${t.id}">clock</a></td>
+        </tr>`).join("")}
+      </table>`;
+}).catch(e => {
+  document.querySelector("main").innerHTML = `<p class="error">${esc(e.message)}</p>`;
+});
+</script>
+</body>
+</html>

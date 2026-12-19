@@ -1,0 +1,116 @@
+//! Poker tournament clock: single binary, SQLite, web UI + WebSocket clock.
+//!
+//! Env: PORT (default 3000), DATABASE_PATH (default ./poker-clock.db),
+//! ADMIN_PIN (optional; when set, /admin and mutating API calls need it).
+
+mod api;
+mod db;
+mod money;
+mod pages;
+mod state;
+
+use axum::routing::{get, post, put};
+use axum::Router;
+use state::AppState;
+use std::sync::{Arc, Mutex};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(3000);
+    let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "./poker-clock.db".into());
+    let admin_pin = std::env::var("ADMIN_PIN").ok().filter(|p| !p.is_empty());
+
+    let conn = db::open(&db_path)?;
+    let app_state = AppState {
+        db: Arc::new(Mutex::new(conn)),
+        hub: Arc::new(state::Hub::default()),
+        admin_pin,
+    };
+
+    tokio::spawn(state::run_engine(app_state.clone()));
+
+    let app = Router::new()
+        // Pages
+        .route("/", get(pages::index))
+        .route("/clock/{id}", get(pages::clock))
+        .route("/players/{id}", get(pages::player))
+        .route("/seasons/{id}", get(pages::season))
+        .route("/admin", get(pages::admin_home))
+        .route("/admin/login", get(pages::login).post(api::login))
+        .route("/admin/players", get(pages::admin_players))
+        .route("/admin/profiles", get(pages::admin_profiles))
+        .route("/admin/profiles/new", get(pages::admin_profile_edit))
+        .route("/admin/profiles/{id}", get(pages::admin_profile_edit))
+        .route("/admin/seasons", get(pages::admin_seasons))
+        .route("/admin/tournaments", get(pages::admin_tournaments))
+        .route("/admin/tournaments/{id}", get(pages::admin_control))
+        .route("/static/app.css", get(pages::app_css))
+        .route("/static/app.js", get(pages::app_js))
+        .route("/health", get(pages::health))
+        // WebSocket clock feed
+        .route("/ws/tournaments/{id}", get(pages::tournament_ws))
+        // JSON API
+        .route("/api/dashboard", get(api::dashboard))
+        .route(
+            "/api/players",
+            get(api::list_players).post(api::create_player),
+        )
+        .route(
+            "/api/players/{id}",
+            get(api::get_player)
+                .put(api::update_player)
+                .delete(api::delete_player),
+        )
+        .route("/api/players/{id}/stats", get(api::player_stats))
+        .route(
+            "/api/profiles",
+            get(api::list_profiles).post(api::create_profile),
+        )
+        .route(
+            "/api/profiles/{id}",
+            get(api::get_profile)
+                .put(api::update_profile)
+                .delete(api::delete_profile),
+        )
+        .route("/api/profiles/{id}/duplicate", post(api::duplicate_profile))
+        .route(
+            "/api/seasons",
+            get(api::list_seasons).post(api::create_season),
+        )
+        .route(
+            "/api/seasons/{id}",
+            put(api::update_season).delete(api::delete_season),
+        )
+        .route("/api/seasons/{id}/standings", get(api::get_standings))
+        .route(
+            "/api/tournaments",
+            get(api::list_tournaments).post(api::create_tournament),
+        )
+        .route(
+            "/api/tournaments/{id}",
+            get(api::get_tournament).delete(api::delete_tournament),
+        )
+        .route("/api/tournaments/{id}/state", get(api::get_state))
+        .route("/api/tournaments/{id}/clock", post(api::clock_control))
+        .route("/api/tournaments/{id}/register", post(api::register_player))
+        .route(
+            "/api/tournaments/{id}/entries",
+            post(api::add_entry_endpoint),
+        )
+        .route("/api/tournaments/{id}/bust", post(api::bust_player))
+        .route("/api/tournaments/{id}/undo_bust", post(api::undo_bust))
+        .route("/api/tournaments/{id}/set_finish", post(api::set_finish))
+        .route("/api/tournaments/{id}/finalize", post(api::finalize))
+        .with_state(app_state);
+
+    let addr = format!("0.0.0.0:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!("poker-clock listening on http://{addr}  (db: {db_path})");
+    println!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
+    println!("  admin:          http://<this-machine>:{port}/admin");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
