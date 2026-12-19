@@ -1318,3 +1318,54 @@ fn admin_session_cookie_secure_only_over_https() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cert_download_never_serves_private_key_from_combined_bundle() {
+    // A1: a bring-your-own cert file that is a combined cert+key PEM
+    // (a shape many providers produce) must not leak the key via the
+    // public /cert.pem download.
+    let dir = std::env::temp_dir().join(format!(
+        "poker-clock-bundle-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir_arg = dir.to_string_lossy().into_owned();
+    let server = spawn_tls(&["--tls-dir", &dir_arg, "--http-port", "0"]);
+    let fingerprint = server.fingerprint.clone();
+    drop(server);
+
+    let cert = std::fs::read_to_string(dir.join("cert.pem")).unwrap();
+    let key = std::fs::read_to_string(dir.join("key.pem")).unwrap();
+    assert!(key.contains("PRIVATE KEY"));
+    let bundle_path = dir.join("bundle.pem");
+    std::fs::write(&bundle_path, format!("{cert}{key}")).unwrap();
+    let bundle = bundle_path.to_string_lossy().into_owned();
+    let key_arg = dir.join("key.pem").to_string_lossy().into_owned();
+    let http_port = free_port();
+    let http_arg = http_port.to_string();
+    let server = spawn_tls(&[
+        "--tls-cert",
+        &bundle,
+        "--tls-key",
+        &key_arg,
+        "--http-port",
+        &http_arg,
+    ]);
+    assert_eq!(server.fingerprint, fingerprint);
+    for (label, (status, body)) in [
+        ("https", https_get(server.https_port, "/cert.pem")),
+        ("http", http_get(http_port, "/cert.pem")),
+    ] {
+        assert_eq!(status, 200, "{label}");
+        assert!(body.contains("BEGIN CERTIFICATE"), "{label}: {body}");
+        assert!(
+            !body.contains("PRIVATE KEY"),
+            "{label} /cert.pem leaked the private key"
+        );
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
