@@ -170,13 +170,36 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
 // Players
 // ---------------------------------------------------------------------------
 
+/// Player record as served by the public endpoints. Email and notes
+/// are admin-only (the export warning already treats them as
+/// private); the public dashboard/standings/clock need only identity.
+/// With no PIN configured everyone is admin, so nothing is redacted.
+fn player_view(player: &db::Player, admin: bool) -> Value {
+    if admin {
+        json!(player)
+    } else {
+        json!({
+            "id": player.id,
+            "name": player.name,
+            "nickname": player.nickname,
+            "active": player.active,
+        })
+    }
+}
+
 pub async fn list_players(
     State(state): State<AppState>,
+    session: tower_sessions::Session,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    let admin = state.auth.session_is_admin(&session).await;
     let conn = state.db.lock().unwrap();
     let include_inactive = q.get("all").map(|v| v == "1").unwrap_or(false);
-    let players = db::list_players(&conn, include_inactive).map_err(internal)?;
+    let players: Vec<Value> = db::list_players(&conn, include_inactive)
+        .map_err(internal)?
+        .iter()
+        .map(|p| player_view(p, admin))
+        .collect();
     Ok(Json(json!({"players": players})))
 }
 
@@ -213,10 +236,15 @@ pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value
     Ok(Json(json!({"player": player})))
 }
 
-pub async fn get_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+pub async fn get_player(
+    State(state): State<AppState>,
+    session: tower_sessions::Session,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let admin = state.auth.session_is_admin(&session).await;
     let conn = state.db.lock().unwrap();
     match db::get_player(&conn, id).map_err(internal)? {
-        Some(p) => Ok(Json(json!({"player": p}))),
+        Some(p) => Ok(Json(json!({"player": player_view(&p, admin)}))),
         None => Err(not_found("player not found")),
     }
 }
@@ -256,7 +284,12 @@ pub async fn delete_player(State(state): State<AppState>, Path(id): Path<i64>) -
     Ok(Json(json!({"ok": true})))
 }
 
-pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+pub async fn player_stats(
+    State(state): State<AppState>,
+    session: tower_sessions::Session,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let admin = state.auth.session_is_admin(&session).await;
     let conn = state.db.lock().unwrap();
     let player = db::get_player(&conn, id)
         .map_err(internal)?
@@ -329,7 +362,7 @@ pub async fn player_stats(State(state): State<AppState>, Path(id): Path<i64>) ->
         .map_err(|e| internal(e.into()))?;
 
     Ok(Json(json!({
-        "player": player,
+        "player": player_view(&player, admin),
         "summary": {
             "events": events,
             "wins": wins,
