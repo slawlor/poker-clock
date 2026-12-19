@@ -62,25 +62,38 @@ on the TV and drive from your phone.
   the surrendered stack was a starting stack unless a chip count was
   recorded for the player. Not available in mystery bounty tournaments
   (it would strand an envelope).
-- **Players**: roster with nickname/email/notes; each player gets a public
-  stats page (events, wins, cashes, points, bounties, net, full history).
+- **Players**: roster with nickname/email/notes (email and notes are
+  admin-only when a PIN is set; the public API serves name/nickname
+  only); each player gets a public stats page (events, wins, cashes,
+  points, bounties, net, full history).
 - **Seasons**: series of tournaments with points standings. Points formulas:
   square-root (`base × √(entries ÷ place)`), inverse, fixed table, or
   linear — set per profile or overridden per season, plus participation
   points and optional "best N results count". Tie-breakers: wins, top-3
   finishes, total won.
 - **Money math**: prize pool carves the bounty and promo portions out of
-  buy-ins and re-entries (rebuys/add-ons count in full); auto payout table
-  (~top 15% paid) or custom percentages; payouts rounded to whole dollars
-  with the remainder to 1st place.
+  buy-ins and re-entries (rebuys/add-ons count in full), so a re-entry
+  must cost at least the bounty + promo it funds; auto payout table
+  (~top 15% paid) or custom percentages, with paid places capped at the
+  number of unique players so re-entries can't create places nobody can
+  finish in; payouts rounded to whole dollars with the remainder to 1st
+  place. In fixed-bounty games the winner collects their own bounty plus
+  any unclaimed heads (no-hunter busts, manual finishes), so the bounty
+  pool always pays out in full. Finalize refuses to run unless finish
+  positions are exactly 1st..last and payouts add up to the pool.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
   handy on a home LAN. Login creates a server-side session
   (tower-sessions, stored in the same SQLite database; 30-day
   inactivity expiry, HttpOnly cookie, `Secure` when you log in over
-  HTTPS) — the PIN itself is never stored in the browser. Changing
-  the PIN signs every device out, and **Admin → Session → Log out**
-  ends a session server-side. This is LAN-grade auth for a single
+  HTTPS) — the PIN itself is never stored in the browser or the
+  database (sessions carry a random epoch; the change-detection
+  verifier is keyed by a secret in `<database>.secret`, next to the
+  database with owner-only permissions, like the database file
+  itself). Changing the PIN signs every device out, and **Admin →
+  Session → Log out** ends a session server-side. Mutations also
+  reject cross-origin browser requests (`Origin`/`Referer` must match
+  the host), so another website cannot ride the admin cookie. This is LAN-grade auth for a single
   shared PIN: no login rate limiting and no user accounts, by
   design. A longer PIN (6+ digits, or a passphrase) is still a good
   idea, and a public-internet deployment would want multi-tenant
@@ -174,6 +187,9 @@ precedence over their corresponding environment variables.
 | `--database-path` | `DATABASE_PATH` | `./poker-clock.db` | SQLite file in a writable directory |
 | `--ephemeral` | — | Off | In-memory SQLite for the lifetime of the process |
 | `--admin-pin` | `ADMIN_PIN` | Unset | PIN for the admin UI and protected API calls |
+| `--tls` | `TLS` | Off | Serve HTTPS with a generated self-signed certificate |
+| `--http-port` | `HTTP_PORT` | `3001` | With `--tls`, plain-HTTP TV port (`0` disables) |
+| `--http-admin` | `HTTP_ADMIN` | Off | Allow admin over the plain-HTTP port (cleartext PIN/session) |
 
 Use either a database path or `--ephemeral`. Prefer `ADMIN_PIN` over a
 command-line PIN to keep it out of process listings.
@@ -223,8 +239,12 @@ the machine's hostname, `hostname.local`, and its LAN IP addresses,
 and startup prints the URLs plus the certificate's SHA-256
 fingerprint.
 
-**Dual publish — phones HTTPS, TVs HTTP.** With `--tls`, the same app
-is served on both ports at once:
+**Dual publish — phones HTTPS, TVs HTTP.** With `--tls`, both ports
+serve at once, but the HTTP side is public/read-only (clock,
+dashboard, standings): admin pages, login and mutations are
+HTTPS-only there, so the PIN and session cookie never cross the LAN
+in cleartext. `--http-admin` opts back into full admin over HTTP at
+your own risk (see the security note below).
 
 - **Phones/tablets (installable app):** `https://<host>:3000` —
   HTTPS is what unlocks the install prompt and offline shell.
@@ -252,8 +272,17 @@ After that the warning disappears and **Install app** appears. If the
 browser shows a fingerprint, check it matches the one printed at
 startup / shown in Admin — that's how you know it's really your
 server. The private key never leaves the host (only the public
-certificate is downloadable) and is stored with owner-only
-permissions.
+certificate is downloadable — even if a bring-your-own cert file is a
+combined cert+key bundle, only the certificate blocks are served) and
+is stored with owner-only permissions. The generated certificate is a
+name-constrained CA: it is only valid for this server's own names
+(`localhost`, hostname, `hostname.local`, LAN IPs), so trusting it
+does not let it vouch for any other site. Certificates generated by
+older versions were unconstrained; startup warns about those — run
+once with `--tls-regenerate` to replace one (devices must re-trust).
+Never commit the `tls` directory or `key.pem` to git; the repo's
+`.gitignore` covers them, but a leaked key lets its holder impersonate
+this server to every device that trusted the certificate.
 
 **Alternatives.** `--tls-cert`/`--tls-key` take your own PEM pair —
 for example from [mkcert](https://github.com/FiloSottile/mkcert),
@@ -271,12 +300,17 @@ clock.example.com {
 everyone is on your tailnet.
 
 **Security note.** The plain-HTTP side is ordinary unauthenticated LAN
-traffic, exactly as before `--tls` existed. The admin PIN (if set)
-still gates mutations on both ports; a session cookie issued over
-HTTPS is `Secure`, so it is never sent over the HTTP side — logging
-in on the HTTP port is a separate login with its own cookie. On a
-trusted home LAN that's fine; if the HTTP port is reachable beyond
-it, set an admin PIN or disable HTTP with `--http-port 0`.
+traffic for the public pages, exactly as before `--tls` existed, but
+it no longer serves admin: login, admin pages and mutations on the
+HTTP port are refused (403), and cookies are ignored there. That
+matters because a session is valid on both listeners — logging in
+over HTTP would put the PIN and a 30-day session cookie on the wire
+in cleartext for any passive sniffer to replay over HTTPS. If you
+really need admin over HTTP on a network you fully trust, pass
+`--http-admin` (startup warns). Without `--tls` there is only the
+HTTP listener and admin works there as before; set an admin PIN, and
+disable the TV port with `--http-port 0` if it is reachable beyond
+your LAN.
 
 ## Data & backups
 
@@ -318,9 +352,14 @@ a blank CSV. CSV transfers roster information only.
 
 ### SQLite backup
 
-Everything lives in the single SQLite file at `DATABASE_PATH`. Back it up
-by copying the file (stop the server first, or use
-`sqlite3 poker-clock.db ".backup backup.db"`). Databases from
+Everything lives in the single SQLite file at `DATABASE_PATH`, kept
+owner-only (`0600`, including WAL sidecars) because it holds player
+emails/notes and live session IDs. Back it up by copying the file
+(stop the server first, or use
+`sqlite3 poker-clock.db ".backup backup.db"`); treat backups as
+private for the same reason. The `<database>.secret` file next to it
+keys the PIN verifier — back it up too if you want logins to survive
+a restore, or delete it to sign every device out. Databases from
 older versions are upgraded in place on startup (new columns are added
 with defaults; existing profiles/tournaments keep working, with a $0
 promo portion until edited).
@@ -426,7 +465,11 @@ Re-entry and rebuy windows are independent.
   & finalize** sets finish positions by chip count and locks the chosen
   payouts. With progressive or mystery bounties the calculator is a
   guide only — unsettled heads/envelopes can't be split cleanly, so
-  applying is refused. ICM is exact up to 12 players.
+  applying is refused. ICM is exact up to 12 players. If the recorded
+  counts don't add up to the chips in play, the calculator warns and
+  applying needs an explicit confirmation — stale counts expire when
+  chips move (a hunter's count clears on a bust, rebuys/add-ons add to a
+  recorded count).
 - **Blind structure calculator**: **Generate structure…** in the blind
   structure editor builds levels from starting stack, expected entries,
   level length, an optional target duration, starting big blind, ante
@@ -459,7 +502,11 @@ Re-entry and rebuy windows are independent.
 ## API
 
 JSON API under `/api/` mirrors the UI; the admin pages use it via `fetch`.
-Mutating calls need the admin cookie when `ADMIN_PIN` is set.
+Mutating calls need the admin cookie when `ADMIN_PIN` is set, and
+browser mutations whose `Origin`/`Referer` host does not match the
+request host are refused with 403 (CSRF guard; non-browser clients
+that send neither header are unaffected). Player `email`/`notes`
+fields are only included for admin callers when a PIN is set.
 
 ```
 GET    /api/dashboard
@@ -528,8 +575,11 @@ Single Rust binary ([axum](https://github.com/tokio-rs/axum) + tokio,
 - `src/db.rs` — SQLite schema, migrations and row types
 - `src/state.rs` — server-authoritative clock engine (250 ms tick,
   drift-free level advance), live state computation, WebSocket broadcast hub
-- `src/money.rs` — payout tables, pool math, points formulas (unit-tested)
-- `src/api.rs` — JSON API, admin PIN auth, standings
+- `src/money.rs` — payout tables, pool math, points formulas,
+  payout/points config validation (unit-tested)
+- `src/limits.rs` — input caps enforced at every API/import boundary
+- `src/auth.rs` — admin PIN sessions, CSRF and HTTP-admin guards
+- `src/api.rs` — JSON API, standings
 - `src/pages.rs` — embedded HTML pages + clock WebSocket
 - `static/` — pages/CSS/JS, embedded at compile time via `include_str!`
 
@@ -545,6 +595,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo build
 cargo test
+node --test tests/frontend/*.test.mjs
 ```
 
 `cargo test` runs the unit tests plus the API flow tests in
@@ -553,6 +604,8 @@ with an in-memory database and drive full tournament lifecycles over
 HTTP (bounty/PKO/mystery flows, hand-for-hand, ICM deals, logo
 upload/export/import, structure generation, admin PIN, season
 standings), asserting pools, payouts and points at each step.
+The frontend tests syntax-check every script in `static/` and
+unit-test the pure helpers in `static/app.js`.
 
 CI (`.github/workflows/ci.yml`) tests both Docker storage modes and checks pushes and pull requests to `main`.
 Pushes to `main`, version tags and manual runs also build five platform

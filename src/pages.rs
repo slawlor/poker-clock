@@ -2,7 +2,7 @@
 
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 
@@ -128,20 +128,56 @@ admin_page!(admin_control, "admin_control.html");
 
 /// Live clock feed for concurrent screens. Sends full state on connect,
 /// then every broadcast update.
+///
+/// Robustness: the tournament must exist before subscribing (bogus
+/// IDs used to leak a broadcast channel each, forever), connection
+/// budgets cap total/per-IP/per-tournament sockets, incoming frames
+/// are size-limited (clients never send commands), and a ping/idle
+/// cycle reaps dead connections.
 pub async fn tournament_ws(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, state, id))
+    let exists = {
+        let conn = state.lock_db();
+        crate::db::get_tournament(&conn, id)
+            .map(|t| t.is_some())
+            .unwrap_or(false)
+    };
+    let ws = ws.max_message_size(16 * 1024).max_frame_size(16 * 1024);
+    if !exists {
+        // Preserve the old client-visible behaviour (error frame,
+        // then close) without creating a hub channel.
+        return ws.on_upgrade(move |mut socket| async move {
+            let _ = socket
+                .send(Message::Text("{\"error\":\"tournament not found\"}".into()))
+                .await;
+            let _ = socket.send(Message::Close(None)).await;
+        });
+    }
+    match state.hub.try_subscribe(id, addr.ip()) {
+        Some((rx, guard)) => ws.on_upgrade(move |socket| handle_ws(socket, state, id, rx, guard)),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many clock connections; try again shortly",
+        )
+            .into_response(),
+    }
 }
 
-async fn handle_ws(mut socket: WebSocket, state: AppState, tournament_id: i64) {
-    let mut rx = state.hub.subscribe(tournament_id);
-
-    // Initial full state.
+async fn handle_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    tournament_id: i64,
+    mut rx: tokio::sync::broadcast::Receiver<String>,
+    _guard: crate::state::WsGuard,
+) {
+    // Initial full state (subscribed first, so no update is missed
+    // between the snapshot and the subscription).
     let initial = {
-        let conn = state.db.lock().unwrap();
+        let conn = state.lock_db();
         crate::state::tournament_state(&conn, tournament_id)
             .ok()
             .flatten()
@@ -162,8 +198,21 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, tournament_id: i64) {
         }
     }
 
+    // Browsers answer pings automatically; a client that has not
+    // produced any frame (pong included) for 90 s is dead.
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(30));
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_seen = tokio::time::Instant::now();
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                if last_seen.elapsed() > std::time::Duration::from_secs(90) {
+                    break;
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
             update = rx.recv() => {
                 match update {
                     Ok(msg) => {
@@ -174,7 +223,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, tournament_id: i64) {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // Fell behind: resync with a fresh full state.
                         let fresh = {
-                            let conn = state.db.lock().unwrap();
+                            let conn = state.lock_db();
                             crate::state::tournament_state(&conn, tournament_id)
                                 .ok().flatten().map(|s| s.to_string())
                         };
@@ -188,6 +237,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, tournament_id: i64) {
                 }
             }
             incoming = socket.recv() => {
+                last_seen = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Ping(data))) => {
                         if socket.send(Message::Pong(data)).await.is_err() {

@@ -2,7 +2,7 @@
 use super::*;
 
 pub async fn arrivals(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.db.lock().unwrap();
+    let conn = state.lock_db();
     let mut stmt = conn.prepare(
         "SELECT p.id, p.name, a.waiting FROM arrivals a JOIN players p ON p.id=a.player_id
          WHERE a.tournament_id=?1 ORDER BY a.waiting,a.id",
@@ -25,11 +25,9 @@ pub async fn desk_action(
     Json(body): Json<Value>,
 ) -> ApiResult {
     {
-        let mut conn = state.db.lock().unwrap();
+        let mut conn = state.lock_db();
         let tx = conn.transaction()?;
-        let t = db::get_tournament(&tx, id)
-            .map_err(internal)?
-            .ok_or_else(|| not_found("tournament not found"))?;
+        let t = advance_and_reload(&tx, id, db::now_secs())?;
         ensure_playable(&t)?;
         match body["action"].as_str().unwrap_or("") {
             "remove" => {
@@ -198,7 +196,9 @@ pub(super) fn balance(conn: &Connection, id: i64, size: usize, draw: bool) -> ru
         let table = &mut tables[i];
         let target = n / count + usize::from(rank < n % count);
         while table.len() > target {
-            moving.push(table.pop().unwrap().0);
+            if let Some((pid, _seat)) = table.pop() {
+                moving.push(pid);
+            }
         }
         let empty =
             (i * size + 1..=(i + 1) * size).filter(|seat| !table.iter().any(|(_, s)| s == seat));
