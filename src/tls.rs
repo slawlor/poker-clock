@@ -56,6 +56,7 @@ pub async fn setup(
     key_path: Option<PathBuf>,
     regenerate: bool,
     bind: IpAddr,
+    extra_names: &[String],
 ) -> Result<TlsSetup> {
     // rustls needs a crypto provider; we ship ring (see Cargo.toml).
     #[allow(deprecated)] // ring provider: no PQ, but cross-builds everywhere
@@ -67,7 +68,7 @@ pub async fn setup(
     };
 
     if generated && (regenerate || !cert_path.exists() || !key_path.exists()) {
-        generate(dir, &cert_path, &key_path, bind)?;
+        generate(dir, &cert_path, &key_path, bind, extra_names)?;
     }
 
     let config = match RustlsConfig::from_pem_file(&cert_path, &key_path).await {
@@ -79,7 +80,7 @@ pub async fn setup(
                 "warning: stored TLS certificate unusable ({err}); regenerating in {}",
                 dir.display()
             );
-            generate(dir, &cert_path, &key_path, bind)?;
+            generate(dir, &cert_path, &key_path, bind, extra_names)?;
             RustlsConfig::from_pem_file(&cert_path, &key_path)
                 .await
                 .context("loading regenerated TLS certificate")?
@@ -126,7 +127,7 @@ pub async fn setup(
         info: TlsInfo {
             fingerprint: fingerprint(&cert_pem).unwrap_or_default(),
             cert_pem,
-            sans: subject_alt_names(bind),
+            sans: subject_alt_names(bind, extra_names),
             generated,
         },
         cert_path,
@@ -134,7 +135,7 @@ pub async fn setup(
 }
 
 /// Names/IPs the generated certificate is valid for.
-pub fn subject_alt_names(bind: IpAddr) -> Vec<String> {
+pub fn subject_alt_names(bind: IpAddr, extra_names: &[String]) -> Vec<String> {
     let mut sans = vec![
         "localhost".to_string(),
         "127.0.0.1".to_string(),
@@ -151,6 +152,11 @@ pub fn subject_alt_names(bind: IpAddr) -> Vec<String> {
     for ip in lan_ips() {
         sans.push(ip.to_string());
     }
+    // The mDNS name (pokerclock.local by default), so the friendly
+    // name validates once the certificate is trusted. A certificate
+    // generated before the name was configured lacks it; the fix is
+    // one run with --tls-regenerate (documented in the README).
+    sans.extend(extra_names.iter().cloned());
     sans.sort();
     sans.dedup();
     sans
@@ -187,11 +193,17 @@ pub fn lan_ips() -> Vec<IpAddr> {
     ips
 }
 
-fn generate(dir: &Path, cert_path: &Path, key_path: &Path, bind: IpAddr) -> Result<()> {
+fn generate(
+    dir: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+    bind: IpAddr,
+    extra_names: &[String],
+) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("creating TLS directory {}", dir.display()))?;
 
-    let sans = subject_alt_names(bind);
+    let sans = subject_alt_names(bind, extra_names);
     let mut params = rcgen::CertificateParams::new(sans.clone())
         .context("building self-signed certificate parameters")?;
     params
@@ -383,7 +395,11 @@ mod tests {
 
     #[test]
     fn sans_cover_localhost_and_dedup() {
-        let sans = subject_alt_names(IpAddr::from([0, 0, 0, 0]));
+        let sans = subject_alt_names(
+            IpAddr::from([0, 0, 0, 0]),
+            &["pokerclock.local".to_string()],
+        );
+        assert!(sans.contains(&"pokerclock.local".to_string()));
         assert!(sans.contains(&"localhost".to_string()));
         assert!(sans.contains(&"127.0.0.1".to_string()));
         let mut sorted = sans.clone();
@@ -426,7 +442,14 @@ mod tests {
         ));
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
-        generate(&dir, &cert_path, &key_path, IpAddr::from([127, 0, 0, 1])).unwrap();
+        generate(
+            &dir,
+            &cert_path,
+            &key_path,
+            IpAddr::from([127, 0, 0, 1]),
+            &["pokerclock.local".to_string()],
+        )
+        .unwrap();
         let pem = std::fs::read_to_string(&cert_path).unwrap();
         let der = pem_first_block_der(&pem).unwrap();
         let contains = |needle: &[u8]| der.windows(needle.len()).any(|w| w == needle);

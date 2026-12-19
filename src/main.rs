@@ -7,6 +7,7 @@ mod api;
 mod auth;
 mod db;
 mod limits;
+mod mdns;
 mod money;
 mod pages;
 mod state;
@@ -84,6 +85,19 @@ struct Args {
     /// admin works there as before.)
     #[arg(long, env = "HTTP_ADMIN")]
     http_admin: bool,
+
+    /// mDNS/Bonjour host name to advertise on the LAN, so devices
+    /// can use e.g. https://pokerclock.local:3000 instead of a LAN
+    /// IP. Best effort: if multicast is blocked, startup continues
+    /// and the IP URLs still work. A single label; ".local" is
+    /// added for you.
+    #[arg(long, env = "MDNS_NAME", default_value = mdns::DEFAULT_NAME,
+          value_parser = mdns::parse_name)]
+    mdns_name: String,
+
+    /// Do not advertise an mDNS/Bonjour name.
+    #[arg(long, env = "NO_MDNS")]
+    no_mdns: bool,
 }
 
 /// Take the advisory single-instance lock next to the database file.
@@ -138,6 +152,65 @@ async fn request_guard(
     }
 }
 
+/// Names the self-signed certificate must cover for mDNS: the
+/// advertised `name.local`, unless mDNS is disabled.
+fn mdns_cert_names(name: &str, disabled: bool) -> Vec<String> {
+    if disabled {
+        Vec::new()
+    } else {
+        vec![format!("{name}.local")]
+    }
+}
+
+/// Best-effort mDNS registration. Never blocks startup: disabled,
+/// loopback-only and multicast failures all just mean no friendly
+/// name this run (the IP URLs still work).
+fn register_mdns(
+    name: &str,
+    disabled: bool,
+    bind: IpAddr,
+    services: &[mdns::AdvertisedService],
+) -> Option<mdns::Advertiser> {
+    if disabled {
+        return None;
+    }
+    if bind.is_loopback() {
+        println!("  mDNS: skipped (bound to loopback; {name}.local would not reach this server)");
+        return None;
+    }
+    match mdns::start(name, bind, services) {
+        Ok(advertiser) => Some(advertiser),
+        Err(err) => {
+            eprintln!(
+                "warning: mDNS registration failed ({err});                  use the IP URLs above (--no-mdns silences this)"
+            );
+            None
+        }
+    }
+}
+
+/// Ctrl-C everywhere, plus SIGTERM on Unix (systemd/Docker stop).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -166,6 +239,7 @@ async fn main() -> anyhow::Result<()> {
                 args.tls_key.clone(),
                 args.tls_regenerate,
                 args.bind,
+                &mdns_cert_names(&args.mdns_name, args.no_mdns),
             )
             .await?,
         )
@@ -416,6 +490,8 @@ async fn main() -> anyhow::Result<()> {
             println!("  Devices warn until they trust it once: Admin -> HTTPS has");
             println!("  the certificate download and per-device instructions.");
         }
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut http_bound_port = None;
         if args.http_port != 0 {
             // Dual publish: plain HTTP for TV browsers that can't
             // handle self-signed warnings. No redirect — TVs must
@@ -426,6 +502,7 @@ async fn main() -> anyhow::Result<()> {
             match tokio::net::TcpListener::bind((args.bind, args.http_port)).await {
                 Ok(http_listener) => {
                     let http_addr = http_listener.local_addr()?;
+                    http_bound_port = Some(http_addr.port());
                     if args.http_admin {
                         println!(
                             "  also serving plain HTTP on http://{http_addr} (TV displays + admin)"
@@ -452,8 +529,14 @@ async fn main() -> anyhow::Result<()> {
                             auth::http_public_only_guard,
                         ))
                         .into_make_service_with_connect_info::<std::net::SocketAddr>();
+                    let mut http_shutdown = shutdown_rx.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = axum::serve(http_listener, http_app).await {
+                        let served = axum::serve(http_listener, http_app)
+                            .with_graceful_shutdown(async move {
+                                let _ = http_shutdown.wait_for(|stop| *stop).await;
+                            })
+                            .await;
+                        if let Err(err) = served {
                             eprintln!("warning: HTTP listener stopped: {err}");
                         }
                     });
@@ -467,11 +550,46 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        // mDNS: friendly name for both listeners (best effort).
+        let mut services = vec![mdns::AdvertisedService { tls: true, port }];
+        if let Some(http_port) = http_bound_port {
+            services.push(mdns::AdvertisedService {
+                tls: false,
+                port: http_port,
+            });
+        }
+        let advertiser = register_mdns(&args.mdns_name, args.no_mdns, args.bind, &services);
+        if let Some(advertiser) = &advertiser {
+            println!(
+                "  phones (installable app): https://{}:{port}/",
+                advertiser.hostname
+            );
+            if let Some(http_port) = http_bound_port {
+                println!(
+                    "  TV displays (plain HTTP): http://{}:{http_port}/clock/<tournament-id>",
+                    advertiser.hostname
+                );
+            }
+        }
         let https_app = app.layer(auth::session_layer(session_store, true));
+        let handle = axum_server::Handle::new();
+        {
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                let _ = shutdown_tx.send(true);
+                handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+            });
+        }
         // axum-server 0.9: from_tcp_rustls is fallible (socket options).
-        axum_server::from_tcp_rustls(listener, setup.config)?
+        let served = axum_server::from_tcp_rustls(listener, setup.config)?
+            .handle(handle)
             .serve(https_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .await?;
+            .await;
+        if let Some(advertiser) = advertiser {
+            advertiser.shutdown();
+        }
+        served?;
     } else {
         let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;
         let addr = listener.local_addr()?;
@@ -479,12 +597,29 @@ async fn main() -> anyhow::Result<()> {
         println!("poker-clock listening on http://{addr}  (db: {db_path})");
         println!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
         println!("  admin:          http://<this-machine>:{port}/admin");
+        let advertiser = register_mdns(
+            &args.mdns_name,
+            args.no_mdns,
+            args.bind,
+            &[mdns::AdvertisedService { tls: false, port }],
+        );
+        if let Some(advertiser) = &advertiser {
+            println!(
+                "  mDNS name:      http://{}:{port}/  (clock: /clock/<tournament-id>)",
+                advertiser.hostname
+            );
+        }
         let http_app = app.layer(auth::session_layer(session_store, false));
-        axum::serve(
+        let served = axum::serve(
             listener,
             http_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .await?;
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+        if let Some(advertiser) = advertiser {
+            advertiser.shutdown();
+        }
+        served?;
     }
     Ok(())
 }
