@@ -354,10 +354,16 @@ async function showDeal() {
   try {
     await saveChipCounts();
     const d = await api(`/api/tournaments/${id}/deal`);
+    lastDeal = d;
     el.innerHTML =
       `<p>Remaining prizes: ${d.remaining_payouts_cents.map(money).join(" / ")} ` +
       `(pool ${money(d.remaining_pool_cents)})` +
       (d.bounties_excluded ? " · bounties are not part of the split" : "") + `</p>` +
+      (d.chip_count_mismatch
+        ? `<p class="error">Chip counts add up to ${chips(d.total_chips)} but ` +
+          `${chips(d.chips_in_play)} chips are in play — re-record the counts, ` +
+          `or confirm the mismatch when applying.</p>`
+        : "") +
       `<table><tr><th>Player</th><th class="num">Chips</th><th class="num">ICM</th>` +
       `<th class="num">Chip chop</th><th class="num">Even</th></tr>` +
       d.players.map(p => `<tr><td>${esc(p.name)}</td><td class="num">${chips(p.chips)}</td>` +
@@ -374,9 +380,16 @@ async function showDeal() {
     el.innerHTML = `<p class="error">${esc(e.message)}</p>`;
   }
 }
+let lastDeal = null;
 function applyDeal(method) {
-  if (!confirm("Apply the " + method.replace("_", " ") + " deal and finalize the tournament?")) return;
-  act(() => post(`/api/tournaments/${id}/deal/apply`, { method }));
+  const mismatch = lastDeal && lastDeal.chip_count_mismatch;
+  const warning = mismatch
+    ? " Chip counts (" + chips(lastDeal.total_chips) + ") don't match the chips " +
+      "in play (" + chips(lastDeal.chips_in_play) + ")."
+    : "";
+  if (!confirm("Apply the " + method.replace("_", " ") + " deal and finalize the tournament?" + warning)) return;
+  act(() => post(`/api/tournaments/${id}/deal/apply`,
+    { method, confirm_chip_mismatch: !!mismatch }));
 }
 function undoBust() { return act(() => post(`/api/tournaments/${id}/undo_bust`)); }
 
