@@ -2,7 +2,30 @@
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
 .env
+.env.*
+!.env.example
+
+# TLS material: running from a clone with --tls creates ./tls/key.pem
+# (the private key of a CA devices are told to trust). Never commit it,
+# or any other key/cert bundle, export, or backup that may contain
+# player emails/notes or session data.
+/tls/
+/poker-clock-tls/
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+/poker-clock-*.json
+/export.json
+*-export.json
 
 # Internal working files (not part of the public repo)
 /mockups/
