@@ -64,6 +64,7 @@ pub async fn desk_action(
                 let mut options = t.settings.options;
                 for (key, field) in [
                     ("theme", &mut options.theme),
+                    ("layout", &mut options.layout),
                     ("brand", &mut options.brand),
                     ("background", &mut options.background),
                     ("accent", &mut options.accent),

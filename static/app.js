@@ -1,6 +1,23 @@
 // Shared helpers for poker-clock pages.
 "use strict";
 
+// Favicon follows the uploaded club logo (server falls back to a spade
+// tile when none is set).
+(function () {
+  const link = document.createElement("link");
+  link.rel = "icon";
+  link.href = "/favicon.ico";
+  document.head.appendChild(link);
+})();
+
+// Logo <img> with designed fallback: hides itself and reveals the
+// sibling .logo-fallback tile when no logo is uploaded.
+function logoImg(cls) {
+  return `<img class="${cls || "brand-logo"}" src="/api/branding/logo" alt=""
+    onload="this.nextElementSibling && (this.nextElementSibling.style.display='none')"
+    onerror="this.remove()">`;
+}
+
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -97,8 +114,7 @@ function nav(active) {
     ["/admin", "Admin"],
   ];
   return `<header class="top">
-    <a class="brand" href="/"><img class="brand-logo" src="/api/branding/logo" alt=""
-      onerror="this.remove()">♠️ Poker Clock</a>
+    <a class="brand" href="/">${logoImg()}<span class="logo-fallback" aria-hidden="true">♠</span> Poker Clock</a>
     <nav>${links.map(([href, label]) =>
       `<a href="${href}"${label === active ? ' style="color:var(--text);font-weight:700"' : ""}>${label}</a>`
     ).join("")}</nav>
@@ -263,6 +279,12 @@ function appearanceFields() {
     </div>
     <div class="field"><label for="brand">Club or sponsor name</label>
       <input id="brand" maxlength="48" oninput="previewClock()"></div>
+    <div class="field"><label for="layout">Clock layout</label>
+      <select id="layout" onchange="previewClock()">
+        <option value="hero">Hero — giant timer</option>
+        <option value="broadcast">Broadcast — scorebug + ticker</option>
+      </select>
+    </div>
   </div>
   ${regionalFields()}
   <div class="row palette">
@@ -279,6 +301,8 @@ function loadAppearance(options) {
   const theme = clockThemes[key];
   document.getElementById("theme").value = key;
   document.getElementById("brand").value = options.brand || "";
+  document.getElementById("layout").value =
+    options.layout === "broadcast" ? "broadcast" : "hero";
   for (const [id, value] of [["time-zone",options.time_zone],["time-locale",options.locale],["time-format",options.time_format]]) {
     const select = document.getElementById(id);
     if (value && !Array.from(select.options).some(o=>o.value===value)) select.add(new Option(value, value));
@@ -299,7 +323,7 @@ function appearanceValues() {
   const theme = value("theme");
   const preset = clockThemes[theme];
   const override = (id, original) => value(id) === original ? "" : value(id);
-  return {theme, brand:value("brand").trim(), locale:value("time-locale"),
+  return {theme, layout:value("layout"), brand:value("brand").trim(), locale:value("time-locale"),
     time_zone:value("time-zone"), time_format:value("time-format"), background:override("background",preset.bg),
     countdown:override("countdown-color",preset.timer), accent:override("accent",preset.accent)};
 }
