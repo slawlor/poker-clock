@@ -336,6 +336,58 @@ function previewClock() {
   document.getElementById("preview-brand").textContent = options.brand || clockThemes[options.theme].name;
 }
 
+// Player roster CSV export/import. Kept in app.js (not the data page)
+// so the parser is unit-tested under node:test; see tests/frontend/.
+const PLAYER_CSV_COLUMNS = ["name","nickname","email","notes","active","created_at"];
+function playerCSV(players) {
+  const cell = value => {
+    let s = String(value);
+    // Prevent a spreadsheet from evaluating user-entered cells as formulas.
+    if (/^\s*[=+@'-]/.test(s) || /^[\t\r\n]/.test(s)) s = "'" + s;
+    return '"' + s.replaceAll('"','""') + '"';
+  };
+  return [PLAYER_CSV_COLUMNS.join(","), ...players.map(p=>PLAYER_CSV_COLUMNS.map(k=>cell(p[k])).join(","))].join("\r\n") + "\r\n";
+}
+function parseCSV(text) {
+  const rows = [];
+  let row = [], cell = "", quoted = false, closed = false;
+  for (let i=0; i<=text.length; i++) {
+    const c = text[i] ?? "\n";
+    if (quoted) {
+      if (c !== '"') cell += c;
+      else if (text[i+1] === '"') { cell += '"'; i++; }
+      else { quoted = false; closed = true; }
+    } else if (c === "," || c === "\r" || c === "\n") {
+      row.push(cell);
+      cell = ""; closed = false;
+      if (c !== ",") {
+        if (row.some(v=>v.trim())) rows.push(row);
+        row = [];
+        if (c === "\r" && text[i+1] === "\n") i++;
+      }
+    } else if (closed || (c === '"' && cell)) throw Error("Unexpected text near a quoted CSV field.");
+    else if (c === '"') quoted = true;
+    else cell += c;
+  }
+  if (quoted) throw Error("Unclosed quote in CSV.");
+  const keys = (rows.shift() || []).map(v=>v.trim().toLowerCase());
+  if (!keys.includes("name") || new Set(keys).size !== keys.length || keys.some(k=>!PLAYER_CSV_COLUMNS.includes(k))) {
+    throw Error("Check the header against the player CSV format below.");
+  }
+  const now = Math.floor(Date.now()/1000);
+  const players = rows.map((row,i)=>{
+    const invalid = () => Error("Check the fields in player row " + (i+2) + ".");
+    if (row.length !== keys.length) throw invalid();
+    const read = key => (row[keys.indexOf(key)] ?? "").replace(/^'(?=\s*[=+@'-]|[\t\r\n])/,"");
+    const active = read("active").trim().toLowerCase() || "true";
+    const created_at = Number(read("created_at") || now);
+    if (!read("name").trim() || !["true","false","1","0"].includes(active) || !Number.isSafeInteger(created_at) || created_at<0) throw invalid();
+    return {id:i+1,name:read("name"),nickname:read("nickname"),email:read("email"),
+      notes:read("notes"),active:active==="true"||active==="1",created_at};
+  });
+  return {format:"poker-clock",version:1,exported_at:now,players,seasons:[],profiles:[],tournaments:[]};
+}
+
 // ---------------------------------------------------------------------------
 // PWA: installable web app. The server still runs on the LAN host; the
 // installed app is just a client with its own icon and window. Service
