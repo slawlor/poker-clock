@@ -11,6 +11,11 @@ on the TV and drive from your phone.
 
 ![Live tournament clock showing blinds, registration and break countdowns, payouts and player bounties](docs/screenshots/clock.png)
 
+📖 **[Read the manual](docs/README.md)** — installation, quick
+start, configuration, running as a service, tournaments, the
+credit ledger, mobile/PWA, backups, troubleshooting and the CLI
+reference, chapter by chapter.
+
 [Get started](#running) · [Tournament setup](#tournament-setup-and-late-registration) · [Import and export](#portable-imports-and-exports)
 
 ## Features

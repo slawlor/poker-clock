@@ -1,0 +1,366 @@
+# Data and backups
+
+Everything Poker Clock knows — players, profiles, seasons,
+tournaments, entries, results, money, sessions — lives in one
+SQLite file. This chapter covers what sits next to that file, how
+to back it up and restore it, how to move records between
+installations with JSON import/export, the CSV downloads, Docker
+volumes, database upgrades, and deleting your data.
+
+> **Warning:** backups and export files contain player emails,
+> notes and — when the optional credit module is enabled — the
+> credit ledger. Treat them as private: store them somewhere only
+> you can read, and think before emailing one anywhere.
+
+## Contents
+
+- [What lives where](#what-lives-where)
+- [Back up the whole bundle](#back-up-the-whole-bundle)
+- [Restore a bundle](#restore-a-bundle)
+- [JSON export](#json-export)
+- [JSON import](#json-import)
+- [CSV downloads and the structure sheet](#csv-downloads-and-the-structure-sheet)
+- [Moving to a new machine](#moving-to-a-new-machine)
+- [Docker volumes](#docker-volumes)
+- [Database upgrades](#database-upgrades)
+- [Deleting data](#deleting-data)
+
+## What lives where
+
+| File | What it is |
+| --- | --- |
+| `poker-clock.db` (default `./poker-clock.db`; `--database-path` / `DATABASE_PATH` to move it) | The SQLite database: players, profiles, seasons, tournaments, entries, results, bounties, points, club logo, custom sounds, admin sessions |
+| `<database>.secret` | Server secret that keys the admin-PIN verifier. Back it up if you want logins to survive a restore; delete it to sign every device out |
+| `tls/` next to the database | Generated TLS certificate and private key (`--tls-dir` moves it) |
+| `<database>-wal`, `<database>-shm` | SQLite write-ahead-log sidecars while the server runs. Normal; do not copy or delete them by hand |
+
+- The database file is kept owner-only (`0600`, including the WAL
+  sidecars) because it holds player emails/notes and live session
+  IDs. The `.secret` file and TLS key get the same treatment.
+- Symlinked database paths are resolved to the real file, so the
+  instance lock, secret and WAL sidecars always sit next to the
+  actual database.
+- `--ephemeral` runs on an in-memory database instead: all records
+  disappear when the process exits. Export anything you want to
+  keep before stopping it.
+- Running as a service puts the database in the platform data
+  directory; `poker-clock service status` prints the exact path.
+  See [Running as a service](04-running-as-a-service.md#where-things-live-per-operating-system).
+
+## Back up the whole bundle
+
+```sh
+poker-clock backup                  # creates ./poker-clock-backup-<timestamp>
+poker-clock backup /path/to/bundle  # …or name the bundle directory
+```
+
+1. Run the command. It is **safe while the server is serving** —
+   the database copy is a consistent snapshot, not a file copy of a
+   live database.
+2. Check the output: it prints where the bundle was written, and
+   warns about anything it skipped.
+3. Store the bundle somewhere private, ideally off the machine.
+
+The bundle is a directory containing:
+
+- `poker-clock.db` — the consistent database snapshot.
+- `poker-clock.db.secret` — the PIN secret, if present.
+- `tls/` — the TLS certificate/key, if present next to the
+  database. Symlinked cert/key files (common with mkcert or
+  Let's Encrypt layouts) are copied by content, so the bundle is
+  self-contained.
+- `MANIFEST.txt` — what was included, what was skipped (with
+  reasons), when, and from which database. Read it if the command
+  warned about skipped entries.
+
+Notes:
+
+- The bundle directory must not already exist; pick a fresh name
+  or let the timestamped default do it.
+- The PIN secret and TLS files are copied immediately after the
+  database snapshot, so avoid rotating the PIN or regenerating
+  certificates during the backup if an exact match matters.
+- Point the command at a specific installation with `--config
+  <path>` or `--database-path <file>` (the same location flags the
+  other ops commands take). Without them, it uses the discovered
+  config, like the server does.
+- An in-memory (`--ephemeral`) database cannot be backed up; export
+  JSON instead (below).
+
+## Restore a bundle
+
+```sh
+poker-clock restore /path/to/bundle            # into a fresh location
+poker-clock restore /path/to/bundle --force    # overwrite the existing database
+```
+
+1. **Stop the server first.** Restore refuses while a server holds
+   the database (the single-instance lock). For a service:
+   `poker-clock service stop` (with `--system` if needed). See
+   [Running as a service](04-running-as-a-service.md#backups-and-restores).
+2. Run `restore`, adding `--config`/`--database-path` if the target
+   is not the discovered default.
+3. Start the server again and check the dashboard.
+
+> **Warning:** `--force` overwrites the existing database with the
+> bundle's. Whatever is in the current database — tonight's
+> results included — is replaced. Back up the current database
+> first if there is anything in it you might want back.
+
+Rules restore enforces for you:
+
+- Without `--force`, it refuses if the target database already
+  exists.
+- It refuses while a server holds the database, `--force` or not.
+  Stop the server; do not try to force past a running clock.
+- **PIN secret mismatch:** if the bundle contains no PIN secret but
+  a `<database>.secret` already exists at the target, restore
+  refuses rather than silently keeping a secret that does not
+  match the restored database. With `--force`, the old secret is
+  removed so a fresh one is generated — every device signs out and
+  logs in again. If the bundle does contain a secret, it lands
+  alongside the database and existing logins survive.
+- A bundle whose `tls/` holds a certificate without its key (or
+  vice versa) is refused — no mismatched pairs. A bundle with no
+  TLS files keeps the existing `tls/` directory.
+- Files are replaced atomically and symlinks are never followed,
+  so a planted symlink at the destination cannot redirect the
+  restore. Old WAL sidecars are removed before the restored
+  database lands, so a stale log can never replay onto it.
+
+## JSON export
+
+Open **Admin → Import & export** (`/admin/data`). Under **Export
+data**, pick **What to include**, then **Download JSON**:
+
+| Choice | Scope | Contents |
+| --- | --- | --- |
+| All data | `all` | Everything: players, seasons, templates, tournaments with full history, club logo, custom sound library, and — with the credit module enabled — credit settings, accounts and transactions |
+| Players, including inactive players | `players` | The roster (plus credit data when the module is enabled). Tournament history travels with tournament records, not here |
+| Tournament templates | `profiles` | All templates, or pick one |
+| Season settings | `seasons` | All seasons' settings, or pick one. Settings only — for standings, export a season with its tournaments |
+| One season with tournament records | `season` | The selected season, all its tournaments, and their linked templates and players. Standings rebuild from finalized results |
+| Tournament records | `tournaments` | All tournaments, or pick one; each includes its full history, schedule, linked season and template, participating/waiting players and any custom sounds it assigns |
+
+Tournament files include linked players, seasons, templates, level
+snapshots, entries, results, bounty history, seats, check-ins,
+waitlists and any custom sounds they assign. Standings are computed
+from the imported results, never carried as numbers.
+
+> **Warning:** treat export files as private. They include player
+> emails and notes and, in all-data/players exports with the credit
+> module enabled, the credit ledger. The admin PIN itself stays
+> outside the file. See [Credit ledger](08-credit-ledger.md) for
+> what the ledger holds.
+
+Scripting it: `GET /api/data/export?scope=all` (admin) downloads
+the file; append `&id=123` for a single record in a category, or
+use `scope=season&id=123` for a full season with its tournaments.
+
+## JSON import
+
+Imports are **additive**: existing records stay in place, and
+nothing is overwritten. The flow is preview first, then save:
+
+1. On **Admin → Import & export**, under **Import data**, choose
+   the file (Poker Clock JSON, up to **64 MiB** per request).
+2. Click **Preview import**. The preview merges the file into a
+   scratch copy of the database — it never blocks the clock — and
+   shows what would be added and what matches existing records.
+3. Read the preview. If it reports changed tournaments (below),
+   decide whether to tick **Import changed tournaments as separate
+   copies**.
+4. Click **Import records**. The file is validated again and the
+   batch is saved atomically — all of it, or none of it.
+
+![Import preview showing new and matching records before saving](screenshots/import-preview.png)
+
+How records are matched:
+
+- **IDs are remapped.** File IDs never collide with local IDs;
+  references inside the file are rewritten to the new local IDs.
+- **Matching records are reused.** Players whose details match
+  (creation time excluded), and matching templates and seasons,
+  are reused instead of duplicated. Different details create
+  separate records.
+- **Already-imported tournaments are skipped.** A tournament with
+  the same name, scheduled date and creation timestamp *and*
+  identical contents is skipped as already imported, so importing
+  the same file twice is safe.
+- **Changed tournaments conflict.** Same identity but different
+  contents: the preview reports a conflict, and you can choose to
+  import it as a separate copy. The existing tournament is never
+  overwritten.
+- **Money must reconcile.** Entry amounts must match the
+  tournament settings, and a finished tournament's positions,
+  payouts, bounties and points must add up to its pools and
+  formulas. A file whose money does not add up is refused, not
+  partially imported.
+- **Running clocks arrive paused,** with the time left at export.
+  Resume from the control room when you are ready. See
+  [Running the clock](06-running-the-clock.md).
+- **Credit data needs the module.** Importing a file that carries
+  credit data while the credit module is off skips the ledger (the
+  import report says so) and imports everything else. With the
+  module on, credit settings, accounts and transactions are
+  deduped on re-import. Older exports import unchanged.
+
+Scripting it: `POST /api/data/import?apply=false` previews,
+`apply=true` saves, and `changed_as_copy=true` imports changed
+tournaments as copies. Send the JSON download unchanged as the
+request body with `Content-Type: application/json`.
+
+## CSV downloads and the structure sheet
+
+CSV is for spreadsheets and paper, not for moving installations —
+use JSON or a backup bundle for that.
+
+- **Results CSV** (in the control room): one row per player —
+  finish, entries, spent, prize, bounties, points, net. Money is
+  plain decimals, ready for a spreadsheet.
+- **Standings CSV** (on a season page): the season table as a
+  spreadsheet. See [Players and seasons](07-players-and-seasons.md).
+- **Player CSV** (Admin → Import & export): the full roster,
+  including inactive players, as **Player spreadsheet (CSV)**.
+  Import accepts the same format: UTF-8 with a header row, only
+  `name` required, optional columns
+  `nickname,email,notes,active,created_at` (`true`/`false` for
+  active, Unix seconds for creation time). **Download blank CSV**
+  on the same page gives you an empty template to fill in. CSV
+  transfers roster information only — no history, no money.
+- **Structure sheet** (control room, or next to each profile):
+  a print-friendly page with the buy-in breakdown, entry rules,
+  points formula, full blind structure and current payouts. Print
+  it for the table or save it as PDF from the browser's print
+  dialog.
+
+## Moving to a new machine
+
+Two routes; pick based on what you want to carry.
+
+**Route 1 — backup/restore (everything, exactly).** Best for
+replacing a machine or cloning the whole setup, sessions and
+certificate included:
+
+1. On the old machine: `poker-clock backup` (safe while serving).
+2. Copy the bundle to the new machine, privately — it contains
+   emails, notes, the PIN secret and the TLS key.
+3. Install Poker Clock on the new machine (see
+   [Installation](01-installation.md)); stop the service if one is
+   running.
+4. `poker-clock restore <bundle> --force` against the new
+   database location, then start the server.
+
+**Route 2 — export/import (records only).** Best for merging into
+an installation that already has data, or moving just a season:
+
+1. On the old machine: **Admin → Import & export** → **All data**
+   (or a narrower scope) → **Download JSON**.
+2. On the new machine: **Preview import**, read the preview, then
+   **Import records**. Matching players/templates/seasons are
+   reused; running clocks arrive paused.
+
+Either way, expect to re-do the device-side setup:
+
+- **Certificate trust:** if the new machine generates a fresh
+  self-signed certificate (or the bundle's certificate does not
+  cover the new hostname/IPs), each phone/tablet must trust it
+  again. Restoring the bundle's `tls/` keeps the old certificate,
+  which only helps if the names still match. See
+  [Mobile and PWA](09-mobile-and-pwa.md#trust-the-certificate-on-each-device).
+- **Installed app / bookmarks:** point them at the new host's URL
+  or `pokerclock.local` name; reinstall the app if the address
+  changed.
+- **Admin PIN:** the PIN lives in your config/environment, not in
+  the database or the export file. Set it on the new machine. With
+  route 1 and the bundled secret, existing logins survive; with
+  route 2, everyone logs in fresh.
+
+## Docker volumes
+
+The container runs as UID/GID `10001:10001` with working directory
+`/data`, and the default database is `/data/poker-clock.db`. The
+PIN secret and TLS material live alongside it, so whatever you
+mount at `/data` is the whole state.
+
+- **Named volume (recommended):**
+
+  ```sh
+  docker run --rm --name poker-clock -p 3000:3000 \
+    -v poker-clock-data:/data poker-clock
+  ```
+
+  Replace the container freely; repeat the run command with the
+  same volume to reopen the game. The compose example does this
+  for you, with a healthcheck wired to `poker-clock healthcheck`.
+- **Host directory (bind mount):** replace the volume argument
+  with `-v "/absolute/path/to/game:/data"`. Make the directory
+  writable by the container user first —
+  `sudo chown -R 10001:10001 <dir>` (do not `chmod 777`) — and
+  mount the whole directory, not just the database file, so
+  SQLite can create its WAL and shared-memory files.
+- **No mount:** the database lives in the container's writable
+  layer and disappears when the container is removed.
+
+> **Warning:** `--ephemeral` (in-memory database) and an unmounted
+> container both lose everything on exit/removal. They are for
+> demos and one-off games. Export results you want to keep before
+> stopping.
+
+Backing up a Docker install: run the backup command against the
+volume's database (for example `docker exec poker-clock
+poker-clock backup /data/backup-<date>`, then copy the bundle out),
+or back up the volume itself while the container is stopped. The
+bundle route is safe while serving; a raw volume copy is not,
+unless the container is stopped first.
+
+## Database upgrades
+
+Databases from older versions are upgraded **in place on startup**:
+new columns are added with defaults, and existing
+profiles/tournaments keep working (for example, a `$0` promo
+portion until edited). There is no separate migration step to run.
+
+1. Back up before upgrading (`poker-clock backup` — safe while
+   serving).
+2. Replace the binary / pull the new image.
+3. Start the server (or re-run `service install` to upgrade the
+   registration and restart; see
+   [Running as a service](04-running-as-a-service.md#upgrading)).
+4. Check the dashboard and one finished tournament's results.
+
+> **Warning:** an in-place upgrade is one-way. If you need to go
+> back to the old version, restore the pre-upgrade backup bundle —
+> which replaces everything recorded since. That is the trade you
+> are making, so back up first.
+
+## Deleting data
+
+- **Remove the service, keep the data:**
+  `poker-clock service uninstall`. Config, database and logs stay
+  put.
+- **Remove the service and the data:**
+  `poker-clock service uninstall --purge` deletes the config,
+  database and logs. Paths outside the service directories are
+  kept and reported — delete those manually. Back up first if
+  there is any chance you want the records back; purge is not
+  undoable. See
+  [Running as a service](04-running-as-a-service.md#install-start-stop-status-uninstall).
+- **Package uninstalls** behave the same way: removing the
+  .deb/.rpm/.msi keeps config and data; `apt purge` (or the macOS
+  uninstall script's `--purge`) deletes them. See
+  [Installation](01-installation.md).
+- **Docker:** removing the container keeps the named volume;
+  deleting the volume deletes the database. Do not delete
+  `poker-clock-data` unless you mean it.
+- **Sign everyone out without deleting data:** delete
+  `<database>.secret` and restart; a fresh secret is generated and
+  every device must log in again. Changing the admin PIN does the
+  same. See
+  [Mobile and PWA](09-mobile-and-pwa.md#admin-pin-and-sessions).
+
+Stuck on any of this? See [Troubleshooting](11-troubleshooting.md)
+and the [CLI reference](12-cli-reference.md).
+
+---
+[← Manual home](README.md) · [Previous: Mobile and PWA](09-mobile-and-pwa.md) · [Next: Troubleshooting](11-troubleshooting.md)

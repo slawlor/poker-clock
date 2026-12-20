@@ -1,0 +1,261 @@
+# Running the clock
+
+The clock display is the screen the room watches. This chapter
+covers its layouts, themes and branding, the information it rotates,
+time and finish estimates, and sound — tones, voice announcements,
+and your own custom clips. Setting the tournament up is covered in
+[Tournaments](05-tournaments.md).
+
+- [The clock screen](#the-clock-screen)
+- [Hero and Broadcast layouts](#hero-and-broadcast-layouts)
+- [Themes and custom colours](#themes-and-custom-colours)
+- [Club name and logo](#club-name-and-logo)
+- [Rotating panels](#rotating-panels)
+- [Current time, estimated finish, and countdowns](#current-time-estimated-finish-and-countdowns)
+- [Sound: the per-screen gates](#sound-the-per-screen-gates)
+- [Tones](#tones)
+- [Voice announcements](#voice-announcements)
+- [Custom event sounds](#custom-event-sounds)
+- [Chip counts on the players panel](#chip-counts-on-the-players-panel)
+- [Multiple screens](#multiple-screens)
+- [Colour semantics](#colour-semantics)
+
+## The clock screen
+
+Open `/clock/<tournament-id>` on the TV or any screen (the control
+room's **Open clock display ↗** link gets you there). The display
+shows:
+
+- The level countdown, blinds and ante, and the next level.
+- Players left, entries, prize pool, and average stack.
+- The payout table, break state, and countdowns to the next break
+  and the registration cutoff.
+- Current time and the estimated finish (below).
+
+![Live tournament clock showing blinds, registration and break countdowns, payouts and player bounties](screenshots/clock.png)
+
+The clock is server-authoritative: the server owns the level end
+times, and each screen renders the countdown from them. Screens
+stay in sync over WebSocket and reconnect automatically (see
+[Multiple screens](#multiple-screens)). Where the browser supports
+it, the display holds a screen wake lock so a tablet or TV stick
+does not go to sleep mid-level. Putting the clock on phones and
+tablets as an installed app is covered in
+[Mobile and PWA](09-mobile-and-pwa.md).
+
+## Hero and Broadcast layouts
+
+Two layouts are available, set on the profile or per tournament,
+and switchable live:
+
+- **Hero — giant timer** (the default): a huge countdown with a
+  level progress bar, a next-level preview, a rotating side panel
+  (payouts, bounty leaders, structure ahead, players, info), and a
+  five-stat strip.
+- **Broadcast — scorebug + ticker**: a sports-TV scorebug,
+  segmented per-minute progress, a chip/bounty leader rail, a
+  scrolling payout ticker, and full-width state banners.
+
+![Broadcast clock layout with scorebug, chip and bounty leader rail, and payout ticker](screenshots/clock-broadcast.png)
+
+To switch live:
+
+1. In the control room, open **Clock appearance**.
+2. Choose the **Clock layout**.
+3. Press **Apply to displays**. Every connected clock updates at
+   once — scheduled, running, or paused — without touching the
+   timer, seating, or template.
+
+## Themes and custom colours
+
+Pick a **TV theme** in the profile, at setup, or live under
+**Clock appearance**: **Midnight** (the default), **Green felt**,
+**Plum**, or **Daylight**. Themes apply to either layout.
+
+On top of a theme you can set custom **Background**, **Countdown**,
+and **Accent** colours with the colour pickers; the preview updates
+as you go. **Apply to displays** pushes the result to every screen.
+**Reset colours** restores the selected theme's palette, and
+switching theme also resets the custom colours.
+
+> **Note:** warning colours are not customizable. Red, amber, and
+> blue keep their meanings (see [Colour semantics](#colour-semantics))
+> whatever palette you choose, so the room can always read the
+> screen at a glance.
+
+## Club name and logo
+
+**Club name.** Set **Club or sponsor name** in the profile, at
+setup, or live under **Clock appearance**. It shows on the clock
+display in both layouts.
+
+**Logo.** Drag and drop an image onto the **Club branding** card on
+the dashboard (or use **Admin → Club logo**):
+
+- Formats: PNG, JPEG, WebP, or SVG, up to 2 MiB. Files are checked
+  by content, not by extension.
+- The logo shows on the clock display (both layouts), the dashboard
+  and admin header, the printable structure sheet, and as the
+  browser favicon.
+- It is stored in the database, so it survives restarts, and it
+  travels in all-data JSON exports (see
+  [Data and backups](10-data-and-backups.md)).
+- Replace or remove it from the same card. With no logo, a designed
+  spade tile is shown as the fallback.
+
+## Rotating panels
+
+In the Hero layout the side panel cycles every 10 seconds by
+default through:
+
+- **Payouts** — the payout table.
+- **Players** — who is left, with chip counts when recorded.
+- **Bounty leaders** — in bounty tournaments.
+- **Structure ahead** — upcoming levels.
+- **Tournament info** — players left, bubble distance, average
+  stack, and pools.
+
+Dot indicators show which panel is up. Set the **Rotating panel
+interval (seconds)** in the profile or setup appearance section, or
+toggle **Rotating panels** live in the control room. Turning
+rotation off restores the static payouts + players stack.
+
+## Current time, estimated finish, and countdowns
+
+**Current time** appears on the clock and in the control room even
+while the tournament is paused. Under **Clock appearance** (profile,
+setup, or live) you can set:
+
+- **Time zone** — defaults to each display's own zone.
+- **Time region** — defaults to each display's own regional
+  formatting.
+- **Current time** format — 12-hour, 24-hour, or hidden.
+
+Leaving the defaults uses each screen's own settings; choosing a
+specific zone and region keeps every screen consistent. The
+estimated finish uses the same zone and formatting.
+
+**Estimated finish** is the end of the first remaining level where
+all chips in play total 20 big blinds or less. It recalculates when
+chips or timing change. When there are no chips in play yet, or the
+structure never reaches that threshold, the display shows
+**Schedule end** instead. Toggle **Show estimated finish** in the
+control room to show or hide the estimate (and the schedule-end
+fallback) on every display.
+
+**Break and registration countdowns** — time to the next break and
+to the registration cutoff, shown as `h:mm:ss` on the clock and in
+the control room — stay visible whether or not the estimated
+finish is shown.
+
+## Sound: the per-screen gates
+
+Sound is local to each screen. Two buttons on the clock display are
+the master gates:
+
+- **Sound off / on** — tones and custom clips.
+- **Voice off / on** — spoken announcements.
+
+Both start **off on every reload**; each screen needs one tap to
+enable them. This is a browser autoplay rule, not a setting you can
+override from the control room — plan on tapping the TV once when
+you open the clock. The per-event modes (below) decide *what* would
+play; the gates decide whether *this* screen plays it. A voice-only
+event is silent on a screen with Sound on but Voice off.
+
+## Tones
+
+With **Sound** on, a screen plays tones for:
+
+- Level changes.
+- Warnings at 60 seconds and 10 seconds remaining in a level.
+- Each of the final five seconds (the countdown beeps).
+
+## Voice announcements
+
+With **Voice** on, the browser speaks announcements using the
+device's built-in speech synthesis — no audio files, and it works
+offline. Events include level changes ("Level 8. Blinds 600, 1200.
+Ante 1200."), breaks, registration and re-entry closing, the
+bubble, in the money, heads-up, hand-for-hand, and the winner.
+
+- Enable **Voice announcements** in the profile, at setup, or live
+  in the control room to highlight the **Voice** button on every
+  screen as a reminder. Each screen still needs its one tap.
+- **Voice rate** (0.5–2.0×) is set with the profile.
+
+## Custom event sounds
+
+Each clock event — level change, break start/end, the 60-second and
+10-second/countdown warnings, registration/re-entry closing, the
+bubble, in the money, heads-up, hand-for-hand, and the winner —
+has its own sound mode, set per profile or tournament under
+**Event sounds** in setup:
+
+| Mode | What plays |
+| --- | --- |
+| Tone + voice (default) | The built-in tone, then the spoken announcement |
+| Tone only | The built-in tone |
+| Voice only | The spoken announcement |
+| Custom sound only | Your uploaded clip |
+| Custom sound + voice | Your clip, then the announcement |
+| Off | Nothing for this event |
+
+To use your own clips:
+
+1. Upload them under **Admin → Sounds**: MP3, WAV, Ogg, or M4A, up
+   to 5 MiB each, 64 sounds / 24 MiB total in the library. Files are
+   identified by content, not extension.
+2. In **Event sounds**, set the event's mode to a custom mode and
+   choose the clip. **Preview** plays it so you can check levels
+   before the room hears it.
+
+Behaviour to know:
+
+- The per-screen Sound/Voice gates still apply: tone and custom
+  clips need **Sound** on for that screen; voice needs **Voice** on.
+- Clips are preloaded on each screen so they play without network
+  delay. If a clip fails to decode, the built-in tone plays instead
+  — an event is never silently lost to a bad file.
+- Switching an event away from a custom mode keeps its clip
+  assigned, so switching back restores it.
+- Sounds are stored in the database and travel in exports: the
+  referenced sounds with profile/tournament exports, the whole
+  library in all-data exports (see
+  [Data and backups](10-data-and-backups.md)).
+- Deleting a sound under **Admin → Sounds** unassigns it
+  everywhere; its events fall back to tone / tone+voice.
+
+## Chip counts on the players panel
+
+Record stacks for the players still in under **Chip counts & deal
+calculator** in the control room, and the counts show on the clock's
+players panel (and feed the deal calculator — see
+[Deals and the ICM calculator](05-tournaments.md#deals-and-the-icm-calculator)).
+Counts go stale as chips move: a hunter's count clears on a bust,
+and rebuys/add-ons add to a recorded count. Re-count before relying
+on the panel late in the night.
+
+## Multiple screens
+
+Open the clock URL on as many screens as you like — TV, tablet,
+laptop, phones. Every screen receives the same state over WebSocket
+the moment anything changes, so they never drift apart. If a screen
+loses its connection (Wi-Fi hiccup, device sleep), it reconnects
+automatically and catches up; because the server owns the clock,
+the countdown is correct as soon as it is back. Appearance changes
+applied from the control room reach all connected screens at once.
+
+## Colour semantics
+
+Colour always means something, in both layouts:
+
+- **Red** — the final minute of a level, or hand-for-hand.
+- **Amber** — the bubble, or a break coming.
+- **Blue** — on a break.
+
+These alert colours survive custom themes and palettes, so a glance
+from across the room is enough to read the state of the tournament.
+
+---
+[← Manual home](README.md) · [Previous: Tournaments](05-tournaments.md) · [Next: Players and seasons](07-players-and-seasons.md)
