@@ -108,6 +108,7 @@
             </Directory>
 
             <Directory Id='ProgramMenuFolder'>
+              <Directory Id='ProgramsFolder' Name='Programs'>
                 <Directory Id='StartMenuFolder' Name='Poker Clock'>
                     <Component Id='Shortcuts' Guid='5554F73C-F1B1-4766-B042-DE93BD12DDF9'>
                         <Shortcut
@@ -136,6 +137,7 @@
                             KeyPath='yes'/>
                     </Component>
                 </Directory>
+              </Directory>
             </Directory>
         </Directory>
 
