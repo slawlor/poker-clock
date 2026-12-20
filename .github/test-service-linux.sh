@@ -82,6 +82,12 @@ if systemctl --user show-environment >/dev/null 2>&1; then
 
     systemd-analyze verify "$HOME/.config/systemd/user/poker-clock.service" \
         || fail "systemd-analyze verify rejected the user unit"
+    grep -q 'ReadWritePaths="-' "$HOME/.config/systemd/user/poker-clock.service" \
+        || fail "unit ReadWritePaths is not optional-prefixed"
+    [ -f "$HOME/.config/poker-clock/poker-clock.env" ] \
+        || fail "secrets env file stub not created"
+    env_mode=$(stat -c %a "$HOME/.config/poker-clock/poker-clock.env")
+    [ "$env_mode" = 600 ] || fail "env file mode $env_mode, wanted 600"
 
     expect_exit 0 "user stop" "$BIN" service stop
     expect_exit 3 "user status stopped" "$BIN" service status

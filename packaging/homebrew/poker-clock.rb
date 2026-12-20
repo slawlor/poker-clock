@@ -51,6 +51,9 @@ class PokerClock < Formula
       restarts on crash; config/data/logs in the usual per-user
       locations, printed by `poker-clock service status`):
         poker-clock service install
+      The registration points at the stable bin/ symlink, so
+      `brew upgrade` keeps working; re-run `service install`
+      after upgrading to restart onto the new binary.
     EOS
   end
 

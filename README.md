@@ -167,8 +167,10 @@ docker pull ghcr.io/slawlor/poker-clock:latest   # or :<version>
 ```
 
 Or use the [compose example](docker-compose.yml) in this repo —
-`docker compose up -d`, named volume for the database,
-`ADMIN_PIN` / `CREDIT_ENABLED` environment, healthcheck wired
+`ADMIN_PIN=<your-pin> docker compose up -d` (the PIN is required:
+the port is published to the LAN), named volume for the
+database, version-pinned image, hardened container
+(read-only rootfs, dropped capabilities), healthcheck wired
 to `poker-clock healthcheck`. To build the image yourself from a
 checkout:
 
@@ -379,6 +381,7 @@ The same commands work everywhere:
 ./poker-clock service start
 ./poker-clock service uninstall          # deregister; config/data/logs kept
 ./poker-clock service uninstall --purge  # …and delete config, database, logs
+                                        # (paths outside the service dirs are kept + reported)
 ```
 
 Install creates the platform config file (with an absolute
@@ -402,17 +405,20 @@ same database refuses to start and says so (single-instance lock).
 | Config | `~/.config/poker-clock/config.toml` or `/etc/poker-clock/config.toml` | `~/Library/Application Support/Poker Clock/config.toml` or `/Library/Application Support/Poker Clock/config.toml` | `%ProgramData%\Poker Clock\config.toml` |
 | Database | `~/.local/state/poker-clock/` or `/var/lib/poker-clock/` | next to the config | `%ProgramData%\Poker Clock\data\` |
 | Logs | journald: `journalctl [--user] -u poker-clock.service -f` | `~/Library/Logs/Poker Clock/poker-clock.log` (rotating; `/Library/Logs/…` for the daemon) | `%ProgramData%\Poker Clock\logs\poker-clock.log` (rotating) |
-| Runs as | you (user unit) / a dynamic user (system unit) | you (agent) / root, or `_pokerclock` if that account exists (daemon) | virtual service account `NT SERVICE\PokerClock` |
+| Runs as | you (user unit) / a dynamic user (system unit) | you (agent) / `_pokerclock` service account (daemon; install refuses to run it as root) | virtual service account `NT SERVICE\PokerClock` |
 | Restart on failure | `Restart=on-failure` | `KeepAlive` on crash | SCM recovery: restart after 5s/15s/60s |
 
 Platform notes:
 
 - **Linux:** a user service only runs while you have a session
   unless you run `loginctl enable-linger $USER` (headless boxes).
-  For `--system`, put the binary somewhere the dynamic service
-  user can execute — `/usr/local/bin` is ideal; a binary inside a
-  `0750` home directory will fail to start (install warns about
-  this). The system unit is hardened (`ProtectSystem=strict`,
+  For `--system`, the binary and config must be root-owned and
+  not group/world-writable (install refuses otherwise — a system
+  service executing a user-writable binary is a privilege-
+  escalation path); `/usr/local/bin` is ideal. Secrets such as
+  `ADMIN_PIN` belong in `poker-clock.env` next to the config
+  (mode `0600`, loaded via `EnvironmentFile`), not in the
+  world-readable system config. The system unit is hardened (`ProtectSystem=strict`,
   `PrivateTmp`, `NoNewPrivileges`, empty capability set unless
   you configure a port below 1024, only the data directory
   writable), so keep the database in `/var/lib/poker-clock`. If
@@ -423,20 +429,25 @@ Platform notes:
   that must serve before anyone logs in. On first start macOS may
   ask for **Local Network** permission for the binary (System
   Settings → Privacy & Security → Local Network) — LAN access and
-  the `pokerclock.local` name need it granted. The daemon runs as
-  root unless a `_pokerclock` account exists, in which case
-  install uses it and chowns the data/log directories to it.
+  the `pokerclock.local` name need it granted. The daemon
+  refuses to run as root: `--system` requires a hidden
+  `_pokerclock` account (install prints the exact `dscl`
+  commands to create it) and chowns the data/log directories
+  and config (mode `0600`) to it.
 - **Windows:** run install/uninstall from an elevated terminal
   (PowerShell → Run as Administrator). Install also adds named
   inbound firewall rules — **"Poker Clock"** (TCP, your configured
   port, plus the plain-HTTP TV port when TLS is on) and
   **"Poker Clock (mDNS)"** (UDP 5353), private/domain profiles
-  only — and uninstall removes them. If you change the port in
+  and scoped to the poker-clock binary — and uninstall removes
+  them (only rules it created). If you change the port in
   the config, re-run `service install` so the rule follows. The
   service runs as the virtual account `NT SERVICE\PokerClock`
-  with modify access only to its data/log directories (falling
-  back to LocalSystem, with a warning, if virtual-account
-  creation is refused). There is no console or Event Log source:
+  (install fails rather than falling back to LocalSystem), and
+  the `%ProgramData%\Poker Clock` directories get a protected
+  ACL (SYSTEM/Administrators/service account only). A
+  pre-existing config there that non-admin users can write is
+  refused, in case it was pre-planted. There is no console or Event Log source:
   the rotating log file above is the log, and the generated
   config points at it — don't remove the `[logging] file` lines.
 - **Unsigned binaries:** releases are currently unsigned, so

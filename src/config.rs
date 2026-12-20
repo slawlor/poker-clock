@@ -614,6 +614,39 @@ pub fn validate(
         }
         (None, None) => {}
     }
+    // Control characters in paths cannot be represented safely
+    // in a systemd unit (line-based: a newline injects a
+    // directive), a launchd plist, or an SCM command line.
+    for (label, path) in [
+        ("database_path", Some(settings.database_path.as_str())),
+        (
+            "logging.file",
+            settings.log_file.as_deref().and_then(|p| p.to_str()),
+        ),
+        (
+            "tls.dir",
+            settings.tls_dir.as_deref().and_then(|p| p.to_str()),
+        ),
+        (
+            "tls.cert",
+            settings.tls_cert.as_deref().and_then(|p| p.to_str()),
+        ),
+        (
+            "tls.key",
+            settings.tls_key.as_deref().and_then(|p| p.to_str()),
+        ),
+    ] {
+        if let Some(path) = path {
+            if path.chars().any(|c| c.is_control()) {
+                errors.push(format!(
+                    "{where_}{label} contains a control character; refusing it"
+                ));
+            }
+        }
+    }
+    if settings.database_path == ":memory:" {
+        warnings.push("database_path is :memory: — all state is lost on restart".into());
+    }
     if settings.http_admin && !settings.tls && settings.tls_cert.is_none() {
         warnings.push(
             "http_admin is set but TLS is off; it only affects the plain-HTTP \
@@ -718,8 +751,10 @@ pub fn example_config_with_log(database_path: &Path, log_file: Option<&Path>) ->
 bind = "0.0.0.0"          # --bind / BIND_ADDRESS
 port = 3000               # --port / PORT
 database_path = {db}  # --database-path / DATABASE_PATH
-# admin_pin = "..."       # --admin-pin / ADMIN_PIN — prefer the env var;
-                          # if set here, keep this file owner-only (0600).
+# admin_pin = "..."       # --admin-pin / ADMIN_PIN — prefer the env var.
+                          # A system service config may be readable by
+                          # other local users; on Linux put ADMIN_PIN in
+                          # poker-clock.env next to this file instead.
 
 [tls]
 enabled = false           # --tls / TLS

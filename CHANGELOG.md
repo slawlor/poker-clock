@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Service/installer hardening (Dec 20 audit).** Paths with
+  control characters are refused at service install (systemd
+  unit injection); `--purge` no longer deletes config-controlled
+  paths outside the service directories; privileged installs
+  refuse system/home-root writable dirs and never recursively
+  chown/ACL config-controlled trees; Windows ProgramData dirs
+  get a protected ACL, pre-planted configs are refused, the
+  LocalSystem fallback is gone, reinstall preserves the existing
+  account/config, and firewall rules are program-scoped and only
+  deleted when they are ours; the macOS LaunchDaemon refuses to
+  run as root (needs `_pokerclock`), system registrations refuse
+  user-owned/group-writable binaries and configs, and the pkg
+  restarts a loaded service on upgrade, refuses downgrades, and
+  installs root-owned payload; the MSI deregisters the service
+  when its feature is removed, rolls back service side effects,
+  and fixes the install folder; systemd units gain an
+  `EnvironmentFile` secrets file (`poker-clock.env`, mode 0600)
+  for `ADMIN_PIN`, optional `ReadWritePaths`, and TLS-dir
+  writability; log files are owner-only and symlinks are refused;
+  the compose example pins the image version, requires
+  `ADMIN_PIN`, and runs hardened (read-only rootfs, dropped
+  capabilities). Behaviour changes: `service install --system`
+  on macOS now requires the `_pokerclock` account, on Linux
+  requires a root-owned binary/config, and `--purge` keeps (and
+  reports) database/TLS paths outside the service directories.
+
 - **Installers + Docker registry.** Releases now ship native
   installers alongside the five platform archives, all unsigned
   (README documents the SmartScreen/Gatekeeper click-through):

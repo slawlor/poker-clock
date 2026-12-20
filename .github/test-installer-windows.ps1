@@ -78,6 +78,16 @@ Assert ($machinePath -like "*$installDir*") 'install folder on system PATH'
 New-Item -ItemType Directory -Force -Path "$dataDir\data" | Out-Null
 Set-Content "$dataDir\data\ci-marker" 'marker'
 
+# --- Modify: removing the WindowsService feature deregisters ---
+Invoke-MsiExec @('/i', $msi, 'REMOVE=WindowsService') 'remove-service-feature'
+Assert (Test-Path $exe) 'binary still installed after feature removal'
+Assert ($null -eq (Get-Service -Name PokerClock -ErrorAction SilentlyContinue)) 'service deregistered on feature removal'
+Assert ($null -eq (Get-NetFirewallRule -DisplayName 'Poker Clock' -ErrorAction SilentlyContinue)) 'firewall rule removed on feature removal'
+# Re-add the feature for the uninstall cycle below.
+Invoke-MsiExec @('/i', $msi, 'ADDLOCAL=WindowsService') 'readd-service-feature'
+$service = Get-Service -Name PokerClock -ErrorAction SilentlyContinue
+Assert ($null -ne $service) 'service re-registered when feature re-added'
+
 # --- Uninstall: files/service/firewall gone, data kept ---
 Invoke-MsiExec @('/x', $msi) 'uninstall'
 Assert (-not (Test-Path $exe)) 'binary removed'

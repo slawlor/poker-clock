@@ -24,7 +24,8 @@
     "license": "MIT",
     "notes": [
         "Run a one-off game night: poker-clock run",
-        "Or install as a Windows service (from an elevated prompt): poker-clock service install"
+        "Or install as a Windows service (from an elevated prompt): poker-clock service install",
+        "Note: the service registers the versioned app directory, so re-run `poker-clock service install` after `scoop update` (or use the MSI, which installs to Program Files)."
     ],
     "version": "0.6.0"
 }
