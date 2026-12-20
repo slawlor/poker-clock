@@ -60,6 +60,9 @@
       <button id="inspect" disabled>Preview import</button>
       <div id="preview" aria-live="polite"></div>
       <p id="import-error" class="error" role="alert"></p>
+      <div class="field" id="changed-copy-field" hidden>
+        <label><input type="checkbox" id="changed-copy"> Import changed tournaments as separate copies</label>
+      </div>
       <button class="primary" id="apply" hidden>Import records</button>
       <details>
         <summary>Player CSV format</summary>
@@ -135,6 +138,8 @@ function resetPreview() {
   el("preview").replaceChildren();
   el("import-error").textContent = "";
   el("apply").hidden = true;
+  el("changed-copy-field").hidden = true;
+  el("changed-copy").checked = false;
   el("inspect").disabled = !el("file").files.length;
 }
 el("file").onchange = resetPreview;
@@ -150,7 +155,8 @@ async function transfer(apply) {
       const text = (await file.text()).replace(/^\uFEFF/,"");
       pending = /\.csv$/i.test(file.name) ? JSON.stringify(parseCSV(text)) : text;
     }
-    const report = await api("/api/data/import?apply="+apply,{method:"POST",body:pending});
+    const copy = apply && el("changed-copy").checked;
+    const report = await api("/api/data/import?apply="+apply+(copy ? "&changed_as_copy=true" : ""),{method:"POST",body:pending});
     const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds"};
     const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
     el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>
@@ -159,9 +165,14 @@ async function transfer(apply) {
       <p>${report.entries} entries · ${report.results} results · ${report.bounties} knockouts · ${report.arrivals} arrivals</p>
       ${report.paused ? `<p>${report.paused} running clock${report.paused === 1 ? "" : "s"} ${apply ? "imported" : "will import"} paused.</p>` : ""}
       <p class="muted">Identical roster details, templates and seasons are reused. Changed details create separate records.</p>
-      ${report.skipped.length ? `<p>Skipped tournaments with matching names, dates and creation times, including any later changes: ${report.skipped.map(esc).join(", ")}</p>` : ""}
-      ${!apply && !added ? "<p>Nothing new to import.</p>" : ""}`;
-    el("apply").hidden = apply || !added;
+      ${report.skipped.length ? `<p>Already imported with identical content, skipped: ${report.skipped.map(esc).join(", ")}</p>` : ""}
+      ${report.conflicts.length ? `<p><b>Changed tournaments:</b> ${report.conflicts.map(esc).join(", ")} — a tournament with the same name, date and creation time already exists here, but its contents differ. ${apply ? (copy ? "Imported as separate copies; the existing tournaments were left untouched." : "Not imported; the existing tournaments were left untouched.") : "Tick the box below to import them as separate copies, or leave it unticked to keep only the existing versions."}</p>` : ""}
+      ${!apply && !added && !report.conflicts.length ? "<p>Nothing new to import.</p>" : ""}`;
+    el("changed-copy-field").hidden = apply || !report.conflicts.length;
+    const importable = added + (report.branding ? 1 : 0) + report.credit_transactions.added;
+    const updateApply = () => { el("apply").hidden = apply || !(importable || (report.conflicts.length && el("changed-copy").checked)); };
+    el("changed-copy").onchange = updateApply;
+    updateApply();
     if (apply) { pending = null; el("file").value = ""; await selectScope(); }
   } catch(e) {
     resetPreview();

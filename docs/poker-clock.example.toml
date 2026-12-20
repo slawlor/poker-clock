@@ -6,8 +6,10 @@
 bind = "0.0.0.0"          # --bind / BIND_ADDRESS
 port = 3000               # --port / PORT
 database_path = "/var/lib/poker-clock/poker-clock.db"  # --database-path / DATABASE_PATH
-# admin_pin = "..."       # --admin-pin / ADMIN_PIN — prefer the env var;
-                          # if set here, keep this file owner-only (0600).
+# admin_pin = "..."       # --admin-pin / ADMIN_PIN — prefer the env var.
+                          # A system service config may be readable by
+                          # other local users; on Linux put ADMIN_PIN in
+                          # poker-clock.env next to this file instead.
 
 [tls]
 enabled = false           # --tls / TLS

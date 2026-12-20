@@ -3,41 +3,68 @@
 #   docker compose up -d
 #   open http://localhost:3000
 #
+# By default the port is bound to localhost only, so the clock
+# is reachable from this machine but not the LAN. For game
+# night (phones/TVs on your LAN), do BOTH of these:
+#   1. set ADMIN_PIN (below / .env file mode 0600 / shell env)
+#      so LAN users cannot open the admin pages, and
+#   2. switch the ports: binding from 127.0.0.1:3000 to 3000.
+# Publishing on all interfaces without a PIN would expose an
+# unauthenticated admin UI to the whole LAN. Note ADMIN_PIN is
+# visible via `docker inspect` to anyone with Docker access.
+#
 # The image is published to GHCR on release tags (multi-arch:
-# linux/amd64 + linux/arm64). To build from this checkout instead,
-# uncomment the build: lines and drop the image: line.
+# linux/amd64 + linux/arm64) and pinned to a version tag here —
+# bump it deliberately per release instead of floating on
+# :latest. To build from this checkout instead, uncomment the
+# build: lines and drop the image: line.
 #
 # Notes:
 # - The database (plus PIN secret and TLS material) lives on the
 #   poker-clock-data volume at /data; back that volume up.
-# - Set ADMIN_PIN to protect the admin pages; CREDIT_ENABLED=1
-#   turns on the optional host credit ledger.
+# - CREDIT_ENABLED=1 turns on the optional host credit ledger.
 # - Optional TOML config: uncomment the volume mount below and
 #   POKER_CLOCK_CONFIG; environment variables still win over the
 #   config file. Use the PORT environment variable (not a --port
 #   flag) if you change the port, so the image HEALTHCHECK —
 #   which runs `poker-clock healthcheck` — derives the same port.
+# - Bind-mounting a host directory over /data instead of the
+#   named volume: the container runs as uid/gid 10001, so
+#   `sudo chown -R 10001:10001 <dir>` first (don't chmod 777).
 # - mDNS (pokerclock.local) is multicast and does not cross the
 #   default bridge network; use the host's IP, or on Linux switch
 #   to `network_mode: host` (and drop the ports: mapping).
 services:
   poker-clock:
-    image: ghcr.io/slawlor/poker-clock:latest
+    image: ghcr.io/slawlor/poker-clock:0.6.0
     # build: .
     container_name: poker-clock
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+      # LAN deployment (set ADMIN_PIN first, see header):
+      # - "3000:3000"
       # Plain-HTTP TV listener, only used when TLS is enabled:
       # - "3001:3001"
-    # Uncomment as needed:
-    # environment:
-    #   ADMIN_PIN: "change-me"
-    #   CREDIT_ENABLED: "1"
-    #   POKER_CLOCK_CONFIG: /etc/poker-clock/config.toml
+    environment:
+      # Passed through from the shell/.env when set; unset
+      # means no PIN (fine for the localhost-only default,
+      # required before publishing to the LAN).
+      - ADMIN_PIN
+      # CREDIT_ENABLED: "1"
+      # POKER_CLOCK_CONFIG: /etc/poker-clock/config.toml
     volumes:
       - poker-clock-data:/data
       # - ./poker-clock.toml:/etc/poker-clock/config.toml:ro
+    # Container hardening: the server only writes to /data.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
     healthcheck:
       test: ["CMD", "/usr/local/bin/poker-clock", "healthcheck"]
       interval: 30s

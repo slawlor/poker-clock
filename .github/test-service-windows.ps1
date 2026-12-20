@@ -77,6 +77,22 @@ if ($rule -notmatch "3000") { Fail "TCP firewall rule does not cover port 3000" 
 $mdns = netsh advfirewall firewall show rule name="Poker Clock (mDNS)" | Out-String
 Write-Host $mdns
 if ($mdns -notmatch "5353") { Fail "mDNS firewall rule does not cover UDP 5353" }
+# Rules are program-scoped to this binary.
+$verbose = netsh advfirewall firewall show rule name="Poker Clock" verbose | Out-String
+Write-Host $verbose
+if ($verbose -notmatch [regex]::Escape($Bin)) {
+    Fail "TCP firewall rule is not program-scoped to $Bin"
+}
+# ProgramData layout ACLs are hardened: no BUILTIN\Users access
+# to the config/data dirs, virtual account present.
+foreach ($dir in @($BaseDir, (Join-Path $BaseDir "data"), (Join-Path $BaseDir "logs"))) {
+    $acl = icacls $dir | Out-String
+    Write-Host $acl
+    if ($acl -match "BUILTIN\\Users") { Fail "ACL on $dir still grants BUILTIN\Users" }
+    if ($acl -notmatch "NT SERVICE\\PokerClock") {
+        Fail "ACL on $dir does not grant the virtual service account"
+    }
+}
 
 if (-not (Test-Path $LogFile)) { Fail "log file not created: $LogFile" }
 if ((Get-Content $LogFile -Raw) -notmatch "config:") {

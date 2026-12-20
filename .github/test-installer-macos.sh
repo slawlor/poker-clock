@@ -12,6 +12,13 @@ echo "testing $pkg"
 sudo installer -pkg "$pkg" -target /
 
 test -x /usr/local/bin/poker-clock
+# Payload ownership/mode: root-owned, not user-writable
+# (pkgbuild --ownership recommended).
+owner=$(stat -f %Su /usr/local/bin/poker-clock)
+mode=$(stat -f %Lp /usr/local/bin/poker-clock)
+echo "installed binary owner=$owner mode=$mode"
+[ "$owner" = root ] || { echo "binary not root-owned: $owner" >&2; exit 1; }
+[ "$mode" = 755 ] || { echo "binary mode not 755: $mode" >&2; exit 1; }
 archs=$(lipo -archs /usr/local/bin/poker-clock)
 echo "installed archs: $archs"
 [[ "$archs" == *arm64* && "$archs" == *x86_64* ]]

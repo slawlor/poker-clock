@@ -88,7 +88,7 @@ impl Server {
             .expect("server prints a listening line")
             .expect("read listening line");
         let port: u16 = first
-            .split("127.0.0.1:")
+            .split("listening on http://127.0.0.1:")
             .nth(1)
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|p| p.parse().ok())
@@ -1631,7 +1631,13 @@ fn spawn_tls(extra_args: &[&str]) -> TlsServer {
     let mut https_port = None;
     let mut fingerprint = None;
     for line in rx {
-        if let Some(rest) = line.split("127.0.0.1:").nth(1) {
+        // Only the stdout listening line names the HTTPS port. The
+        // stderr banner also contains "127.0.0.1:<port>" lines (the
+        // plain-HTTP listener, mDNS), and the two reader threads race:
+        // matching a bare "127.0.0.1:" could take the HTTP port as the
+        // HTTPS port, after which the health poll below can never
+        // succeed. Anchor on the full listening-line prefix instead.
+        if let Some(rest) = line.split("listening on https://127.0.0.1:").nth(1) {
             if https_port.is_none() {
                 https_port = rest.split_whitespace().next().and_then(|p| p.parse().ok());
             }
@@ -2660,4 +2666,111 @@ fn no_mdns_serves_without_advertising() {
     );
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn credit_hostile_inputs_and_policy_edges() {
+    let server = Server::start_credit(None);
+    let players = server.add_players(&["José Ñoño", "Ben"]);
+    let (jose, ben) = (players[0], players[1]);
+    let txn = |pid: i64, body: Value| {
+        server.json(
+            "POST",
+            &format!("/api/credit/players/{pid}/transactions"),
+            Some(body),
+        )
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // i64::MIN amount: clean 400, no panic/dropped connection.
+    let (status, v) = txn(ben, json!({"kind": "adjustment", "amount_cents": i64::MIN}));
+    assert_eq!(status, 400, "{v}");
+    // Future-dated deposit cannot fund today's withdrawal.
+    let (status, v) = txn(
+        ben,
+        json!({"kind": "deposit", "amount_cents": 50000, "created_at": now + 365 * 86400}),
+    );
+    assert_eq!(status, 400, "future-dated entry refused: {v}");
+
+    // Block-mode credit limit applies to negative adjustments too.
+    let (status, _) = server.json(
+        "PUT",
+        &format!("/api/credit/players/{ben}/account"),
+        Some(json!({"credit_limit_cents": 10000, "cash_buyins_paid": 1})),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = server.json(
+        "PUT",
+        "/api/credit/settings",
+        Some(json!({"credit_limit_mode": "block"})),
+    );
+    assert_eq!(status, 200);
+    let (status, v) = txn(
+        ben,
+        json!({"kind": "adjustment", "amount_cents": -20000, "confirm": true}),
+    );
+    assert_eq!(status, 400, "block mode blocks adjustment debt: {v}");
+    let (status, v) = server.json("GET", &format!("/api/credit/players/{ben}"), None);
+    assert_eq!(status, 200);
+    assert_eq!(v["balance_cents"], 0, "refused adjustment left no trace");
+
+    // Non-ASCII player name: statement download is 200 with an
+    // RFC 5987 filename, and the statement re-imports cleanly
+    // (host name with accents included).
+    let (status, _) = server.json(
+        "PUT",
+        "/api/credit/settings",
+        Some(json!({
+            "host_name": "José",
+            "currency_symbol": "kr",
+            "credit_limit_mode": "warn",
+            "interest_rate_bps": 1000,
+            "grace_days": 0
+        })),
+    );
+    assert_eq!(status, 200);
+    let (status, v) = txn(
+        jose,
+        json!({"kind": "borrow", "amount_cents": 40000, "created_at": now - 365 * 86400, "confirm": true}),
+    );
+    assert_eq!(status, 200, "{v}");
+    let posted = server.post(
+        &format!("/api/credit/players/{jose}/post-interest"),
+        json!({}),
+    );
+    assert_eq!(posted["posted_interest_cents"], 4000);
+    let (status, headers, body) = server.raw(
+        "GET",
+        &format!("/api/credit/players/{jose}/statement.txt"),
+        None,
+        "text/plain",
+    );
+    assert_eq!(status, 200, "non-ASCII statement download");
+    let disposition = &headers["content-disposition"];
+    assert!(disposition.is_ascii(), "{disposition}");
+    assert!(
+        disposition.contains("filename*=UTF-8''Jos%C3%A9"),
+        "{disposition}"
+    );
+    let statement = String::from_utf8(body).unwrap();
+    assert!(statement.contains("owed to José"), "{statement}");
+    assert!(statement.contains("kr"), "{statement}");
+    // Re-import into a fresh account: balance matches and the
+    // already-charged interest does not accrue a second time.
+    let players = server.add_players(&["Cat"]);
+    let cat = players[0];
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/credit/players/{cat}/import-statement"),
+        Some(json!({"text": statement, "tz_offset_minutes": 0})),
+    );
+    assert_eq!(status, 200, "statement re-import: {v}");
+    assert_eq!(v["balance_cents"], -44000);
+    assert_eq!(
+        v["accrued_interest_cents"], 0,
+        "imported interest line must not double-charge"
+    );
 }

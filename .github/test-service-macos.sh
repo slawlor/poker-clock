@@ -107,29 +107,53 @@ note "macOS LaunchAgent smoke test passed"
 # /Library/Application Support/Poker Clock, logs in /Library/Logs.
 note "LaunchDaemon cycle (sudo, system domain)"
 sudo "$BIN" service uninstall --system --purge >/dev/null 2>&1 || true
-expect_exit 4 "daemon status before install" sudo "$BIN" service status --system
-expect_exit 0 "daemon install" sudo "$BIN" service install --system
+# The daemon refuses to run as root: create the hidden
+# _pokerclock account (free UID below 500) first.
+if ! id _pokerclock >/dev/null 2>&1; then
+    uid=499
+    while dscl . -search /Users UniqueID "$uid" 2>/dev/null | grep -q .; do
+        uid=$((uid - 1))
+    done
+    echo "creating _pokerclock with uid $uid"
+    sudo dscl . -create /Users/_pokerclock
+    sudo dscl . -create /Users/_pokerclock RealName "Poker Clock"
+    sudo dscl . -create /Users/_pokerclock UniqueID "$uid"
+    sudo dscl . -create /Users/_pokerclock PrimaryGroupID 20
+    sudo dscl . -create /Users/_pokerclock UserShell /usr/bin/false
+    sudo dscl . -create /Users/_pokerclock NFSHomeDirectory /var/empty
+    sudo dscl . -create /Users/_pokerclock IsHidden 1
+fi
+# System registration requires a root-owned binary.
+sudo install -m 0755 "$BIN" /usr/local/bin/poker-clock
+SBIN=/usr/local/bin/poker-clock
+expect_exit 4 "daemon status before install" sudo "$SBIN" service status --system
+expect_exit 0 "daemon install" sudo "$SBIN" service install --system
+grep -q "<key>UserName</key>" /Library/LaunchDaemons/com.pokerclock.server.plist \
+    || fail "daemon plist has no UserName (would run as root)"
+grep -A1 "<key>UserName</key>" /Library/LaunchDaemons/com.pokerclock.server.plist \
+    | grep -q "_pokerclock" || fail "daemon UserName is not _pokerclock"
 [ -f /Library/LaunchDaemons/com.pokerclock.server.plist ] \
     || fail "daemon plist not written"
 plutil -lint /Library/LaunchDaemons/com.pokerclock.server.plist \
     || fail "plutil rejected the daemon plist"
 wait_healthy
-expect_exit 0 "daemon status running" sudo "$BIN" service status --system
+expect_exit 0 "daemon status running" sudo "$SBIN" service status --system
 launchctl print system/com.pokerclock.server | grep -q "state = running" \
     || fail "launchctl does not report the daemon running"
-[ -f "/Library/Logs/Poker Clock/poker-clock.log" ] \
+sudo test -f "/Library/Logs/Poker Clock/poker-clock.log" \
     || fail "daemon log file not created"
-expect_exit 0 "daemon stop" sudo "$BIN" service stop --system
-expect_exit 3 "daemon status stopped" sudo "$BIN" service status --system
-expect_exit 0 "daemon start" sudo "$BIN" service start --system
+expect_exit 0 "daemon stop" sudo "$SBIN" service stop --system
+expect_exit 3 "daemon status stopped" sudo "$SBIN" service status --system
+expect_exit 0 "daemon start" sudo "$SBIN" service start --system
 wait_healthy
-expect_exit 0 "daemon uninstall" sudo "$BIN" service uninstall --system
-expect_exit 4 "daemon status after uninstall" sudo "$BIN" service status --system
+expect_exit 0 "daemon uninstall" sudo "$SBIN" service uninstall --system
+expect_exit 4 "daemon status after uninstall" sudo "$SBIN" service status --system
 [ ! -e /Library/LaunchDaemons/com.pokerclock.server.plist ] \
     || fail "daemon uninstall left the plist"
 sudo test -f "/Library/Application Support/Poker Clock/config.toml" \
     || fail "daemon uninstall deleted the config without --purge"
-expect_exit 0 "daemon uninstall --purge" sudo "$BIN" service uninstall --system --purge
+expect_exit 0 "daemon uninstall --purge" sudo "$SBIN" service uninstall --system --purge
+sudo rm -f /usr/local/bin/poker-clock
 sudo test ! -e "/Library/Application Support/Poker Clock" \
     || fail "daemon --purge left the data/config dir"
 sudo test ! -e "/Library/Logs/Poker Clock" \

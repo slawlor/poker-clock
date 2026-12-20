@@ -114,6 +114,13 @@ on the TV and drive from your phone.
   previewed and posted explicitly), per-player credit limits with a
   host-wide default (over-limit borrows warn or block, per policy), and
   payment-instructions text. Debt ageing is FIFO against repayments.
+  Credit limits apply to negative adjustments as well as borrows
+  ("block" mode blocks both), entries cannot be future-dated, and
+  backdating to before the last interest posting asks for
+  confirmation. Voiding an interest posting makes its period
+  chargeable again. Currency symbols may be letters (`kr`, `CHF`)
+  as well as symbols (`$`, `€`); statements round-trip through
+  import either way.
   Generate a plain-text statement / payment notice per player
   (`<Player Name>.txt`: current balance, recent transactions newest
   first with running balances, prior-balance row, payment instructions
@@ -167,8 +174,11 @@ docker pull ghcr.io/slawlor/poker-clock:latest   # or :<version>
 ```
 
 Or use the [compose example](docker-compose.yml) in this repo —
-`docker compose up -d`, named volume for the database,
-`ADMIN_PIN` / `CREDIT_ENABLED` environment, healthcheck wired
+`docker compose up -d` (localhost-only by default; set
+`ADMIN_PIN` and switch the port binding for LAN access),
+named volume for the
+database, version-pinned image, hardened container
+(read-only rootfs, dropped capabilities), healthcheck wired
 to `poker-clock healthcheck`. To build the image yourself from a
 checkout:
 
@@ -304,8 +314,18 @@ the flag/env-only behaviour.
 | `--update-check` / `--no-update-check` | `UPDATE_CHECK` | On | Daily GitHub Releases check for the Admin update banner |
 
 Boolean env vars accept the usual spellings (`1/true/yes/on`,
-`0/false/no/off`). Use either a database path or `--ephemeral`.
-Prefer `ADMIN_PIN` over a command-line PIN to keep it out of process
+`0/false/no/off`). The `--no-*` flags (`--no-credit`, `--no-tls`,
+`--no-mdns`, `--no-http-admin`, `--no-update-check`) override both
+the config file and the corresponding env var, so they work as an
+escape hatch in service units/compose files that set the env var;
+if both spellings are given, the `--no-*` form wins. Use either a
+database path or `--ephemeral` (`database_path = ":memory:"` in a
+config file is an error — it would silently lose data on restart.
+`port = 0` lets the OS assign a free port, which `config check`
+warns about since clients/healthcheck cannot know it in advance;
+`http_port = 0` disables the TV listener). An empty PIN (`admin_pin = ""`, `ADMIN_PIN=`,
+`--admin-pin ""`) is a startup error, never "no PIN". Prefer
+`ADMIN_PIN` over a command-line PIN to keep it out of process
 listings.
 
 ```sh
@@ -323,7 +343,15 @@ Discovery order: `--config`/`POKER_CLOCK_CONFIG`, then
 `/Library/Application Support/Poker Clock/config.toml`, or
 `%ProgramData%\Poker Clock\config.toml`). The startup banner names
 the file used. Relative paths in the file resolve relative to the
-file's directory. See
+file's directory. **Trust note:** `./poker-clock.toml` in the
+working directory is trusted wholesale — it can set the admin PIN,
+database/TLS/log paths, bind address and modules — so only run
+the binary in directories you trust (not inside an extracted
+archive or shared folder), or pass `--config <path>`/`--no-config`.
+When a working-directory config sets those keys, startup prints a
+loud warning naming them. `config check` validates the same
+flag/env override layer `serve` would run with, and prints the
+effective bind/port/database. See
 [`docs/poker-clock.example.toml`](docs/poker-clock.example.toml), or
 generate one:
 
@@ -379,6 +407,7 @@ The same commands work everywhere:
 ./poker-clock service start
 ./poker-clock service uninstall          # deregister; config/data/logs kept
 ./poker-clock service uninstall --purge  # …and delete config, database, logs
+                                        # (paths outside the service dirs are kept + reported)
 ```
 
 Install creates the platform config file (with an absolute
@@ -402,17 +431,20 @@ same database refuses to start and says so (single-instance lock).
 | Config | `~/.config/poker-clock/config.toml` or `/etc/poker-clock/config.toml` | `~/Library/Application Support/Poker Clock/config.toml` or `/Library/Application Support/Poker Clock/config.toml` | `%ProgramData%\Poker Clock\config.toml` |
 | Database | `~/.local/state/poker-clock/` or `/var/lib/poker-clock/` | next to the config | `%ProgramData%\Poker Clock\data\` |
 | Logs | journald: `journalctl [--user] -u poker-clock.service -f` | `~/Library/Logs/Poker Clock/poker-clock.log` (rotating; `/Library/Logs/…` for the daemon) | `%ProgramData%\Poker Clock\logs\poker-clock.log` (rotating) |
-| Runs as | you (user unit) / a dynamic user (system unit) | you (agent) / root, or `_pokerclock` if that account exists (daemon) | virtual service account `NT SERVICE\PokerClock` |
+| Runs as | you (user unit) / a dynamic user (system unit) | you (agent) / `_pokerclock` service account (daemon; install refuses to run it as root) | virtual service account `NT SERVICE\PokerClock` |
 | Restart on failure | `Restart=on-failure` | `KeepAlive` on crash | SCM recovery: restart after 5s/15s/60s |
 
 Platform notes:
 
 - **Linux:** a user service only runs while you have a session
   unless you run `loginctl enable-linger $USER` (headless boxes).
-  For `--system`, put the binary somewhere the dynamic service
-  user can execute — `/usr/local/bin` is ideal; a binary inside a
-  `0750` home directory will fail to start (install warns about
-  this). The system unit is hardened (`ProtectSystem=strict`,
+  For `--system`, the binary and config must be root-owned and
+  not group/world-writable (install refuses otherwise — a system
+  service executing a user-writable binary is a privilege-
+  escalation path); `/usr/local/bin` is ideal. Secrets such as
+  `ADMIN_PIN` belong in `poker-clock.env` next to the config
+  (mode `0600`, loaded via `EnvironmentFile`), not in the
+  world-readable system config. The system unit is hardened (`ProtectSystem=strict`,
   `PrivateTmp`, `NoNewPrivileges`, empty capability set unless
   you configure a port below 1024, only the data directory
   writable), so keep the database in `/var/lib/poker-clock`. If
@@ -423,20 +455,25 @@ Platform notes:
   that must serve before anyone logs in. On first start macOS may
   ask for **Local Network** permission for the binary (System
   Settings → Privacy & Security → Local Network) — LAN access and
-  the `pokerclock.local` name need it granted. The daemon runs as
-  root unless a `_pokerclock` account exists, in which case
-  install uses it and chowns the data/log directories to it.
+  the `pokerclock.local` name need it granted. The daemon
+  refuses to run as root: `--system` requires a hidden
+  `_pokerclock` account (install prints the exact `dscl`
+  commands to create it) and chowns the data/log directories
+  and config (mode `0600`) to it.
 - **Windows:** run install/uninstall from an elevated terminal
   (PowerShell → Run as Administrator). Install also adds named
   inbound firewall rules — **"Poker Clock"** (TCP, your configured
   port, plus the plain-HTTP TV port when TLS is on) and
   **"Poker Clock (mDNS)"** (UDP 5353), private/domain profiles
-  only — and uninstall removes them. If you change the port in
+  and scoped to the poker-clock binary — and uninstall removes
+  them (only rules it created). If you change the port in
   the config, re-run `service install` so the rule follows. The
   service runs as the virtual account `NT SERVICE\PokerClock`
-  with modify access only to its data/log directories (falling
-  back to LocalSystem, with a warning, if virtual-account
-  creation is refused). There is no console or Event Log source:
+  (install fails rather than falling back to LocalSystem), and
+  the `%ProgramData%\Poker Clock` directories get a protected
+  ACL (SYSTEM/Administrators/service account only). A
+  pre-existing config there that non-admin users can write is
+  refused, in case it was pre-planted. There is no console or Event Log source:
   the rotating log file above is the log, and the generated
   config points at it — don't remove the `[logging] file` lines.
 - **Unsigned binaries:** releases are currently unsigned, so
@@ -626,13 +663,20 @@ enabled — (in all-data/players exports) the credit ledger. The admin
 PIN stays outside the file.
 
 Choose a file and **Preview import** to see additions and matches. The
-preview runs in a rolled-back transaction. **Import records** validates
-again and saves the batch atomically. File IDs are remapped to local IDs.
-Matching player details (excluding creation time), templates and seasons
-are reused. Different details create separate records. A tournament with
-the same name, scheduled date and creation timestamp is skipped, even if
-its results have changed. Running clocks arrive paused with the time left
-at export. Imports are additive and limited to 64 MiB per request.
+preview merges into a scratch copy of the database, so it never blocks
+the clock. **Import records** validates again and saves the batch
+atomically. File IDs are remapped to local IDs. Matching player details
+(excluding creation time), templates and seasons are reused. Different
+details create separate records. A tournament with the same name,
+scheduled date and creation timestamp *and* identical contents is
+skipped as already imported; if its contents have changed, the preview
+reports it as a conflict and you can choose to import it as a separate
+copy (the existing tournament is never overwritten). Imported money
+must reconcile: entry amounts must match the tournament settings, and
+a finished tournament's positions, payouts, bounties and points must
+add up to its pools and formulas. Running clocks arrive paused with
+the time left at export. Imports are additive and limited to 64 MiB
+per request.
 
 ### CSV downloads and printable structure sheet
 
@@ -655,12 +699,20 @@ a blank CSV. CSV transfers roster information only.
 
 Everything lives in the single SQLite file at `DATABASE_PATH`, kept
 owner-only (`0600`, including WAL sidecars) because it holds player
-emails/notes and live session IDs. Back it up by copying the file
-(stop the server first, or use
-`sqlite3 poker-clock.db ".backup backup.db"`); treat backups as
-private for the same reason. The `<database>.secret` file next to it
-keys the PIN verifier — back it up too if you want logins to survive
-a restore, or delete it to sign every device out. Databases from
+emails/notes and live session IDs. `poker-clock backup [dir]`
+writes a bundle (consistent database snapshot, PIN secret, TLS
+files — symlinked cert/key files are copied by content, with any
+skipped entries named in `MANIFEST.txt`) and is safe while
+serving; `poker-clock restore <dir> [--force]` refuses while a
+server holds the database, replaces files atomically without
+following symlinks, and refuses to silently keep a PIN secret
+that does not match the bundle (with `--force` the old secret is
+removed so a fresh one is generated). Treat backups as private.
+The `<database>.secret` file next to it keys the PIN verifier —
+back it up too if you want logins to survive a restore, or delete
+it to sign every device out. Symlinked database paths are
+resolved to the real file, so the instance lock, secret and WAL
+sidecars always sit next to the actual database. Databases from
 older versions are upgraded in place on startup (new columns are added
 with defaults; existing profiles/tournaments keep working, with a $0
 promo portion until edited).
@@ -857,7 +909,9 @@ POST   /api/tournaments/:id/clock      {action: start|pause|resume|next_level|
                                         hand_for_hand_on|hand_for_hand_off|
                                         next_hand|finish|cancel, level?, seconds?}
 GET    /api/data/export?scope=all      admin JSON download
-POST   /api/data/import?apply=false    admin JSON preview (true to save)
+POST   /api/data/import?apply=false    admin JSON preview (true to save;
+                                        changed_as_copy=true imports changed
+                                        tournaments as copies)
 GET    /api/tournaments/:id/desk       admin check-in and waitlist
 POST   /api/tournaments/:id/desk       {action: checkin|wait|remove|draw|appearance|edit_level, ...}
 POST   /api/tournaments/:id/register   {player_id} or {name} (quick-add)
@@ -919,7 +973,10 @@ linking to it. Nothing is downloaded or installed automatically.
 The check is a single unauthenticated HTTPS GET to
 `api.github.com/repos/slawlor/poker-clock/releases` with a
 `User-Agent: poker-clock/<version>` header — no identifiers, no
-usage data, no request body. The result is cached in the
+usage data, no request body. Redirects are not followed and
+proxy environment variables (`ALL_PROXY`/`HTTPS_PROXY`/…) are
+ignored, so the request only ever goes directly to that endpoint.
+The result is cached in the
 database; offline hosts simply never see a banner (failures also
 back off for a day). Prereleases are only offered to hosts already
 running a prerelease. Turn it off for a fully offline host:
@@ -945,6 +1002,17 @@ cosign verify-blob \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
+```
+
+(Match the tag in the identity regexp to the release you
+downloaded — `v.*` accepts any release tag.) The GHCR image is
+signed the same way, by manifest digest:
+
+```sh
+cosign verify \
+  --certificate-identity-regexp 'https://github.com/slawlor/poker-clock/\.github/workflows/ci\.yml@refs/tags/v.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/slawlor/poker-clock:<version>
 ```
 
 The binaries and installers themselves are unsigned (no paid
@@ -1007,4 +1075,7 @@ on amd64 and arm64, the five platform archives, and every installer
 install/run/uninstall cycle on its native runner. Pushing a `v*` tag
 (which must match the Cargo version) publishes the archives,
 installers and `SHA256SUMS` as a GitHub Release and the multi-arch
-image to GHCR, after all checks pass.
+image to GHCR — both only after every check above has passed: the
+publish jobs run no repo code, hold the write tokens, and are gated
+on the test/audit/package jobs. `:latest` only ever moves forward
+to a newer release, and an existing release is never overwritten.

@@ -5,6 +5,12 @@
   wix/main.wxs. Unsigned: README documents the SmartScreen
   click-through. Per-machine install to Program Files\Poker Clock.
 
+  The install folder is fixed (Program Files\Poker Clock): a
+  user-configurable folder plus the system PATH feature plus a
+  service executing from it would be a code-execution surface
+  (audit M13). An admin can still override INSTALLFOLDER on the
+  msiexec command line, at their own responsibility.
+
   The Windows Service is an optional feature (checked by default
   in the Customize dialog; silent installs can drop it with
   ADDLOCAL=Application or keep only it off via
@@ -147,7 +153,6 @@
             Title='Poker Clock'
             Description='The poker-clock binary, docs and Start Menu shortcuts.'
             Level='1'
-            ConfigurableDirectory='INSTALLFOLDER'
             AllowAdvertise='no'
             Display='expand'
             Absent='disallow'>
@@ -192,6 +197,27 @@
             Execute='deferred'
             Impersonate='no'
             Return='ignore'/>
+        <!-- Rollback counterparts: if InstallService partially
+             succeeds and the install then fails, deregister the
+             service/firewall rules instead of leaving SCM
+             restart-on-failure pointing at removed files; if an
+             uninstall rolls back, re-register (audit H6).
+             Rollback actions must be sequenced before the
+             deferred action they undo. -->
+        <CustomAction
+            Id='RollbackInstallService'
+            FileKey='PokerClockExe'
+            ExeCommand='service uninstall'
+            Execute='rollback'
+            Impersonate='no'
+            Return='ignore'/>
+        <CustomAction
+            Id='RollbackUninstallService'
+            FileKey='PokerClockExe'
+            ExeCommand='service install'
+            Execute='rollback'
+            Impersonate='no'
+            Return='ignore'/>
 
         <InstallExecuteSequence>
             <!-- Deregister before files go away: covers uninstall
@@ -200,8 +226,22 @@
                  the service never points at a locked/replaced
                  binary). Return=ignore: the service may not exist
                  if the feature was never selected. -->
+            <!-- !WindowsService=3 AND &WindowsService=2 is
+                 "feature was installed, now being removed"
+                 (Modify -> uncheck Windows Service): deregister
+                 then too, not only on full uninstall. MajorUpgrade
+                 stays afterInstallInitialize: removing the old
+                 product after the new one installs would let the
+                 old product's UninstallService deregister the
+                 service the new product just registered. -->
+            <Custom Action='RollbackUninstallService' Before='UninstallService'>
+                REMOVE="ALL" OR (!WindowsService=3 AND &amp;WindowsService=2)
+            </Custom>
             <Custom Action='UninstallService' Before='RemoveFiles'>
-                REMOVE="ALL"
+                REMOVE="ALL" OR (!WindowsService=3 AND &amp;WindowsService=2)
+            </Custom>
+            <Custom Action='RollbackInstallService' Before='InstallService'>
+                &amp;WindowsService=3 AND NOT REMOVE="ALL"
             </Custom>
             <!-- Register after files land, when the feature is
                  being installed (fresh install, upgrade, repair).

@@ -11,8 +11,11 @@
 bind = "0.0.0.0"
 port = 3000
 database_path = "/var/lib/poker-clock/poker-clock.db"
-# admin_pin = "..."   # prefer the ADMIN_PIN environment variable;
-                      # if set here, keep this file owner-only.
+# admin_pin = "..."   # Do NOT set the PIN here: this file is mode 0644
+                      # so the dynamic service user can read it, which
+                      # means every local user can too. Put ADMIN_PIN in
+                      # /etc/poker-clock/poker-clock.env (mode 0600,
+                      # loaded via EnvironmentFile) instead.
 
 [tls]
 enabled = false

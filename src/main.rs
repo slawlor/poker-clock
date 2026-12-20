@@ -22,7 +22,7 @@ mod updates;
 
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use config::{Loaded, LogFormat, LogLevel, Overrides, Settings};
 use state::AppState;
 use std::net::IpAddr;
@@ -106,12 +106,11 @@ enum ConfigAction {
         #[arg(long)]
         force: bool,
     },
-    /// Parse and validate the config that would be loaded.
+    /// Parse and validate the config that would be loaded,
+    /// including flag/env overrides (same layer `serve` uses).
     Check {
-        #[arg(long, env = "POKER_CLOCK_CONFIG")]
-        config: Option<PathBuf>,
-        #[arg(long)]
-        no_config: bool,
+        #[command(flatten)]
+        serve: Box<ServeArgs>,
     },
     /// Print which config file would be loaded.
     Path {
@@ -280,8 +279,7 @@ struct ServeArgs {
     /// self-signed certificate is generated on first run and reused.
     /// Needed for the PWA install prompt on a LAN (secure context).
     #[arg(long, env = "TLS", num_args = 0..=1, default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_tls")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     tls: Option<bool>,
 
     /// Do not serve HTTPS (overrides config/env).
@@ -323,8 +321,7 @@ struct ServeArgs {
     /// admin works there as before.)
     #[arg(long, env = "HTTP_ADMIN", num_args = 0..=1,
           default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_http_admin")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     http_admin: Option<bool>,
 
     /// Do not allow admin on the plain-HTTP listener (overrides config).
@@ -342,12 +339,12 @@ struct ServeArgs {
     /// Advertise an mDNS/Bonjour name (the default; overrides config).
     #[arg(long, env = "MDNS_ENABLED", num_args = 0..=1,
           default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_mdns")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     mdns: Option<bool>,
 
-    /// Do not advertise an mDNS/Bonjour name.
-    #[arg(long, env = "NO_MDNS", num_args = 0..=1,
+    /// Do not advertise an mDNS/Bonjour name (overrides config/env;
+    /// the NO_MDNS env var also disables it).
+    #[arg(long = "no-mdns", num_args = 0..=1,
           default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     no_mdns: Option<bool>,
@@ -360,8 +357,7 @@ struct ServeArgs {
     /// are left untouched, so re-enabling restores them).
     #[arg(long, env = "CREDIT_ENABLED", num_args = 0..=1,
           default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_credit")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     credit: Option<bool>,
 
     /// Disable the host credit ledger module (overrides config/env).
@@ -393,8 +389,7 @@ struct ServeArgs {
     /// HTTPS GET; nothing is downloaded automatically.
     #[arg(long = "update-check", env = "UPDATE_CHECK", num_args = 0..=1,
           default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_update_check")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     update_check: Option<bool>,
 
     /// Never check for updates (fully offline host).
@@ -425,11 +420,18 @@ impl ServeArgs {
             } else {
                 self.http_admin
             },
-            mdns_enabled: match (self.mdns, self.no_mdns) {
-                (_, Some(true)) => Some(false),
-                (Some(v), _) => Some(v),
-                (_, Some(false)) => Some(true),
-                (None, None) => None,
+            mdns_enabled: if let Some(no_mdns) = self.no_mdns {
+                Some(!no_mdns)
+            } else if self.mdns.is_some() {
+                self.mdns
+            } else {
+                // NO_MDNS env, read here rather than env-folded by
+                // clap (see the field). Invalid values are rejected
+                // in load() before this is consulted for serving.
+                std::env::var("NO_MDNS")
+                    .ok()
+                    .and_then(|v| parse_boolish(&v))
+                    .map(|no_mdns| !no_mdns)
             },
             mdns_name: self.mdns_name.clone(),
             credit: if self.no_credit {
@@ -440,7 +442,12 @@ impl ServeArgs {
             log_level: self.log_level,
             log_file: self.log_file.clone(),
             log_format: self.log_format,
-            log_filter: self.log_filter.clone(),
+            // An empty RUST_LOG (common in templated service
+            // units) means "unset", not "silence everything".
+            log_filter: self
+                .log_filter
+                .clone()
+                .filter(|filter| !filter.trim().is_empty()),
             update_check: if self.no_update_check {
                 Some(false)
             } else {
@@ -450,7 +457,26 @@ impl ServeArgs {
     }
 
     fn load(&self) -> anyhow::Result<Loaded> {
+        if self.no_mdns.is_none() && self.mdns.is_none() {
+            if let Ok(value) = std::env::var("NO_MDNS") {
+                if !value.trim().is_empty() && parse_boolish(&value).is_none() {
+                    anyhow::bail!(
+                        "NO_MDNS={value:?} is not a boolean (use true/false, yes/no, on/off or 1/0)"
+                    );
+                }
+            }
+        }
         load_settings(self.config.clone(), self.no_config, &self.overrides())
+    }
+}
+
+/// Boolean spellings accepted for env vars clap does not fold
+/// (currently NO_MDNS), matching clap's BoolishValueParser.
+fn parse_boolish(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" | "y" | "t" => Some(true),
+        "false" | "no" | "off" | "0" | "n" | "f" => Some(false),
+        _ => None,
     }
 }
 
@@ -476,7 +502,16 @@ fn locate_settings(locate: &LocateArgs) -> anyhow::Result<Loaded> {
         port: locate.port,
         ..Default::default()
     };
-    load_settings(locate.config.clone(), locate.no_config, &overrides)
+    let loaded = load_settings(locate.config.clone(), locate.no_config, &overrides)?;
+    // Surface warnings (notably the cwd-config trust warning: it
+    // decides which database backup/restore will touch). Semantic
+    // config errors do not block ops commands — a rescue backup
+    // must work even with a broken PIN/port setting; `config
+    // check` and `serve` are where those fail.
+    for warning in &loaded.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(loaded)
 }
 
 fn print_config_banner(loaded: &Loaded) {
@@ -499,12 +534,34 @@ fn print_config_banner(loaded: &Loaded) {
 
 /// Take the advisory single-instance lock next to the database file.
 pub(crate) fn acquire_instance_lock(database_path: &str) -> anyhow::Result<std::fs::File> {
-    let lock_path = format!("{database_path}.lock");
+    // Canonical spelling, so a symlinked alias of the database
+    // derives the same lock file as the real path.
+    let canonical = ops::canonical_database_path(database_path);
+    acquire_lock_file(
+        &format!("{canonical}.lock"),
+        &format!("another poker-clock instance is already using {canonical}"),
+    )
+}
+
+/// Advisory lock on `lock_path`, held for the life of the returned
+/// file and released by the OS on exit (including kill -9).
+fn acquire_lock_file(lock_path: &str, held_message: &str) -> anyhow::Result<std::fs::File> {
+    if let Some(parent) = std::path::Path::new(lock_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot create the directory {} for the single-instance lock: {e}",
+                parent.display()
+            )
+        })?;
+    }
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)
+        .open(lock_path)
         .map_err(|e| {
             anyhow::anyhow!(
                 "cannot open the single-instance lock file {lock_path}: {e} \
@@ -515,11 +572,43 @@ pub(crate) fn acquire_instance_lock(database_path: &str) -> anyhow::Result<std::
         })?;
     file.try_lock().map_err(|_| {
         anyhow::anyhow!(
-            "another poker-clock instance is already using {database_path} \
+            "{held_message} \
              (lock file {lock_path}); if the service is installed it is probably running — check `poker-clock service status`, stop it with `poker-clock service stop`, or just use the running instance's URL"
         )
     })?;
     Ok(file)
+}
+
+/// Serialize TLS setup between ephemeral instances sharing a TLS
+/// directory. Parallel throwaway instances are supported, but two
+/// of them generating/repairing the self-signed pair at the same
+/// moment can interleave cert/key writes and leave one with a
+/// mismatched pair. The lock is held only for setup, then released
+/// so both can serve; it does not stop an explicit
+/// --tls-regenerate against a running ephemeral instance.
+fn acquire_tls_setup_lock(tls_dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(tls_dir)?;
+    let lock_path = tls_dir.join(".poker-clock-setup.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => {
+                anyhow::bail!(
+                    "another poker-clock instance is setting up TLS in {} ({err});                      try again shortly",
+                    tls_dir.display()
+                );
+            }
+        }
+    }
 }
 
 /// Bound in-flight requests and handler time. Without this, slow or
@@ -631,11 +720,67 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// Parse the command line, rejecting serve flags placed *before* a
+/// subcommand (`poker-clock --admin-pin 9999 serve`). The flattened
+/// top-level `ServeArgs` exists so the bare invocation keeps working
+/// (`poker-clock --port 8080`); with a subcommand present those
+/// top-level values would otherwise be silently discarded, and an
+/// operator who believed they had set a PIN, TLS or a database path
+/// would be running an unauthenticated server on the defaults.
+/// Rejecting (rather than merging) is deliberate: for non-serve
+/// subcommands most serve flags are meaningless, and for `serve`/
+/// `run` a flag given twice with different values has no obvious
+/// winner. Values from the environment are exempt — `ADMIN_PIN=x
+/// poker-clock serve` must keep working, and the subcommand's own
+/// args read the same environment.
+fn parse_cli() -> Cli {
+    parse_cli_from(std::env::args_os()).unwrap_or_else(|err| err.exit())
+}
+
+fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut cmd = Cli::command();
+    let matches = cmd.clone().try_get_matches_from(args)?;
+    if let Some((subcommand, _)) = matches.subcommand() {
+        let misplaced: Vec<String> = cmd
+            .get_arguments()
+            .filter(|arg| !matches!(arg.get_id().as_str(), "help" | "version"))
+            .filter(|arg| {
+                matches.value_source(arg.get_id().as_str())
+                    == Some(clap::parser::ValueSource::CommandLine)
+            })
+            .map(|arg| {
+                format!(
+                    "--{}",
+                    arg.get_long().unwrap_or_else(|| arg.get_id().as_str())
+                )
+            })
+            .collect();
+        if !misplaced.is_empty() {
+            return Err(cmd.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!(
+                    "flags before the '{subcommand}' subcommand would be ignored: {}. \
+                     Move them after the subcommand (for example \
+                     `poker-clock {subcommand} {}`), or drop the subcommand to \
+                     serve with them",
+                    misplaced.join(", "),
+                    misplaced.join(" ")
+                ),
+            ));
+        }
+    }
+    Cli::from_arg_matches(&matches)
+}
+
 /// Returns the process exit code (0 except `service status`,
 /// which is scriptable: 0 running, 3 installed-not-running,
 /// 4 not installed).
 fn run_cli() -> anyhow::Result<u8> {
-    let cli = Cli::parse();
+    let cli = parse_cli();
     match cli.command {
         None => serve_entry(cli.serve, None),
         Some(Command::Serve(args)) => serve_entry(args, None),
@@ -652,8 +797,8 @@ fn run_cli() -> anyhow::Result<u8> {
                 service,
                 force,
             } => ops::config_init(path, service, force),
-            ConfigAction::Check { config, no_config } => {
-                let loaded = load_settings(config, no_config, &Overrides::default())?;
+            ConfigAction::Check { serve } => {
+                let loaded = serve.load()?;
                 ops::config_check(&loaded)
             }
             ConfigAction::Path { config, no_config } => ops::config_path(config, no_config),
@@ -841,12 +986,26 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                 .into_owned();
         }
     }
+    if !ephemeral {
+        // One canonical spelling for the DB file and everything
+        // derived from it (lock, secret, WAL, TLS dir), so
+        // symlinked aliases cannot split them.
+        loaded.settings.database_path =
+            ops::canonical_database_path(&loaded.settings.database_path);
+    }
     let settings = loaded.settings.clone();
-    logging::init(&settings)?;
-    // The listening line stays plain stdout (first-line contract
-    // scripts parse); everything else logs to stderr via tracing.
-    for warning in &loaded.warnings {
-        tracing::warn!("{warning}");
+    // The cwd-config trust warning must survive log filtering
+    // (RUST_LOG= etc.) and show even if the instance lock below
+    // refuses startup: stderr, unconditionally, before logging is
+    // initialized (which happens after the lock, so a refused
+    // second instance creates no log file). All warnings are
+    // also logged via tracing once logging is up.
+    if loaded.source.is_cwd_discovered() {
+        for warning in &loaded.warnings {
+            if warning.starts_with("WARNING:") {
+                eprintln!("warning: {warning}");
+            }
+        }
     }
     let db_path_owned;
     let db_path = if ephemeral {
@@ -856,21 +1015,49 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         &db_path_owned
     };
     let tls_enabled = settings.tls || settings.tls_cert.is_some();
+    let tls_dir = settings.tls_dir.clone().unwrap_or_else(|| {
+        if ephemeral {
+            PathBuf::from("./poker-clock-tls")
+        } else {
+            PathBuf::from(&settings.database_path)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| parent.join("tls"))
+                .unwrap_or_else(|| PathBuf::from("./tls"))
+        }
+    });
+
+    // Single-instance guard, taken before anything mutates disk —
+    // TLS setup (a second instance with --tls-regenerate used to
+    // overwrite the running server's cert/key and only then fail
+    // this lock), log-file creation, database migrations and secret
+    // creation. Two processes on one DB file would run two clock
+    // engines with only per-process mutexes between them.
+    // Ephemeral mode has no database file to guard and parallel
+    // throwaway instances are a supported pattern, so it takes no
+    // instance lock; TLS setup itself is serialized separately
+    // below.
+    let _instance_lock = if ephemeral {
+        None
+    } else {
+        Some(acquire_instance_lock(&settings.database_path)?)
+    };
+
+    logging::init(&settings)?;
+    // The listening line stays plain stdout (first-line contract
+    // scripts parse); everything else logs to stderr via tracing.
+    for warning in &loaded.warnings {
+        tracing::warn!("{warning}");
+    }
+    let _tls_setup_lock = if ephemeral && tls_enabled {
+        Some(acquire_tls_setup_lock(&tls_dir)?)
+    } else {
+        None
+    };
     let tls_setup = if tls_enabled {
-        let dir = settings.tls_dir.clone().unwrap_or_else(|| {
-            if ephemeral {
-                PathBuf::from("./poker-clock-tls")
-            } else {
-                PathBuf::from(&settings.database_path)
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(|parent| parent.join("tls"))
-                    .unwrap_or_else(|| PathBuf::from("./tls"))
-            }
-        });
         Some(
             tls::setup(
-                &dir,
+                &tls_dir,
                 settings.tls_cert.clone(),
                 settings.tls_key.clone(),
                 tls_regenerate,
@@ -882,16 +1069,8 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     } else {
         None
     };
-
-    // Single-instance guard: two processes on one DB file would run
-    // two clock engines with only per-process mutexes between them.
-    // The advisory lock is held for the life of the process and
-    // released by the OS on exit (including kill -9).
-    let _instance_lock = if ephemeral {
-        None
-    } else {
-        Some(acquire_instance_lock(&settings.database_path)?)
-    };
+    // Setup done: parallel ephemeral instances may now serve.
+    drop(_tls_setup_lock);
     let conn = db::open_with_credit(db_path, settings.credit)?;
 
     // Admin sessions (tower-sessions) in the same SQLite file, so
@@ -922,7 +1101,9 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     let secret = auth::server_secret(db_path)?;
     let admin_auth = auth::AdminAuth::load(
         &conn,
-        settings.admin_pin.clone().filter(|pin| !pin.is_empty()),
+        // Empty PINs are a config error (see config::validate);
+        // never silently downgrade them to "no PIN".
+        settings.admin_pin.clone(),
         &secret,
     )?;
     let app_state = AppState::builder()
@@ -1348,4 +1529,62 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         served?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        parse_cli_from(std::iter::once("poker-clock").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn flags_before_a_subcommand_are_rejected_not_discarded() {
+        // Regression (H1): these used to parse cleanly and then serve
+        // with no PIN, the default bind/port and the default database.
+        for args in [
+            &["--admin-pin", "9999", "--port", "31997", "serve"][..],
+            &["--tls=true", "serve"],
+            &["--database-path", "x.db", "run"],
+            &["--admin-pin", "9999", "backup"],
+            &["--port", "31997", "healthcheck"],
+            &["--credit=true", "version"],
+        ] {
+            let err = parse(args).err().expect("misplaced flags must error");
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+            let text = err.to_string();
+            assert!(text.contains("would be ignored"), "{args:?}: {text}");
+        }
+        // The error names the misplaced flags.
+        let err = parse(&["--admin-pin", "9999", "--tls=true", "serve"])
+            .err()
+            .unwrap();
+        let text = err.to_string();
+        assert!(
+            text.contains("--admin-pin") && text.contains("--tls"),
+            "{text}"
+        );
+        assert!(text.contains("poker-clock serve"), "{text}");
+    }
+
+    #[test]
+    fn bare_flags_and_flags_after_subcommand_still_parse() {
+        // Bare invocation (back-compat) and the documented forms.
+        let cli = parse(&["--admin-pin", "9999", "--port", "31997"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.serve.admin_pin.as_deref(), Some("9999"));
+        assert_eq!(cli.serve.port, Some(31997));
+        let cli = parse(&["serve", "--admin-pin", "9999", "--port", "31997"]).unwrap();
+        match cli.command {
+            Some(Command::Serve(args)) => {
+                assert_eq!(args.admin_pin.as_deref(), Some("9999"));
+                assert_eq!(args.port, Some(31997));
+            }
+            _ => panic!("expected serve subcommand"),
+        }
+        assert!(parse(&["run", "--port", "31997", "--no-qr"]).is_ok());
+        assert!(parse(&["version"]).is_ok());
+        assert!(parse(&[]).is_ok());
+    }
 }

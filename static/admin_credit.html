@@ -127,7 +127,7 @@ let settings = null;
 let selected = null;
 
 function fmt(cents) {
-  const sym = settings?.currency_symbol || "$";
+  const sym = esc(settings?.currency_symbol || "$");
   const neg = cents < 0;
   const abs = Math.abs(cents);
   const text = sym + Math.floor(abs / 100).toLocaleString("en-CA") +
