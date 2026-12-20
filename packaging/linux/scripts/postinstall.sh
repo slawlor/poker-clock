@@ -25,6 +25,10 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
 fi
 
 if [ "$fresh" = 1 ]; then
+    if [ "$(systemctl is-enabled poker-clock.service 2>/dev/null)" = masked ]; then
+        echo "note: poker-clock.service is masked; unmask it first:" \
+             "sudo systemctl unmask poker-clock"
+    fi
     cat <<'EOF'
 Poker Clock installed. The service is not enabled yet; to run it
 at boot:

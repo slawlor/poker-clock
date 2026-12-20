@@ -3,7 +3,28 @@
 # service: installing files and choosing how the server runs
 # (foreground `run`, per-user LaunchAgent, system LaunchDaemon)
 # are separate decisions. Print the options instead.
+#
+# On upgrade, a service that is already loaded is restarted so
+# it picks up the new binary instead of serving the old one
+# indefinitely.
 set -e
+
+# System LaunchDaemon already loaded? Kick it.
+if /bin/launchctl print system/com.pokerclock.server >/dev/null 2>&1; then
+    /bin/launchctl kickstart -k system/com.pokerclock.server >/dev/null 2>&1 || true
+    echo "Restarted the running Poker Clock LaunchDaemon."
+fi
+# Per-user LaunchAgent for the console user already loaded? Kick it.
+console_user=$(stat -f %Su /dev/console 2>/dev/null || echo "")
+if [ -n "$console_user" ] && [ "$console_user" != root ]; then
+    console_uid=$(id -u "$console_user" 2>/dev/null || echo "")
+    if [ -n "$console_uid" ] && \
+       /bin/launchctl print "gui/$console_uid/com.pokerclock.server" >/dev/null 2>&1; then
+        /bin/launchctl kickstart -k "gui/$console_uid/com.pokerclock.server" \
+            >/dev/null 2>&1 || true
+        echo "Restarted the running Poker Clock LaunchAgent."
+    fi
+fi
 
 cat <<'EOF'
 Poker Clock installed to /usr/local/bin/poker-clock.
@@ -14,7 +35,10 @@ Game night, foreground (QR code + browser):
 Always-on service at login (no sudo):
     poker-clock service install
 
-Always-on service at boot (sudo):
+Always-on service at boot (sudo): needs a hidden _pokerclock
+service account first (the daemon refuses to run as root);
+`service install --system` prints the exact dscl commands if
+the account is missing:
     sudo poker-clock service install --system
 
 Docs: /usr/local/share/doc/poker-clock/README.md

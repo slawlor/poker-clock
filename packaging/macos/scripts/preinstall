@@ -1,0 +1,25 @@
+#!/bin/sh
+# Poker Clock .pkg preinstall: refuse to downgrade over a newer
+# installed version (the database schema only moves forward).
+# @VERSION@ is substituted by packaging/build-macos-pkg.sh.
+set -e
+
+new_version="@VERSION@"
+installed_version=$(pkgutil --pkg-info com.pokerclock.pkg 2>/dev/null \
+    | sed -n 's/^version: //p' | head -1)
+
+if [ -n "$installed_version" ] && [ "$installed_version" != "$new_version" ]; then
+    # sort -V is available on macOS 13+; fall back to allowing
+    # the install if it is missing rather than blocking upgrades.
+    newest=$(printf '%s\n%s\n' "$installed_version" "$new_version" \
+        | sort -V 2>/dev/null | tail -1)
+    if [ "$newest" = "$installed_version" ]; then
+        echo "Poker Clock $installed_version is already installed;" \
+             "refusing to downgrade to $new_version." >&2
+        echo "Uninstall first (sudo /usr/local/share/doc/poker-clock/uninstall.sh)" \
+             "if you really mean to go back." >&2
+        exit 1
+    fi
+fi
+
+exit 0

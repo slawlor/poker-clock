@@ -165,17 +165,49 @@ impl<'a> MakeWriter<'a> for FileWriter {
 /// A path that cannot be opened is a startup error naming the path:
 /// silently dropping the file sink a service config asked for would
 /// hide exactly the logs someone went looking for.
+///
+/// The file is created mode 0600 on Unix (service logs are not
+/// world-readable) and a pre-planted symlink at the log path is
+/// refused rather than followed — rotation would otherwise
+/// rename the link and appends would land in its target.
 fn open_log_file(path: &Path) -> anyhow::Result<std::fs::File> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
             anyhow::anyhow!("cannot create log file directory {}: {e}", parent.display())
         })?;
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        anyhow::bail!(
+            "log file {} is a symlink; refusing to follow it (replace it \
+             with a regular file)",
+            path.display()
+        );
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
         .open(path)
-        .map_err(|e| anyhow::anyhow!("cannot open log file {}: {e}", path.display()))
+        .map_err(|e| anyhow::anyhow!("cannot open log file {}: {e}", path.display()))?;
+    // Tighten a pre-existing log file too (created under a
+    // permissive umask by an older version).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = file.metadata() {
+            if meta.permissions().mode() & 0o077 != 0 {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    Ok(file)
 }
 
 type BoxedLayer = Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync>;
@@ -394,6 +426,38 @@ mod tests {
             "aaaaaaa\nbbbbbbb\n"
         );
         assert!(!dir.join("pc.log.3").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_is_owner_only_and_symlinks_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "poker-clock-log-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pc.log");
+        drop(open_log_file(&path).unwrap());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+        // A pre-existing world-readable log is tightened.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(open_log_file(&path).unwrap());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+        // A symlink at the log path is refused, target untouched.
+        let target = dir.join("target.log");
+        std::fs::write(&target, "keep\n").unwrap();
+        let link = dir.join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_log_file(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
         std::fs::remove_dir_all(&dir).ok();
     }
 

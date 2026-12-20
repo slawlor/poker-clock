@@ -55,10 +55,17 @@ cp packaging/macos/uninstall.sh \
 chmod 755 "$stage/root/usr/local/share/doc/poker-clock/uninstall.sh"
 
 cp packaging/macos/scripts/postinstall "$stage/scripts/postinstall"
-chmod 755 "$stage/scripts/postinstall"
+sed "s/@VERSION@/$version/" packaging/macos/scripts/preinstall \
+  >"$stage/scripts/preinstall"
+chmod 755 "$stage/scripts/postinstall" "$stage/scripts/preinstall"
 
 pkg="$outdir/poker-clock-$version-macos-universal.pkg"
+# --ownership recommended: payload files land root-owned with
+# sane modes regardless of the build host's staged-tree owners
+# (a user-writable /usr/local/bin/poker-clock would be a
+# privilege-escalation path for the LaunchDaemon).
 pkgbuild \
+  --ownership recommended \
   --root "$stage/root" \
   --scripts "$stage/scripts" \
   --identifier com.pokerclock.pkg \

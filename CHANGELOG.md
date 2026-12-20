@@ -20,7 +20,52 @@
   being silently skipped. WebSocket initial/resync snapshots carry
   the broadcast revision, so a queued older frame cannot regress
   a screen.
+- **Service/installer hardening (Dec 20 audit).** Paths with
+  control characters are refused at service install (systemd
+  unit injection); `--purge` no longer deletes config-controlled
+  paths outside the service directories; privileged installs
+  refuse system/home-root writable dirs and never recursively
+  chown/ACL config-controlled trees; Windows ProgramData dirs
+  get a protected ACL, pre-planted configs are refused, the
+  LocalSystem fallback is gone, reinstall preserves the existing
+  account/config, and firewall rules are program-scoped and only
+  deleted when they are ours; the macOS LaunchDaemon refuses to
+  run as root (needs `_pokerclock`), system registrations refuse
+  user-owned/group-writable binaries and configs, and the pkg
+  restarts a loaded service on upgrade, refuses downgrades, and
+  installs root-owned payload; the MSI deregisters the service
+  when its feature is removed, rolls back service side effects,
+  and fixes the install folder; systemd units gain an
+  `EnvironmentFile` secrets file (`poker-clock.env`, mode 0600)
+  for `ADMIN_PIN`, optional `ReadWritePaths`, and TLS-dir
+  writability; log files are owner-only and symlinks are refused;
+  the compose example pins the image version, binds localhost
+  only by default (LAN use needs `ADMIN_PIN` plus a
+  port-binding edit), and runs hardened (read-only rootfs,
+  dropped capabilities). Behaviour changes: `service install
+  --system` on macOS now requires the `_pokerclock` account,
+  on Linux requires a root-owned binary/config, and `--purge`
+  keeps (and reports) database/TLS paths outside the service
+  directories.
 
+- **Feature/CI audit fixes (2026-12-20).** Credit ledger:
+  statement import no longer double-charges interest and parses
+  non-ASCII text/currency symbols, archive import preserves
+  reversal links regardless of ID order (no double-voids),
+  extreme amounts are rejected by range, voided interest is
+  chargeable again, backdated debt accrues, future-dated entries
+  and block-mode adjustment debt are refused, and ageing is
+  linear. Empty `admin_pin` is a config error from every source,
+  `--no-*` flags override environment values, `config check`
+  validates the full flag/env layer with semantic checks, a
+  config discovered in the current directory warns loudly (keys
+  named, values never shown), restore/backup never follow
+  planted symlinks and restore is atomic w.r.t. WAL/secret/TLS,
+  and symlinked database aliases share one instance lock. Cached
+  update URLs are re-validated before serving and the update
+  fetch is HTTPS-only with no redirects or env proxies. CI: GHCR
+  and release publishing are gated on every check job, audit
+  tooling is pinned, and a TLS test-server startup race is fixed.
 - **Installers + Docker registry.** Releases now ship native
   installers alongside the five platform archives, all unsigned
   (README documents the SmartScreen/Gatekeeper click-through):

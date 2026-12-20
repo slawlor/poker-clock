@@ -206,7 +206,31 @@ fn env_lookup(key: &str) -> Option<String> {
 }
 
 fn current_layout(scope: Scope) -> anyhow::Result<Layout> {
-    layout_for(config::current_os(), scope, &env_lookup).map_err(anyhow::Error::msg)
+    let layout =
+        layout_for(config::current_os(), scope, &env_lookup).map_err(anyhow::Error::msg)?;
+    // Env-derived layout dirs (HOME, XDG_*, ProgramData) must be
+    // absolute and control-character-free: a relative
+    // WorkingDirectory is rejected by systemd, and a newline in
+    // HOME would inject into the unit (audit H1/M12).
+    for (what, dir) in [
+        ("config directory", &layout.config_dir),
+        ("data directory", &layout.data_dir),
+    ] {
+        if !dir.is_absolute() {
+            anyhow::bail!(
+                "{what} is not absolute ({}); check HOME/XDG environment variables",
+                dir.display()
+            );
+        }
+        validate_registration_path(what, dir)?;
+    }
+    if let Some(log_dir) = &layout.log_dir {
+        if !log_dir.is_absolute() {
+            anyhow::bail!("log directory is not absolute ({})", log_dir.display());
+        }
+        validate_registration_path("log directory", log_dir)?;
+    }
+    Ok(layout)
 }
 
 fn privilege_hint(os: OsKind, scope: Scope) -> &'static str {
@@ -245,12 +269,88 @@ fn strip_verbatim_prefix(path: &str) -> &str {
     path.strip_prefix(r"\\?\").unwrap_or(path)
 }
 
+/// Reject paths that cannot safely appear in a service
+/// registration. systemd units are line-based (a newline in a
+/// path injects a new directive, potentially `ExecStartPre=+…`
+/// running as root), plist XML 1.0 forbids most control
+/// characters, and the SCM command line has no safe encoding for
+/// them either. Quoting does not contain a line break, so
+/// rejection is the honest option (audit H1).
+pub fn validate_registration_path(what: &str, path: &Path) -> anyhow::Result<()> {
+    let text = path.to_string_lossy();
+    if let Some(ch) = text.chars().find(|c| c.is_control()) {
+        anyhow::bail!(
+            "{what} path contains a control character (U+{:04X}): {text:?}; \
+             refusing to register a service with it",
+            ch as u32
+        );
+    }
+    Ok(())
+}
+
+fn validate_settings_paths(settings: &Settings) -> anyhow::Result<()> {
+    validate_registration_path("database", Path::new(&settings.database_path))?;
+    if let Some(log) = &settings.log_file {
+        validate_registration_path("log file", log)?;
+    }
+    if let Some(dir) = &settings.tls_dir {
+        validate_registration_path("tls dir", dir)?;
+    }
+    if let Some(cert) = &settings.tls_cert {
+        validate_registration_path("tls cert", cert)?;
+    }
+    if let Some(key) = &settings.tls_key {
+        validate_registration_path("tls key", key)?;
+    }
+    Ok(())
+}
+
+/// A versioned package-manager path that the next upgrade will
+/// delete out from under a registered service (audit M7):
+/// Homebrew Cellar, Scoop's per-version app dir, similar
+/// `…/versions/<x>/…` layouts.
+pub fn versioned_package_path(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let lower = text.to_lowercase();
+    lower.contains("/cellar/") || lower.contains("/scoop/apps/") || lower.contains("/versions/")
+}
+
+/// Which exe path to register: prefer the path the user actually
+/// invoked when it is a stable symlink/shim location (Homebrew's
+/// `bin/` link survives upgrades; the Cellar target does not).
+/// On Windows the Scoop shim is a forwarder that cannot speak
+/// the SCM protocol, so there the resolved binary is registered
+/// and the versioned path is warned about instead.
 fn current_exe() -> anyhow::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let raw = std::env::current_exe()?;
+    let resolved = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
+    let chosen = choose_exe_path(&raw, &resolved, cfg!(windows));
+    if versioned_package_path(&chosen) {
+        println!(
+            "warning: the binary lives in a versioned package directory ({}); \
+             a package upgrade may delete this path and break the service. \
+             Re-run `service install` after upgrading, or copy the binary to \
+             a stable location first",
+            chosen.display()
+        );
+    }
     Ok(PathBuf::from(strip_verbatim_prefix(
-        &resolved.to_string_lossy(),
+        &chosen.to_string_lossy(),
     )))
+}
+
+pub fn choose_exe_path(raw: &Path, resolved: &Path, windows: bool) -> PathBuf {
+    if !windows
+        && raw != resolved
+        && std::fs::symlink_metadata(raw)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        && !versioned_package_path(raw)
+    {
+        raw.to_path_buf()
+    } else {
+        resolved.to_path_buf()
+    }
 }
 
 // ---- config preparation ----------------------------------------------------
@@ -258,6 +358,11 @@ fn current_exe() -> anyhow::Result<PathBuf> {
 pub struct Prepared {
     pub config_path: PathBuf,
     pub settings: Settings,
+    /// The config file already existed (kept byte-for-byte)
+    /// rather than being generated by this install. Read by the
+    /// Windows pre-plant check.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub config_existed: bool,
 }
 
 /// Create data/log/config directories and the config file (only
@@ -267,11 +372,28 @@ pub struct Prepared {
 /// file on macOS/Windows.
 fn prepare(layout: &Layout, explicit_config: Option<PathBuf>) -> anyhow::Result<Prepared> {
     let config_path = absolutize(&explicit_config.unwrap_or_else(|| layout.config_path.clone()));
+    validate_registration_path("config", &config_path)?;
     let hint = privilege_hint(layout.os, layout.scope);
     let mkdir = |dir: &Path| -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)
             .map_err(|e| anyhow::anyhow!("cannot create {}: {e} ({hint})", dir.display()))
     };
+    // A symlinked config in system scope would let whoever
+    // planted the link choose what a root/elevated install reads
+    // (and, for a dangling link, where it writes). Per-user scope
+    // keeps working with dotfiles-style symlinks.
+    if layout.scope == Scope::System
+        && std::fs::symlink_metadata(&config_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
+        anyhow::bail!(
+            "config {} is a symlink; refusing to register a system service \
+             through it (replace it with a regular file owned by an administrator)",
+            config_path.display()
+        );
+    }
+    let config_existed = config_path.is_file();
     mkdir(&layout.data_dir)?;
     if let Some(log_dir) = &layout.log_dir {
         mkdir(log_dir)?;
@@ -279,13 +401,29 @@ fn prepare(layout: &Layout, explicit_config: Option<PathBuf>) -> anyhow::Result<
     if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         mkdir(parent)?;
     }
+    tighten_layout_dirs(layout);
 
-    if config_path.is_file() {
+    if config_existed {
         println!("keeping existing config {}", config_path.display());
     } else {
         let database_path = layout.data_dir.join("poker-clock.db");
         let text = config::example_config_with_log(&database_path, layout.log_file.as_deref());
-        std::fs::write(&config_path, text)
+        // create_new, not check-then-write: a file or dangling
+        // symlink appearing at the config path must not be
+        // truncated or followed by a privileged install (M1).
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&config_path)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot create {}: {e} ({hint}); if a file or symlink \
+                     appeared there, inspect it and re-run",
+                    config_path.display()
+                )
+            })?;
+        file.write_all(text.as_bytes())
             .map_err(|e| anyhow::anyhow!("cannot write {}: {e} ({hint})", config_path.display()))?;
         println!("wrote config {}", config_path.display());
         // The service account must be able to read the config we
@@ -296,9 +434,12 @@ fn prepare(layout: &Layout, explicit_config: Option<PathBuf>) -> anyhow::Result<
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let (file_mode, dir_mode) = match layout.scope {
-                Scope::System => (0o644, 0o755),
-                Scope::User => (0o600, 0o700),
+            let (file_mode, dir_mode) = match (layout.os, layout.scope) {
+                // macOS daemon owns its config dir (0750) and the
+                // config is tightened to 0600 after chown.
+                (OsKind::MacOs, Scope::System) => (0o644, 0o750),
+                (_, Scope::System) => (0o644, 0o755),
+                (_, Scope::User) => (0o600, 0o700),
             };
             let _ =
                 std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(file_mode));
@@ -332,18 +473,44 @@ fn prepare(layout: &Layout, explicit_config: Option<PathBuf>) -> anyhow::Result<
         );
     }
     let settings = loaded.settings;
+    validate_settings_paths(&settings)?;
+    // The config controls which directories the privileged
+    // installer creates and later grants to the service account
+    // (chown/ACL/ReadWritePaths). A system install must never do
+    // that to a filesystem/home/system root, however the config
+    // got there (audit H3).
+    if layout.scope == Scope::System {
+        for dir in writable_dirs(layout, &settings) {
+            if dangerous_writable_dir(layout, &dir) {
+                anyhow::bail!(
+                    "config points a writable directory at {} — a system/home \
+                     root the installer will not create, chown, or grant to \
+                     the service account. Point database_path/[logging] \
+                     file/[tls] dir at a dedicated directory (e.g. under {}) \
+                     and re-run",
+                    dir.display(),
+                    layout.data_dir.display()
+                );
+            }
+        }
+    }
     // The database and log parents may be custom paths from an
     // existing config; make sure they exist so first start works.
-    if let Some(parent) = Path::new(&settings.database_path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        mkdir(parent)?;
+    if settings.database_path != ":memory:" {
+        if let Some(parent) = Path::new(&settings.database_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            mkdir(parent)?;
+        }
     }
     if let Some(log_file) = &settings.log_file {
         if let Some(parent) = log_file.parent().filter(|p| !p.as_os_str().is_empty()) {
             mkdir(parent)?;
         }
+    }
+    if let Some(tls_dir) = &settings.tls_dir {
+        mkdir(tls_dir)?;
     }
     #[cfg(unix)]
     if layout.scope == Scope::System {
@@ -359,20 +526,190 @@ fn prepare(layout: &Layout, explicit_config: Option<PathBuf>) -> anyhow::Result<
             .and_then(|parent| std::fs::metadata(parent).ok())
             .map(|m| m.permissions().mode())
             .unwrap_or(0o755);
-        if file_mode & 0o004 == 0 || dir_mode & 0o001 == 0 {
+        // macOS daemon config gets chowned to _pokerclock and
+        // tightened to 0600 in install_launchd, so neither
+        // warning applies there.
+        if layout.os != OsKind::MacOs && (file_mode & 0o004 == 0 || dir_mode & 0o001 == 0) {
             println!(
-                "warning: {} (mode {:o}) or its directory (mode {:o}) is not                  readable by other users; the service account may not be able                  to read the config. If it contains no secrets, chmod 644 the                  file and 755 the directory",
+                "warning: {} (mode {:o}) or its directory (mode {:o}) is not \
+                 readable by other users; the service account may not be able \
+                 to read the config. If it contains no secrets, chmod 644 the \
+                 file and 755 the directory",
                 config_path.display(),
                 file_mode & 0o777,
                 dir_mode & 0o777
             );
+        }
+        // The PIN-in-a-world-readable-config contradiction
+        // (audit M9): a system config the dynamic service user
+        // can read is readable by every local user on Linux.
+        // Say so specifically, with the supported alternative.
+        let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let pin_in_file = config_text
+            .lines()
+            .any(|l| l.trim_start().starts_with("admin_pin"));
+        if pin_in_file && file_mode & 0o004 != 0 && layout.os == OsKind::Linux {
+            println!(
+                "warning: {} contains admin_pin and is world-readable (mode \
+                 {:o}) — every local user can read the PIN. Move it to \
+                 ADMIN_PIN in {} (mode 0600, read by systemd via \
+                 EnvironmentFile) and remove it from the config",
+                config_path.display(),
+                file_mode & 0o777,
+                layout.config_dir.join("poker-clock.env").display()
+            );
+        }
+    }
+    // Per-user install: an existing config with a PIN that other
+    // local users can read gets tightened (same owner, no
+    // service-account readership to preserve).
+    #[cfg(unix)]
+    if layout.scope == Scope::User {
+        use std::os::unix::fs::PermissionsExt;
+        let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let pin_in_file = config_text
+            .lines()
+            .any(|l| l.trim_start().starts_with("admin_pin"));
+        if pin_in_file {
+            if let Ok(meta) = std::fs::metadata(&config_path) {
+                if meta.permissions().mode() & 0o077 != 0
+                    && std::fs::set_permissions(
+                        &config_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .is_ok()
+                {
+                    println!(
+                        "tightened {} to mode 0600 (it contains admin_pin)",
+                        config_path.display()
+                    );
+                }
+            }
         }
     }
     warn_about_settings(layout, &settings);
     Ok(Prepared {
         config_path,
         settings,
+        config_existed,
     })
+}
+
+/// Tighten the layout's own data/log/config directories (never
+/// config-controlled custom dirs): per-user 0700; system 0750
+/// where the service account owns or will own them (macOS), and
+/// left to systemd/ACL hardening on Linux/Windows. Only modes
+/// are narrowed, and only on directories inside the layout.
+fn tighten_layout_dirs(layout: &Layout) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match (layout.os, layout.scope) {
+            (_, Scope::User) => Some(0o700),
+            (OsKind::MacOs, Scope::System) => Some(0o750),
+            // Linux system: StateDirectory/ConfigurationDirectory
+            // ownership is systemd's; Windows uses ACLs.
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            let mut dirs = vec![layout.data_dir.clone(), layout.config_dir.clone()];
+            if let Some(log_dir) = &layout.log_dir {
+                dirs.push(log_dir.clone());
+            }
+            dirs.sort();
+            dirs.dedup();
+            for dir in dirs {
+                // Never chmod through a symlink.
+                if std::fs::symlink_metadata(&dir)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = layout;
+}
+
+/// Directories a privileged install must never create/chown/
+/// grant wholesale: filesystem roots, system roots, home roots
+/// and the installing user's home itself (audit H3).
+pub fn dangerous_writable_dir(layout: &Layout, dir: &Path) -> bool {
+    let text = dir.to_string_lossy().replace('\\', "/");
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return true;
+    }
+    // "/" or "C:" / "C:/"
+    let components: Vec<&str> = trimmed.split('/').filter(|c| !c.is_empty()).collect();
+    if components.len() <= 1 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    const ROOTS: &[&str] = &[
+        "/etc",
+        "/usr",
+        "/var",
+        "/home",
+        "/users",
+        "/library",
+        "/system",
+        "/bin",
+        "/sbin",
+        "/opt",
+        "/root",
+        "/private",
+        "/programdata",
+    ];
+    if ROOTS.contains(&lower.as_str()) {
+        return true;
+    }
+    // A home directory itself: /home/<user>, /Users/<user>,
+    // C:/Users/<user> — granting/chowning the whole home tree.
+    if components.len() == 2
+        && (components[0].eq_ignore_ascii_case("home")
+            || components[0].eq_ignore_ascii_case("users"))
+    {
+        return true;
+    }
+    if components.len() == 3
+        && components[1].eq_ignore_ascii_case("users")
+        && components[0].ends_with(':')
+    {
+        return true;
+    }
+    // Windows system roots.
+    if components.len() == 2
+        && components[0].ends_with(':')
+        && (components[1].eq_ignore_ascii_case("windows")
+            || components[1].eq_ignore_ascii_case("program files")
+            || components[1].eq_ignore_ascii_case("program files (x86)")
+            || components[1].eq_ignore_ascii_case("programdata"))
+    {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() && Path::new(&home) == dir {
+            return true;
+        }
+    }
+    let _ = layout;
+    false
+}
+
+/// Is `dir` one of (or inside) the layout's own directories?
+/// Only those get recursive ownership/ACL treatment; custom
+/// config dirs get non-recursive grants (audit H3).
+pub fn inside_layout(layout: &Layout, dir: &Path) -> bool {
+    let mut roots = vec![layout.config_dir.clone(), layout.data_dir.clone()];
+    if let Some(log_dir) = &layout.log_dir {
+        roots.push(log_dir.clone());
+    }
+    roots
+        .iter()
+        .any(|root| dir == root || dir.starts_with(root))
 }
 
 fn warn_about_settings(layout: &Layout, settings: &Settings) {
@@ -409,6 +746,24 @@ fn warn_about_settings(layout: &Layout, settings: &Settings) {
         }
         _ => {}
     }
+    if settings.database_path == ":memory:" {
+        println!(
+            "warning: database_path is :memory: — the service will lose all \
+             state on every restart"
+        );
+    }
+    if layout.scope == Scope::System {
+        for dir in writable_dirs(layout, settings) {
+            if !inside_layout(layout, &dir) {
+                println!(
+                    "warning: {} is outside the service directories; the \
+                     installer grants the service account access to that \
+                     directory only (no recursive ownership/ACL changes)",
+                    dir.display()
+                );
+            }
+        }
+    }
     if layout.scope == Scope::User && settings.port < 1024 {
         println!(
             "warning: port {} is privileged; a per-user service may not be able \
@@ -436,6 +791,13 @@ fn writable_dirs(layout: &Layout, settings: &Settings) -> Vec<PathBuf> {
     }
     if let Some(log_dir) = &layout.log_dir {
         dirs.push(log_dir.clone());
+    }
+    // A custom TLS directory must be writable too, or cert
+    // generation fails under ProtectSystem=strict / the daemon
+    // account (audit M12). The default tls/ next to the DB is
+    // already covered by the database parent.
+    if let Some(tls_dir) = &settings.tls_dir {
+        dirs.push(tls_dir.clone());
     }
     dirs.sort();
     dirs.dedup();
@@ -510,9 +872,26 @@ fn systemd_quote(arg: &str) -> String {
     out
 }
 
-fn systemd_escape_percent(value: &str) -> String {
-    value.replace('%', "%%")
+/// Escape a bare (unquoted) systemd path value such as
+/// `WorkingDirectory=`: quoting is not accepted there, so spaces
+/// and backslashes use systemd's C-style `\xNN` escapes and `%`
+/// is doubled. Control characters never reach here —
+/// `validate_registration_path` rejects them at install time.
+fn systemd_escape_path(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '%' => out.push_str("%%"),
+            ' ' => out.push_str("\\x20"),
+            '\\' => out.push_str("\\x5c"),
+            '"' => out.push_str("\\x22"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
+
+pub const GENERATED_MARKER: &str = "Generated by `poker-clock service install`";
 
 pub struct UnitSpec<'a> {
     pub exe: &'a Path,
@@ -523,6 +902,9 @@ pub struct UnitSpec<'a> {
     pub port: u16,
     pub http_port: u16,
     pub tls: bool,
+    /// Optional `EnvironmentFile=` for secrets (ADMIN_PIN) that
+    /// must not live in the world-readable system config.
+    pub env_file: Option<&'a Path>,
 }
 
 /// The systemd unit. Hardened: dynamic/dedicated user, strict
@@ -534,6 +916,10 @@ pub fn systemd_unit(spec: &UnitSpec) -> String {
     let system = spec.scope == Scope::System;
     let privileged_port = spec.port < 1024 || (spec.tls && (1..1024).contains(&spec.http_port));
     let mut unit = String::new();
+    unit.push_str(&format!(
+        "# {GENERATED_MARKER}; re-running install overwrites this file \
+         (a differing previous version is kept as .bak).\n"
+    ));
     unit.push_str("[Unit]\nDescription=Poker Clock tournament server\n");
     if system {
         unit.push_str("After=network-online.target\nWants=network-online.target\n");
@@ -546,8 +932,17 @@ pub fn systemd_unit(spec: &UnitSpec) -> String {
     ));
     unit.push_str(&format!(
         "WorkingDirectory={}\n",
-        systemd_escape_percent(&spec.data_dir.to_string_lossy())
+        systemd_escape_path(&spec.data_dir.to_string_lossy())
     ));
+    if let Some(env_file) = spec.env_file {
+        // `-` prefix: absence is fine. systemd reads this as
+        // root before dropping to the dynamic user, so it can
+        // stay mode 0600 while holding ADMIN_PIN.
+        unit.push_str(&format!(
+            "EnvironmentFile=-{}\n",
+            systemd_escape_path(&env_file.to_string_lossy())
+        ));
+    }
     unit.push_str("Restart=on-failure\nRestartSec=5\nTimeoutStopSec=15\nKillSignal=SIGTERM\n");
     unit.push_str("StandardOutput=journal\nStandardError=journal\nSyslogIdentifier=poker-clock\n");
     unit.push_str("UMask=0077\n");
@@ -597,10 +992,11 @@ pub fn systemd_unit(spec: &UnitSpec) -> String {
         }
     }
     for dir in spec.writable_dirs {
-        unit.push_str(&format!(
-            "ReadWritePaths={}\n",
-            systemd_quote(&dir.to_string_lossy())
-        ));
+        // `-` prefix: a writable dir deleted after install must
+        // not fail the unit with 226/NAMESPACE (audit M12). The
+        // `-` goes inside the quotes for systemd's parser.
+        let quoted = systemd_quote(&dir.to_string_lossy());
+        unit.push_str(&format!("ReadWritePaths=\"-{}\n", &quoted[1..]));
     }
     unit.push_str("\n[Install]\n");
     unit.push_str(if system {
@@ -612,7 +1008,14 @@ pub fn systemd_unit(spec: &UnitSpec) -> String {
 }
 
 fn xml_escape(value: &str) -> String {
-    value
+    // Strip characters XML 1.0 forbids outright (most control
+    // characters): install rejects them in paths up front, this
+    // is the belt-and-braces so a plist is never unloadable.
+    let cleaned: String = value
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    cleaned
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -647,8 +1050,12 @@ pub fn launchd_plist(spec: &PlistSpec) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
          \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-         <plist version=\"1.0\">\n<dict>\n",
+         <plist version=\"1.0\">\n",
     );
+    plist.push_str(&format!(
+        "<!-- {GENERATED_MARKER}; re-running install overwrites this file \
+         (a differing previous version is kept as .bak). -->\n<dict>\n"
+    ));
     plist.push_str(&format!(
         "  <key>Label</key>\n  <string>{LAUNCHD_LABEL}</string>\n"
     ));
@@ -686,15 +1093,12 @@ pub fn launchd_plist(spec: &PlistSpec) -> String {
             xml_escape(user)
         ));
     }
-    plist.push_str(&format!(
-        "  <key>StandardOutPath</key>\n  <string>{}</string>\n",
-        xml_escape(
-            &spec
-                .log_dir
-                .join("poker-clock.stdout.log")
-                .to_string_lossy()
-        )
-    ));
+    // stdout goes to /dev/null: launchd redirect files never
+    // rotate, and the rotating [logging] file is the real log.
+    // stderr keeps a file so panics/startup failures are not
+    // lost; install/start truncate it if it grows past the
+    // rotating log's cap (audit M8).
+    plist.push_str("  <key>StandardOutPath</key>\n  <string>/dev/null</string>\n");
     plist.push_str(&format!(
         "  <key>StandardErrorPath</key>\n  <string>{}</string>\n",
         xml_escape(
@@ -719,17 +1123,23 @@ pub fn firewall_ports(port: u16, http_port: u16, tls: bool) -> Vec<u16> {
     ports
 }
 
+pub const FIREWALL_DESCRIPTION: &str = "Poker Clock tournament server (LAN)";
+pub const FIREWALL_DESCRIPTION_MDNS: &str = "Poker Clock mDNS/Bonjour name (pokerclock.local)";
+
 /// `netsh advfirewall` argument vectors (without the `netsh`
 /// program name) to add the named inbound rules. Private/domain
 /// profiles only: this is a LAN tool, and the public profile is
-/// for untrusted networks.
+/// for untrusted networks. Rules are program-scoped so another
+/// local process squatting the port does not inherit the LAN
+/// opening (audit M4).
 #[cfg_attr(not(windows), allow(dead_code))] // Windows backend only; unit-tested everywhere
-pub fn firewall_add_args(ports: &[u16]) -> Vec<Vec<String>> {
+pub fn firewall_add_args(ports: &[u16], exe: &Path) -> Vec<Vec<String>> {
     let localport = ports
         .iter()
         .map(|p| p.to_string())
         .collect::<Vec<_>>()
         .join(",");
+    let program = format!("program={}", exe.to_string_lossy());
     vec![
         vec![
             "advfirewall".into(),
@@ -741,8 +1151,9 @@ pub fn firewall_add_args(ports: &[u16]) -> Vec<Vec<String>> {
             "action=allow".into(),
             "protocol=TCP".into(),
             format!("localport={localport}"),
+            program.clone(),
             "profile=private,domain".into(),
-            "description=Poker Clock tournament server (LAN)".into(),
+            format!("description={FIREWALL_DESCRIPTION}"),
         ],
         vec![
             "advfirewall".into(),
@@ -754,10 +1165,109 @@ pub fn firewall_add_args(ports: &[u16]) -> Vec<Vec<String>> {
             "action=allow".into(),
             "protocol=UDP".into(),
             "localport=5353".into(),
+            program,
             "profile=private,domain".into(),
-            "description=Poker Clock mDNS/Bonjour name (pokerclock.local)".into(),
+            format!("description={FIREWALL_DESCRIPTION_MDNS}"),
         ],
     ]
+}
+
+/// Does `netsh advfirewall firewall show rule name=… verbose`
+/// output describe a rule we created? Delete-by-name removes
+/// *every* rule with that name, including an admin's hand-made
+/// one, so uninstall/install only delete when the existing rule
+/// carries our description or points at our binary (audit M4).
+/// Older installs created rules with our description but no
+/// program scope; those still match.
+#[cfg_attr(not(windows), allow(dead_code))] // Windows backend only; unit-tested everywhere
+pub fn firewall_rule_is_ours(show_output: &str, exe: Option<&Path>) -> bool {
+    if show_output.contains(FIREWALL_DESCRIPTION) || show_output.contains(FIREWALL_DESCRIPTION_MDNS)
+    {
+        return true;
+    }
+    if let Some(exe) = exe {
+        let exe_text = exe.to_string_lossy().to_lowercase();
+        for line in show_output.lines() {
+            let line = line.trim();
+            if let Some(program) = line.strip_prefix("Program:") {
+                if program.trim().to_lowercase() == exe_text {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Parse `icacls <path>` output into (principal, rights)
+/// pairs. Principals may contain spaces (`NT AUTHORITY\SYSTEM`),
+/// and the first line prefixes the queried path, so the caller
+/// passes that path to strip it.
+#[cfg_attr(not(windows), allow(dead_code))] // Windows backend only; unit-tested everywhere
+pub fn icacls_aces(output: &str, path: &str) -> Vec<(String, String)> {
+    let mut aces = Vec::new();
+    for line in output.lines() {
+        let Some(colon) = line.rfind(":(") else {
+            continue;
+        };
+        let rights = line[colon + 1..].trim().to_string();
+        let mut before = line[..colon].trim();
+        if let Some(rest) = before.strip_prefix(path) {
+            before = rest.trim();
+        }
+        let principal = before.to_string();
+        if principal.contains('\\') || principal == "Everyone" || principal == "CREATOR OWNER" {
+            aces.push((principal, rights));
+        }
+    }
+    aces
+}
+
+/// A principal outside the trusted set (SYSTEM, Administrators,
+/// the virtual service account, CREATOR OWNER) holding
+/// write-ish rights (W/M/F) in `icacls <path>` output. Used to
+/// detect a pre-planted ProgramData config (audit H4) and a
+/// user-writable service binary (audit H5/M13). Heuristic over
+/// icacls' text format, not a full ACL read: inherit-only ACEs
+/// `(IO)` are ignored, and the installing admin's own explicit
+/// ACE will also match — callers decide whether that is a
+/// refusal (pre-existing config) or a warning (binary path).
+#[cfg_attr(not(windows), allow(dead_code))] // Windows backend only; unit-tested everywhere
+pub fn icacls_untrusted_writer(output: &str, path: &str) -> Option<String> {
+    const TRUSTED: &[&str] = &[
+        "nt authority\\system",
+        "builtin\\administrators",
+        "nt service\\pokerclock",
+        "creator owner",
+        "nt authority\\local service",
+        "nt authority\\network service",
+    ];
+    for (principal, rights) in icacls_aces(output, path) {
+        if rights.contains("(IO)") || rights.contains("(DENY)") {
+            continue;
+        }
+        let write = rights.contains("(F)")
+            || rights.contains("(M)")
+            || rights.contains("(W)")
+            || rights.contains("WD")
+            || rights.contains("AD");
+        if write && !TRUSTED.contains(&principal.to_lowercase().as_str()) {
+            return Some(principal);
+        }
+    }
+    None
+}
+
+/// All principals holding an ACE in `icacls <path>` output.
+#[cfg_attr(not(windows), allow(dead_code))] // Windows backend only; unit-tested everywhere
+pub fn icacls_principals(output: &str, path: &str) -> Vec<String> {
+    let mut principals = Vec::new();
+    for (principal, _) in icacls_aces(output, path) {
+        if !principals.contains(&principal) {
+            principals.push(principal);
+        }
+    }
+    principals
 }
 
 #[cfg_attr(not(windows), allow(dead_code))] // Windows backend only; unit-tested everywhere
@@ -837,9 +1347,13 @@ fn systemd_tokenize(value: &str) -> Vec<String> {
 }
 
 fn systemd_exec_args(unit_text: &str) -> Option<Vec<String>> {
+    // Last non-empty ExecStart wins (an empty `ExecStart=`
+    // resets the list in systemd; hand-edited units may carry
+    // several lines).
     unit_text
         .lines()
-        .find_map(|line| line.strip_prefix("ExecStart="))
+        .filter_map(|line| line.strip_prefix("ExecStart="))
+        .rfind(|value| !value.trim().is_empty())
         .map(systemd_tokenize)
 }
 
@@ -855,6 +1369,22 @@ fn plist_strings(plist_text: &str) -> Vec<String> {
         rest = &rest[end + "</string>".len()..];
     }
     strings
+}
+
+/// The `ProgramArguments` array only, so a `--config` string
+/// elsewhere in a hand-edited plist cannot be mistaken for the
+/// registered config.
+fn plist_program_args(plist_text: &str) -> Vec<String> {
+    let Some(start) = plist_text.find("<key>ProgramArguments</key>") else {
+        return Vec::new();
+    };
+    let rest = &plist_text[start..];
+    let Some(array_start) = rest.find("<array>") else {
+        return Vec::new();
+    };
+    let rest = &rest[array_start..];
+    let end = rest.find("</array>").unwrap_or(rest.len());
+    plist_strings(&rest[..end])
 }
 
 /// Tokenize a Windows command line (the SCM `BinaryPathName`)
@@ -931,14 +1461,9 @@ fn registration_paths(layout: &Layout) -> (Option<PathBuf>, Option<PathBuf>) {
             None => (None, None),
         },
         OsKind::MacOs => {
-            let strings = plist_strings(&text);
-            // Label, then ProgramArguments: exe, serve, --config, path.
-            let binary = strings
-                .iter()
-                .position(|s| s == "serve")
-                .and_then(|i| i.checked_sub(1))
-                .map(|i| PathBuf::from(&strings[i]));
-            (binary, config_from_args(&strings))
+            let args = plist_program_args(&text);
+            // ProgramArguments: exe, serve, --config, path.
+            (args.first().map(PathBuf::from), config_from_args(&args))
         }
         OsKind::Windows => (None, None),
     }
@@ -952,8 +1477,50 @@ struct CmdOutput {
     stderr: String,
 }
 
+/// Absolute locations for elevated helper commands. Resolving
+/// `systemctl`/`chown` through a user-influenced PATH, or
+/// `netsh.exe` through the application directory (Windows
+/// searches it before System32), would let a planted binary run
+/// with the installer's privileges (audit M2).
+pub fn helper_candidates(os: OsKind, name: &str) -> Vec<PathBuf> {
+    match os {
+        OsKind::Windows => {
+            let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            vec![PathBuf::from(root)
+                .join("System32")
+                .join(format!("{name}.exe"))]
+        }
+        OsKind::MacOs => match name {
+            "launchctl" => vec![PathBuf::from("/bin/launchctl")],
+            "chown" => vec![PathBuf::from("/usr/sbin/chown")],
+            "id" => vec![PathBuf::from("/usr/bin/id")],
+            _ => vec![PathBuf::from(format!("/usr/bin/{name}"))],
+        },
+        OsKind::Linux => ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .iter()
+            .map(|dir| PathBuf::from(dir).join(name))
+            .collect(),
+    }
+}
+
+fn helper_path(name: &str) -> PathBuf {
+    let candidates = helper_candidates(config::current_os(), name);
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return candidate.clone();
+        }
+    }
+    // Fall back to the first absolute candidate so the error
+    // names a real path instead of silently using PATH.
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
 fn run_command(program: &str, args: &[String]) -> Result<CmdOutput, String> {
-    match std::process::Command::new(program).args(args).output() {
+    let resolved = helper_path(program);
+    match std::process::Command::new(&resolved).args(args).output() {
         Ok(output) => Ok(CmdOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -966,8 +1533,11 @@ fn run_command(program: &str, args: &[String]) -> Result<CmdOutput, String> {
 fn display_command(program: &str, args: &[String]) -> String {
     let mut parts = vec![program.to_string()];
     for arg in args {
-        if arg.contains(char::is_whitespace) {
-            parts.push(format!("\"{arg}\""));
+        if arg.contains(char::is_whitespace) || arg.contains('"') {
+            // Escape embedded quotes/backslashes so the printed
+            // manual fallback is pasteable as shown.
+            let escaped = arg.replace('"', "\\\"");
+            parts.push(format!("\"{escaped}\""));
         } else {
             parts.push(arg.clone());
         }
@@ -1048,11 +1618,131 @@ pub fn install(
     let scope = resolve_scope(os, system, user).map_err(anyhow::Error::msg)?;
     let layout = current_layout(scope)?;
     let exe = current_exe()?;
+    validate_registration_path("binary", &exe)?;
+    // Windows: prove SCM elevation (and learn any existing
+    // registration's config, to preserve it) BEFORE prepare()
+    // creates directories/config — an unelevated run must not
+    // leave attacker-owned state for a later elevated install
+    // to adopt (audit H4/M3).
+    let mut config = config;
+    if os == OsKind::Windows {
+        let existing = windows::preflight()?;
+        if config.is_none() {
+            if let Some(existing_config) = existing {
+                if existing_config != layout.config_path {
+                    println!(
+                        "keeping the existing service's config {}",
+                        existing_config.display()
+                    );
+                    config = Some(existing_config);
+                }
+            }
+        }
+    }
     let prepared = prepare(&layout, config)?;
+    if scope == Scope::System {
+        check_system_registration_paths(&layout, &exe, &prepared)?;
+    }
     match os {
         OsKind::Linux => install_systemd(&layout, &exe, &prepared, no_start),
         OsKind::MacOs => install_launchd(&layout, &exe, &prepared, no_start),
         OsKind::Windows => windows::install(&layout, &exe, &prepared, no_start),
+    }
+}
+
+/// A system registration must not execute (or read config from)
+/// files unprivileged users can replace: that is a
+/// privilege-escalation persistence primitive (audit H5).
+/// Unix: refuse when the exe/config is group/world-writable or
+/// owned by neither root nor the daemon account; warn loudly
+/// when a parent directory is non-root-owned (Homebrew's
+/// user-owned /usr/local/bin on Intel Macs). Windows: warn
+/// loudly via the icacls heuristic (the installing admin's own
+/// ACE cannot be distinguished from another user's).
+fn check_system_registration_paths(
+    layout: &Layout,
+    exe: &Path,
+    prepared: &Prepared,
+) -> anyhow::Result<()> {
+    let _ = layout; // used by the Unix branch below
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let daemon_uid = if layout.os == OsKind::MacOs {
+            uid_of("_pokerclock")
+        } else {
+            None
+        };
+        for (what, path) in [("binary", exe), ("config", prepared.config_path.as_path())] {
+            // Follow symlinks for the target's owner/mode (a
+            // Homebrew bin/ link points into the Cellar).
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mode = meta.permissions().mode();
+                if mode & 0o022 != 0 {
+                    anyhow::bail!(
+                        "{what} {} is group/world-writable (mode {:o}); \
+                         refusing to register a system service on it. \
+                         chmod go-w it (or install it root-owned) and re-run",
+                        path.display(),
+                        mode & 0o777
+                    );
+                }
+                let owner_ok = meta.uid() == 0 || Some(meta.uid()) == daemon_uid;
+                if !owner_ok {
+                    anyhow::bail!(
+                        "{what} {} is owned by uid {}, not root; a system \
+                         service executing/reading a user-owned {what} is a \
+                         privilege-escalation path. Install it root-owned \
+                         (e.g. /usr/local/bin) and re-run `service install \
+                         --system` from there",
+                        path.display(),
+                        meta.uid()
+                    );
+                }
+            }
+            if let Some(parent) = path.parent() {
+                if let Ok(meta) = std::fs::metadata(parent) {
+                    if meta.uid() != 0 || meta.permissions().mode() & 0o022 != 0 {
+                        println!(
+                            "warning: {} is in {}, which is not root-owned \
+                             and/or is group/world-writable (owner uid {}, \
+                             mode {:o}); whoever can write that directory \
+                             can replace the {what} the system service uses",
+                            path.display(),
+                            parent.display(),
+                            meta.uid(),
+                            meta.permissions().mode() & 0o777
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for (what, path) in [("binary", exe), ("config", prepared.config_path.as_path())] {
+            if let Some(principal) = windows::untrusted_writer(path) {
+                println!(
+                    "warning: {what} {} is writable by {principal}; whoever \
+                     can replace it controls the service account. Installing \
+                     under Program Files (the MSI default) avoids this",
+                    path.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (layout, exe, prepared);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn uid_of(name: &str) -> Option<u32> {
+    let out = run_command("id", &["-u".to_string(), name.to_string()]).ok()?;
+    if out.success {
+        out.stdout.parse().ok()
+    } else {
+        None
     }
 }
 
@@ -1070,7 +1760,77 @@ fn write_registration(layout: &Layout, contents: &str) -> anyhow::Result<PathBuf
             )
         })?;
     }
-    std::fs::write(&path, contents).map_err(|e| {
+    // Never write through a symlink: a planted link at the unit/
+    // plist path would redirect a privileged write (audit M1).
+    if std::fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        anyhow::bail!(
+            "registration {} is a symlink; refusing to write through it \
+             (remove the link and re-run)",
+            path.display()
+        );
+    }
+    // A differing existing registration (hand-edited, or from an
+    // older version) is kept as .bak instead of silently lost.
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        if existing != contents {
+            let backup = PathBuf::from(format!("{}.bak", path.display()));
+            if std::fs::write(&backup, &existing).is_ok() {
+                println!(
+                    "previous registration differed; kept a copy at {}",
+                    backup.display()
+                );
+            }
+        }
+    }
+    // Write to a temp file in the same directory with an
+    // explicit mode, then rename over: no inherited mode/owner
+    // surprises, no half-written unit if interrupted.
+    use std::io::Write as _;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = parent.join(format!(
+        ".poker-clock-registration-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let write_temp = |temp: &Path| -> anyhow::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644);
+        }
+        let mut file = options.open(temp).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot write {}: {e} ({})",
+                path.display(),
+                privilege_hint(layout.os, layout.scope)
+            )
+        })?;
+        file.write_all(contents.as_bytes())
+            .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
+        // Explicit mode regardless of umask (the open mode is
+        // masked by it).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o644));
+        }
+        file.sync_all().ok();
+        Ok(())
+    };
+    if let Err(e) = write_temp(&temp) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    std::fs::rename(&temp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
         anyhow::anyhow!(
             "cannot write {}: {e} ({})",
             path.display(),
@@ -1086,11 +1846,29 @@ fn install_systemd(
     prepared: &Prepared,
     no_start: bool,
 ) -> anyhow::Result<()> {
-    if layout.scope == Scope::System && (exe.starts_with("/home") || exe.starts_with("/root")) {
-        println!(
-            "warning: the binary is under a home directory ({}); the hardened unit runs as a dynamic user, which often cannot traverse a home directory (mode 0750) to execute it. Installing the binary to /usr/local/bin and re-running `service install --system` from there is recommended",
-            exe.display()
-        );
+    // Secrets file for ADMIN_PIN: systemd reads it as root
+    // (system) / the user (user unit) via EnvironmentFile, so
+    // the PIN never has to live in the world-readable system
+    // config (audit M9). Created as a commented stub, mode
+    // 0600, never overwritten.
+    let env_file = layout.config_dir.join("poker-clock.env");
+    if !env_file.exists() {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        if let Ok(mut file) = options.open(&env_file) {
+            let _ = file.write_all(
+                b"# Secrets for the poker-clock service (read by systemd\n\
+                  # via EnvironmentFile; keep mode 0600).\n\
+                  # ADMIN_PIN=<your-pin>\n",
+            );
+            println!("wrote secrets file stub {}", env_file.display());
+        }
     }
     let unit = systemd_unit(&UnitSpec {
         exe,
@@ -1101,6 +1879,7 @@ fn install_systemd(
         port: prepared.settings.port,
         http_port: prepared.settings.http_port,
         tls: prepared.settings.tls || prepared.settings.tls_cert.is_some(),
+        env_file: Some(&env_file),
     });
     let unit_path = write_registration(layout, &unit)?;
     println!("wrote unit {}", unit_path.display());
@@ -1130,6 +1909,21 @@ fn install_systemd(
     )?;
     if no_start {
         print_summary(layout, prepared, "installed (not started)");
+        // A reinstall over a running service leaves the old
+        // process serving the old binary/config; say so instead
+        // of implying the new registration is live (audit M6).
+        if let Ok(out) = run_command(
+            "systemctl",
+            &systemctl_args(layout.scope, &["is-active", SYSTEMD_UNIT]),
+        ) {
+            if out.stdout.trim() == "active" {
+                println!(
+                    "  warning: the previous instance is still running and \
+                     serving the old binary/config; restart it to pick up \
+                     this install"
+                );
+            }
+        }
         println!(
             "  start it: poker-clock service start{}",
             if layout.scope == Scope::System {
@@ -1166,10 +1960,31 @@ fn install_systemd(
         // Type=simple reports "active" the instant the process
         // is forked, even if exec then fails, so require the
         // state to still be active on a second check.
+        // Require ~2s of continuous active, and watch NRestarts:
+        // a process crash-looping on a slower fuse increments it
+        // even while is-active flickers through "active".
+        let restarts = |layout: &Layout| -> Option<u64> {
+            run_command(
+                "systemctl",
+                &systemctl_args(
+                    layout.scope,
+                    &["show", SYSTEMD_UNIT, "-p", "NRestarts", "--value"],
+                ),
+            )
+            .ok()
+            .and_then(|out| out.stdout.trim().parse().ok())
+        };
+        let initial_restarts = restarts(layout);
         let mut state = String::new();
         let mut active_checks = 0;
-        for _ in 0..24 {
+        for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(250));
+            if let (Some(initial), Some(now)) = (initial_restarts, restarts(layout)) {
+                if now > initial {
+                    state = "restarting (crash loop)".to_string();
+                    break;
+                }
+            }
             if let Ok(out) = run_command(
                 "systemctl",
                 &systemctl_args(layout.scope, &["is-active", SYSTEMD_UNIT]),
@@ -1177,7 +1992,7 @@ fn install_systemd(
                 state = out.stdout.trim().to_string();
                 if state == "active" {
                     active_checks += 1;
-                    if active_checks >= 3 {
+                    if active_checks >= 8 {
                         break;
                     }
                 } else {
@@ -1216,14 +2031,40 @@ fn install_launchd(
     prepared: &Prepared,
     no_start: bool,
 ) -> anyhow::Result<()> {
-    // A LaunchDaemon runs as root unless a dedicated account
-    // exists; use `_pokerclock` when present rather than creating
-    // users behind the admin's back.
-    let daemon_user = if layout.scope == Scope::System && user_exists("_pokerclock") {
-        Some("_pokerclock")
+    // A LaunchDaemon must not run as root: serving LAN HTTP as
+    // root because an account was never created is exactly the
+    // documented-path failure in audit H5. Refuse --system
+    // without `_pokerclock`, with the creation commands, rather
+    // than creating users behind the admin's back.
+    let daemon_user = if layout.scope == Scope::System {
+        if user_exists("_pokerclock") {
+            Some("_pokerclock")
+        } else {
+            anyhow::bail!(
+                "no `_pokerclock` account exists, so the LaunchDaemon would \
+                 run as root; refusing. Create the hidden service account \
+                 first (pick a free UID below 500):\n  \
+                 sudo dscl . -create /Users/_pokerclock\n  \
+                 sudo dscl . -create /Users/_pokerclock RealName \"Poker Clock\"\n  \
+                 sudo dscl . -create /Users/_pokerclock UniqueID 499\n  \
+                 sudo dscl . -create /Users/_pokerclock PrimaryGroupID 20\n  \
+                 sudo dscl . -create /Users/_pokerclock UserShell /usr/bin/false\n  \
+                 sudo dscl . -create /Users/_pokerclock NFSHomeDirectory /var/empty\n  \
+                 sudo dscl . -create /Users/_pokerclock IsHidden 1\n\
+                 then re-run `sudo poker-clock service install --system`. \
+                 For a per-user service instead: `poker-clock service install`"
+            );
+        }
     } else {
         None
     };
+    // Capture the previous plist before overwriting, so a
+    // bootstrap failure can tell "already loaded with the same
+    // plist" from "new plist is broken" (audit M6).
+    let previous_plist = layout
+        .registration_path
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
     let plist = launchd_plist(&PlistSpec {
         exe,
         config_path: &prepared.config_path,
@@ -1234,29 +2075,53 @@ fn install_launchd(
     });
     let plist_path = write_registration(layout, &plist)?;
     println!("wrote plist {}", plist_path.display());
-    if layout.scope == Scope::System {
-        match daemon_user {
-            Some(user) => {
-                let mut args = vec!["-R".to_string(), user.to_string()];
-                for dir in writable_dirs(layout, &prepared.settings) {
-                    args.push(dir.to_string_lossy().into_owned());
-                }
-                if let Err(e) = run_ok("chown", &args, "re-run with sudo") {
-                    println!("warning: could not chown data/log dirs to {user}: {e}");
-                }
+    if let Some(user) = daemon_user {
+        // Recursive chown only inside the layout's own dirs;
+        // custom config dirs get a non-recursive chown of the
+        // directory itself, never their whole tree (audit H3).
+        for dir in writable_dirs(layout, &prepared.settings) {
+            let mut args = Vec::new();
+            if inside_layout(layout, &dir) {
+                args.push("-R".to_string());
             }
-            None => println!(
-                "warning: no `_pokerclock` user exists, so the daemon will run \
-                 as root. To drop privileges, create a hidden `_pokerclock` \
-                 account and re-run `sudo poker-clock service install --system`"
-            ),
+            args.push(user.to_string());
+            args.push(dir.to_string_lossy().into_owned());
+            if let Err(e) = run_ok("chown", &args, "re-run with sudo") {
+                println!("warning: could not chown {} to {user}: {e}", dir.display());
+            }
+        }
+        // The daemon owns its config: tighten to 0600 so an
+        // admin_pin in it is not world-readable (audit M9).
+        let _ = run_ok(
+            "chown",
+            &[
+                user.to_string(),
+                prepared.config_path.to_string_lossy().into_owned(),
+            ],
+            "re-run with sudo",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &prepared.config_path,
+                std::fs::Permissions::from_mode(0o600),
+            );
         }
     }
+    truncate_oversized_redirect(layout);
     let uid = current_uid()?;
     let domain = launchctl_domain(layout.scope, uid);
     let target = format!("{domain}/{LAUNCHD_LABEL}");
     if no_start {
         print_summary(layout, prepared, "installed (not started)");
+        if launchd_loaded(&target) {
+            println!(
+                "  warning: the previous instance is still loaded and \
+                 serving the old binary/config; restart it to pick up \
+                 this install"
+            );
+        }
         println!(
             "  it will start at {} (RunAtLoad); start now with: \
              poker-clock service start{}",
@@ -1285,11 +2150,20 @@ fn install_launchd(
     )
     .map_err(anyhow::Error::msg)?;
     if !bootstrap.success {
-        // Already loaded (race with RunAtLoad): kick it instead.
-        run_ok(
-            "launchctl",
-            &["kickstart".into(), "-k".into(), target.clone()],
-            &format!(
+        // Only fall back to kickstarting the loaded job when it
+        // is loaded with the *same* plist we just wrote (race
+        // with RunAtLoad). Otherwise the new plist failed to
+        // load and claiming "installed and started" would leave
+        // the old job serving silently (audit M6).
+        let same_plist = previous_plist.as_deref() == Some(plist.as_str());
+        if same_plist && launchd_loaded(&target) {
+            run_ok(
+                "launchctl",
+                &["kickstart".into(), "-k".into(), target.clone()],
+                "launchctl kickstart failed",
+            )?;
+        } else {
+            anyhow::bail!(
                 "launchctl bootstrap failed: {}\n{}",
                 bootstrap.stderr,
                 if layout.scope == Scope::System {
@@ -1297,8 +2171,8 @@ fn install_launchd(
                 } else {
                     "a logged-in GUI session is required for a LaunchAgent"
                 }
-            ),
-        )?;
+            );
+        }
     }
     print_summary(layout, prepared, "installed and started");
     println!(
@@ -1307,6 +2181,41 @@ fn install_launchd(
          Network); mDNS/Bonjour and LAN access need it granted"
     );
     Ok(())
+}
+
+fn launchd_loaded(target: &str) -> bool {
+    run_command("launchctl", &["print".into(), target.to_string()])
+        .map(|out| out.success)
+        .unwrap_or(false)
+}
+
+/// launchd's stderr redirect file never rotates. The rotating
+/// [logging] file is the real log; this file only catches
+/// panics/startup failures. Cap it at install/start time by
+/// rotating an oversized file to `.1` (audit M8).
+fn truncate_oversized_redirect(layout: &Layout) {
+    let Some(log_dir) = &layout.log_dir else {
+        return;
+    };
+    for name in ["poker-clock.stderr.log", "poker-clock.stdout.log"] {
+        let path = log_dir.join(name);
+        let oversized = std::fs::metadata(&path)
+            .map(|m| m.len() > 10 * 1024 * 1024)
+            .unwrap_or(false);
+        if oversized
+            && !std::fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            let backup = PathBuf::from(format!("{}.1", path.display()));
+            let _ = std::fs::rename(&path, &backup);
+            println!(
+                "rotated oversized {} to {}",
+                path.display(),
+                backup.display()
+            );
+        }
+    }
 }
 
 // ---- start / stop -------------------------------------------------------------
@@ -1373,6 +2282,7 @@ pub fn start(system: bool, user: bool) -> anyhow::Result<()> {
         }
         OsKind::MacOs => {
             let plist_path = require_registration(&layout, "start")?;
+            truncate_oversized_redirect(&layout);
             let domain = launchctl_domain(layout.scope, current_uid()?);
             let target = format!("{domain}/{LAUNCHD_LABEL}");
             let kick = run_command("launchctl", &["kickstart".into(), target.clone()])
@@ -1658,8 +2568,16 @@ fn uninstall_unix(layout: &Layout, purge: bool) -> anyhow::Result<()> {
     let config_path = registered_config.unwrap_or_else(|| layout.config_path.clone());
     let settings = load_settings_if_present(&config_path);
     let registration = layout.registration_path.clone().expect("unix layout");
-    if registration.is_file() {
-        match layout.os {
+    let masked = std::fs::read_link(&registration)
+        .map(|target| target == Path::new("/dev/null"))
+        .unwrap_or(false);
+    if registration.is_file() || masked {
+        // Stop first and verify: purging under a still-running
+        // process deletes its lock/DB out from under it and lets
+        // a second instance start on a recreated database
+        // (audit M5). A failed stop aborts a purge; without
+        // --purge it is a loud warning.
+        let still_running = match layout.os {
             OsKind::Linux => {
                 let _ = run_command(
                     "systemctl",
@@ -1669,35 +2587,66 @@ fn uninstall_unix(layout: &Layout, purge: bool) -> anyhow::Result<()> {
                     "systemctl",
                     &systemctl_args(layout.scope, &["disable", SYSTEMD_UNIT]),
                 );
-                std::fs::remove_file(&registration).map_err(|e| {
-                    anyhow::anyhow!(
-                        "cannot remove {}: {e} ({})",
-                        registration.display(),
-                        privilege_hint(layout.os, layout.scope)
-                    )
-                })?;
-                let _ = run_command(
+                run_command(
                     "systemctl",
-                    &systemctl_args(layout.scope, &["daemon-reload"]),
-                );
-                let _ = run_command(
-                    "systemctl",
-                    &systemctl_args(layout.scope, &["reset-failed", SYSTEMD_UNIT]),
-                );
+                    &systemctl_args(layout.scope, &["is-active", SYSTEMD_UNIT]),
+                )
+                .map(|out| out.stdout.trim() == "active")
+                .unwrap_or(false)
             }
             _ => {
                 let domain = launchctl_domain(layout.scope, current_uid()?);
-                let _ = run_command(
-                    "launchctl",
-                    &["bootout".into(), format!("{domain}/{LAUNCHD_LABEL}")],
+                let target = format!("{domain}/{LAUNCHD_LABEL}");
+                let _ = run_command("launchctl", &["bootout".into(), target.clone()]);
+                launchd_loaded(&target)
+            }
+        };
+        if still_running {
+            if purge {
+                anyhow::bail!(
+                    "the service is still running after a stop attempt; \
+                     refusing to purge under a live process. Stop it \
+                     manually and re-run `service uninstall --purge`"
                 );
-                std::fs::remove_file(&registration).map_err(|e| {
-                    anyhow::anyhow!(
-                        "cannot remove {}: {e} ({})",
-                        registration.display(),
-                        privilege_hint(layout.os, layout.scope)
-                    )
-                })?;
+            }
+            println!(
+                "warning: the service still appears to be running after a \
+                 stop attempt; deregistering anyway, but the process may \
+                 keep serving until it exits"
+            );
+        }
+        std::fs::remove_file(&registration).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot remove {}: {e} ({})",
+                registration.display(),
+                privilege_hint(layout.os, layout.scope)
+            )
+        })?;
+        if masked {
+            println!("note: the unit was masked (symlink to /dev/null); removed the mask");
+        }
+        if layout.os == OsKind::Linux {
+            let _ = run_command(
+                "systemctl",
+                &systemctl_args(layout.scope, &["daemon-reload"]),
+            );
+            let _ = run_command(
+                "systemctl",
+                &systemctl_args(layout.scope, &["reset-failed", SYSTEMD_UNIT]),
+            );
+            // Drop-ins can override ExecStart and would silently
+            // apply to the next install; report, don't delete
+            // (they are the admin's files).
+            if let Some(parent) = registration.parent() {
+                let drop_ins = parent.join(format!("{SYSTEMD_UNIT}.d"));
+                if drop_ins.is_dir() {
+                    println!(
+                        "warning: systemd drop-in directory {} remains and \
+                         will apply to any future install; remove it manually \
+                         if it is no longer wanted",
+                        drop_ins.display()
+                    );
+                }
             }
         }
         println!("uninstalled {} ({})", WINDOWS_DISPLAY_NAME, layout.manager);
@@ -1737,6 +2686,24 @@ fn safe_purge_dir(path: &Path) -> bool {
     path.components().count() >= 2 && (name.contains("poker-clock") || name.contains("poker clock"))
 }
 
+/// Does this directory look like our generated TLS material
+/// directory (only cert.pem/key.pem, at least one present)?
+/// Anything else is somebody else's `tls/` and purge must not
+/// recursively delete it (audit H2).
+pub fn tls_dir_is_ours(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut saw_ours = false;
+    for entry in entries.flatten() {
+        match entry.file_name().to_string_lossy().as_ref() {
+            "cert.pem" | "key.pem" => saw_ours = true,
+            _ => return false,
+        }
+    }
+    saw_ours
+}
+
 fn purge_or_preserve(
     layout: &Layout,
     config_path: &Path,
@@ -1755,19 +2722,58 @@ fn purge_or_preserve(
         return Ok(());
     }
     let mut removed: Vec<PathBuf> = Vec::new();
-    // Database files first (they may live outside the data dir):
-    // the DB, WAL/SHM sidecars, instance lock, PIN secret, TLS dir.
-    if let Some(db) = &database {
-        for suffix in ["", "-wal", "-shm", ".lock", ".secret"] {
-            let file = PathBuf::from(format!("{db}{suffix}"));
-            if file.is_file() && std::fs::remove_file(&file).is_ok() {
-                removed.push(file);
+    let mut kept: Vec<PathBuf> = Vec::new();
+    // Config-controlled paths are only deleted when they live
+    // inside the layout's own directories. A database/log/TLS
+    // path outside them is reported and kept: purge must not
+    // become arbitrary file/directory deletion driven by a
+    // copied or planted config (audit H2). The one exception is
+    // the exact log file the config names (plus its rotations):
+    // that file is the service's log by definition.
+    if let Some(settings) = settings {
+        let db = &settings.database_path;
+        if db != ":memory:" {
+            if inside_layout(layout, Path::new(db)) {
+                for suffix in ["", "-wal", "-shm", "-journal", ".lock", ".secret"] {
+                    let file = PathBuf::from(format!("{db}{suffix}"));
+                    if file.is_file() && std::fs::remove_file(&file).is_ok() {
+                        removed.push(file);
+                    }
+                }
+            } else if Path::new(db).is_file() {
+                kept.push(PathBuf::from(db));
             }
         }
-        if let Some(parent) = Path::new(db).parent() {
-            let tls = parent.join("tls");
-            if tls.is_dir() && std::fs::remove_dir_all(&tls).is_ok() {
-                removed.push(tls);
+        // TLS material: the configured [tls] dir, else tls/
+        // next to the database. Recursive removal only inside
+        // the layout, or when the directory contains nothing
+        // but our cert/key files.
+        let tls_dir = settings.tls_dir.clone().or_else(|| {
+            Path::new(db)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|parent| parent.join("tls"))
+        });
+        if let Some(tls_dir) = tls_dir {
+            let is_symlink = std::fs::symlink_metadata(&tls_dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if tls_dir.is_dir() && !is_symlink {
+                if inside_layout(layout, &tls_dir) || tls_dir_is_ours(&tls_dir) {
+                    if std::fs::remove_dir_all(&tls_dir).is_ok() {
+                        removed.push(tls_dir);
+                    }
+                } else {
+                    kept.push(tls_dir);
+                }
+            }
+        }
+        if let Some(log_file) = &settings.log_file {
+            for suffix in ["", ".1", ".2", ".3"] {
+                let file = PathBuf::from(format!("{}{suffix}", log_file.display()));
+                if file.is_file() && std::fs::remove_file(&file).is_ok() {
+                    removed.push(file);
+                }
             }
         }
     }
@@ -1781,40 +2787,59 @@ fn purge_or_preserve(
     dirs.sort();
     dirs.dedup();
     for dir in dirs {
-        if !dir.is_dir() || !safe_purge_dir(&dir) {
+        if !safe_purge_dir(&dir) {
             continue;
         }
         // systemd DynamicUser makes the state dir a symlink into
-        // /var/lib/private/…; remove the target as well as the
-        // link, or an empty private dir is left behind.
-        let target = std::fs::symlink_metadata(&dir)
+        // /var/lib/private/…; remove that target as well as the
+        // link. Any other symlink target is not ours to delete:
+        // remove the link only and report the target as kept.
+        let symlink_target = std::fs::symlink_metadata(&dir)
             .ok()
             .filter(|m| m.file_type().is_symlink())
-            .and_then(|_| std::fs::canonicalize(&dir).ok())
-            .filter(|t| safe_purge_dir(t));
-        let mut ok = true;
-        if let Some(target) = &target {
-            if let Err(e) = std::fs::remove_dir_all(target) {
-                println!("warning: could not remove {}: {e}", target.display());
-                ok = false;
+            .and_then(|_| std::fs::canonicalize(&dir).ok());
+        match symlink_target {
+            Some(target) => {
+                let private_target =
+                    target.starts_with("/var/lib/private") && safe_purge_dir(&target);
+                let mut ok = true;
+                if private_target {
+                    if let Err(e) = std::fs::remove_dir_all(&target) {
+                        println!("warning: could not remove {}: {e}", target.display());
+                        ok = false;
+                    }
+                } else {
+                    kept.push(target);
+                }
+                match std::fs::remove_file(&dir) {
+                    Ok(()) if ok => removed.push(dir),
+                    Ok(()) => {}
+                    Err(e) => println!("warning: could not remove {}: {e}", dir.display()),
+                }
+            }
+            None => {
+                if !dir.is_dir() {
+                    continue;
+                }
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => removed.push(dir),
+                    Err(e) => println!("warning: could not remove {}: {e}", dir.display()),
+                }
             }
         }
-        let remove = if target.is_some() {
-            std::fs::remove_file(&dir)
-        } else {
-            std::fs::remove_dir_all(&dir)
-        };
-        match remove {
-            Ok(()) if ok => removed.push(dir),
-            Ok(()) => {}
-            Err(e) => println!("warning: could not remove {}: {e}", dir.display()),
-        }
     }
-    if removed.is_empty() {
+    if removed.is_empty() && kept.is_empty() {
         println!("nothing to purge (no config, data or logs found)");
     } else {
         for path in &removed {
             println!("removed {}", path.display());
+        }
+        for path in &kept {
+            println!(
+                "kept {} (outside the service directories; delete it manually \
+                 if it is really poker-clock data)",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -1991,21 +3016,57 @@ mod windows {
         Ok(())
     }
 
-    fn firewall(ports: &[u16], add: bool) {
+    /// Delete our firewall rules — but only rules that are
+    /// actually ours. `netsh delete rule name=` removes every
+    /// rule with that name, including an admin's hand-made one
+    /// (audit M4), so check the existing rule first.
+    fn firewall_delete(exe: Option<&Path>) -> bool {
+        let mut deleted_any = false;
+        for args in firewall_delete_args() {
+            let name = args
+                .iter()
+                .find_map(|a| a.strip_prefix("name="))
+                .unwrap_or("")
+                .to_string();
+            let show = run_command(
+                "netsh",
+                &[
+                    "advfirewall".into(),
+                    "firewall".into(),
+                    "show".into(),
+                    "rule".into(),
+                    format!("name={name}"),
+                    "verbose".into(),
+                ],
+            );
+            let ours = match &show {
+                Ok(out) if out.success => firewall_rule_is_ours(&out.stdout, exe),
+                _ => false,
+            };
+            if !ours {
+                // Absent, or somebody else's rule with our name:
+                // leave it alone.
+                continue;
+            }
+            match run_command("netsh", &args) {
+                Ok(out) if out.success => deleted_any = true,
+                Ok(out) => println!(
+                    "warning: could not delete firewall rule \"{name}\": {}",
+                    out.stderr
+                ),
+                Err(e) => println!("warning: {e}"),
+            }
+        }
+        deleted_any
+    }
+
+    fn firewall_add(ports: &[u16], exe: &Path) {
         // Best effort with a printed manual fallback: a disabled
         // firewall service should not fail the whole install, but
         // the user must know the LAN ports may be blocked.
-        let rules = if add {
-            firewall_add_args(ports)
-        } else {
-            firewall_delete_args()
-        };
-        for args in rules {
+        for args in firewall_add_args(ports, exe) {
             match run_command("netsh", &args) {
                 Ok(out) if out.success => {}
-                Ok(out) if !add => {
-                    let _ = out; // deleting an absent rule is fine
-                }
                 Ok(out) => println!(
                     "warning: firewall rule failed ({}): {}\n  add it manually: {}",
                     display_command("netsh", &args),
@@ -2020,25 +3081,111 @@ mod windows {
         }
     }
 
-    fn grant_acl(account: &str, path: &Path, rights: &str, recursive: bool) {
-        let mut args = vec![
-            path.to_string_lossy().into_owned(),
-            "/grant".to_string(),
-            format!("{account}:{rights}"),
-            "/Q".to_string(),
-        ];
-        if recursive {
-            args.push("/T".to_string());
-        }
-        match run_command("icacls", &args) {
+    fn icacls(args: &[String], what: &str) {
+        match run_command("icacls", args) {
             Ok(out) if out.success => {}
-            Ok(out) => println!(
-                "warning: could not grant {account} access to {}: {}",
-                path.display(),
-                out.stderr
-            ),
+            Ok(out) => println!("warning: {what}: {}", out.stderr),
             Err(e) => println!("warning: {e}"),
         }
+    }
+
+    /// Principal outside the trusted set that can write `path`,
+    /// per icacls (see `icacls_untrusted_writer`).
+    pub fn untrusted_writer(path: &Path) -> Option<String> {
+        let out = run_command("icacls", &[path.to_string_lossy().into_owned()]).ok()?;
+        if out.success {
+            icacls_untrusted_writer(&out.stdout, &path.to_string_lossy())
+        } else {
+            None
+        }
+    }
+
+    /// Prove SCM elevation and learn an existing registration's
+    /// config path, before prepare() mutates anything (H4/M3).
+    pub fn preflight() -> anyhow::Result<Option<PathBuf>> {
+        let manager = manager(true)?;
+        match open_existing_with(
+            &manager,
+            ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
+        )? {
+            Some(service) => {
+                let config = service
+                    .query_config()
+                    .map_err(|e| win_error("cannot query the existing service", e))?;
+                let tokens = windows_tokenize(&config.executable_path.to_string_lossy());
+                Ok(config_from_args(&tokens))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Restrict a layout directory's DACL to SYSTEM,
+    /// Administrators and the service account, removing
+    /// inherited ProgramData ACEs that let other local users
+    /// read the database/secret/TLS key (audit H4). Custom
+    /// config directories outside the layout are never
+    /// re-ACL'd wholesale; they only get the account grant.
+    fn harden_layout_acl(layout: &Layout, account: &str) {
+        let mut dirs = vec![
+            (layout.config_dir.clone(), "(OI)(CI)RX"),
+            (layout.data_dir.clone(), "(OI)(CI)M"),
+        ];
+        if let Some(log_dir) = &layout.log_dir {
+            dirs.push((log_dir.clone(), "(OI)(CI)M"));
+        }
+        for (dir, rights) in dirs {
+            restrict_acl(&dir, rights, account);
+        }
+    }
+
+    /// Protected DACL on one layout path: drop inheritance,
+    /// grant only SYSTEM/Administrators/account, and remove any
+    /// explicit grant to another principal (e.g. whoever
+    /// pre-created the ProgramData directory).
+    fn restrict_acl(path: &Path, account_rights: &str, account: &str) {
+        let trusted = [
+            "nt authority\\system",
+            "builtin\\administrators",
+            "creator owner",
+        ];
+        if let Ok(out) = run_command("icacls", &[path.to_string_lossy().into_owned()]) {
+            if out.success {
+                for principal in icacls_principals(&out.stdout, &path.to_string_lossy()) {
+                    let lower = principal.to_lowercase();
+                    if !trusted.contains(&lower.as_str()) && lower != account.to_lowercase() {
+                        icacls(
+                            &[
+                                path.to_string_lossy().into_owned(),
+                                "/remove:g".into(),
+                                principal.clone(),
+                                "/Q".into(),
+                            ],
+                            &format!(
+                                "could not remove {principal} from ACL of {}",
+                                path.display()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        let inherit = if account_rights.contains("(OI)") {
+            "(OI)(CI)"
+        } else {
+            ""
+        };
+        icacls(
+            &[
+                path.to_string_lossy().into_owned(),
+                "/inheritance:r".into(),
+                "/grant:r".into(),
+                format!("NT AUTHORITY\\SYSTEM:{inherit}F"),
+                format!("BUILTIN\\Administrators:{inherit}F"),
+                format!("{account}:{account_rights}"),
+                "/Q".into(),
+            ],
+            &format!("could not restrict ACLs on {}", path.display()),
+        );
     }
 
     pub fn install(
@@ -2047,47 +3194,99 @@ mod windows {
         prepared: &Prepared,
         no_start: bool,
     ) -> anyhow::Result<()> {
+        // A pre-existing config that an unprivileged principal
+        // can write may have been pre-planted under ProgramData
+        // (standard users can create folders there) with a PIN
+        // the planter chose (audit H4). Refuse to adopt it;
+        // deleting it (or fixing its ACL) is a one-step remedy.
+        // Configs our own previous installs hardened, and
+        // admin-created configs with only inherited ACEs, pass.
+        if prepared.config_existed && inside_layout(layout, &prepared.config_path) {
+            if let Some(principal) = untrusted_writer(&prepared.config_path) {
+                anyhow::bail!(
+                    "existing config {} is writable by {principal}, who is \
+                     not an administrator or the service account; it may \
+                     have been pre-planted. Inspect it, and either delete \
+                     it (a fresh config will be generated) or restrict its \
+                     ACL to Administrators/SYSTEM, then re-run",
+                    prepared.config_path.display()
+                );
+            }
+        }
         let manager = manager(true)?;
         let virtual_account = format!("NT SERVICE\\{WINDOWS_SERVICE_NAME}");
+        let was_running;
         let (service, account) = match open_existing(&manager)? {
             Some(service) => {
-                // Reinstall/upgrade: point the registration at
-                // this binary + config, keep everything else.
+                was_running = service
+                    .query_status()
+                    .map(|s| s.current_state == ServiceState::Running)
+                    .unwrap_or(false);
+                // Preserve a deliberately configured account
+                // (domain/gMSA) instead of silently re-accounting
+                // on reinstall/MSI upgrade (audit M3). The old
+                // LocalSystem fallback is migrated to the virtual
+                // account, loudly.
+                let existing_account = service
+                    .query_config()
+                    .ok()
+                    .and_then(|c| c.account_name)
+                    .map(|a| a.to_string_lossy().into_owned());
+                let account = match existing_account.as_deref() {
+                    Some(existing)
+                        if !existing.eq_ignore_ascii_case(&virtual_account)
+                            && !existing.eq_ignore_ascii_case("LocalSystem")
+                            && !existing.eq_ignore_ascii_case("NT AUTHORITY\\SYSTEM") =>
+                    {
+                        println!("keeping the existing service account {existing}");
+                        existing.to_string()
+                    }
+                    Some(existing)
+                        if existing.eq_ignore_ascii_case("LocalSystem")
+                            || existing.eq_ignore_ascii_case("NT AUTHORITY\\SYSTEM") =>
+                    {
+                        println!(
+                            "warning: the existing service runs as {existing}; \
+                             switching it to the virtual account {virtual_account}"
+                        );
+                        virtual_account.clone()
+                    }
+                    _ => virtual_account.clone(),
+                };
                 service
                     .change_config(&service_info(
                         exe,
                         &prepared.config_path,
-                        Some(OsString::from(&virtual_account)),
+                        Some(OsString::from(&account)),
                     ))
                     .map_err(|e| win_error("cannot update the existing service", e))?;
-                (service, Some(virtual_account.clone()))
+                (service, account)
             }
             None => {
-                match manager.create_service(
-                    &service_info(
-                        exe,
-                        &prepared.config_path,
-                        Some(OsString::from(&virtual_account)),
-                    ),
-                    ACCESS,
-                ) {
-                    Ok(service) => (service, Some(virtual_account.clone())),
-                    Err(first) => {
-                        // Virtual service accounts exist on every
-                        // supported Windows, but if creation is
-                        // refused, fall back to LocalSystem rather
-                        // than failing the install outright.
-                        println!(
-                            "warning: creating the service as {virtual_account} \
-                             failed ({}); falling back to LocalSystem",
-                            win_error("create service", first)
-                        );
-                        let service = manager
-                            .create_service(&service_info(exe, &prepared.config_path, None), ACCESS)
-                            .map_err(|e| win_error("cannot create the service", e))?;
-                        (service, None)
-                    }
-                }
+                was_running = false;
+                // No silent LocalSystem fallback: virtual service
+                // accounts exist on every supported Windows, and
+                // ending up as SYSTEM invisibly (MSI/silent
+                // installs show no stdout) is worse than failing
+                // the install (audit M3).
+                let service = manager
+                    .create_service(
+                        &service_info(
+                            exe,
+                            &prepared.config_path,
+                            Some(OsString::from(&virtual_account)),
+                        ),
+                        ACCESS,
+                    )
+                    .map_err(|e| {
+                        win_error(
+                            "cannot create the service as the virtual account \
+                             NT SERVICE\\PokerClock (refusing to fall back to \
+                             LocalSystem)",
+                            e,
+                        )
+                    })?;
+                (service, virtual_account.clone())
             }
         };
         if let Err(e) = service.set_description(
@@ -2125,23 +3324,52 @@ mod windows {
         let _ = service.set_failure_actions_on_non_crash_failures(true);
 
         // The virtual account only resolves once the service
-        // exists, so ACLs are granted after creation: modify on
-        // data/log dirs, read on the config file.
-        if let Some(account) = &account {
-            for dir in writable_dirs(layout, &prepared.settings) {
-                grant_acl(account, &dir, "(OI)(CI)M", true);
+        // exists, so ACLs are set after creation. Layout dirs
+        // get a protected DACL; custom config dirs get a
+        // non-recursive grant only — never a recursive Modify
+        // over a config-controlled tree (audit H3/H4).
+        harden_layout_acl(layout, &account);
+        for dir in writable_dirs(layout, &prepared.settings) {
+            if !inside_layout(layout, &dir) {
+                icacls(
+                    &[
+                        dir.to_string_lossy().into_owned(),
+                        "/grant".into(),
+                        format!("{account}:(OI)(CI)M"),
+                        "/Q".into(),
+                    ],
+                    &format!("could not grant {account} access to {}", dir.display()),
+                );
             }
-            grant_acl(account, &layout.config_dir, "(OI)(CI)RX", false);
-            grant_acl(account, &prepared.config_path, "R", false);
+        }
+        if inside_layout(layout, &prepared.config_path) {
+            restrict_acl(&prepared.config_path, "R", &account);
+        } else {
+            icacls(
+                &[
+                    prepared.config_path.to_string_lossy().into_owned(),
+                    "/grant".into(),
+                    format!("{account}:R"),
+                    "/Q".into(),
+                ],
+                "could not grant the service account read access to the config",
+            );
         }
 
         let tls = prepared.settings.tls || prepared.settings.tls_cert.is_some();
         let ports = firewall_ports(prepared.settings.port, prepared.settings.http_port, tls);
-        firewall(&[], false); // clear any stale rules first
-        firewall(&ports, true);
+        firewall_delete(Some(exe)); // clear our stale rules first
+        firewall_add(&ports, exe);
 
         if no_start {
             print_summary(layout, prepared, "installed (not started)");
+            if was_running {
+                println!(
+                    "  warning: the previous instance is still running and \
+                     serving the old binary/config; restart it to pick up \
+                     this install"
+                );
+            }
         } else {
             // Restart so a reinstall runs the new binary/config.
             stop_service(&service)?;
@@ -2153,13 +3381,11 @@ mod windows {
             })?;
             print_summary(layout, prepared, "installed and started");
         }
-        println!(
-            "  account:  {}",
-            account.as_deref().unwrap_or("LocalSystem (fallback)")
-        );
+        println!("  account:  {account}");
         println!(
             "  firewall: inbound TCP {} + UDP 5353 (mDNS), private/domain \
-             profiles, rules \"{FIREWALL_RULE}\" / \"{FIREWALL_RULE_MDNS}\"",
+             profiles, program-scoped rules \"{FIREWALL_RULE}\" / \
+             \"{FIREWALL_RULE_MDNS}\"",
             ports
                 .iter()
                 .map(|p| p.to_string())
@@ -2172,8 +3398,11 @@ mod windows {
 
     pub fn start(layout: &Layout) -> anyhow::Result<()> {
         let manager = manager(false)?;
+        // Only the rights the operation needs, so start/stop can
+        // work unelevated where the service DACL allows it.
         let service =
-            open_existing(&manager)?.ok_or_else(|| not_installed_error(layout, "start"))?;
+            open_existing_with(&manager, ServiceAccess::QUERY_STATUS | ServiceAccess::START)?
+                .ok_or_else(|| not_installed_error(layout, "start"))?;
         start_service(&service)?;
         println!("started {WINDOWS_SERVICE_NAME} ({})", layout.manager);
         Ok(())
@@ -2182,7 +3411,8 @@ mod windows {
     pub fn stop(layout: &Layout) -> anyhow::Result<()> {
         let manager = manager(false)?;
         let service =
-            open_existing(&manager)?.ok_or_else(|| not_installed_error(layout, "stop"))?;
+            open_existing_with(&manager, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)?
+                .ok_or_else(|| not_installed_error(layout, "stop"))?;
         stop_service(&service)?;
         println!("stopped {WINDOWS_SERVICE_NAME} ({})", layout.manager);
         Ok(())
@@ -2258,12 +3488,15 @@ mod windows {
 
     pub fn uninstall(layout: &Layout, purge: bool) -> anyhow::Result<()> {
         let manager = manager(false)?;
-        // Capture the registered config before deleting anything.
+        // Capture the registered config/binary before deleting
+        // anything (the binary scopes firewall-rule deletion).
         let report = status(layout)?;
         let config_path = report.config_path.clone();
         let settings = load_settings_if_present(&config_path);
         match open_existing(&manager)? {
             Some(service) => {
+                // stop_service waits for Stopped, so purge never
+                // runs under a live process.
                 stop_service(&service)?;
                 service
                     .delete()
@@ -2277,8 +3510,9 @@ mod windows {
                 );
             }
         }
-        firewall(&[], false);
-        println!("removed firewall rules \"{FIREWALL_RULE}\" / \"{FIREWALL_RULE_MDNS}\"");
+        if firewall_delete(report.binary.as_deref()) {
+            println!("removed firewall rules \"{FIREWALL_RULE}\" / \"{FIREWALL_RULE_MDNS}\"");
+        }
         purge_or_preserve(layout, &config_path, settings.as_ref(), purge)
     }
 
@@ -2370,6 +3604,16 @@ mod windows {
                         if let Some(parent) = log_file.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
+                        // Respect the rotating sink's cap: a
+                        // crash-looping service must not grow the
+                        // log without bound via this path (M8).
+                        if std::fs::metadata(log_file)
+                            .map(|m| m.len() > 10 * 1024 * 1024)
+                            .unwrap_or(false)
+                        {
+                            let backup = PathBuf::from(format!("{}.1", log_file.display()));
+                            let _ = std::fs::rename(log_file, backup);
+                        }
                         if let Ok(mut file) = std::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
@@ -2412,6 +3656,9 @@ mod windows {
         Err(unreachable())
     }
     pub fn uninstall(_layout: &Layout, _purge: bool) -> anyhow::Result<()> {
+        Err(unreachable())
+    }
+    pub fn preflight() -> anyhow::Result<Option<PathBuf>> {
         Err(unreachable())
     }
 }
@@ -2524,6 +3771,7 @@ mod tests {
             port,
             http_port: 3001,
             tls: false,
+            env_file: None,
         })
     }
 
@@ -2542,7 +3790,7 @@ mod tests {
             "After=network-online.target",
             "StandardError=journal",
             "CapabilityBoundingSet=\n",
-            "ReadWritePaths=\"/var/lib/poker-clock\"",
+            "ReadWritePaths=\"-/var/lib/poker-clock\"",
             "WantedBy=multi-user.target",
         ] {
             assert!(unit.contains(expected), "missing {expected:?} in:\n{unit}");
@@ -2602,7 +3850,7 @@ mod tests {
             "<string>com.pokerclock.server</string>",
             "<key>RunAtLoad</key>\n  <true/>",
             "<key>SuccessfulExit</key>",
-            "<string>/Users/host/Library/Logs/Poker Clock/poker-clock.stdout.log</string>",
+            "<key>StandardOutPath</key>\n  <string>/dev/null</string>",
             "<string>/Users/host/Library/Logs/Poker Clock/poker-clock.stderr.log</string>",
             "<string>Interactive</string>",
         ] {
@@ -2640,13 +3888,20 @@ mod tests {
         assert_eq!(firewall_ports(8443, 0, true), vec![8443]);
         assert_eq!(firewall_ports(3000, 3000, true), vec![3000]);
 
-        let add = firewall_add_args(&[3000, 3001]);
+        let add = firewall_add_args(
+            &[3000, 3001],
+            Path::new(r"C:\Program Files\Poker Clock\poker-clock.exe"),
+        );
         assert_eq!(add.len(), 2);
         let tcp = add[0].join(" ");
         assert!(tcp.contains("name=Poker Clock"), "{tcp}");
         assert!(tcp.contains("protocol=TCP"), "{tcp}");
         assert!(tcp.contains("localport=3000,3001"), "{tcp}");
         assert!(tcp.contains("profile=private,domain"), "{tcp}");
+        assert!(
+            tcp.contains(r"program=C:\Program Files\Poker Clock\poker-clock.exe"),
+            "{tcp}"
+        );
         let udp = add[1].join(" ");
         assert!(
             udp.contains("protocol=UDP") && udp.contains("localport=5353"),
@@ -2720,5 +3975,393 @@ mod tests {
         );
         assert_eq!(launchctl_domain(Scope::User, 501), "gui/501");
         assert_eq!(launchctl_domain(Scope::System, 0), "system");
+    }
+
+    #[test]
+    fn hostile_paths_are_rejected_before_registration() {
+        // Newline injection into a systemd unit / plist / SCM
+        // command line (audit H1), plus other control chars.
+        for hostile in [
+            "/var/lib/poker-clock/db\nExecStartPre=+/bin/sh -c id",
+            "/etc/poker-clock/config.toml\r\n[Service]",
+            "/tmp/a\u{0}b",
+            "/tmp/a\u{1b}[31mb",
+            "C:\\ProgramData\\Poker Clock\\config.toml\n",
+        ] {
+            assert!(
+                validate_registration_path("database", Path::new(hostile)).is_err(),
+                "{hostile:?} must be rejected"
+            );
+        }
+        // Spaces, quotes, %, $ remain legal and round-trip.
+        for ok in [
+            "/opt/poker clock/poker-clock",
+            "/tmp/100%/$HOME/\"x\"",
+            "C:\\Program Files\\Poker Clock\\poker-clock.exe",
+        ] {
+            assert!(validate_registration_path("binary", Path::new(ok)).is_ok());
+        }
+        // Settings-level validation covers db/log/tls paths.
+        let mut settings = Settings {
+            database_path: "/data/db\nExecStartPre=+/bin/sh".into(),
+            ..Settings::default()
+        };
+        assert!(validate_settings_paths(&settings).is_err());
+        settings.database_path = "/data/poker-clock.db".into();
+        settings.log_file = Some(PathBuf::from("/logs/a\rb.log"));
+        assert!(validate_settings_paths(&settings).is_err());
+        settings.log_file = None;
+        settings.tls_dir = Some(PathBuf::from("/tls\n"));
+        assert!(validate_settings_paths(&settings).is_err());
+    }
+
+    #[test]
+    fn systemd_bare_path_escaping() {
+        assert_eq!(
+            systemd_escape_path("/var/lib/poker clock"),
+            "/var/lib/poker\\x20clock"
+        );
+        assert_eq!(systemd_escape_path("/tmp/100%"), "/tmp/100%%");
+        assert_eq!(systemd_escape_path("/tmp/a\\b"), "/tmp/a\\x5cb");
+        // EnvironmentFile line is emitted when configured.
+        let unit = systemd_unit(&UnitSpec {
+            exe: Path::new("/usr/local/bin/poker-clock"),
+            config_path: Path::new("/etc/poker-clock/config.toml"),
+            scope: Scope::System,
+            data_dir: Path::new("/var/lib/poker-clock"),
+            writable_dirs: &[PathBuf::from("/var/lib/poker-clock")],
+            port: 3000,
+            http_port: 3001,
+            tls: false,
+            env_file: Some(Path::new("/etc/poker-clock/poker-clock.env")),
+        });
+        assert!(
+            unit.contains("EnvironmentFile=-/etc/poker-clock/poker-clock.env"),
+            "{unit}"
+        );
+        assert!(unit.contains(GENERATED_MARKER), "{unit}");
+    }
+
+    #[test]
+    fn dangerous_writable_dirs_are_refused() {
+        let env = env_from(&[("HOME", "/home/host")]);
+        let layout = layout_for(OsKind::Linux, Scope::System, &env).unwrap();
+        for dangerous in [
+            "/",
+            "/etc",
+            "/usr",
+            "/var",
+            "/home",
+            "/home/host",
+            "/Users/host",
+            "/Library",
+            "/root",
+        ] {
+            assert!(
+                dangerous_writable_dir(&layout, Path::new(dangerous)),
+                "{dangerous} must be dangerous"
+            );
+        }
+        for ok in [
+            "/var/lib/poker-clock",
+            "/srv/poker-clock/data",
+            "/home/host/poker-clock-data",
+            "/opt/poker-clock",
+        ] {
+            assert!(
+                !dangerous_writable_dir(&layout, Path::new(ok)),
+                "{ok} must be allowed"
+            );
+        }
+        // Windows spellings.
+        for dangerous in [
+            "C:\\",
+            "C:\\Users\\host",
+            "C:\\Windows",
+            "C:\\Program Files",
+            "C:\\ProgramData",
+        ] {
+            assert!(
+                dangerous_writable_dir(&layout, Path::new(dangerous)),
+                "{dangerous} must be dangerous"
+            );
+        }
+        assert!(!dangerous_writable_dir(
+            &layout,
+            Path::new("C:\\ProgramData\\Poker Clock\\data")
+        ));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "poker-clock-service-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_layout(base: &Path) -> Layout {
+        Layout {
+            os: OsKind::Linux,
+            scope: Scope::User,
+            config_dir: base.join("poker-clock-config"),
+            config_path: base.join("poker-clock-config/config.toml"),
+            data_dir: base.join("poker-clock-data"),
+            log_dir: Some(base.join("poker-clock-logs")),
+            log_file: Some(base.join("poker-clock-logs/poker-clock.log")),
+            registration_path: Some(base.join("poker-clock.service")),
+            manager: "test",
+        }
+    }
+
+    #[test]
+    fn purge_keeps_config_controlled_paths_outside_layout() {
+        let base = temp_dir("purge");
+        let layout = test_layout(&base);
+        for dir in [&layout.config_dir, &layout.data_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&layout.config_path, "[server]\n").unwrap();
+        // Database outside the layout, with a sibling tls/ that
+        // is NOT ours (audit H2 scenario).
+        let outside = base.join("host-home");
+        std::fs::create_dir_all(outside.join("tls")).unwrap();
+        std::fs::write(outside.join("poker-clock.db"), "db").unwrap();
+        std::fs::write(outside.join("tls/important.txt"), "keep").unwrap();
+        let settings = Settings {
+            database_path: outside
+                .join("poker-clock.db")
+                .to_string_lossy()
+                .into_owned(),
+            ..Settings::default()
+        };
+        purge_or_preserve(&layout, &layout.config_path, Some(&settings), true).unwrap();
+        assert!(
+            outside.join("poker-clock.db").is_file(),
+            "outside database must be kept"
+        );
+        assert!(
+            outside.join("tls/important.txt").is_file(),
+            "unrelated sibling tls/ must be kept"
+        );
+        assert!(!layout.config_dir.exists(), "layout config dir purged");
+        assert!(!layout.data_dir.exists(), "layout data dir purged");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn purge_removes_our_tls_and_custom_log() {
+        let base = temp_dir("purge-tls");
+        let layout = test_layout(&base);
+        std::fs::create_dir_all(&layout.config_dir).unwrap();
+        std::fs::create_dir_all(&layout.data_dir).unwrap();
+        std::fs::write(&layout.config_path, "[server]\n").unwrap();
+        // Custom TLS dir outside the layout containing only our
+        // cert/key: removed. Custom log file + rotation: removed.
+        let tls = base.join("custom-tls");
+        std::fs::create_dir_all(&tls).unwrap();
+        std::fs::write(tls.join("cert.pem"), "c").unwrap();
+        std::fs::write(tls.join("key.pem"), "k").unwrap();
+        assert!(tls_dir_is_ours(&tls));
+        std::fs::write(tls.join("other.txt"), "x").unwrap();
+        assert!(!tls_dir_is_ours(&tls));
+        std::fs::remove_file(tls.join("other.txt")).unwrap();
+        let log = base.join("custom.log");
+        std::fs::write(&log, "l").unwrap();
+        std::fs::write(base.join("custom.log.1"), "l").unwrap();
+        let settings = Settings {
+            database_path: layout
+                .data_dir
+                .join("poker-clock.db")
+                .to_string_lossy()
+                .into_owned(),
+            tls_dir: Some(tls.clone()),
+            log_file: Some(log.clone()),
+            ..Settings::default()
+        };
+        std::fs::write(layout.data_dir.join("poker-clock.db"), "db").unwrap();
+        purge_or_preserve(&layout, &layout.config_path, Some(&settings), true).unwrap();
+        assert!(!tls.exists(), "our tls dir purged");
+        assert!(!log.exists(), "custom log purged");
+        assert!(!base.join("custom.log.1").exists(), "log rotation purged");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_does_not_follow_layout_symlink() {
+        let base = temp_dir("purge-link");
+        let layout = test_layout(&base);
+        std::fs::create_dir_all(&layout.config_dir).unwrap();
+        // data_dir is a symlink to a directory elsewhere with
+        // contents purge must not delete.
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &layout.data_dir).unwrap();
+        purge_or_preserve(&layout, &layout.config_path, None, true).unwrap();
+        assert!(
+            elsewhere.join("keep.txt").is_file(),
+            "symlink target contents must survive purge"
+        );
+        assert!(
+            std::fs::symlink_metadata(&layout.data_dir).is_err(),
+            "the link itself is removed"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_registration_refuses_symlink_and_backs_up_edits() {
+        let base = temp_dir("registration");
+        let layout = test_layout(&base);
+        let registration = layout.registration_path.clone().unwrap();
+        // Symlink at the registration path: refuse.
+        let target = base.join("target.service");
+        std::fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink(&target, &registration).unwrap();
+        assert!(write_registration(&layout, "new unit").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        std::fs::remove_file(&registration).unwrap();
+        // Hand-edited registration: backed up to .bak, mode 0644.
+        std::fs::write(&registration, "hand edited").unwrap();
+        write_registration(&layout, "generated").unwrap();
+        assert_eq!(std::fs::read_to_string(&registration).unwrap(), "generated");
+        let backup = PathBuf::from(format!("{}.bak", registration.display()));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "hand edited");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&registration)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644, "mode {mode:o}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn firewall_delete_only_matches_our_rules() {
+        let ours = "Rule Name: Poker Clock\nDescription: Poker Clock tournament \
+                    server (LAN)\nProgram: C:\\Program Files\\Poker Clock\\poker-clock.exe\n";
+        assert!(firewall_rule_is_ours(ours, None));
+        // Older rule: our description, no program scope.
+        let old = "Rule Name: Poker Clock\nDescription: Poker Clock tournament server (LAN)\n";
+        assert!(firewall_rule_is_ours(old, None));
+        // Admin's hand-made rule with our name: not ours.
+        let theirs = "Rule Name: Poker Clock\nDescription: my own rule\n\
+                      Program: C:\\other\\thing.exe\n";
+        assert!(!firewall_rule_is_ours(
+            theirs,
+            Some(Path::new(r"C:\Program Files\Poker Clock\poker-clock.exe"))
+        ));
+        // Program match alone (description edited) still ours.
+        let renamed = "Program: c:\\program files\\poker clock\\poker-clock.exe\n";
+        assert!(firewall_rule_is_ours(
+            renamed,
+            Some(Path::new(r"C:\Program Files\Poker Clock\poker-clock.exe"))
+        ));
+    }
+
+    #[test]
+    fn icacls_untrusted_writer_detection() {
+        // Hardened by us: only trusted principals write.
+        let hardened = "C:\\ProgramData\\Poker Clock\\config.toml \
+                        NT AUTHORITY\\SYSTEM:(F)\n\
+                        BUILTIN\\Administrators:(F)\n\
+                        NT SERVICE\\PokerClock:(R)\n";
+        assert_eq!(
+            icacls_untrusted_writer(hardened, r"C:\ProgramData\Poker Clock\config.toml"),
+            None
+        );
+        // Pre-planted by a standard user.
+        let planted = "C:\\ProgramData\\Poker Clock\\config.toml HOST\\mallory:(F)\n\
+                       NT AUTHORITY\\SYSTEM:(I)(F)\n\
+                       BUILTIN\\Users:(I)(RX)\n";
+        assert_eq!(
+            icacls_untrusted_writer(planted, r"C:\ProgramData\Poker Clock\config.toml").as_deref(),
+            Some("HOST\\mallory")
+        );
+        // Inherited Users read/execute is not a writer.
+        let inherited = "C:\\x BUILTIN\\Users:(I)(RX)\nCREATOR OWNER:(OI)(CI)(IO)(F)\n";
+        assert_eq!(icacls_untrusted_writer(inherited, r"C:\x"), None);
+        // Everyone with modify is a writer.
+        assert_eq!(
+            icacls_untrusted_writer("C:\\x Everyone:(M)\n", r"C:\x").as_deref(),
+            Some("Everyone")
+        );
+        assert_eq!(
+            icacls_principals(planted, r"C:\ProgramData\Poker Clock\config.toml"),
+            vec!["HOST\\mallory", "NT AUTHORITY\\SYSTEM", "BUILTIN\\Users"]
+        );
+    }
+
+    #[test]
+    fn helper_paths_are_absolute() {
+        for os in [OsKind::Linux, OsKind::MacOs, OsKind::Windows] {
+            for name in ["systemctl", "launchctl", "chown", "id", "netsh", "icacls"] {
+                for candidate in helper_candidates(os, name) {
+                    let text = candidate.to_string_lossy();
+                    assert!(
+                        text.starts_with('/') || text.contains(":\\"),
+                        "{os:?} {name}: {text} not absolute"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            helper_candidates(OsKind::MacOs, "launchctl"),
+            vec![PathBuf::from("/bin/launchctl")]
+        );
+    }
+
+    #[test]
+    fn versioned_package_paths_detected() {
+        assert!(versioned_package_path(Path::new(
+            "/opt/homebrew/Cellar/poker-clock/0.6.0/bin/poker-clock"
+        )));
+        assert!(versioned_package_path(Path::new(
+            r"C:\Users\host\scoop\apps\poker-clock\0.6.0\poker-clock.exe"
+        )));
+        assert!(!versioned_package_path(Path::new(
+            "/usr/local/bin/poker-clock"
+        )));
+        assert!(!versioned_package_path(Path::new(
+            "/opt/homebrew/bin/poker-clock"
+        )));
+    }
+
+    #[test]
+    fn registration_parsing_uses_program_arguments_and_last_exec() {
+        // A --config string elsewhere in the plist is ignored.
+        let plist = "<dict><key>Label</key><string>com.pokerclock.server</string>\
+                     <key>EnvironmentVariables</key><dict><key>X</key>\
+                     <string>--config</string><string>/evil.toml</string></dict>\
+                     <key>ProgramArguments</key><array>\
+                     <string>/usr/local/bin/poker-clock</string><string>serve</string>\
+                     <string>--config</string><string>/real/config.toml</string>\
+                     </array></dict>";
+        let args = plist_program_args(plist);
+        assert_eq!(args[0], "/usr/local/bin/poker-clock");
+        assert_eq!(
+            config_from_args(&args).unwrap(),
+            PathBuf::from("/real/config.toml")
+        );
+        // Last non-empty ExecStart wins.
+        let unit = "[Service]\nExecStart=/old serve --config /old.toml\n\
+                    ExecStart=\nExecStart=/new serve --config /new.toml\n";
+        let args = systemd_exec_args(unit).unwrap();
+        assert_eq!(args[0], "/new");
+        assert_eq!(config_from_args(&args).unwrap(), PathBuf::from("/new.toml"));
+    }
+
+    #[test]
+    fn xml_escape_strips_control_characters() {
+        assert_eq!(xml_escape("a\u{1}b\u{0}c"), "abc");
+        assert_eq!(xml_escape("a<&>\"b"), "a&lt;&amp;&gt;&quot;b");
     }
 }
