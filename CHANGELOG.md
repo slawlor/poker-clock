@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Built-in searchable help.** The manual is now embedded in the
+  binary and served at `/help` (Help link in the navigation and on
+  the Admin home): every chapter with table of contents,
+  previous/next navigation and full-text search across all
+  chapters (`/` or Ctrl-K), with match highlighting. It works
+  offline on the LAN and needs no admin PIN — it contains nothing
+  beyond the published manual. The Markdown under `docs/` remains
+  the single source of truth; the app renders it server-side and
+  escapes any raw HTML rather than passing it through.
 - **Instruction manual.** A navigable manual now lives under
   [`docs/`](docs/README.md): installation, quick start,
   configuration, running as a service, tournaments, running the

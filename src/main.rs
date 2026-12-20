@@ -8,6 +8,7 @@ mod auth;
 mod config;
 mod credit;
 mod db;
+mod help;
 mod limits;
 mod logging;
 mod mdns;
@@ -1143,6 +1144,14 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/static/app.css", get(pages::app_css))
         .route("/static/app.js", get(pages::app_js))
         .route("/static/structure.js", get(pages::structure_js))
+        // Built-in help: the docs/ manual, embedded and searchable.
+        // Public on purpose (see src/help.rs).
+        .route("/help", get(help::help_home))
+        .route("/help/search", get(help::help_search_page))
+        .route("/help/screenshots/{name}", get(help::help_screenshot))
+        .route("/help/{chapter}", get(help::help_chapter))
+        .route("/static/help.js", get(help::help_js))
+        .route("/api/help/search", get(help::help_search_api))
         // PWA (installable web app; the server still runs on the LAN host)
         .route("/manifest.webmanifest", get(pages::manifest))
         .route("/sw.js", get(pages::service_worker))

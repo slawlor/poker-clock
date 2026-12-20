@@ -53,6 +53,11 @@ clap_mangen = "0.3"
 ureq = { version = "3", default-features = false, features = [
     "rustls-no-provider", "rustls-webpki-roots",
 ] }
+# Built-in help: renders the embedded docs/ manual (src/help.rs)
+# to HTML server-side. Only the html writer feature; no simd,
+# getopts or serde. Raw HTML in the markdown is escaped by our
+# event transform, never passed through.
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [dev-dependencies]
 serde_json = "1"

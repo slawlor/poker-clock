@@ -2774,3 +2774,75 @@ fn credit_hostile_inputs_and_policy_edges() {
         "imported interest line must not double-charge"
     );
 }
+
+#[test]
+fn built_in_help_serves_manual_and_search_without_pin() {
+    // PIN set: help is public by design, admin is not.
+    let server = Server::start(Some("1234"));
+    let (status, _, body) = server.raw("GET", "/help", None, "text/html");
+    assert_eq!(status, 200);
+    let home = String::from_utf8(body).unwrap();
+    assert!(home.contains("Poker Clock manual"), "{home:.200}");
+    assert!(home.contains("href=\"/help/installation\""));
+    assert!(home.contains("id=\"help-search-input\""));
+
+    for slug in [
+        "installation",
+        "quick-start",
+        "configuration",
+        "running-as-a-service",
+        "tournaments",
+        "running-the-clock",
+        "players-and-seasons",
+        "credit-ledger",
+        "mobile-and-pwa",
+        "data-and-backups",
+        "troubleshooting",
+        "cli-reference",
+    ] {
+        let (status, _, body) = server.raw("GET", &format!("/help/{slug}"), None, "text/html");
+        assert_eq!(status, 200, "/help/{slug}");
+        let page = String::from_utf8(body).unwrap();
+        assert!(page.contains("<h1"), "/help/{slug} has no heading");
+        assert!(
+            !page.contains("href=\"/help/search\""),
+            "search is a form, not a chapter"
+        );
+    }
+
+    // Anchors, cross-links, screenshots, prev/next.
+    let (_, _, body) = server.raw("GET", "/help/credit-ledger", None, "text/html");
+    let credit = String::from_utf8(body).unwrap();
+    assert!(credit.contains("id=\"interest\""), "anchor id missing");
+    assert!(
+        credit.contains("href=\"/help/players-and-seasons\"")
+            || credit.contains("href=\"/help/tournaments\"")
+    );
+    let (status, headers, body) =
+        server.raw("GET", "/help/screenshots/clock.png", None, "image/png");
+    assert_eq!(status, 200);
+    assert_eq!(headers["content-type"], "image/png");
+    assert!(body.starts_with(b"\x89PNG"));
+    let (status, _, _) = server.raw("GET", "/help/screenshots/nope.png", None, "image/png");
+    assert_eq!(status, 404);
+    let (status, _, _) = server.raw("GET", "/help/no-such-chapter", None, "text/html");
+    assert_eq!(status, 404);
+
+    // Search API + no-JS search page.
+    let (status, hits) = server.json("GET", "/api/help/search?q=interest", None);
+    assert_eq!(status, 200);
+    let hits = hits.as_array().unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits
+        .iter()
+        .any(|h| h["chapter_url"] == "/help/credit-ledger"));
+    assert!(hits[0]["snippet_html"].as_str().unwrap().contains("<mark>"));
+    let (status, hits) = server.json("GET", "/api/help/search?q=zzznotaword", None);
+    assert_eq!(status, 200);
+    assert_eq!(hits.as_array().unwrap().len(), 0);
+    let (status, _, body) = server.raw("GET", "/help/search?q=colour-up", None, "text/html");
+    assert_eq!(status, 200);
+    assert!(String::from_utf8(body)
+        .unwrap()
+        .contains("/help/tournaments"));
+}
