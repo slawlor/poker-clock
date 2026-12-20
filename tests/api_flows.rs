@@ -886,6 +886,51 @@ fn custom_sounds_upload_assign_serve_export_delete_and_auth() {
 }
 
 #[test]
+fn structure_planner_suggests_chips_stack_and_levels() {
+    let server = Server::start(None);
+    let plan = server.post(
+        "/api/structure/plan",
+        json!({
+            "entries": 20,
+            "extra_entries": 5,
+            "target_minutes": 300,
+            "suggest_chips": true,
+            "chips": [
+                { "value": 0, "color": "", "inventory": 100 },
+                { "value": 0, "color": "", "inventory": null }
+            ]
+        }),
+    );
+    let values: Vec<i64> = plan["chips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| cents(&c["value"]))
+        .collect();
+    assert_eq!(values, vec![25, 100, 500, 1000, 5000]);
+    assert_eq!(cents(&plan["starting_stack"]), 25_000);
+    assert_eq!(cents(&plan["total_stacks"]), 25);
+    let breakdown_sum: i64 = plan["chips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| cents(&c["value"]) * cents(&c["per_player"]))
+        .sum();
+    assert_eq!(breakdown_sum, 25_000);
+    assert!(cents(&plan["chips"][0]["shortfall"]) > 0);
+    assert!(!plan["levels"].as_array().unwrap().is_empty());
+    assert!((cents(&plan["total_minutes"]) - 300).abs() <= cents(&plan["level_minutes"]));
+
+    // Hostile input is a clean 400, not a hang or panic.
+    let (status, _) = server.json(
+        "POST",
+        "/api/structure/plan",
+        Some(json!({ "entries": 9_999_999, "target_minutes": 300 })),
+    );
+    assert_eq!(status, 400);
+}
+
+#[test]
 fn structure_calculator_saves_as_profile() {
     let server = Server::start(None);
     let generated = server.post(

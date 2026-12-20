@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Structure planner.** **Plan my structure…** in the blind structure
+  editor replaces the levels-only generator with a guided flow: players,
+  target duration, level length (or derived), stack depth, ante/break
+  preferences, and either your own denominations or a suggested set
+  (configurable smallest chip and count). It proposes a starting stack
+  and blinds, an exact per-player chip breakdown, field-wide chip
+  totals including re-entry/add-on buffer stacks, and inventory
+  shortfall warnings, then generates blinds snapped to the
+  denominations still in play after each colour-up. The preview is
+  editable and applies only on explicit **Apply plan**
+  (`POST /api/structure/plan`; the existing generate endpoint is
+  unchanged).
+
 ## v0.6.0 — 2026-12-19
 
 - **Custom sounds per clock event, with a per-event sound mode.**

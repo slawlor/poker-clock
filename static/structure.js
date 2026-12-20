@@ -112,19 +112,29 @@ document.getElementById("structure-editor").innerHTML = `
     </div>
     <button type="button" class="small" onclick="equalBlinds()">Pot-limit · match small blind to big blind and clear antes</button>
     <details style="margin-top:1rem">
-      <summary>Generate structure…</summary>
-      <p class="muted">Geometric progression from the starting big blind to the level
-        where the field holds about 20 big blinds in total, snapped to chip-friendly
-        values. Replaces the levels below (you can still edit them afterwards).</p>
+      <summary>Plan my structure…</summary>
+      <p class="muted">Tell it how many players and how long you want to play.
+        It suggests chip denominations (or uses yours), a starting stack with an
+        exact per-player chip breakdown, how many chips you need in total, and a
+        blind structure snapped to the chips in play. Nothing changes until you
+        press <strong>Apply plan</strong>, and levels stay editable afterwards.</p>
       <div class="form-grid">
-        <div class="field"><label>Expected entries (incl. re-entries)</label>
+        <div class="field"><label>Players</label>
           <input id="gen-entries" type="number" min="2" value="20"></div>
-        <div class="field"><label>Minutes per level</label>
-          <input id="gen-minutes" type="number" min="1" max="120" value="18"></div>
-        <div class="field"><label>Target duration, minutes (0 = ~35% growth)</label>
-          <input id="gen-target" type="number" min="0" value="0"></div>
-        <div class="field"><label>Starting big blind (0 = stack ÷ 250)</label>
-          <input id="gen-start-bb" type="number" min="0" value="0"></div>
+        <div class="field"><label>Extra stacks (re-entries/add-ons; blank = estimate)</label>
+          <input id="plan-extra" type="number" min="0" placeholder="auto"></div>
+        <div class="field"><label>Target duration (hours)</label>
+          <input id="plan-hours" type="number" min="0.5" step="0.25" value="5"></div>
+        <div class="field"><label>Minutes per level (blank = derive)</label>
+          <input id="gen-minutes" type="number" min="1" max="120" placeholder="auto"></div>
+        <div class="field"><label>Starting-stack depth</label>
+          <select id="plan-depth">
+            <option value="100">Turbo · ~100 big blinds</option>
+            <option value="250" selected>Standard · ~250 big blinds</option>
+            <option value="400">Deep · ~400 big blinds</option>
+          </select></div>
+        <div class="field"><label>Starting stack (0 = suggest)</label>
+          <input id="plan-stack" type="number" min="0" value="0"></div>
         <div class="field"><label>Ante style</label>
           <select id="gen-ante">
             <option value="bb_from">Big-blind ante from a level</option>
@@ -138,11 +148,24 @@ document.getElementById("structure-editor").innerHTML = `
         <div class="field"><label>Break minutes</label>
           <input id="gen-break-minutes" type="number" min="0" value="10"></div>
       </div>
+      <label class="check"><input type="checkbox" id="plan-suggest" checked>
+        Suggest chip denominations for me</label>
+      <div class="form-grid">
+        <div class="field"><label>Smallest chip (when suggesting)</label>
+          <input id="plan-smallest" type="number" min="1" value="25"></div>
+        <div class="field"><label>Denominations (when suggesting)</label>
+          <input id="plan-count" type="number" min="3" max="8" value="5"></div>
+        <div class="field"><label>Chips you own, smallest first (optional, comma-separated)</label>
+          <input id="plan-inventory" placeholder="e.g. 300, 300, 200, 100, 60"></div>
+      </div>
+      <p class="muted">Untick “suggest” to plan around the denominations in
+        <em>Tables, chip colours and clock appearance</em> above.</p>
       <label class="check"><input type="checkbox" id="gen-pot-limit"> Pot-limit (equal blinds, no antes)</label>
       <div class="row">
-        <button type="button" class="small primary" onclick="generateStructure()">Generate levels</button>
+        <button type="button" class="small primary" onclick="planStructure()">Plan structure</button>
         <span class="muted" id="gen-summary"></span>
       </div>
+      <div id="plan-preview"></div>
     </details>
     <div style="overflow-x:auto">
       <table style="min-width:700px">
@@ -288,39 +311,133 @@ api("/api/sounds").then(d => {
 });
 renderSoundAssignments();
 
-async function generateStructure() {
+let plannedStructure = null;
+
+async function planStructure() {
   const num = id => Number(document.getElementById(id).value) || 0;
-  const chipValues = Array.from(document.getElementById("chip-rows").children, row =>
-    row.querySelectorAll("input")[0].valueAsNumber).filter(v => v > 0);
   const summary = document.getElementById("gen-summary");
+  const suggest = document.getElementById("plan-suggest").checked;
+  const inventory = document.getElementById("plan-inventory").value.trim()
+    ? document.getElementById("plan-inventory").value.split(",").map(v => {
+        const n = Number(v.trim());
+        return Number.isFinite(n) && v.trim() !== "" ? n : null;
+      })
+    : [];
+  let chips;
+  if (suggest) {
+    chips = inventory.map(n => ({ value: 0, color: "", inventory: n }));
+  } else {
+    chips = Array.from(document.getElementById("chip-rows").children, (row, i) => {
+      const [value, color] = row.querySelectorAll("input");
+      return { value: value.valueAsNumber, color: color.value.trim(),
+               inventory: inventory[i] ?? null };
+    }).filter(c => c.value > 0);
+    if (!chips.length) {
+      summary.textContent = "Add denominations above, or tick “Suggest chip denominations”.";
+      return;
+    }
+  }
+  const players = num("gen-entries");
+  const extraField = document.getElementById("plan-extra").value.trim();
+  const extra = extraField !== "" ? Number(extraField) || 0
+    : (document.getElementById("f-reentry-on").checked ||
+       document.getElementById("f-rebuy-on").checked ||
+       document.getElementById("f-addon-on").checked)
+      ? Math.ceil(players * 0.25) : 0;
   try {
-    const generated = await post("/api/structure/generate", {
-      starting_stack: num("f-stack"),
-      entries: num("gen-entries"),
+    plannedStructure = await post("/api/structure/plan", {
+      entries: players,
+      extra_entries: extra,
+      target_minutes: Math.round(num("plan-hours") * 60),
       level_minutes: num("gen-minutes"),
-      target_minutes: num("gen-target"),
-      starting_big_blind: num("gen-start-bb"),
+      depth_bb: num("plan-depth"),
+      starting_stack: num("plan-stack"),
       ante_style: document.getElementById("gen-ante").value,
       ante_from_level: num("gen-ante-from"),
       break_every_levels: num("gen-break-every"),
       break_minutes: num("gen-break-minutes"),
       pot_limit: document.getElementById("gen-pot-limit").checked,
-      chips: chipValues,
+      suggest_chips: suggest,
+      smallest_chip: num("plan-smallest"),
+      denomination_count: num("plan-count"),
+      chips,
     });
-    levels = generated.levels;
-    // Apply colour-up suggestions to the denomination rows.
-    for (const row of document.getElementById("chip-rows").children) {
-      const [value, , after] = row.querySelectorAll("input");
-      const hint = generated.colour_ups.find(c => c.value === value.valueAsNumber);
-      if (hint) after.value = hint.remove_after_level;
-    }
-    renderLevels();
-    summary.textContent = generated.play_levels + " levels · " +
-      Math.floor(generated.total_minutes / 60) + "h " + (generated.total_minutes % 60) + "m · " +
-      "final big blind " + chips(generated.final_big_blind);
+    summary.textContent = "";
+    renderPlan();
   } catch (e) {
+    plannedStructure = null;
+    document.getElementById("plan-preview").innerHTML = "";
     summary.textContent = e.message;
   }
+}
+
+function renderPlan() {
+  const plan = plannedStructure;
+  if (!plan) return;
+  const rows = plan.chips.map((c, i) => `<tr>
+      <td><input type="number" min="1" value="${c.value}" data-plan-value="${i}" style="width:7rem"></td>
+      <td><input maxlength="32" value="${esc(c.color)}" data-plan-color="${i}" style="width:8rem"></td>
+      <td><input type="number" min="0" value="${c.per_player}" data-plan-count="${i}" style="width:6rem"></td>
+      <td>${chips(c.total_needed)}${c.shortfall > 0
+        ? ` <strong>(${chips(c.shortfall)} short of your ${chips(c.inventory)})</strong>` : ""}</td>
+      <td>${c.remove_after_level > 0 ? "after level " + c.remove_after_level : "—"}</td>
+    </tr>`).join("");
+  document.getElementById("plan-preview").innerHTML = `
+    <p><strong>${chips(plan.starting_stack)}</strong> starting stack
+      (${plan.depth_bb} big blinds at ${chips(plan.starting_small_blind)}/${chips(plan.starting_big_blind)}) ·
+      ${plan.play_levels} levels of ${plan.level_minutes} minutes ·
+      estimated ${Math.floor(plan.total_minutes / 60)}h ${plan.total_minutes % 60}m
+      (target ${Math.floor(plan.target_minutes / 60)}h ${plan.target_minutes % 60}m) ·
+      final big blind ${chips(plan.final_big_blind)}</p>
+    <div style="overflow-x:auto"><table style="min-width:560px">
+      <thead><tr><th>Denomination</th><th>Colour</th><th>Per player</th>
+      <th>Total for ${plan.total_stacks} stacks</th><th>Colour up</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+    ${plan.warnings.map(w => `<p class="muted">${esc(w)}</p>`).join("")}
+    <div class="row">
+      <button type="button" class="small primary" onclick="applyPlan()">Apply plan</button>
+      <span class="muted" id="plan-apply-summary">Writes denominations, starting
+        stack and levels into this form — save the profile to keep them.</span>
+    </div>`;
+}
+
+function applyPlan() {
+  const plan = plannedStructure;
+  if (!plan) return;
+  const note = document.getElementById("plan-apply-summary");
+  const edited = plan.chips.map((c, i) => ({
+    value: Number(document.querySelector(`[data-plan-value="${i}"]`).value) || 0,
+    color: document.querySelector(`[data-plan-color="${i}"]`).value.trim(),
+    per_player: Number(document.querySelector(`[data-plan-count="${i}"]`).value) || 0,
+    remove_after: c.remove_after_level,
+  }));
+  const sum = edited.reduce((a, c) => a + c.value * c.per_player, 0);
+  if (edited.some(c => c.value <= 0 || !c.color)) {
+    note.textContent = "Every denomination needs a value and a colour.";
+    return;
+  }
+  if (sum !== plan.starting_stack) {
+    note.textContent = `Breakdown sums to ${chips(sum)}, not the ${chips(plan.starting_stack)} stack — adjust counts or re-plan.`;
+    return;
+  }
+  const oldStack = Number(document.getElementById("f-stack").value) || 0;
+  document.getElementById("chip-rows").innerHTML = "";
+  edited.forEach(c => addChip(c));
+  document.getElementById("f-stack").value = plan.starting_stack;
+  // Keep extra-entry chip amounts in step when they tracked the stack.
+  for (const [onId, chipsId] of [["f-reentry-on", "f-reentry-chips"],
+                                 ["f-rebuy-on", "f-rebuy-chips"],
+                                 ["f-addon-on", "f-addon-chips"]]) {
+    const field = document.getElementById(chipsId);
+    if (document.getElementById(onId).checked &&
+        (!Number(field.value) || Number(field.value) === oldStack)) {
+      field.value = plan.starting_stack;
+    }
+  }
+  levels = plan.levels;
+  renderLevels();
+  note.textContent = "Applied — review the levels below, then save.";
 }
 
 function equalBlinds() {
