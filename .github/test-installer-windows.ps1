@@ -50,8 +50,16 @@ for ($i = 0; $i -lt 30; $i++) {
 Assert $healthy 'healthcheck against the installed service'
 
 Assert ($null -ne (Get-NetFirewallRule -DisplayName 'Poker Clock' -ErrorAction SilentlyContinue)) 'firewall rule present'
-$shortcut = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Poker Clock\Poker Clock.lnk"
-Assert (Test-Path $shortcut) 'Start Menu shortcut present'
+# All-users Start Menu is the intent (ALLUSERS=1); accept the
+# installing user's Start Menu too — the shortcut component's
+# HKCU keypath (required by ICE38/43/57) can pull it per-user.
+$shortcutCandidates = @(
+    "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Poker Clock\Poker Clock.lnk",
+    "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Poker Clock\Poker Clock.lnk"
+)
+$shortcut = $shortcutCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+Assert ($null -ne $shortcut) 'Start Menu shortcut present'
+Write-Host "shortcut: $shortcut"
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 Assert ($machinePath -like "*$installDir*") 'install folder on system PATH'
 
