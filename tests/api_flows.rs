@@ -88,7 +88,7 @@ impl Server {
             .expect("server prints a listening line")
             .expect("read listening line");
         let port: u16 = first
-            .split("127.0.0.1:")
+            .split("listening on http://127.0.0.1:")
             .nth(1)
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|p| p.parse().ok())
@@ -1631,7 +1631,13 @@ fn spawn_tls(extra_args: &[&str]) -> TlsServer {
     let mut https_port = None;
     let mut fingerprint = None;
     for line in rx {
-        if let Some(rest) = line.split("127.0.0.1:").nth(1) {
+        // Only the stdout listening line names the HTTPS port. The
+        // stderr banner also contains "127.0.0.1:<port>" lines (the
+        // plain-HTTP listener, mDNS), and the two reader threads race:
+        // matching a bare "127.0.0.1:" could take the HTTP port as the
+        // HTTPS port, after which the health poll below can never
+        // succeed. Anchor on the full listening-line prefix instead.
+        if let Some(rest) = line.split("listening on https://127.0.0.1:").nth(1) {
             if https_port.is_none() {
                 https_port = rest.split_whitespace().next().and_then(|p| p.parse().ok());
             }

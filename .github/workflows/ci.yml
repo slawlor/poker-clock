@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+# One run per ref; a newer push cancels the older run, except on
+# release tags, where a run must never be cancelled mid-publish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 # Every action is pinned to a full commit SHA (Dependabot bumps the
 # SHA and the version comment together). The Rust toolchain version is
 # pinned too: bumping it is a deliberate change, not a floating
@@ -22,19 +28,35 @@ permissions:
 # Packaging tools are pinned the same way: nfpm by version +
 # SHA-256 below, cargo-wix by exact version, WiX v3.14.1 is the
 # variant preinstalled on the windows runner image.
+#
+# Hand pins Dependabot cannot bump (review quarterly; the audit job
+# fails once this date passes, see .github/check-supply-chain.py):
+# Pins-review-by: 2027-03-20
+#   RUST_TOOLCHAIN / Cargo.toml rust-version, NFPM_VERSION + hashes,
+#   CARGO_WIX_VERSION, cargo-audit version, cosign-release +
+#   COSIGN_SHA256, node version, fedora digest, runner labels
+#   (ubuntu-24.04 / macos-15 pinned; windows-latest floats because
+#   the .msi build needs the WiX v3 preinstalled on that image).
 env:
   RUST_TOOLCHAIN: '1.99.1'
   NFPM_VERSION: '2.49.2'
   CARGO_WIX_VERSION: '0.3.9'
+  # cosign v3.1.5 linux-amd64 release asset, verified after install
+  # in every job that signs (the installer action is SHA-pinned, but
+  # the binary it downloads is checked against this hash as well).
+  COSIGN_SHA256: '912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6'
 
 jobs:
   build:
     name: fmt, clippy, build, test
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # A release tag must match the Cargo version: installers and
       # the Docker image embed it, and a mismatch would publish
@@ -52,14 +74,20 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy, rustfmt
 
+      # Caches are only ever saved from main, so a PR (or a one-off
+      # compromise on a branch) cannot poison what later runs
+      # restore; tag runs restore main's cache here but the
+      # release-artifact job (binaries) uses no cache at all on tags.
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --check
 
       - name: Clippy (warnings are errors)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build
         run: cargo build --locked
@@ -70,12 +98,15 @@ jobs:
   frontend:
     name: frontend syntax and unit tests
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '24.24.0'
           package-manager-cache: false
       # No npm dependencies: node:test + vm compile checks only
       # (see tests/frontend/). Covers static/*.js and every inline
@@ -85,13 +116,24 @@ jobs:
 
   audit:
     name: cargo audit (RUSTSEC)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install cargo-audit
+        with:
+          persist-credentials: false
+      # Ignored advisories expire, hand pins get reviewed, manifest
+      # versions match Cargo.toml. Runs on the weekly schedule too,
+      # so an expired ignore fails even with no commits.
+      - name: Supply-chain housekeeping (expiry, pins, manifests)
+        run: python3 .github/check-supply-chain.py
+      - name: Install cargo-audit (pinned)
         uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
-          tool: cargo-audit
+          # Exact version: the audit gate's own tool must not float.
+          # install-action verifies the download against its
+          # manifest hash for this version.
+          tool: cargo-audit@0.23.0
       # Known-accepted advisories live in .cargo/audit.toml with the
       # reason recorded there; everything else, warnings included,
       # fails the job.
@@ -101,25 +143,29 @@ jobs:
   docker:
     # Native-arch builds (no QEMU): each runner builds, runs the
     # storage-mode tests and verifies the image HEALTHCHECK.
-    # On release tags each arch is pushed to GHCR as
-    # :<version>-<arch>; docker-manifest merges them into the
-    # multi-arch :<version> and :latest tags. PRs never push.
+    # This job only ever reads: it executes the repo's Dockerfile
+    # and test script, so it must not hold a token that can push.
+    # On release tags the tested image is handed to docker-publish
+    # as an artifact; that job (which runs no repo code) pushes it
+    # after every check has passed. PRs never push.
     name: Docker (${{ matrix.arch }})
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build image
         run: docker build -t poker-clock .
       - name: Storage modes (persistent vs ephemeral)
@@ -138,37 +184,94 @@ jobs:
           exit 1
       - name: Compose example validates
         run: docker compose -f docker-compose.yml config -q
-      - name: Push per-arch image to GHCR (release tags only)
+      - name: Save tested image for the publish job (release tags only)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          image="ghcr.io/${GITHUB_REPOSITORY}:${version}-${{ matrix.arch }}"
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag poker-clock "$image"
-          docker push "$image"
+        run: docker save poker-clock | gzip > "docker-image-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: docker-image-${{ matrix.arch }}
+          path: docker-image-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
 
-  docker-manifest:
-    name: Docker multi-arch manifest (GHCR)
+  docker-publish:
+    # The only job that can push to GHCR. Tag pushes only, gated on
+    # every check (tests, audit, frontend, service cycles,
+    # distribution, packages), and it runs no repo code: no
+    # checkout, it loads the exact images the docker job tested,
+    # pushes them per-arch, merges the manifest by digest (never by
+    # mutable per-arch tag), moves :latest only when this version
+    # is at least the highest published release, and cosign-signs
+    # the manifest digest.
+    name: Docker publish (GHCR)
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: docker
-    runs-on: ubuntu-latest
+    needs: [build, frontend, audit, docker, service-smoke, distribution, signing-dry-run, binaries, macos-pkg]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
+      # Keyless cosign signing of the image manifest digest.
+      id-token: write
     steps:
-      - name: Merge per-arch images into :<version> and :latest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-image-*
+          path: images
+      - name: Install cosign (pinned, checksum-verified)
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.5'
+      - name: Verify cosign binary checksum
+        run: echo "$COSIGN_SHA256  $(command -v cosign)" | sha256sum -c -
+      - name: Push per-arch images, merge manifest by digest, sign
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           version=${GITHUB_REF_NAME#v}
           repo="ghcr.io/${GITHUB_REPOSITORY}"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create \
-            -t "$repo:$version" -t "$repo:latest" \
-            "$repo:$version-amd64" "$repo:$version-arm64"
+          digests=""
+          for arch in amd64 arm64; do
+            gzip -dc "images/docker-image-$arch/docker-image-$arch.tar.gz" | docker load
+            docker tag poker-clock "$repo:$version-$arch"
+            push_out=$(docker push "$repo:$version-$arch")
+            echo "$push_out"
+            digest=$(echo "$push_out" | grep -oE 'digest: sha256:[0-9a-f]{64}' | awk '{print $2}')
+            test -n "$digest"
+            digests="$digests $repo@$digest"
+          done
+          # :latest only moves forward: re-running an old tag must
+          # not downgrade it. Compare against published releases
+          # (this tag's release does not exist yet; release needs
+          # this job).
+          move_latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | python3 -c '
+          import sys
+          def parse(tag):
+              parts = tag.lstrip("v").split("-")[0].split(".")
+              return tuple(int(p) for p in parts) if all(p.isdigit() for p in parts) else (0,)
+          current = parse(sys.argv[1])
+          published = [parse(line.strip()) for line in sys.stdin if line.strip()]
+          print("true" if not published or current >= max(published) else "false")
+          ' "$version")
+          tags="-t $repo:$version"
+          if [ "$move_latest" = "true" ]; then
+            tags="$tags -t $repo:latest"
+          else
+            echo "::notice::$version is not the highest release; :latest left unchanged"
+          fi
+          # shellcheck disable=SC2086 # $tags/$digests are word lists built above
+          docker buildx imagetools create $tags $digests
           docker buildx imagetools inspect "$repo:$version"
+          manifest_digest=$(docker buildx imagetools inspect "$repo:$version" \
+            | grep -m1 -oE 'Digest:[[:space:]]+sha256:[0-9a-f]{64}' | grep -oE 'sha256:[0-9a-f]{64}')
+          test -n "$manifest_digest"
+          echo "signing $repo@$manifest_digest"
+          cosign sign --yes "$repo@$manifest_digest"
 
   service-smoke:
     # Real service-manager cycles on every PR: Windows Service
@@ -188,7 +291,7 @@ jobs:
       matrix:
         include:
           - name: linux systemd
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             binary: target/debug/poker-clock
             smoke: bash .github/test-service-linux.sh target/debug/poker-clock
           - name: macos launchd
@@ -201,11 +304,15 @@ jobs:
             smoke: pwsh .github/test-service-windows.ps1 target/debug/poker-clock.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy (warnings are errors)
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build
@@ -214,20 +321,21 @@ jobs:
         run: ${{ matrix.smoke }}
 
   distribution:
-    # Free distribution polish: package-manager manifests parse,
-    # and the cosign keyless signing used on release tags is
-    # dry-run against a dummy file (no transparency-log upload)
-    # so a broken signing step fails here, not mid-release.
-    name: distribution manifests + signing dry run
+    # Free distribution polish: package-manager manifests parse and
+    # their versions match Cargo.toml. Read-only: this job runs on
+    # PRs, so it holds no signing identity (see signing-dry-run).
+    name: distribution manifests
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
-      # Keyless signing exchanges this OIDC token for a short-lived
-      # Fulcio certificate; no signing keys exist anywhere.
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Manifest versions match Cargo.toml, pins in date
+        run: python3 .github/check-supply-chain.py
       - name: Homebrew formula parses
         run: ruby -c packaging/homebrew/poker-clock.rb
       - name: winget manifests parse as YAML
@@ -236,18 +344,37 @@ jobs:
             packaging/winget/manifests/s/SeanLawlor/PokerClock/*/*.yaml
       - name: Scoop manifest parses as JSON
         run: python3 -m json.tool packaging/scoop/poker-clock.json > /dev/null
-      - name: Install cosign
+
+  signing-dry-run:
+    # The cosign keyless signing used on release tags, dry-run
+    # against a dummy file (no transparency-log upload) so a broken
+    # signing step fails on the main push, not mid-release. Pushes
+    # only: PR code must never hold an OIDC signing identity, and a
+    # workflow_dispatch on a tag ref would mint a tag identity for
+    # a dummy file.
+    name: signing dry run (cosign)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Keyless signing exchanges this OIDC token for a short-lived
+      # Fulcio certificate; no signing keys exist anywhere.
+      id-token: write
+    steps:
+      - name: Install cosign (pinned, checksum-verified)
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: 'v3.1.5'
-      # Fork PRs get no OIDC token; same-repo branches and pushes do.
+      - name: Verify cosign binary checksum
+        run: echo "$COSIGN_SHA256  $(command -v cosign)" | sha256sum -c -
       - name: Keyless sign + verify a dummy file (dry run)
-        if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
         run: |
           echo "dummy checksums" > /tmp/SHA256SUMS
           # Signing config without a transparency log, so the dry
-          # run leaves no Rekor entry for a dummy file.
-          curl -fsSL https://raw.githubusercontent.com/sigstore/root-signing/refs/heads/main/targets/signing_config.v0.2.json \
+          # run leaves no Rekor entry for a dummy file. Pinned to a
+          # commit, not the floating main branch.
+          curl -fsSL https://raw.githubusercontent.com/sigstore/root-signing/1fb07e625cccfd56d89fe7b081cbd562bfd2ca4a/targets/signing_config.v0.2.json \
             | jq 'del(.rekorTlogUrls)' > /tmp/signing-config.json
           cosign sign-blob --yes --signing-config /tmp/signing-config.json \
             --bundle /tmp/SHA256SUMS.sigstore.json /tmp/SHA256SUMS
@@ -266,6 +393,9 @@ jobs:
     # without cutting a release): .deb/.rpm on Linux, .msi on
     # Windows; the macOS .pkg is assembled in macos-pkg from the
     # two macOS binaries. On tags, release uploads everything.
+    # Each platform also uploads its own SHA-256 fragment; the
+    # release job verifies the downloaded files against the
+    # fragments and an exact allowlist before signing anything.
     name: Package ${{ matrix.platform }}
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.runner }}
@@ -292,10 +422,19 @@ jobs:
             runner: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # No cache restore in the job whose output gets signed and
+      # published on a tag: a poisoned cache saved from main must
+      # not be linkable into a release build. PR/main runs still
+      # use it (saved from main only).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build optimized executable
         run: cargo build --release --locked
       - name: Package executable, README and license
@@ -331,9 +470,13 @@ jobs:
       - name: .rpm install/erase/reinstall cycle (Fedora container)
         if: runner.os == 'Linux'
         run: |
+          # Pinned by digest (fedora 43); Dependabot's docker
+          # ecosystem only sees the Dockerfile, so this digest is
+          # part of the quarterly hand-pin review above.
           docker run --rm \
             -v "$PWD/dist:/dist:ro" -v "$PWD/.github:/ci:ro" \
-            fedora:latest bash /ci/test-installer-rpm.sh /dist
+            fedora:43@sha256:f01112b9a1f1d0504ad962d9adfa401425033f8ab067e0a821904ebdde5b8ca5 \
+            bash /ci/test-installer-rpm.sh /dist
 
       # --- Windows: .msi via cargo-wix (WiX v3 preinstalled) ---
       - name: Install cargo-wix (pinned)
@@ -353,16 +496,35 @@ jobs:
         if: runner.os == 'Windows'
         run: pwsh .github/test-installer-windows.ps1 dist
 
+      - name: Checksum fragment for this platform
+        shell: bash
+        run: |
+          mkdir -p checksums
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum -- * > "../checksums/SHA256SUMS-${{ matrix.platform }}.txt"
+          else
+            shasum -a 256 -- * > "../checksums/SHA256SUMS-${{ matrix.platform }}.txt"
+          fi
+          cat "../checksums/SHA256SUMS-${{ matrix.platform }}.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: poker-clock-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
           compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums-${{ matrix.platform }}
+          path: checksums/*
+          if-no-files-found: error
 
   macos-pkg:
     # Universal binary (lipo of the two macOS release builds) in an
     # unsigned .pkg, smoke-tested with a real install on the runner.
+    # The incoming tarballs are verified against the checksum
+    # fragments the binaries jobs emitted before anything is
+    # extracted from them.
     name: Package macos-universal (.pkg)
     if: github.event_name != 'schedule'
     needs: binaries
@@ -370,6 +532,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: poker-clock-macos-arm64
@@ -378,6 +542,18 @@ jobs:
         with:
           name: poker-clock-macos-x86_64
           path: incoming/x86_64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checksums-macos-arm64
+          path: incoming/checksums-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checksums-macos-x86_64
+          path: incoming/checksums-x86_64
+      - name: Verify incoming tarballs against checksum fragments
+        run: |
+          (cd incoming/arm64 && shasum -a 256 -c ../checksums-arm64/SHA256SUMS-macos-arm64.txt)
+          (cd incoming/x86_64 && shasum -a 256 -c ../checksums-x86_64/SHA256SUMS-macos-x86_64.txt)
       - name: Build universal .pkg
         run: |
           mkdir -p dist extracted/arm64 extracted/x86_64
@@ -387,18 +563,35 @@ jobs:
             extracted/arm64/poker-clock extracted/x86_64/poker-clock dist
       - name: .pkg install/run/healthcheck/uninstall/purge cycle
         run: bash .github/test-installer-macos.sh dist
+      - name: Checksum fragment for the .pkg
+        run: |
+          mkdir -p checksums
+          (cd dist && shasum -a 256 -- * > ../checksums/SHA256SUMS-macos-universal.txt)
+          cat checksums/SHA256SUMS-macos-universal.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: poker-clock-macos-universal
           path: dist/*
           if-no-files-found: error
           compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums-macos-universal
+          path: checksums/*
+          if-no-files-found: error
 
   release:
+    # Publishes exactly the allowlisted files, verified against the
+    # per-job checksum fragments, and refuses to touch a release
+    # that already exists: re-running a tag must never silently
+    # replace published assets (and their signed hashes) with a
+    # fresh build. A failed publish is fixed by deleting the
+    # partial release by hand, deliberately.
     name: Publish tagged binaries and installers
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, frontend, audit, docker, docker-manifest, service-smoke, binaries, macos-pkg]
-    runs-on: ubuntu-latest
+    needs: [build, frontend, audit, docker, docker-publish, service-smoke, distribution, signing-dry-run, binaries, macos-pkg]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: write
       # Keyless (Sigstore) signing of SHA256SUMS: the OIDC token
@@ -407,32 +600,97 @@ jobs:
       # to store or pay for. See README "Verifying downloads".
       id-token: write
     steps:
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.1.5'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: poker-clock-*
-          merge-multiple: true
-          path: dist
-      - name: Publish archives, installers and SHA-256 checksums
-        working-directory: dist
+      - name: Refuse to replace an existing release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          ls -lh
-          # SHA256SUMS covers every published file: the five
-          # platform archives plus .msi, .pkg, .deb x2, .rpm x2.
-          sha256sum $(ls | grep -v '^SHA256SUMS$') > SHA256SUMS
-          cat SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $TAG already exists; refusing to clobber published assets. Delete it by hand if a re-publish is really intended."
+            exit 1
+          fi
+      - name: Install cosign (pinned, checksum-verified)
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.5'
+      - name: Verify cosign binary checksum
+        run: echo "$COSIGN_SHA256  $(command -v cosign)" | sha256sum -c -
+      # No merge-multiple: each artifact lands in its own directory
+      # so duplicate names cannot silently overwrite each other.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: poker-clock-*
+          path: incoming
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: checksums-*
+          path: fragments
+      - name: Verify allowlist and checksum fragments, sign, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          python3 - "$version" <<'PY'
+          import hashlib, pathlib, shutil, sys
+          version = sys.argv[1]
+          expected = {
+              "poker-clock-linux-x86_64.tar.gz",
+              "poker-clock-linux-arm64.tar.gz",
+              "poker-clock-windows-x86_64.zip",
+              "poker-clock-macos-arm64.tar.gz",
+              "poker-clock-macos-x86_64.tar.gz",
+              f"poker-clock-{version}-windows-x86_64.msi",
+              f"poker-clock-{version}-macos-universal.pkg",
+              f"poker-clock_{version}-1_amd64.deb",
+              f"poker-clock_{version}-1_arm64.deb",
+              f"poker-clock-{version}-1.x86_64.rpm",
+              f"poker-clock-{version}-1.aarch64.rpm",
+          }
+          found = {}
+          for path in pathlib.Path("incoming").rglob("*"):
+              if path.is_file():
+                  if path.name in found:
+                      sys.exit(f"duplicate artifact file: {path.name}")
+                  found[path.name] = path
+          if set(found) != expected:
+              sys.exit(f"artifact set mismatch: missing={sorted(expected - set(found))} "
+                       f"extra={sorted(set(found) - expected)}")
+          # Every file must be vouched for by exactly one per-job
+          # checksum fragment, and match it.
+          vouched = {}
+          for frag in pathlib.Path("fragments").rglob("SHA256SUMS-*.txt"):
+              for line in frag.read_text().splitlines():
+                  digest, _, name = line.partition("  ")
+                  name = name.strip().lstrip("*")
+                  if name in vouched:
+                      sys.exit(f"{name} vouched for by two fragments")
+                  vouched[name] = digest.strip()
+          if set(vouched) != expected:
+              sys.exit(f"checksum fragments mismatch: missing={sorted(expected - set(vouched))} "
+                       f"extra={sorted(set(vouched) - expected)}")
+          dist = pathlib.Path("dist")
+          dist.mkdir(exist_ok=True)
+          sums = []
+          for name in sorted(expected):
+              data = found[name].read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              if digest != vouched[name]:
+                  sys.exit(f"checksum mismatch for {name}: fragment {vouched[name]} vs actual {digest}")
+              shutil.copyfile(found[name], dist / name)
+              sums.append(f"{digest}  {name}")
+          (dist / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+          print(f"verified {len(expected)} files against per-job fragments")
+          PY
+          ls -lh dist
+          cat dist/SHA256SUMS
           # Keyless Sigstore signature over the checksums (see
           # README "Verifying downloads"); the bundle is uploaded
           # alongside everything else below.
           cosign sign-blob --yes \
-            --bundle SHA256SUMS.sigstore.json SHA256SUMS
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber $(ls)
-          else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes $(ls)
-          fi
+            --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+          files=()
+          for f in dist/*; do files+=("$f"); done
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${files[@]}"

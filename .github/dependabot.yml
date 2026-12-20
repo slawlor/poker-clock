@@ -2,6 +2,14 @@
 # into one PR; majors arrive individually so each can be judged on
 # its own. GitHub Actions bumps keep the SHA pins in ci.yml current
 # (Dependabot updates the version comment alongside the SHA).
+# Docker bumps keep the digest-pinned Dockerfile bases current --
+# without this, pinning by digest would freeze base-image CVEs in
+# place. Note the rust base tag must stay in step with the pinned
+# toolchain (Cargo.toml rust-version / ci.yml RUST_TOOLCHAIN):
+# review rust base bumps against that before merging.
+# Tools pinned by hand in ci.yml (nfpm, cargo-wix, cargo-audit,
+# cosign, node, fedora digest) are NOT covered here; they are on a
+# quarterly review enforced by .github/check-supply-chain.py.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -10,6 +18,9 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+    labels: [dependencies, cargo]
     groups:
       minor-and-patch:
         update-types:
@@ -21,3 +32,15 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+    labels: [dependencies, github-actions]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+    labels: [dependencies, docker]

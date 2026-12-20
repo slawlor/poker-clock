@@ -15,5 +15,14 @@
 # trusted party; the app normally opens only its own database.
 # Revisit on every tower-sessions-rusqlite-store release, and see
 # SECURITY.md. Do not add entries here without the same write-up.
+#
+# Review-by: 2027-02-01
+# .github/check-supply-chain.py (run by the audit job, including on
+# the weekly schedule) fails CI once this date passes, and also
+# fails if the lockfile reaches rusqlite 0.41 / libsqlite3-sys 0.39
+# while this ignore is still present. Reviewing means: check for a
+# compatible tower-sessions-rusqlite-store release, bump and delete
+# the ignore if one exists, otherwise record why not and set a new
+# date. Never just bump the date silently.
 [advisories]
 ignore = ["RUSTSEC-2026-0459"]

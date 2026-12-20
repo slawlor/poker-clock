@@ -947,6 +947,17 @@ cosign verify-blob \
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
+(Match the tag in the identity regexp to the release you
+downloaded — `v.*` accepts any release tag.) The GHCR image is
+signed the same way, by manifest digest:
+
+```sh
+cosign verify \
+  --certificate-identity-regexp 'https://github.com/slawlor/poker-clock/\.github/workflows/ci\.yml@refs/tags/v.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/slawlor/poker-clock:<version>
+```
+
 The binaries and installers themselves are unsigned (no paid
 Apple/Microsoft signing certificates), so Windows SmartScreen and
 macOS Gatekeeper may ask for a one-time click-through on first
@@ -1007,4 +1018,7 @@ on amd64 and arm64, the five platform archives, and every installer
 install/run/uninstall cycle on its native runner. Pushing a `v*` tag
 (which must match the Cargo version) publishes the archives,
 installers and `SHA256SUMS` as a GitHub Release and the multi-arch
-image to GHCR, after all checks pass.
+image to GHCR — both only after every check above has passed: the
+publish jobs run no repo code, hold the write tokens, and are gated
+on the test/audit/package jobs. `:latest` only ever moves forward
+to a newer release, and an existing release is never overwritten.

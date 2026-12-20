@@ -17,9 +17,12 @@ steps to reproduce.
 ## Dependency advisories
 
 CI runs `cargo audit --deny warnings` on every push and pull request
-and weekly on a schedule; Dependabot proposes cargo and GitHub
-Actions updates weekly. Accepted advisories are recorded, with the
-reason, in `.cargo/audit.toml`.
+and weekly on a schedule; Dependabot proposes cargo, GitHub Actions
+and Docker base-image updates weekly. Accepted advisories are
+recorded, with the reason and a review-by date, in
+`.cargo/audit.toml`; CI fails once that date passes (or once the
+lockfile contains the fixed version), so an ignore cannot quietly
+become permanent.
 
 ### Known accepted advisory: RUSTSEC-2026-0459 (as of Dec 2026)
 
