@@ -53,7 +53,7 @@
 
         <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
 
-        <Property Id='ALLUSERS' Value='1'/>
+        <!-- InstallScope=perMachine above emits ALLUSERS=1. -->
         <Property Id='DiskPrompt' Value='Poker Clock Installation'/>
         <Property Id='ARPHELPLINK' Value='https://github.com/slawlor/poker-clock'/>
         <Property Id='ARPURLINFOABOUT' Value='https://github.com/slawlor/poker-clock'/>
