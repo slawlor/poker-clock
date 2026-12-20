@@ -1009,7 +1009,7 @@ function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(proto + "//" + location.host + "/ws/tournaments/" + id);
   const conn = document.getElementById("conn");
-  ws.onopen = () => { window.__rev = 0; conn.textContent = ""; conn.className = "conn"; reconnectMs = 1000; };
+  ws.onopen = () => { window.__rev = -1; conn.textContent = ""; conn.className = "conn"; reconnectMs = 1000; };
   ws.onmessage = (ev) => {
     try {
       const data = JSON.parse(ev.data);
@@ -1017,8 +1017,11 @@ function connect() {
         document.getElementById("tname").textContent = data.error;
         return;
       }
-      if (data.revision && data.revision < (window.__rev || 0)) return;
-      window.__rev = data.revision || window.__rev;
+      // Drop frames at or below the last revision seen: the
+      // initial snapshot is stamped with the current revision,
+      // so a broadcast queued before it must not regress us.
+      if (data.revision != null && data.revision <= (window.__rev ?? -1)) return;
+      if (data.revision != null) window.__rev = data.revision;
       if (data.branding_updated_at !== undefined &&
           window.__branding !== undefined &&
           data.branding_updated_at !== window.__branding) {

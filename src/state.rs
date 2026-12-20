@@ -144,6 +144,18 @@ impl Hub {
         *rev
     }
 
+    /// Revision of the most recent broadcast for a tournament (0 if
+    /// none yet). A snapshot stamped with this value is at least as
+    /// new as every broadcast up to and including that revision, so
+    /// clients can drop those frames when they arrive after it.
+    pub fn current_revision(&self, tournament_id: i64) -> u64 {
+        lock(&self.inner)
+            .revisions
+            .get(&tournament_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn has_subscribers(&self, tournament_id: i64) -> bool {
         let mut inner = lock(&self.inner);
         prune(&mut inner, tournament_id);
@@ -217,6 +229,28 @@ impl AppState {
             state["revision"] = json!(self.hub.next_revision(tournament_id));
             self.hub.publish(tournament_id, state.to_string());
         }
+    }
+
+    /// Full state snapshot for a newly connected (or lagged)
+    /// WebSocket client, stamped with the hub's current revision.
+    ///
+    /// The stamp is what makes the subscribe-then-snapshot order
+    /// safe: a broadcast queued before the snapshot was read carries
+    /// a revision <= the stamp (broadcasts compute, stamp and
+    /// publish while holding the DB lock, exactly like this
+    /// snapshot computes and reads the revision, so the two are
+    /// serialized), and a mutation that committed before the
+    /// snapshot but broadcasts after it gets the next revision.
+    /// Clients therefore drop every frame with
+    /// `revision <= last_seen` and can never regress to a queued
+    /// older state. Without the stamp the initial frame left
+    /// `last_seen` at 0 and a queued older broadcast was accepted
+    /// over the newer snapshot, indefinitely on a paused clock.
+    pub fn snapshot(&self, tournament_id: i64) -> Option<Value> {
+        let conn = self.lock_db();
+        let mut state = tournament_state(&conn, tournament_id).ok().flatten()?;
+        state["revision"] = json!(self.hub.current_revision(tournament_id));
+        Some(state)
     }
 
     /// Broadcast to every tournament with watching screens (player,
@@ -980,5 +1014,54 @@ mod tests {
         // Disabled / unlimited windows.
         assert!(!window_open(false, 7, 1));
         assert!(window_open(true, 0, 99));
+    }
+
+    #[test]
+    fn snapshot_revision_covers_queued_broadcasts() {
+        // Regression (M6): the initial WebSocket snapshot carried no
+        // revision, so a broadcast queued before the snapshot was
+        // read was accepted over the newer snapshot and could leave
+        // a paused clock showing stale state indefinitely.
+        let state = AppState::builder()
+            .db(db::open(":memory:").unwrap())
+            .build();
+        let id = {
+            let conn = state.lock_db();
+            conn.execute(
+                "INSERT INTO tournaments (name, created_at) VALUES ('T',0)",
+                [],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        // Before any broadcast the stamp is 0 (clients start at -1).
+        assert_eq!(state.snapshot(id).unwrap()["revision"], 0);
+        let mut rx = state.hub.subscribe(id);
+        // Two mutations broadcast while the new client is connecting;
+        // both frames sit queued in its channel.
+        state.broadcast(id);
+        state
+            .lock_db()
+            .execute("UPDATE tournaments SET name='Renamed' WHERE id=?1", [id])
+            .unwrap();
+        state.broadcast(id);
+        // The snapshot reflects the second mutation and is stamped
+        // with its revision, so both queued frames are droppable
+        // (revision <= stamp) and the next broadcast is not.
+        let snapshot = state.snapshot(id).unwrap();
+        assert_eq!(snapshot["name"], "Renamed");
+        assert_eq!(snapshot["revision"], 2);
+        for _ in 0..2 {
+            let queued: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert!(
+                queued["revision"].as_u64().unwrap() <= snapshot["revision"].as_u64().unwrap(),
+                "queued frame {queued} would regress the snapshot"
+            );
+        }
+        state.broadcast(id);
+        let next: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(next["revision"], 3);
+        // Unknown tournament: no snapshot (error frame path).
+        assert!(state.snapshot(999_999).is_none());
     }
 }

@@ -48,6 +48,20 @@ fn conflict(msg: impl Into<String>) -> ApiError {
     ApiError(StatusCode::CONFLICT, msg.into())
 }
 fn internal(e: anyhow::Error) -> ApiError {
+    // Lock contention with a concurrent writer (a large import
+    // apply on its second connection is the realistic case) is not
+    // an internal fault: the write waited out busy_timeout and the
+    // caller can simply retry once the import finishes. Surface a
+    // retryable 409 instead of a raw "database is locked" 500.
+    if let Some(sqlite) = e.downcast_ref::<rusqlite::Error>() {
+        if matches!(
+            sqlite.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ) {
+            tracing::warn!("database busy; asking caller to retry: {e:#}");
+            return conflict("database is busy (an import may be running); try again shortly");
+        }
+    }
     tracing::error!("internal error: {e:#}");
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
@@ -2773,6 +2787,23 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
         *total = (*total as i128 + unclaimed) as i64;
     }
 
+    // Bounty conservation, asserted for every bounty type like the
+    // prize pool above: what hunters collected, plus the winner's
+    // settlement (own head, surrendered heads in `winner` mode, the
+    // final mystery envelope, or the fixed-bounty unclaimed
+    // remainder), must equal the adjusted bounty pool exactly.
+    // Normal play maintains this invariant by construction; an
+    // imported or hand-edited head/surrendered amount that breaks
+    // it is refused here instead of inventing (or vanishing) money.
+    let bounty_total: i128 = bounty_won.values().map(|v| *v as i128).sum();
+    if bounty_total != bounty_pool as i128 {
+        return Err(conflict(format!(
+            "bounty payouts add up to {bounty_total} but the bounty pool is {bounty_pool}; \
+             the recorded bounty heads or surrendered bounties do not reconcile, \
+             refusing to invent money"
+        )));
+    }
+
     // All validation passed; write the locked results.
     for (player_id, place, deal_payout, _head) in &results {
         let place = place.ok_or_else(|| conflict("finish positions are incomplete"))?;
@@ -3507,6 +3538,127 @@ mod tests {
         let body = json!({"levels":[{"big_blind":100,"duration_secs":1200}],
             "options":{"surrender_bounty":"house"}});
         assert!(tournament_structure(&body, Settings::default(), vec![]).is_err());
+    }
+
+    #[tokio::test]
+    async fn finalize_refuses_unreconciled_progressive_bounty() {
+        // Regression (M1): progressive finalize paid the winner's
+        // recorded head plus surrendered heads with no equality
+        // against the bounty pool, so an imported/hand-edited head
+        // invented money (100,002,400c paid from a 7,200c pool in
+        // the audit). Every surrender mode must now refuse, leave
+        // the tournament unfinished, and finalize cleanly once the
+        // recorded amounts reconcile again.
+        for mode in ["prize_pool", "winner", "removed"] {
+            let app = app();
+            let id = create(
+                &app,
+                json!({"profile_id":1,"buyin_cents":10000,"bounty_cents":2500,
+                       "promo_cents":0,"reentry_enabled":true,
+                       "reentry_cost_cents":10000,"reentry_chips":25000,
+                       "options":{"progressive":true,"surrender_bounty":mode}}),
+            )
+            .await;
+            for name in ["A", "B", "C"] {
+                let _ = register(&app, id, name).await.unwrap();
+            }
+            bust(&app, id, 3, 2).await;
+            let _ = add_entry_endpoint(
+                State(app.clone()),
+                Path(id),
+                Json(json!({"player_id":2,"kind":"surrender"})),
+            )
+            .await
+            .unwrap();
+            bust(&app, id, 2, 1).await;
+
+            // Tampered winner head (the audit's crafted import).
+            {
+                let conn = app.lock_db();
+                conn.execute(
+                    "UPDATE results SET head_cents=100000000 \
+                     WHERE tournament_id=?1 AND player_id=1",
+                    [id],
+                )
+                .unwrap();
+            }
+            let err = finalize(State(app.clone()), Path(id)).await.unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT, "{mode}");
+            assert!(err.1.contains("bounty pool"), "{mode}: {}", err.1);
+            {
+                let conn = app.lock_db();
+                let t = db::get_tournament(&conn, id).unwrap().unwrap();
+                assert_ne!(t.status, "finished", "{mode}: refused finalize wrote state");
+                // Restore the true head: A busted B's fresh 2500 head,
+                // collecting 1250 cash and carrying 1250 onto 2500.
+                conn.execute(
+                    "UPDATE results SET head_cents=3750 \
+                     WHERE tournament_id=?1 AND player_id=1",
+                    [id],
+                )
+                .unwrap();
+                // Tampered surrendered amount.
+                conn.execute(
+                    "UPDATE entries SET surrendered_bounty_cents=\
+                     surrendered_bounty_cents+1000 \
+                     WHERE tournament_id=?1 AND kind='surrender'",
+                    [id],
+                )
+                .unwrap();
+            }
+            let err = finalize(State(app.clone()), Path(id)).await.unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT, "{mode} surrendered");
+            {
+                let conn = app.lock_db();
+                conn.execute(
+                    "UPDATE entries SET surrendered_bounty_cents=\
+                     surrendered_bounty_cents-1000 \
+                     WHERE tournament_id=?1 AND kind='surrender'",
+                    [id],
+                )
+                .unwrap();
+            }
+            // Reconciled again: finalize pays exactly the pools.
+            let done = finalize(State(app.clone()), Path(id)).await.unwrap().0;
+            let sum = |field: &str| {
+                done["players"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p[field].as_i64().unwrap())
+                    .sum::<i64>()
+            };
+            assert_eq!(sum("payout_cents"), done["prize_pool_cents"], "{mode}");
+            assert_eq!(sum("bounty_cents"), done["bounty_pool_cents"], "{mode}");
+        }
+    }
+
+    #[test]
+    fn database_busy_is_a_retryable_conflict_not_a_500() {
+        // M3: a clock write that waits out busy_timeout behind a
+        // large import apply must surface as retryable, not as a
+        // raw "database is locked" internal error.
+        let dir = std::env::temp_dir().join(format!(
+            "poker-clock-busy-{}-{}",
+            std::process::id(),
+            db::now_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("busy.db").to_string_lossy().into_owned();
+        let holder = db::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA busy_timeout = 0").unwrap();
+        let err = writer
+            .execute("INSERT INTO players (name, created_at) VALUES ('X', 0)", [])
+            .unwrap_err();
+        let api_err = internal(err.into());
+        assert_eq!(api_err.0, StatusCode::CONFLICT);
+        assert!(api_err.1.contains("try again"), "{}", api_err.1);
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

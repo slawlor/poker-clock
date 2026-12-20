@@ -723,3 +723,101 @@ fn clock_resumes_after_restart_and_second_instance_is_refused() {
     child.wait().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn flags_before_subcommand_error_instead_of_being_ignored() {
+    // Regression (H1): `--admin-pin 9999 serve` used to serve with
+    // no PIN on the default port/database, silently.
+    let dir = temp_dir("misplaced-flags");
+    for args in [
+        &["--admin-pin", "9999", "--port", "31997", "serve"][..],
+        &["--tls=true", "serve"],
+        &["--database-path", "x.db", "run"],
+        &["--admin-pin", "9999", "backup"],
+    ] {
+        let out = command().args(args).current_dir(&dir).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("would be ignored"), "{args:?}: {stderr}");
+    }
+    // Nothing was started or created as a side effect.
+    assert!(!dir.join("poker-clock.db").exists());
+    assert!(!dir.join("x.db").exists());
+
+    // Environment-sourced values are not misplaced flags:
+    // ADMIN_PIN in the environment plus `serve` still runs.
+    let port = free_port();
+    let port_s = port.to_string();
+    let mut child = command()
+        .env("ADMIN_PIN", "9999")
+        .args([
+            "serve",
+            "--no-config",
+            "--ephemeral",
+            "--no-mdns",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port_s,
+        ])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_healthy(port);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn second_instance_cannot_regenerate_running_servers_certificate() {
+    // Regression (M4): TLS setup ran before the single-instance
+    // lock, so a second instance with --tls-regenerate overwrote
+    // the running server's cert/key and only then exited.
+    let dir = temp_dir("tls-lock");
+    let db = dir.join("game.db");
+    let port = free_port();
+    let port_s = port.to_string();
+    let args = [
+        "--no-config",
+        "--no-mdns",
+        "--tls",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        &port_s,
+        "--database-path",
+        db.to_str().unwrap(),
+    ];
+    let mut child = spawn_server(&args, &dir);
+    let cert = dir.join("tls").join("cert.pem");
+    for _ in 0..200 {
+        if cert.is_file() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(cert.is_file(), "TLS server never created its certificate");
+    let before = std::fs::read(&cert).unwrap();
+    assert!(!before.is_empty());
+
+    let out = command()
+        .args(args)
+        .arg("--tls-regenerate")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("already using"), "{stderr}");
+    assert_eq!(
+        std::fs::read(&cert).unwrap(),
+        before,
+        "second instance overwrote the running server's certificate"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

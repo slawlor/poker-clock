@@ -626,13 +626,20 @@ enabled — (in all-data/players exports) the credit ledger. The admin
 PIN stays outside the file.
 
 Choose a file and **Preview import** to see additions and matches. The
-preview runs in a rolled-back transaction. **Import records** validates
-again and saves the batch atomically. File IDs are remapped to local IDs.
-Matching player details (excluding creation time), templates and seasons
-are reused. Different details create separate records. A tournament with
-the same name, scheduled date and creation timestamp is skipped, even if
-its results have changed. Running clocks arrive paused with the time left
-at export. Imports are additive and limited to 64 MiB per request.
+preview merges into a scratch copy of the database, so it never blocks
+the clock. **Import records** validates again and saves the batch
+atomically. File IDs are remapped to local IDs. Matching player details
+(excluding creation time), templates and seasons are reused. Different
+details create separate records. A tournament with the same name,
+scheduled date and creation timestamp *and* identical contents is
+skipped as already imported; if its contents have changed, the preview
+reports it as a conflict and you can choose to import it as a separate
+copy (the existing tournament is never overwritten). Imported money
+must reconcile: entry amounts must match the tournament settings, and
+a finished tournament's positions, payouts, bounties and points must
+add up to its pools and formulas. Running clocks arrive paused with
+the time left at export. Imports are additive and limited to 64 MiB
+per request.
 
 ### CSV downloads and printable structure sheet
 
@@ -857,7 +864,9 @@ POST   /api/tournaments/:id/clock      {action: start|pause|resume|next_level|
                                         hand_for_hand_on|hand_for_hand_off|
                                         next_hand|finish|cancel, level?, seconds?}
 GET    /api/data/export?scope=all      admin JSON download
-POST   /api/data/import?apply=false    admin JSON preview (true to save)
+POST   /api/data/import?apply=false    admin JSON preview (true to save;
+                                        changed_as_copy=true imports changed
+                                        tournaments as copies)
 GET    /api/tournaments/:id/desk       admin check-in and waitlist
 POST   /api/tournaments/:id/desk       {action: checkin|wait|remove|draw|appearance|edit_level, ...}
 POST   /api/tournaments/:id/register   {player_id} or {name} (quick-add)
