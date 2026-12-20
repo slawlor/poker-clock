@@ -1900,7 +1900,16 @@ mod windows {
     }
 
     fn open_existing(manager: &ServiceManager) -> anyhow::Result<Option<Service>> {
-        match manager.open_service(WINDOWS_SERVICE_NAME, ACCESS) {
+        open_existing_with(manager, ACCESS)
+    }
+
+    /// Open with only the rights the operation needs, so
+    /// `status` (and usually start/stop) work unelevated.
+    fn open_existing_with(
+        manager: &ServiceManager,
+        access: ServiceAccess,
+    ) -> anyhow::Result<Option<Service>> {
+        match manager.open_service(WINDOWS_SERVICE_NAME, access) {
             Ok(service) => Ok(Some(service)),
             Err(e) if is_not_exist(&e) => Ok(None),
             Err(e) => Err(win_error("cannot open the PokerClock service", e)),
@@ -2181,7 +2190,11 @@ mod windows {
 
     pub fn status(layout: &Layout) -> anyhow::Result<StatusReport> {
         let manager = manager(false)?;
-        let Some(service) = open_existing(&manager)? else {
+        let Some(service) = open_existing_with(
+            &manager,
+            ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
+        )?
+        else {
             return Ok(StatusReport {
                 installed: false,
                 running: false,
