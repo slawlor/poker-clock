@@ -58,6 +58,17 @@ $shortcutCandidates = @(
     "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Poker Clock\Poker Clock.lnk"
 )
 $shortcut = $shortcutCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($null -eq $shortcut) {
+    Write-Host 'shortcut not in expected locations; searching Start Menu trees:'
+    foreach ($root in @("$env:ProgramData\Microsoft\Windows\Start Menu",
+                        "$env:APPDATA\Microsoft\Windows\Start Menu")) {
+        Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like '*Poker*' } |
+            ForEach-Object { Write-Host "  found: $($_.FullName)" }
+    }
+    Get-ItemProperty 'HKCU:\Software\Poker Clock' -ErrorAction SilentlyContinue |
+        Format-List | Out-String | Write-Host
+}
 Assert ($null -ne $shortcut) 'Start Menu shortcut present'
 Write-Host "shortcut: $shortcut"
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
