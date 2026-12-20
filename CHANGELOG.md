@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-- **Host credit ledger** (Admin → Credit, admin-only): per-player bank
+- **Host credit ledger** (optional module, off by default; enable with
+  `--credit` / `CREDIT_ENABLED=1`. When off: credit routes 404, no
+  credit UI, exports omit credit data, imports skip it with a note in
+  the report, and fresh databases don't create the credit tables —
+  existing ledger data is preserved for re-enabling. When on:
+  Admin → Credit, admin-only): per-player bank
   accounts with signed balances (positive = held on deposit, negative =
   owed to the host) over an immutable transaction ledger — deposits,
   withdrawals, borrowing, repayments, interest and adjustments, with

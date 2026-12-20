@@ -96,8 +96,13 @@ on the TV and drive from your phone.
   tournament's surrender disposition (above), and finalize conserves
   money exactly in every mode. Finalize refuses to run unless finish
   positions are exactly 1st..last and payouts add up to the pool.
-- **Host credit** (`/admin/credit`, admin-only): a player bank for hosts
-  who run credit. Each player has a signed balance — positive is money
+- **Host credit** (optional module, **off by default**; enable per
+  deployment with `--credit` or `CREDIT_ENABLED=1`): a player bank for
+  hosts who run credit. With the module off, credit routes return 404,
+  the admin UI shows no credit surfaces, exports omit credit data, and
+  a fresh database doesn't even create the credit tables — existing
+  credit data is left untouched, so re-enabling restores it. When
+  enabled it lives at `/admin/credit` (admin-only). Each player has a signed balance — positive is money
   held on deposit for them, negative is money they owe the host — backed
   by an immutable transaction ledger (deposited / withdrew / borrowed /
   paid back / interest / adjustment; corrections are offsetting entries,
@@ -118,9 +123,12 @@ on the TV and drive from your phone.
   seed an empty account (running balances validated, all-or-nothing).
   The tournament control room shows entered players' balances with
   quick borrow / paid-back / withdraw actions; credit entries never
-  touch prize or bounty pools. Credit settings, accounts and
-  transactions travel in all-data (and players) JSON exports and are
-  deduped on re-import; older exports import unchanged.
+  touch prize or bounty pools. With the module enabled, credit
+  settings, accounts and transactions travel in all-data (and players)
+  JSON exports and are deduped on re-import; importing a file that
+  carries credit data while the module is off skips the ledger (the
+  import report says so) and imports everything else. Older exports
+  import unchanged.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
   handy on a home LAN. Login creates a server-side session
@@ -176,7 +184,9 @@ docker run --rm -p 3000:3000 poker-clock --ephemeral
 
 Open <http://localhost:3000>. The examples publish the port on all host
 interfaces for LAN access. Set `ADMIN_PIN` in your shell and pass
-`-e ADMIN_PIN` before the image name to protect the admin pages.
+`-e ADMIN_PIN` before the image name to protect the admin pages. The
+optional host credit module is off unless you pass `-e CREDIT_ENABLED=1`
+(or append `--credit` after the image name).
 For access from the host alone, use `-p 127.0.0.1:3000:3000`.
 
 The container runs as UID/GID `10001:10001` with working directory `/data`.
@@ -232,6 +242,7 @@ precedence over their corresponding environment variables.
 | `--http-admin` | `HTTP_ADMIN` | Off | Allow admin over the plain-HTTP port (cleartext PIN/session) |
 | `--mdns-name` | `MDNS_NAME` | `pokerclock` | mDNS/Bonjour name to advertise (`<name>.local`) |
 | `--no-mdns` | `NO_MDNS` | Off | Do not advertise an mDNS/Bonjour name |
+| `--credit` | `CREDIT_ENABLED` | Off | Enable the optional host credit ledger module |
 
 Use either a database path or `--ephemeral`. Prefer `ADMIN_PIN` over a
 command-line PIN to keep it out of process listings.
@@ -421,8 +432,9 @@ include linked players, seasons, templates, level snapshots, entries,
 results, bounty history, seats, check-ins, waitlists and any custom
 sounds they assign (all-data exports carry the whole sound library). Standings are
 computed from the imported results. Treat files as private because they
-include player emails, notes and (in all-data/players exports) the
-credit ledger. The admin PIN stays outside the file.
+include player emails, notes and — when the optional credit module is
+enabled — (in all-data/players exports) the credit ledger. The admin
+PIN stays outside the file.
 
 Choose a file and **Preview import** to see additions and matches. The
 preview runs in a rolled-back transaction. **Import records** validates
@@ -669,7 +681,8 @@ GET    /api/sounds                     sound library list (admin)
 POST   /api/sounds?name=Air%20horn     upload sound (raw audio body, admin)
 GET    /api/sounds/:id                 sound audio (ETag/range, public for clocks)
 DELETE /api/sounds/:id                 delete + unassign everywhere (admin)
-GET    /api/credit                     admin credit overview + policy
+GET    /api/features                   optional-module switches {credit}
+GET    /api/credit                     admin credit overview + policy (404 unless --credit)
 PUT    /api/credit/settings            admin credit policy
 GET    /api/credit/players/:id         admin account + history
 PUT    /api/credit/players/:id/account admin limit / cash buy-ins

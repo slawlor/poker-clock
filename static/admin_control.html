@@ -215,7 +215,7 @@
   </section>
 
 
-  <section class="card" id="credit-card">
+  <section class="card" id="credit-card" style="display:none">
     <div class="row" style="justify-content:space-between">
       <h2 style="margin:0">Host credit</h2>
       <a class="btn small" href="/admin/credit">Open credit ledger</a>
@@ -968,6 +968,9 @@ connect();
 // Host credit for entered players (admin-only endpoint; balances are
 // never part of the public tournament state or clock feed).
 async function loadCredit() {
+  const features = await loadFeatures();
+  if (!features.credit) return;
+  document.getElementById("credit-card").style.display = "";
   const box = document.getElementById("credit-accounts");
   try {
     const d = await api(`/api/tournaments/${id}/credit`);

@@ -28,9 +28,19 @@ struct Server {
 
 impl Server {
     fn start(admin_pin: Option<&str>) -> Server {
+        Self::start_args(admin_pin, &[])
+    }
+
+    /// Server with the optional credit module enabled (--credit).
+    fn start_credit(admin_pin: Option<&str>) -> Server {
+        Self::start_args(admin_pin, &["--credit"])
+    }
+
+    fn start_args(admin_pin: Option<&str>, extra_args: &[&str]) -> Server {
         let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
         command
             .args(["--ephemeral", "--bind", "127.0.0.1", "--port", "0"])
+            .args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         // Scrub every env var the binary reads, so a developer/CI
@@ -49,6 +59,7 @@ impl Server {
             "HTTP_ADMIN",
             "MDNS_NAME",
             "NO_MDNS",
+            "CREDIT_ENABLED",
         ] {
             command.env_remove(key);
         }
@@ -1028,7 +1039,7 @@ fn admin_pin_gates_mutations() {
 #[test]
 fn credit_ledger_end_to_end() {
     // Credit is admin-only: page redirects, API 401s without a session.
-    let pinned = Server::start(Some("4242"));
+    let pinned = Server::start_credit(Some("4242"));
     for path in [
         "/api/credit",
         "/api/credit/players/1/statement.txt",
@@ -1043,7 +1054,8 @@ fn credit_ledger_end_to_end() {
     assert!(headers["location"].ends_with("/admin/login"));
     drop(pinned);
 
-    let server = Server::start(None);
+    let server = Server::start_credit(None);
+    assert_eq!(server.get("/api/features")["credit"], true);
     let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
     let (ann, ben, cat, dan) = (players[0], players[1], players[2], players[3]);
     let txn = |pid: i64, body: Value| {
@@ -1241,7 +1253,7 @@ DATE/TIME               DESCRIPTION         WITHDRAWLS      DEPOSITS            
     assert_eq!(status, 200);
     let archive: Value = serde_json::from_slice(&body).unwrap();
     assert!(archive["credit"]["transactions"].as_array().unwrap().len() >= 8);
-    let dest = Server::start(None);
+    let dest = Server::start_credit(None);
     let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive.clone()));
     assert_eq!(status, 200, "{report}");
     assert!(report["credit_transactions"]["added"].as_u64().unwrap() >= 8);
@@ -1256,6 +1268,81 @@ DATE/TIME               DESCRIPTION         WITHDRAWLS      DEPOSITS            
         report["credit_transactions"]["added"], 0,
         "re-import dedupes"
     );
+}
+
+#[test]
+fn credit_module_disabled_by_default() {
+    // No --credit: the module is invisible and inert.
+    let server = Server::start(None);
+    assert_eq!(server.get("/api/features")["credit"], false);
+    for path in [
+        "/api/credit",
+        "/api/credit/settings",
+        "/api/credit/statements.txt",
+        "/api/credit/players/1",
+        "/api/credit/players/1/statement.txt",
+        "/api/tournaments/1/credit",
+        "/admin/credit",
+    ] {
+        let (status, _, _) = server.raw("GET", path, None, "application/json");
+        assert_eq!(status, 404, "GET {path} with credit disabled");
+    }
+    let (status, _) = server.json(
+        "POST",
+        "/api/credit/players/1/transactions",
+        Some(json!({"kind": "borrow", "amount_cents": 1000})),
+    );
+    assert_eq!(status, 404, "credit mutation with module disabled");
+
+    // Export omits credit entirely.
+    let players = server.add_players(&["Ann"]);
+    let _ = players;
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        archive.get("credit").is_none(),
+        "export must omit credit while disabled: {archive}"
+    );
+
+    // Importing a file that carries credit data skips the ledger
+    // cleanly (rest of the file still lands) and says so.
+    let mut with_credit = archive.clone();
+    with_credit["credit"] = json!({
+        "settings": {},
+        "accounts": [],
+        "transactions": [{
+            "id": 1, "player_id": archive["players"][0]["id"],
+            "kind": "borrow", "amount_cents": -5000, "note": "",
+            "created_at": 1700000000, "recorded_at": 1700000000
+        }]
+    });
+    let (status, report) = server.json("POST", "/api/data/import?apply=true", Some(with_credit));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["credit_transactions"]["added"], 0);
+    assert!(
+        report["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap_or("").contains("credit module disabled")),
+        "import report names the skipped credit data: {report}"
+    );
+    // Still nothing credit-shaped afterwards.
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let after: Value = serde_json::from_slice(&body).unwrap();
+    assert!(after.get("credit").is_none());
 }
 
 #[test]

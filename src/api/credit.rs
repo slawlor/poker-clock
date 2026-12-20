@@ -1,9 +1,37 @@
 //! Admin-only host credit ledger API. Every route here is mounted
 //! behind the admin middleware in main; nothing credit-related is
-//! served on public/clock routes.
+//! served on public/clock routes. The whole module is optional
+//! (--credit / CREDIT_ENABLED, off by default): `require_enabled`
+//! 404s every credit route while it is disabled.
 
 use super::*;
 use crate::credit::{self, CreditSettings, CreditTxn};
+
+/// Optional-module guard, layered outside auth/CSRF in main: with
+/// the credit module disabled, credit API routes and the admin
+/// credit page return a plain 404 (indistinguishable from a route
+/// that does not exist), and no handler ever runs. Non-credit
+/// paths pass through untouched.
+pub async fn require_enabled(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = request.uri().path();
+    let is_credit = path == "/admin/credit"
+        || path == "/api/credit"
+        || path.starts_with("/api/credit/")
+        || (path.starts_with("/api/tournaments/") && path.ends_with("/credit"));
+    if is_credit && !state.credit_enabled {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(json!({"error": "not found"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
 
 pub fn load_settings(conn: &Connection) -> Result<CreditSettings, ApiError> {
     let raw: Option<String> = conn

@@ -62,6 +62,12 @@ fn check_len(value: &str, max: usize, what: &str) -> Result<(), ApiError> {
 
 // ---------------------------------------------------------------------------
 
+/// GET /api/features — optional-module switches for the frontend
+/// (same pattern as /api/tls). Public booleans only, no data.
+pub async fn features(State(state): State<AppState>) -> ApiResult {
+    Ok(Json(json!({ "credit": state.credit_enabled })))
+}
+
 pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
     let conn = state.lock_db();
     let tournaments = db::list_tournaments(&conn).map_err(internal)?;
