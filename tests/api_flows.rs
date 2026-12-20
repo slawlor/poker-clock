@@ -39,7 +39,14 @@ impl Server {
     fn start_args(admin_pin: Option<&str>, extra_args: &[&str]) -> Server {
         let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
         command
-            .args(["--ephemeral", "--bind", "127.0.0.1", "--port", "0"])
+            .args([
+                "--no-config",
+                "--ephemeral",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ])
             .args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -60,6 +67,12 @@ impl Server {
             "MDNS_NAME",
             "NO_MDNS",
             "CREDIT_ENABLED",
+            "POKER_CLOCK_CONFIG",
+            "MDNS_ENABLED",
+            "LOG_LEVEL",
+            "LOG_FILE",
+            "LOG_FORMAT",
+            "RUST_LOG",
         ] {
             command.env_remove(key);
         }
@@ -1564,10 +1577,18 @@ impl Drop for TlsServer {
 fn spawn_tls(extra_args: &[&str]) -> TlsServer {
     let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
     command
-        .args(["--ephemeral", "--bind", "127.0.0.1", "--port", "0", "--tls"])
+        .args([
+            "--no-config",
+            "--ephemeral",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--tls",
+        ])
         .args(extra_args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     for key in [
         "ADMIN_PIN",
         "PORT",
@@ -1581,27 +1602,47 @@ fn spawn_tls(extra_args: &[&str]) -> TlsServer {
         "HTTP_ADMIN",
         "MDNS_NAME",
         "NO_MDNS",
+        "LOG_LEVEL",
+        "LOG_FILE",
+        "LOG_FORMAT",
+        "RUST_LOG",
     ] {
         command.env_remove(key);
     }
     let mut child = command.spawn().expect("spawn poker-clock --tls");
-    let stdout = child.stdout.take().expect("stdout piped");
-    let mut lines = BufReader::new(stdout).lines();
+    // The listening line is stdout (contract); the rest of the
+    // startup banner, fingerprint included, logs to stderr.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    for stream in [
+        Box::new(child.stdout.take().expect("stdout piped")) as Box<dyn Read + Send>,
+        Box::new(child.stderr.take().expect("stderr piped")) as Box<dyn Read + Send>,
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
     let mut https_port = None;
     let mut fingerprint = None;
-    for line in lines.by_ref() {
-        let line = line.expect("startup line");
+    for line in rx {
         if let Some(rest) = line.split("127.0.0.1:").nth(1) {
             if https_port.is_none() {
                 https_port = rest.split_whitespace().next().and_then(|p| p.parse().ok());
             }
         }
-        if let Some(fp) = line.strip_prefix("  SHA-256 fingerprint: ") {
+        if let Some((_, fp)) = line.split_once("SHA-256 fingerprint: ") {
             fingerprint = Some(fp.trim().to_string());
+        }
+        if https_port.is_some() && fingerprint.is_some() {
             break;
         }
     }
-    std::thread::spawn(move || for _ in lines {});
     let server = TlsServer {
         child,
         https_port: https_port.expect("https port in startup output"),
@@ -2497,7 +2538,14 @@ fn websocket_broadcasts_are_isolated_per_tournament() {
 fn spawn_mdns(extra_args: &[&str]) -> (Child, u16, Vec<String>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
     command
-        .args(["--ephemeral", "--bind", "0.0.0.0", "--port", "0"])
+        .args([
+            "--no-config",
+            "--ephemeral",
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            "0",
+        ])
         .args(extra_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

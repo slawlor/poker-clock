@@ -5,11 +5,14 @@
 
 mod api;
 mod auth;
+mod config;
 mod credit;
 mod db;
 mod limits;
+mod logging;
 mod mdns;
 mod money;
+mod ops;
 mod pages;
 mod state;
 mod structure;
@@ -17,25 +20,165 @@ mod tls;
 
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use config::{Loaded, LogFormat, LogLevel, Overrides, Settings};
 use state::AppState;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
+/// Poker tournament clock. With no subcommand this serves exactly as
+/// it always has (`poker-clock --port 8080`); `run` is the one-time
+/// game-night mode, `config`/`backup`/`restore`/`healthcheck` are
+/// ops helpers. Settings come from flags > env > TOML config file >
+/// defaults (see `poker-clock config path`).
 #[derive(Parser)]
 #[command(version, about)]
-struct Args {
+struct Cli {
+    #[command(flatten)]
+    serve: ServeArgs,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Persistent server (the default; same as no subcommand).
+    Serve(ServeArgs),
+    /// One-time foreground game night: persistent per-user database,
+    /// port fallback if busy, QR code + browser open, TLS off unless
+    /// configured or flagged.
+    Run(RunArgs),
+    /// Inspect or create the TOML config file.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Consistent backup bundle (database + secret + TLS dir).
+    Backup(BackupArgs),
+    /// Restore a backup bundle (refuses while a server holds the DB).
+    Restore(RestoreArgs),
+    /// Check a running instance's /health endpoint (exit 0 = healthy).
+    Healthcheck(HealthcheckArgs),
+    /// Print version and exit.
+    Version,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Write a commented example config (refuses to overwrite
+    /// without --force).
+    Init {
+        /// Where to write (default: the per-user config location;
+        /// with --service, the system/service location).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Use the system/service config + state locations.
+        #[arg(long)]
+        service: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Parse and validate the config that would be loaded.
+    Check {
+        #[arg(long, env = "POKER_CLOCK_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        no_config: bool,
+    },
+    /// Print which config file would be loaded.
+    Path {
+        #[arg(long, env = "POKER_CLOCK_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        no_config: bool,
+    },
+}
+
+#[derive(clap::Args, Clone)]
+struct RunArgs {
+    #[command(flatten)]
+    serve: ServeArgs,
+    /// Do not print the terminal QR code.
+    #[arg(long)]
+    no_qr: bool,
+    /// Do not open the admin page in the default browser.
+    #[arg(long)]
+    no_open: bool,
+}
+
+#[derive(clap::Args, Clone)]
+struct BackupArgs {
+    /// Backup bundle directory to create (default:
+    /// ./poker-clock-backup-<timestamp>).
+    path: Option<PathBuf>,
+    #[command(flatten)]
+    locate: LocateArgs,
+}
+
+#[derive(clap::Args, Clone)]
+struct RestoreArgs {
+    /// Backup bundle directory created by `backup`.
+    path: PathBuf,
+    /// Overwrite an existing database.
+    #[arg(long)]
+    force: bool,
+    #[command(flatten)]
+    locate: LocateArgs,
+}
+
+#[derive(clap::Args, Clone)]
+struct HealthcheckArgs {
+    /// Full health URL to check (default: derived from config/flags,
+    /// http://127.0.0.1:<port>/health).
+    #[arg(long)]
+    url: Option<String>,
+    #[command(flatten)]
+    locate: LocateArgs,
+}
+
+/// Config/database location flags shared by the ops subcommands.
+#[derive(clap::Args, Clone)]
+struct LocateArgs {
+    /// TOML config file to load (default: discovered; see
+    /// `config path`).
+    #[arg(long, env = "POKER_CLOCK_CONFIG")]
+    config: Option<PathBuf>,
+    /// Do not load any config file.
+    #[arg(long)]
+    no_config: bool,
+    /// SQLite file (overrides config/env).
+    #[arg(long, env = "DATABASE_PATH",
+          value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    database_path: Option<String>,
+    /// Port for healthcheck URL derivation.
+    #[arg(short, long, env = "PORT")]
+    port: Option<u16>,
+}
+
+#[derive(clap::Args, Clone)]
+struct ServeArgs {
+    /// TOML config file to load (default: discovered — ./poker-clock.toml,
+    /// then the per-user, then the system config location).
+    #[arg(long, env = "POKER_CLOCK_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Do not load any config file; flags/env/defaults only.
+    #[arg(long, conflicts_with = "config")]
+    no_config: bool,
+
     /// Network interface to listen on.
-    #[arg(long, env = "BIND_ADDRESS", default_value = "0.0.0.0")]
-    bind: IpAddr,
+    #[arg(long, env = "BIND_ADDRESS")]
+    bind: Option<IpAddr>,
 
     /// HTTP and WebSocket port.
-    #[arg(short, long, env = "PORT", default_value_t = 3000)]
-    port: u16,
+    #[arg(short, long, env = "PORT")]
+    port: Option<u16>,
 
     /// SQLite file. The containing directory must be writable.
-    #[arg(long, env="DATABASE_PATH", default_value="./poker-clock.db", value_parser=clap::builder::NonEmptyStringValueParser::new())]
-    database_path: String,
+    #[arg(long, env = "DATABASE_PATH",
+          value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    database_path: Option<String>,
 
     /// Use in-memory SQLite and discard all data on exit.
     #[arg(long, conflicts_with = "database_path")]
@@ -48,16 +191,22 @@ struct Args {
     /// Serve HTTPS instead of HTTP. Without --tls-cert/--tls-key a
     /// self-signed certificate is generated on first run and reused.
     /// Needed for the PWA install prompt on a LAN (secure context).
-    #[arg(long, env = "TLS")]
-    tls: bool,
+    #[arg(long, env = "TLS", num_args = 0..=1, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new(),
+          conflicts_with = "no_tls")]
+    tls: Option<bool>,
+
+    /// Do not serve HTTPS (overrides config/env).
+    #[arg(long = "no-tls")]
+    no_tls: bool,
 
     /// TLS certificate PEM file (bring your own, e.g. mkcert).
-    /// Implies --tls; requires --tls-key.
-    #[arg(long, env = "TLS_CERT", requires = "tls_key")]
+    /// Implies --tls; requires --tls-key (either may come from config).
+    #[arg(long, env = "TLS_CERT")]
     tls_cert: Option<PathBuf>,
 
     /// TLS private key PEM file. Implies --tls; requires --tls-cert.
-    #[arg(long, env = "TLS_KEY", requires = "tls_cert")]
+    #[arg(long, env = "TLS_KEY")]
     tls_key: Option<PathBuf>,
 
     /// Directory holding the generated self-signed cert.pem/key.pem.
@@ -75,8 +224,8 @@ struct Args {
     /// phones use HTTPS. The HTTP listener is public/read-only
     /// (clock, dashboard, standings) unless --http-admin is given.
     /// 0 disables the HTTP listener.
-    #[arg(long, env = "HTTP_PORT", default_value_t = 3001)]
-    http_port: u16,
+    #[arg(long, env = "HTTP_PORT")]
+    http_port: Option<u16>,
 
     /// Also allow admin pages, login and mutations on the plain-HTTP
     /// listener. Off by default with --tls: the admin PIN and session
@@ -84,21 +233,36 @@ struct Args {
     /// is valid on the HTTPS side too. Only enable on a network you
     /// fully trust. (Without --tls, HTTP is the only listener and
     /// admin works there as before.)
-    #[arg(long, env = "HTTP_ADMIN")]
-    http_admin: bool,
+    #[arg(long, env = "HTTP_ADMIN", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new(),
+          conflicts_with = "no_http_admin")]
+    http_admin: Option<bool>,
+
+    /// Do not allow admin on the plain-HTTP listener (overrides config).
+    #[arg(long = "no-http-admin")]
+    no_http_admin: bool,
 
     /// mDNS/Bonjour host name to advertise on the LAN, so devices
     /// can use e.g. https://pokerclock.local:3000 instead of a LAN
     /// IP. Best effort: if multicast is blocked, startup continues
     /// and the IP URLs still work. A single label; ".local" is
     /// added for you.
-    #[arg(long, env = "MDNS_NAME", default_value = mdns::DEFAULT_NAME,
-          value_parser = mdns::parse_name)]
-    mdns_name: String,
+    #[arg(long, env = "MDNS_NAME", value_parser = mdns::parse_name)]
+    mdns_name: Option<String>,
+
+    /// Advertise an mDNS/Bonjour name (the default; overrides config).
+    #[arg(long, env = "MDNS_ENABLED", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new(),
+          conflicts_with = "no_mdns")]
+    mdns: Option<bool>,
 
     /// Do not advertise an mDNS/Bonjour name.
-    #[arg(long, env = "NO_MDNS")]
-    no_mdns: bool,
+    #[arg(long, env = "NO_MDNS", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    no_mdns: Option<bool>,
 
     /// Enable the optional host credit ledger module (player bank:
     /// deposits, borrowing, repayments, statements). Off by
@@ -106,13 +270,123 @@ struct Args {
     /// routes return 404, the admin UI hides credit entirely, and
     /// exports omit credit data (existing credit tables and data
     /// are left untouched, so re-enabling restores them).
-    #[arg(long, env = "CREDIT_ENABLED",
-          value_parser = clap::builder::BoolishValueParser::new())]
-    credit: bool,
+    #[arg(long, env = "CREDIT_ENABLED", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new(),
+          conflicts_with = "no_credit")]
+    credit: Option<bool>,
+
+    /// Disable the host credit ledger module (overrides config/env).
+    #[arg(long = "no-credit")]
+    no_credit: bool,
+
+    /// Log level: error, warn, info, debug or trace. Logs go to
+    /// stderr (plus the log file, if set); CLI output stays stdout.
+    #[arg(long, env = "LOG_LEVEL", value_parser = LogLevel::parse)]
+    log_level: Option<LogLevel>,
+
+    /// RUST_LOG-style filter directives (e.g.
+    /// "poker_clock=debug,mdns_sd=warn"); overrides --log-level
+    /// and [logging] level/filter.
+    #[arg(long, env = "RUST_LOG")]
+    log_filter: Option<String>,
+
+    /// Log format: text or json.
+    #[arg(long, env = "LOG_FORMAT", value_parser = LogFormat::parse)]
+    log_format: Option<LogFormat>,
+
+    /// Also append log lines to this file (parent directories are
+    /// created; append-only, no built-in rotation).
+    #[arg(long, env = "LOG_FILE")]
+    log_file: Option<PathBuf>,
+}
+
+impl ServeArgs {
+    fn overrides(&self) -> Overrides {
+        Overrides {
+            bind: self.bind,
+            port: self.port,
+            database_path: self.database_path.clone(),
+            admin_pin: self.admin_pin.clone(),
+            tls: if self.no_tls { Some(false) } else { self.tls },
+            tls_cert: self.tls_cert.clone(),
+            tls_key: self.tls_key.clone(),
+            tls_dir: self.tls_dir.clone(),
+            http_port: self.http_port,
+            http_admin: if self.no_http_admin {
+                Some(false)
+            } else {
+                self.http_admin
+            },
+            mdns_enabled: match (self.mdns, self.no_mdns) {
+                (_, Some(true)) => Some(false),
+                (Some(v), _) => Some(v),
+                (_, Some(false)) => Some(true),
+                (None, None) => None,
+            },
+            mdns_name: self.mdns_name.clone(),
+            credit: if self.no_credit {
+                Some(false)
+            } else {
+                self.credit
+            },
+            log_level: self.log_level,
+            log_file: self.log_file.clone(),
+            log_format: self.log_format,
+            log_filter: self.log_filter.clone(),
+        }
+    }
+
+    fn load(&self) -> anyhow::Result<Loaded> {
+        load_settings(self.config.clone(), self.no_config, &self.overrides())
+    }
+}
+
+fn env_lookup(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+fn load_settings(
+    explicit: Option<PathBuf>,
+    no_config: bool,
+    overrides: &Overrides,
+) -> anyhow::Result<Loaded> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let source =
+        config::resolve_source(explicit, no_config, config::current_os(), &env_lookup, &cwd)
+            .map_err(anyhow::Error::msg)?;
+    config::load(source, overrides).map_err(anyhow::Error::msg)
+}
+
+fn locate_settings(locate: &LocateArgs) -> anyhow::Result<Loaded> {
+    let overrides = Overrides {
+        database_path: locate.database_path.clone(),
+        port: locate.port,
+        ..Default::default()
+    };
+    load_settings(locate.config.clone(), locate.no_config, &overrides)
+}
+
+fn print_config_banner(loaded: &Loaded) {
+    match loaded.source.path() {
+        Some(path) => {
+            if loaded.overridden > 0 {
+                tracing::info!(
+                    "config: {} ({} key{} overridden by env/flags)",
+                    path.display(),
+                    loaded.overridden,
+                    if loaded.overridden == 1 { "" } else { "s" }
+                );
+            } else {
+                tracing::info!("config: {}", path.display());
+            }
+        }
+        None => tracing::info!("config: none (flags/env/defaults)"),
+    }
 }
 
 /// Take the advisory single-instance lock next to the database file.
-fn acquire_instance_lock(database_path: &str) -> anyhow::Result<std::fs::File> {
+pub(crate) fn acquire_instance_lock(database_path: &str) -> anyhow::Result<std::fs::File> {
     let lock_path = format!("{database_path}.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -186,14 +460,16 @@ fn register_mdns(
         return None;
     }
     if bind.is_loopback() {
-        println!("  mDNS: skipped (bound to loopback; {name}.local would not reach this server)");
+        tracing::info!(
+            "  mDNS: skipped (bound to loopback; {name}.local would not reach this server)"
+        );
         return None;
     }
     match mdns::start(name, bind, services) {
         Ok(advertiser) => Some(advertiser),
         Err(err) => {
-            eprintln!(
-                "warning: mDNS registration failed ({err});                  use the IP URLs above (--no-mdns silences this)"
+            tracing::warn!(
+                "mDNS registration failed ({err});                  use the IP URLs above (--no-mdns silences this)"
             );
             None
         }
@@ -224,19 +500,168 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
-    let db_path = if args.ephemeral {
+    let cli = Cli::parse();
+    match cli.command {
+        None => serve(cli.serve, None).await,
+        Some(Command::Serve(args)) => serve(args, None).await,
+        Some(Command::Run(args)) => {
+            let run = RunOpts {
+                no_qr: args.no_qr,
+                no_open: args.no_open,
+            };
+            serve(args.serve, Some(run)).await
+        }
+        Some(Command::Config { action }) => match action {
+            ConfigAction::Init {
+                path,
+                service,
+                force,
+            } => ops::config_init(path, service, force),
+            ConfigAction::Check { config, no_config } => {
+                let loaded = load_settings(config, no_config, &Overrides::default())?;
+                ops::config_check(&loaded)
+            }
+            ConfigAction::Path { config, no_config } => ops::config_path(config, no_config),
+        },
+        Some(Command::Backup(args)) => {
+            let loaded = locate_settings(&args.locate)?;
+            ops::backup(&loaded.settings.database_path, args.path)
+        }
+        Some(Command::Restore(args)) => {
+            let loaded = locate_settings(&args.locate)?;
+            ops::restore(&args.path, &loaded.settings.database_path, args.force)
+        }
+        Some(Command::Healthcheck(args)) => {
+            let url = match args.url {
+                Some(url) => url,
+                None => {
+                    let loaded = locate_settings(&args.locate)?;
+                    format!("http://127.0.0.1:{}/health", loaded.settings.port)
+                }
+            };
+            if ops::healthcheck(&url)? {
+                println!("ok");
+                Ok(())
+            } else {
+                anyhow::bail!("unhealthy: {url} did not return HTTP 200")
+            }
+        }
+        Some(Command::Version) => {
+            println!("poker-clock {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+    }
+}
+
+struct RunOpts {
+    no_qr: bool,
+    no_open: bool,
+}
+
+/// Bind the main listener. `run` mode falls back to the next free
+/// port (unless --port pinned it); `serve` fails fast as before.
+fn bind_main(
+    settings: &Settings,
+    run: &Option<RunOpts>,
+    port_explicit: bool,
+) -> anyhow::Result<std::net::TcpListener> {
+    if run.is_some() && !port_explicit {
+        let mut last_err = None;
+        for offset in 0..20u16 {
+            let Some(port) = settings.port.checked_add(offset) else {
+                break;
+            };
+            match std::net::TcpListener::bind((settings.bind, port)) {
+                Ok(listener) => {
+                    if offset > 0 {
+                        tracing::info!("port {} was busy; using {port}", settings.port);
+                    }
+                    return Ok(listener);
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        anyhow::bail!(
+            "no free port in {}..={}: {}",
+            settings.port,
+            settings.port.saturating_add(19),
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        );
+    }
+    Ok(std::net::TcpListener::bind((settings.bind, settings.port))?)
+}
+
+/// Game-night banner extras: LAN URLs, QR code, browser open.
+fn run_banner(run: &Option<RunOpts>, scheme: &str, port: u16) {
+    let Some(run) = run else { return };
+    let lan = tls::lan_ips();
+    for ip in &lan {
+        println!("  dashboard:      {scheme}://{ip}:{port}/");
+        println!("  admin:          {scheme}://{ip}:{port}/admin");
+    }
+    let host = lan
+        .first()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "localhost".into());
+    let admin_url = format!("{scheme}://{host}:{port}/admin");
+    if !run.no_qr {
+        ops::print_qr(&admin_url);
+    }
+    if !run.no_open {
+        let url = format!("{scheme}://localhost:{port}/admin");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            ops::open_browser(&url);
+        });
+    }
+    println!("press Ctrl-C to stop");
+}
+
+async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
+    let ephemeral = args.ephemeral;
+    let tls_regenerate = args.tls_regenerate;
+    let mut loaded = args.load()?;
+    if !loaded.errors.is_empty() {
+        for error in &loaded.errors {
+            eprintln!("error: {error}");
+        }
+        anyhow::bail!(
+            "{} config error(s); run `poker-clock config check`",
+            loaded.errors.len()
+        );
+    }
+    // `run` defaults: persistent per-user database (never ephemeral
+    // by default — that would silently eat results).
+    if run.is_some() && !ephemeral && !loaded.database_explicit {
+        if let Some(state_dir) = config::user_state_dir(config::current_os(), &env_lookup) {
+            std::fs::create_dir_all(&state_dir)?;
+            loaded.settings.database_path = state_dir
+                .join("poker-clock.db")
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    let settings = loaded.settings.clone();
+    logging::init(&settings)?;
+    // The listening line stays plain stdout (first-line contract
+    // scripts parse); everything else logs to stderr via tracing.
+    for warning in &loaded.warnings {
+        tracing::warn!("{warning}");
+    }
+    let db_path_owned;
+    let db_path = if ephemeral {
         ":memory:"
     } else {
-        &args.database_path
+        db_path_owned = settings.database_path.clone();
+        &db_path_owned
     };
-    let tls_enabled = args.tls || args.tls_cert.is_some();
+    let tls_enabled = settings.tls || settings.tls_cert.is_some();
     let tls_setup = if tls_enabled {
-        let dir = args.tls_dir.clone().unwrap_or_else(|| {
-            if args.ephemeral {
+        let dir = settings.tls_dir.clone().unwrap_or_else(|| {
+            if ephemeral {
                 PathBuf::from("./poker-clock-tls")
             } else {
-                PathBuf::from(&args.database_path)
+                PathBuf::from(&settings.database_path)
                     .parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
                     .map(|parent| parent.join("tls"))
@@ -246,11 +671,11 @@ async fn main() -> anyhow::Result<()> {
         Some(
             tls::setup(
                 &dir,
-                args.tls_cert.clone(),
-                args.tls_key.clone(),
-                args.tls_regenerate,
-                args.bind,
-                &mdns_cert_names(&args.mdns_name, args.no_mdns),
+                settings.tls_cert.clone(),
+                settings.tls_key.clone(),
+                tls_regenerate,
+                settings.bind,
+                &mdns_cert_names(&settings.mdns_name, !settings.mdns_enabled),
             )
             .await?,
         )
@@ -262,20 +687,21 @@ async fn main() -> anyhow::Result<()> {
     // two clock engines with only per-process mutexes between them.
     // The advisory lock is held for the life of the process and
     // released by the OS on exit (including kill -9).
-    let _instance_lock = if args.ephemeral {
+    let _instance_lock = if ephemeral {
         None
     } else {
-        Some(acquire_instance_lock(&args.database_path)?)
+        Some(acquire_instance_lock(&settings.database_path)?)
     };
-    let conn = db::open_with_credit(db_path, args.credit)?;
+    let conn = db::open_with_credit(db_path, settings.credit)?;
 
     // Admin sessions (tower-sessions) in the same SQLite file, so
     // logins survive restarts. Ephemeral mode gets its own in-memory
     // store. Expired rows are swept hourly.
-    let session_conn = if args.ephemeral {
+    let session_conn = if ephemeral {
         tower_sessions_rusqlite_store::tokio_rusqlite::Connection::open_in_memory().await?
     } else {
-        tower_sessions_rusqlite_store::tokio_rusqlite::Connection::open(&args.database_path).await?
+        tower_sessions_rusqlite_store::tokio_rusqlite::Connection::open(&settings.database_path)
+            .await?
     };
     // Same busy_timeout as the main connection: a session write
     // colliding with an import/clock write must wait, not fail.
@@ -284,9 +710,9 @@ async fn main() -> anyhow::Result<()> {
         .await??;
     let session_store = tower_sessions_rusqlite_store::RusqliteStore::new(session_conn);
     session_store.migrate().await?;
-    if !args.ephemeral {
+    if !ephemeral {
         // The session store may have (re)created WAL/SHM sidecars.
-        db::tighten_permissions(&args.database_path);
+        db::tighten_permissions(&settings.database_path);
     }
 
     // PIN epoch + verifier (see auth.rs): the verifier is HMACed
@@ -294,18 +720,21 @@ async fn main() -> anyhow::Result<()> {
     // rotates the epoch and deletes stored sessions — which is why
     // this loads after the session store has migrated.
     let secret = auth::server_secret(db_path)?;
-    let admin_auth =
-        auth::AdminAuth::load(&conn, args.admin_pin.filter(|pin| !pin.is_empty()), &secret)?;
+    let admin_auth = auth::AdminAuth::load(
+        &conn,
+        settings.admin_pin.clone().filter(|pin| !pin.is_empty()),
+        &secret,
+    )?;
     let app_state = AppState::builder()
         .db(conn)
-        .maybe_db_path(if args.ephemeral {
+        .maybe_db_path(if ephemeral {
             None
         } else {
-            Some(args.database_path.clone())
+            Some(settings.database_path.clone())
         })
         .auth(std::sync::Arc::new(admin_auth))
         .maybe_tls(tls_setup.as_ref().map(|setup| setup.info.clone()))
-        .credit_enabled(args.credit)
+        .credit_enabled(settings.credit)
         .build();
     {
         let store = session_store.clone();
@@ -538,25 +967,26 @@ async fn main() -> anyhow::Result<()> {
         .with_state(app_state);
 
     if let Some(setup) = tls_setup {
-        let listener = std::net::TcpListener::bind((args.bind, args.port))?;
+        let listener = bind_main(&settings, &run, loaded.port_explicit)?;
         let addr = listener.local_addr()?;
         let port = addr.port();
         println!("poker-clock listening on https://{addr}  (db: {db_path})");
-        if args.credit {
-            println!("  host credit module: enabled (--credit)");
+        print_config_banner(&loaded);
+        if settings.credit {
+            tracing::info!("  host credit module: enabled (--credit)");
         }
         for ip in tls::lan_ips() {
-            println!("  phones (installable app): https://{ip}:{port}/");
-            if args.http_port != 0 {
-                println!(
+            tracing::info!("  phones (installable app): https://{ip}:{port}/");
+            if settings.http_port != 0 {
+                tracing::info!(
                     "  TV displays (plain HTTP): http://{ip}:{}/clock/<tournament-id>",
-                    args.http_port
+                    settings.http_port
                 );
             }
         }
-        println!("  clock display:  https://<this-machine>:{port}/clock/<tournament-id>");
-        println!("  admin:          https://<this-machine>:{port}/admin");
-        println!(
+        tracing::info!("  clock display:  https://<this-machine>:{port}/clock/<tournament-id>");
+        tracing::info!("  admin:          https://<this-machine>:{port}/admin");
+        tracing::info!(
             "  certificate:    {} ({})",
             setup.cert_path.display(),
             if setup.info.generated {
@@ -565,35 +995,35 @@ async fn main() -> anyhow::Result<()> {
                 "provided"
             }
         );
-        println!("  SHA-256 fingerprint: {}", setup.info.fingerprint);
+        tracing::info!("  SHA-256 fingerprint: {}", setup.info.fingerprint);
         if setup.info.generated {
-            println!("  Devices warn until they trust it once: Admin -> HTTPS has");
-            println!("  the certificate download and per-device instructions.");
+            tracing::info!("  Devices warn until they trust it once: Admin -> HTTPS has");
+            tracing::info!("  the certificate download and per-device instructions.");
         }
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let mut http_bound_port = None;
-        if args.http_port != 0 {
+        if settings.http_port != 0 {
             // Dual publish: plain HTTP for TV browsers that can't
             // handle self-signed warnings. No redirect — TVs must
             // reach HTTP directly. By default the HTTP side is
             // public/read-only: admin, login and mutations are
             // HTTPS-only so the PIN and session cookie never cross
             // the LAN in cleartext (--http-admin opts back in).
-            match tokio::net::TcpListener::bind((args.bind, args.http_port)).await {
+            match tokio::net::TcpListener::bind((settings.bind, settings.http_port)).await {
                 Ok(http_listener) => {
                     let http_addr = http_listener.local_addr()?;
                     http_bound_port = Some(http_addr.port());
-                    if args.http_admin {
-                        println!(
+                    if settings.http_admin {
+                        tracing::info!(
                             "  also serving plain HTTP on http://{http_addr} (TV displays + admin)"
                         );
-                        eprintln!(
-                            "warning: --http-admin allows admin login over plain HTTP; \
+                        tracing::warn!(
+                            "--http-admin allows admin login over plain HTTP; \
                              the PIN and session cookie cross the network in cleartext \
                              and a sniffed session is valid on HTTPS too"
                         );
                     } else {
-                        println!(
+                        tracing::info!(
                             "  also serving plain HTTP on http://{http_addr} \
                              (TV displays, public/read-only; admin is HTTPS-only)"
                         );
@@ -605,7 +1035,7 @@ async fn main() -> anyhow::Result<()> {
                         .clone()
                         .layer(auth::session_layer(session_store.clone(), false))
                         .layer(axum::middleware::from_fn_with_state(
-                            (port, !args.http_admin),
+                            (port, !settings.http_admin),
                             auth::http_public_only_guard,
                         ))
                         .into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -617,15 +1047,15 @@ async fn main() -> anyhow::Result<()> {
                             })
                             .await;
                         if let Err(err) = served {
-                            eprintln!("warning: HTTP listener stopped: {err}");
+                            tracing::warn!("HTTP listener stopped: {err}");
                         }
                     });
                 }
                 Err(err) => {
-                    eprintln!(
-                        "warning: could not bind HTTP port {} ({err}); \
+                    tracing::warn!(
+                        "could not bind HTTP port {} ({err}); \
                          HTTPS only — TV displays unavailable",
-                        args.http_port
+                        settings.http_port
                     );
                 }
             }
@@ -638,14 +1068,20 @@ async fn main() -> anyhow::Result<()> {
                 port: http_port,
             });
         }
-        let advertiser = register_mdns(&args.mdns_name, args.no_mdns, args.bind, &services);
+        run_banner(&run, "https", port);
+        let advertiser = register_mdns(
+            &settings.mdns_name,
+            !settings.mdns_enabled,
+            settings.bind,
+            &services,
+        );
         if let Some(advertiser) = &advertiser {
-            println!(
+            tracing::info!(
                 "  phones (installable app): https://{}:{port}/",
                 advertiser.hostname
             );
             if let Some(http_port) = http_bound_port {
-                println!(
+                tracing::info!(
                     "  TV displays (plain HTTP): http://{}:{http_port}/clock/<tournament-id>",
                     advertiser.hostname
                 );
@@ -671,23 +1107,27 @@ async fn main() -> anyhow::Result<()> {
         }
         served?;
     } else {
-        let listener = tokio::net::TcpListener::bind((args.bind, args.port)).await?;
+        let std_listener = bind_main(&settings, &run, loaded.port_explicit)?;
+        std_listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(std_listener)?;
         let addr = listener.local_addr()?;
         let port = addr.port();
         println!("poker-clock listening on http://{addr}  (db: {db_path})");
-        if args.credit {
-            println!("  host credit module: enabled (--credit)");
+        print_config_banner(&loaded);
+        if settings.credit {
+            tracing::info!("  host credit module: enabled (--credit)");
         }
-        println!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
-        println!("  admin:          http://<this-machine>:{port}/admin");
+        tracing::info!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
+        tracing::info!("  admin:          http://<this-machine>:{port}/admin");
+        run_banner(&run, "http", port);
         let advertiser = register_mdns(
-            &args.mdns_name,
-            args.no_mdns,
-            args.bind,
+            &settings.mdns_name,
+            !settings.mdns_enabled,
+            settings.bind,
             &[mdns::AdvertisedService { tls: false, port }],
         );
         if let Some(advertiser) = &advertiser {
-            println!(
+            tracing::info!(
                 "  mDNS name:      http://{}:{port}/  (clock: /clock/<tournament-id>)",
                 advertiser.hostname
             );

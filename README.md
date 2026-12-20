@@ -225,35 +225,95 @@ Then open <http://localhost:3000>. On game night:
 - TV / big screen: `http://<host>:3000/clock/<tournament-id>`
 - Your phone: `http://<host>:3000/admin` → tournament → control room
 
-### Command-line options and environment variables
+### Command-line options, config file and subcommands
 
-Run `poker-clock --help` for all options. Command-line arguments take
-precedence over their corresponding environment variables.
+Run `poker-clock --help` for all options. Settings resolve with
+precedence **command-line flag > environment variable > config file >
+built-in default**. With no config file present, behaviour is exactly
+the flag/env-only behaviour.
 
 | Option | Environment variable | Default | Purpose |
 | --- | --- | --- | --- |
+| `--config` | `POKER_CLOCK_CONFIG` | discovered | TOML config file to load |
+| `--no-config` | — | Off | Do not load any config file |
 | `--bind` | `BIND_ADDRESS` | `0.0.0.0` | Listening address for HTTP and WebSockets |
 | `-p`, `--port` | `PORT` | `3000` | Listening port |
 | `--database-path` | `DATABASE_PATH` | `./poker-clock.db` | SQLite file in a writable directory |
 | `--ephemeral` | — | Off | In-memory SQLite for the lifetime of the process |
 | `--admin-pin` | `ADMIN_PIN` | Unset | PIN for the admin UI and protected API calls |
-| `--tls` | `TLS` | Off | Serve HTTPS with a generated self-signed certificate |
+| `--tls` / `--no-tls` | `TLS` | Off | Serve HTTPS with a generated self-signed certificate |
+| `--tls-cert` | `TLS_CERT` | Unset | Your own TLS certificate PEM (implies `--tls`; needs `--tls-key`) |
+| `--tls-key` | `TLS_KEY` | Unset | Your own TLS private key PEM (needs `--tls-cert`) |
+| `--tls-dir` | `TLS_DIR` | `tls/` next to the DB | Where the generated cert/key live |
+| `--tls-regenerate` | — | Off | Regenerate the self-signed certificate (devices must re-trust) |
 | `--http-port` | `HTTP_PORT` | `3001` | With `--tls`, plain-HTTP TV port (`0` disables) |
-| `--http-admin` | `HTTP_ADMIN` | Off | Allow admin over the plain-HTTP port (cleartext PIN/session) |
+| `--http-admin` / `--no-http-admin` | `HTTP_ADMIN` | Off | Allow admin over the plain-HTTP port (cleartext PIN/session) |
 | `--mdns-name` | `MDNS_NAME` | `pokerclock` | mDNS/Bonjour name to advertise (`<name>.local`) |
-| `--no-mdns` | `NO_MDNS` | Off | Do not advertise an mDNS/Bonjour name |
-| `--credit` | `CREDIT_ENABLED` | Off | Enable the optional host credit ledger module |
+| `--mdns` / `--no-mdns` | `MDNS_ENABLED` / `NO_MDNS` | On | Advertise an mDNS/Bonjour name |
+| `--credit` / `--no-credit` | `CREDIT_ENABLED` | Off | Enable the optional host credit ledger module |
+| `--log-level` | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
+| `--log-filter` | `RUST_LOG` | Unset | `RUST_LOG`-style filter directives; overrides log level |
+| `--log-format` | `LOG_FORMAT` | `text` | `text` or `json` log lines |
+| `--log-file` | `LOG_FILE` | Unset | Also append log lines to this file |
 
-Use either a database path or `--ephemeral`. Prefer `ADMIN_PIN` over a
-command-line PIN to keep it out of process listings.
+Boolean env vars accept the usual spellings (`1/true/yes/on`,
+`0/false/no/off`). Use either a database path or `--ephemeral`.
+Prefer `ADMIN_PIN` over a command-line PIN to keep it out of process
+listings.
 
 ```sh
 ./poker-clock --port 8080 --database-path /var/lib/poker-clock/game.db
 ./poker-clock --bind 127.0.0.1 --ephemeral
 ```
 
-No internet needed at runtime: the HTML/CSS/JS is embedded in the binary
-(vanilla JS, no CDN), so it works fine on an isolated LAN.
+**Config file.** TOML, every key optional, unknown keys are errors.
+Discovery order: `--config`/`POKER_CLOCK_CONFIG`, then
+`./poker-clock.toml`, then the per-user location
+(`$XDG_CONFIG_HOME/poker-clock/config.toml`,
+`~/Library/Application Support/Poker Clock/config.toml`, or
+`%APPDATA%\Poker Clock\config.toml`), then the system location
+(`/etc/poker-clock/config.toml`,
+`/Library/Application Support/Poker Clock/config.toml`, or
+`%ProgramData%\Poker Clock\config.toml`). The startup banner names
+the file used. Relative paths in the file resolve relative to the
+file's directory. See
+[`docs/poker-clock.example.toml`](docs/poker-clock.example.toml), or
+generate one:
+
+```sh
+./poker-clock config init            # commented example, per-user location
+./poker-clock config init --service  # system/service locations
+./poker-clock config check           # validate what would be loaded
+./poker-clock config path            # which file would be loaded
+```
+
+**Logging.** Diagnostics go to **stderr** (timestamped, level-gated;
+colours only on a terminal), so stdout stays clean for the listening
+line, `run`-mode URLs/QR code and subcommand output. Set the level
+with `--log-level`/`LOG_LEVEL` or `[logging] level`
+(`error|warn|info|debug|trace`), or use `RUST_LOG`-style directives
+for per-target control — `--log-filter`, the `RUST_LOG` env var, or
+`[logging] filter`, e.g. `RUST_LOG=poker_clock=debug,mdns_sd=warn`
+(flag/env beats config; a filter overrides the level).
+`[logging] format = "json"` (or `--log-format json`) emits JSON
+lines for log collectors. `[logging] file = "/path/pc.log"` (or
+`--log-file`) also appends to a file, creating parent directories;
+stderr stays on unless `[logging] stderr = false`. The file sink is
+append-only with no built-in rotation — let logrotate/newsyslog or
+your service manager's journal handle retention. A log file that
+cannot be opened fails startup, naming the path.
+
+**Subcommands.** Bare `poker-clock` (with or without flags) serves,
+exactly as before; `serve` is the same thing spelled out.
+
+| Command | Purpose |
+| --- | --- |
+| `poker-clock run` | One-time game night: persistent per-user database, next-free-port fallback, LAN URLs + terminal QR code, opens the admin page (`--no-qr` / `--no-open` to suppress). TLS off unless configured/flagged. |
+| `poker-clock config init\|check\|path` | Create/validate/locate the config file |
+| `poker-clock backup [dir]` | Consistent backup bundle (database + PIN secret + TLS dir); safe while serving |
+| `poker-clock restore <dir> [--force]` | Restore a bundle; refuses while a server holds the database |
+| `poker-clock healthcheck [--url …]` | Exit 0 if a running instance answers `/health` (for Docker/systemd) |
+| `poker-clock version` | Print version |
 
 ### Install as an app (PWA)
 
