@@ -14,6 +14,7 @@ mod mdns;
 mod money;
 mod ops;
 mod pages;
+mod service;
 mod state;
 mod structure;
 mod tls;
@@ -60,6 +61,12 @@ enum Command {
     Restore(RestoreArgs),
     /// Check a running instance's /health endpoint (exit 0 = healthy).
     Healthcheck(HealthcheckArgs),
+    /// Install/manage the OS service (systemd / launchd /
+    /// Windows Service) that runs `serve` at boot or login.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     /// Print version and exit.
     Version,
 }
@@ -93,6 +100,67 @@ enum ConfigAction {
         #[arg(long)]
         no_config: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Register the service (creating the platform config/data
+    /// directories if needed; an existing config is never
+    /// overwritten), enable it at boot/login, and start it.
+    /// Re-running upgrades the registration in place.
+    Install {
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Config file the service should use (default: the
+        /// platform service location; created if absent).
+        #[arg(long, env = "POKER_CLOCK_CONFIG")]
+        config: Option<PathBuf>,
+        /// Register and enable, but do not start now.
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Stop and deregister the service. Config, data and logs
+    /// are kept unless --purge is given.
+    Uninstall {
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Also delete the config file, database and logs.
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Start the installed service.
+    Start {
+        #[command(flatten)]
+        scope: ScopeArgs,
+    },
+    /// Stop the installed service (it stays installed and will
+    /// start again at boot/login).
+    Stop {
+        #[command(flatten)]
+        scope: ScopeArgs,
+    },
+    /// Show installed/running state and config/data/log
+    /// locations. Exit codes: 0 running, 3 installed but not
+    /// running, 4 not installed.
+    Status {
+        #[command(flatten)]
+        scope: ScopeArgs,
+    },
+}
+
+/// Which registration to manage. Default: per-user on
+/// Linux/macOS (systemd user unit / LaunchAgent, no admin
+/// rights, starts at login); system-wide on Windows (the only
+/// kind) and with --system elsewhere (systemd system unit /
+/// LaunchDaemon, starts at boot, needs sudo/Administrator).
+#[derive(clap::Args, Clone)]
+struct ScopeArgs {
+    /// System-wide service (needs sudo / Administrator).
+    #[arg(long, conflicts_with = "user")]
+    system: bool,
+    /// Per-user service (the default on Linux/macOS).
+    #[arg(long)]
+    user: bool,
 }
 
 #[derive(clap::Args, Clone)]
@@ -296,9 +364,15 @@ struct ServeArgs {
     log_format: Option<LogFormat>,
 
     /// Also append log lines to this file (parent directories are
-    /// created; append-only, no built-in rotation).
+    /// created; rotates at 10 MiB keeping 3 backups).
     #[arg(long, env = "LOG_FILE")]
     log_file: Option<PathBuf>,
+
+    /// Internal: run under the Windows Service Control Manager.
+    /// Set by `service install` in the service registration;
+    /// not for console use.
+    #[arg(long, hide = true)]
+    windows_service: bool,
 }
 
 impl ServeArgs {
@@ -396,7 +470,7 @@ pub(crate) fn acquire_instance_lock(database_path: &str) -> anyhow::Result<std::
     file.try_lock().map_err(|_| {
         anyhow::anyhow!(
             "another poker-clock instance is already using {database_path} \
-             (lock file {lock_path}); stop it first"
+             (lock file {lock_path}); if the service is installed it is probably running — check `poker-clock service status`, stop it with `poker-clock service stop`, or just use the running instance's URL"
         )
     })?;
     Ok(file)
@@ -476,7 +550,9 @@ fn register_mdns(
     }
 }
 
-/// Ctrl-C everywhere, plus SIGTERM on Unix (systemd/Docker stop).
+/// Ctrl-C everywhere, SIGTERM on Unix (systemd/launchd/Docker
+/// stop), plus an explicit request from the Windows SCM control
+/// handler (see service::request_shutdown).
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -495,21 +571,34 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+        _ = service::wait_shutdown() => {}
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    match run_cli() {
+        Ok(code) => std::process::ExitCode::from(code),
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Returns the process exit code (0 except `service status`,
+/// which is scriptable: 0 running, 3 installed-not-running,
+/// 4 not installed).
+fn run_cli() -> anyhow::Result<u8> {
     let cli = Cli::parse();
     match cli.command {
-        None => serve(cli.serve, None).await,
-        Some(Command::Serve(args)) => serve(args, None).await,
+        None => serve_entry(cli.serve, None),
+        Some(Command::Serve(args)) => serve_entry(args, None),
         Some(Command::Run(args)) => {
             let run = RunOpts {
                 no_qr: args.no_qr,
                 no_open: args.no_open,
             };
-            serve(args.serve, Some(run)).await
+            serve_entry(args.serve, Some(run))
         }
         Some(Command::Config { action }) => match action {
             ConfigAction::Init {
@@ -522,14 +611,15 @@ async fn main() -> anyhow::Result<()> {
                 ops::config_check(&loaded)
             }
             ConfigAction::Path { config, no_config } => ops::config_path(config, no_config),
-        },
+        }
+        .map(|()| 0),
         Some(Command::Backup(args)) => {
             let loaded = locate_settings(&args.locate)?;
-            ops::backup(&loaded.settings.database_path, args.path)
+            ops::backup(&loaded.settings.database_path, args.path).map(|()| 0)
         }
         Some(Command::Restore(args)) => {
             let loaded = locate_settings(&args.locate)?;
-            ops::restore(&args.path, &loaded.settings.database_path, args.force)
+            ops::restore(&args.path, &loaded.settings.database_path, args.force).map(|()| 0)
         }
         Some(Command::Healthcheck(args)) => {
             let url = match args.url {
@@ -541,18 +631,57 @@ async fn main() -> anyhow::Result<()> {
             };
             if ops::healthcheck(&url)? {
                 println!("ok");
-                Ok(())
+                Ok(0)
             } else {
                 anyhow::bail!("unhealthy: {url} did not return HTTP 200")
             }
         }
+        Some(Command::Service { action }) => match action {
+            ServiceAction::Install {
+                scope,
+                config,
+                no_start,
+            } => service::install(scope.system, scope.user, config, no_start).map(|()| 0),
+            ServiceAction::Uninstall { scope, purge } => {
+                service::uninstall(scope.system, scope.user, purge).map(|()| 0)
+            }
+            ServiceAction::Start { scope } => service::start(scope.system, scope.user).map(|()| 0),
+            ServiceAction::Stop { scope } => service::stop(scope.system, scope.user).map(|()| 0),
+            ServiceAction::Status { scope } => service::status(scope.system, scope.user),
+        },
         Some(Command::Version) => {
             println!("poker-clock {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            Ok(0)
         }
     }
 }
 
+/// Serve entry point: console (Ctrl-C/SIGTERM) normally, or under
+/// the Windows Service Control Manager when the registration
+/// passed `--windows-service`. The SCM path must own the thread
+/// that builds the tokio runtime, so the runtime is created here
+/// rather than by `#[tokio::main]`.
+fn serve_entry(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<u8> {
+    if args.windows_service {
+        #[cfg(windows)]
+        {
+            service::run_as_windows_service(Box::new(move || serve_blocking(args, run)))?;
+            return Ok(0);
+        }
+        #[cfg(not(windows))]
+        anyhow::bail!(
+            "--windows-service is only valid on Windows, when launched by the              Service Control Manager; use `poker-clock serve` in a console"
+        );
+    }
+    serve_blocking(args, run).map(|()| 0)
+}
+
+fn serve_blocking(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(args, run))
+}
 struct RunOpts {
     no_qr: bool,
     no_open: bool,
@@ -622,6 +751,14 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     let tls_regenerate = args.tls_regenerate;
     let mut loaded = args.load()?;
     if !loaded.errors.is_empty() {
+        // A service (Windows especially) may have no console:
+        // if a log file is configured, put the errors there too.
+        if loaded.settings.log_file.is_some() {
+            let _ = logging::init(&loaded.settings);
+            for error in &loaded.errors {
+                tracing::error!("config error: {error}");
+            }
+        }
         for error in &loaded.errors {
             eprintln!("error: {error}");
         }

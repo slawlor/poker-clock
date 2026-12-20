@@ -45,3 +45,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 [dev-dependencies]
 serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# Windows Service Control Manager protocol (dispatcher, control
+# handler, registration, failure actions). Hand-rolling the SCM
+# FFI would be unsafe and error-prone; this is the standard
+# maintained crate. Windows-only: other platforms never build it.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"

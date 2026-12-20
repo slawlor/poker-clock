@@ -666,6 +666,30 @@ fn toml_string(value: &str) -> String {
 /// The commented example written by `config init`, with the database
 /// path filled in for this platform/context.
 pub fn example_config(database_path: &Path) -> String {
+    example_config_with_log(database_path, None)
+}
+
+/// Example config for a service install. On platforms whose service
+/// manager gives the process no usable stderr (Windows) or only a
+/// plain redirect file (launchd), `log_file` is set for real and
+/// stderr logging is turned off, so the rotating file sink in
+/// logging.rs is the one log. On systemd `log_file` is `None` and
+/// stderr goes to the journal.
+pub fn example_config_with_log(database_path: &Path, log_file: Option<&Path>) -> String {
+    let (stderr_line, file_line) = match log_file {
+        Some(path) => (
+            "stderr = false            # service mode: the file below is the log".to_string(),
+            format!(
+                "file = {}  # rotating log file (10 MiB x 4; see README)",
+                toml_string(&path.to_string_lossy())
+            ),
+        ),
+        None => (
+            "# stderr = true           # set false to log only to the file below".to_string(),
+            "# file = \"/var/log/poker-clock.log\"  # also append logs here (--log-file / LOG_FILE);"
+                .to_string(),
+        ),
+    };
     format!(
         r#"# poker-clock configuration — every key is optional.
 # Precedence: command-line flag > environment variable > this file > default.
@@ -697,9 +721,10 @@ credit = false            # --credit / CREDIT_ENABLED (host credit ledger)
 level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL)
 # filter = "poker_clock=debug"  # RUST_LOG-style directives; overrides level
 # format = "text"         # text|json (--log-format / LOG_FORMAT)
-# stderr = true           # set false to log only to the file below
-# file = "/var/log/poker-clock.log"  # also append logs here (--log-file / LOG_FILE);
-                          # parent directories are created. Default: stderr only.
+{stderr_line}
+{file_line}
+                          # parent directories are created; the file rotates
+                          # at 10 MiB keeping 3 backups. Default: stderr only.
 "#,
         db = toml_string(&database_path.to_string_lossy())
     )
@@ -891,5 +916,28 @@ mod tests {
         );
         let (errors, _) = validate(&loaded.settings, loaded.source.path(), false);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn service_example_config_sets_rotating_log_file() {
+        let text = example_config_with_log(
+            Path::new("/var/lib/poker-clock/poker-clock.db"),
+            Some(Path::new("/var/log/poker-clock/poker-clock.log")),
+        );
+        let (_dir, path) = temp_config(&text);
+        let loaded = load(ConfigSource::Explicit(path), &Overrides::default()).unwrap();
+        assert!(!loaded.settings.log_stderr);
+        assert_eq!(
+            loaded.settings.log_file.as_ref().unwrap().to_string_lossy(),
+            "/var/log/poker-clock/poker-clock.log"
+        );
+        let (errors, warnings) = validate(&loaded.settings, loaded.source.path(), false);
+        assert!(errors.is_empty(), "{errors:?}");
+        // Only "directory does not exist yet" warnings for the
+        // not-yet-created service dirs; no stderr-without-file one.
+        assert!(
+            warnings.iter().all(|w| w.contains("does not exist yet")),
+            "{warnings:?}"
+        );
     }
 }
