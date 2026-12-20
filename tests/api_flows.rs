@@ -39,7 +39,14 @@ impl Server {
     fn start_args(admin_pin: Option<&str>, extra_args: &[&str]) -> Server {
         let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
         command
-            .args(["--ephemeral", "--bind", "127.0.0.1", "--port", "0"])
+            .args([
+                "--no-config",
+                "--ephemeral",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ])
             .args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -60,6 +67,10 @@ impl Server {
             "MDNS_NAME",
             "NO_MDNS",
             "CREDIT_ENABLED",
+            "POKER_CLOCK_CONFIG",
+            "MDNS_ENABLED",
+            "LOG_LEVEL",
+            "LOG_FILE",
         ] {
             command.env_remove(key);
         }
@@ -1564,7 +1575,15 @@ impl Drop for TlsServer {
 fn spawn_tls(extra_args: &[&str]) -> TlsServer {
     let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
     command
-        .args(["--ephemeral", "--bind", "127.0.0.1", "--port", "0", "--tls"])
+        .args([
+            "--no-config",
+            "--ephemeral",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--tls",
+        ])
         .args(extra_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -2497,7 +2516,14 @@ fn websocket_broadcasts_are_isolated_per_tournament() {
 fn spawn_mdns(extra_args: &[&str]) -> (Child, u16, Vec<String>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
     command
-        .args(["--ephemeral", "--bind", "0.0.0.0", "--port", "0"])
+        .args([
+            "--no-config",
+            "--ephemeral",
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            "0",
+        ])
         .args(extra_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

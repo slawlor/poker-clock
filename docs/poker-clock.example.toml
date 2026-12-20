@@ -1,0 +1,29 @@
+# poker-clock configuration — every key is optional.
+# Precedence: command-line flag > environment variable > this file > default.
+# Relative paths resolve relative to this file's directory.
+
+[server]
+bind = "0.0.0.0"          # --bind / BIND_ADDRESS
+port = 3000               # --port / PORT
+database_path = "/var/lib/poker-clock/poker-clock.db"  # --database-path / DATABASE_PATH
+# admin_pin = "..."       # --admin-pin / ADMIN_PIN — prefer the env var;
+                          # if set here, keep this file owner-only (0600).
+
+[tls]
+enabled = false           # --tls / TLS
+# cert = "/path/cert.pem" # --tls-cert / TLS_CERT (implies enabled)
+# key  = "/path/key.pem"  # --tls-key  / TLS_KEY
+# dir  = "/path/tls"      # --tls-dir / TLS_DIR (default: tls/ next to the DB)
+http_port = 3001          # --http-port / HTTP_PORT (0 disables the TV listener)
+http_admin = false        # --http-admin / HTTP_ADMIN (cleartext admin!)
+
+[mdns]
+enabled = true            # --mdns / --no-mdns / NO_MDNS
+name = "pokerclock"       # --mdns-name / MDNS_NAME (<name>.local)
+
+[modules]
+credit = false            # --credit / CREDIT_ENABLED (host credit ledger)
+
+[logging]
+level = "info"            # error|warn|info|debug
+# file = "/var/log/poker-clock.log"  # default: stdout/stderr only

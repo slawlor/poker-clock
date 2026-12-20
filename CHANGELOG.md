@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Config file + subcommands.** Optional TOML config
+  (`--config`/`POKER_CLOCK_CONFIG`, `./poker-clock.toml`, per-user and
+  system locations; precedence flag > env > config > default;
+  tri-state booleans with `--no-tls`/`--no-http-admin`/`--no-credit`
+  negations; `[modules] credit`, `[logging] level/file`; unknown keys
+  are errors; startup banner names the file used). No config file =
+  previous behaviour unchanged. New subcommands: `serve` (default,
+  bare flags still work), `run` (game night: per-user persistent DB,
+  port fallback, QR code, browser open), `config init|check|path`,
+  `backup`/`restore` (WAL-consistent bundle with PIN secret + TLS
+  dir; restore refuses while a server holds the DB), `healthcheck`,
+  `version`. Example config in `docs/poker-clock.example.toml`.
 - **Structure planner.** **Plan my structure…** in the blind structure
   editor replaces the levels-only generator with a guided flow: players,
   target duration, level length (or derived), stack depth, ante/break
