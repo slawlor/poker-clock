@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Instruction manual.** A navigable manual now lives under
+  [`docs/`](docs/README.md): installation, quick start,
+  configuration, running as a service, tournaments, running the
+  clock, players & seasons, the credit ledger, mobile/PWA, data
+  & backups, troubleshooting and a full CLI reference,
+  cross-linked chapter by chapter. CI checks the manual's
+  relative links and heading anchors so renames can't silently
+  break it.
 - **Core audit fixes (2026-12-20).** Serve flags placed before a
   subcommand (`poker-clock --admin-pin 9999 serve`) are now a clear
   error instead of being silently discarded (environment variables
