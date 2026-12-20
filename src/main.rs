@@ -466,7 +466,15 @@ pub(crate) fn acquire_instance_lock(database_path: &str) -> anyhow::Result<std::
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)?;
+        .open(&lock_path)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "cannot open the single-instance lock file {lock_path}: {e} \
+                 (is the database directory writable by this user? if the \
+                 service is installed, it runs as its own account — use \
+                 `poker-clock service status` instead of a second copy)"
+            )
+        })?;
     file.try_lock().map_err(|_| {
         anyhow::anyhow!(
             "another poker-clock instance is already using {database_path} \

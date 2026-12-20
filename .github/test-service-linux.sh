@@ -139,7 +139,7 @@ if [ "$(ps -p 1 -o comm=)" = "systemd" ] && sudo -n true 2>/dev/null; then
         || fail "reinstall overwrote the system config"
     wait_healthy
 
-    if timeout 10 "$SBIN" serve --config /etc/poker-clock/config.toml \
+    if timeout 10 sudo "$SBIN" serve --config /etc/poker-clock/config.toml \
             >/tmp/service-smoke.out 2>&1; then
         fail "second instance unexpectedly started (system)"
     fi
