@@ -278,10 +278,16 @@ fn env_path(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> 
     env(key).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// XDG base directories must be absolute; a relative value is
+/// ignored per the XDG specification.
+fn env_abs_path(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> {
+    env_path(env, key).filter(|p| p.is_absolute())
+}
+
 /// Per-user config directory for this OS.
 pub fn user_config_dir(os: OsKind, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     match os {
-        OsKind::Linux => env_path(env, "XDG_CONFIG_HOME")
+        OsKind::Linux => env_abs_path(env, "XDG_CONFIG_HOME")
             .or_else(|| env_path(env, "HOME").map(|h| h.join(".config")))
             .map(|d| d.join("poker-clock")),
         OsKind::MacOs => {
@@ -303,7 +309,7 @@ pub fn service_config_dir(os: OsKind, env: &dyn Fn(&str) -> Option<String>) -> O
 /// Per-user state directory (database home for `run` / `config init`).
 pub fn user_state_dir(os: OsKind, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     match os {
-        OsKind::Linux => env_path(env, "XDG_STATE_HOME")
+        OsKind::Linux => env_abs_path(env, "XDG_STATE_HOME")
             .or_else(|| env_path(env, "HOME").map(|h| h.join(".local/state")))
             .map(|d| d.join("poker-clock")),
         OsKind::MacOs => user_config_dir(os, env),
@@ -345,15 +351,23 @@ pub fn discovery_candidates(
 pub enum ConfigSource {
     Explicit(PathBuf),
     Discovered(PathBuf),
+    /// `./poker-clock.toml` found in the working directory. Tracked
+    /// separately because its contents are only as trustworthy as
+    /// the directory the operator happened to run from.
+    DiscoveredCwd(PathBuf),
     None,
 }
 
 impl ConfigSource {
     pub fn path(&self) -> Option<&Path> {
         match self {
-            Self::Explicit(p) | Self::Discovered(p) => Some(p),
+            Self::Explicit(p) | Self::Discovered(p) | Self::DiscoveredCwd(p) => Some(p),
             Self::None => None,
         }
+    }
+
+    pub fn is_cwd_discovered(&self) -> bool {
+        matches!(self, Self::DiscoveredCwd(_))
     }
 }
 
@@ -379,9 +393,14 @@ pub fn resolve_source(
     if no_config {
         return Ok(ConfigSource::None);
     }
-    for candidate in discovery_candidates(os, env, cwd) {
+    for (index, candidate) in discovery_candidates(os, env, cwd).into_iter().enumerate() {
         if candidate.is_file() {
-            return Ok(ConfigSource::Discovered(candidate));
+            // Candidate 0 is always ./poker-clock.toml in the cwd.
+            return Ok(if index == 0 {
+                ConfigSource::DiscoveredCwd(candidate)
+            } else {
+                ConfigSource::Discovered(candidate)
+            });
         }
     }
     Ok(ConfigSource::None)
@@ -426,8 +445,19 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
     // Only a flag/env port pins `run` mode; a config/default port
     // still falls back to the next free one.
     let port_explicit = overrides.port.is_some();
+    let mut extra_warnings: Vec<String> = Vec::new();
 
     if let Some(path) = source.path() {
+        // A config file is a few KiB of TOML; refuse absurd sizes
+        // instead of reading them into memory whole.
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > 1024 * 1024 {
+                return Err(format!(
+                    "{}: config file is larger than 1 MiB; refusing to load it",
+                    path.display()
+                ));
+            }
+        }
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("{}: cannot read config file: {e}", path.display()))?;
         let file: FileConfig =
@@ -439,27 +469,79 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
             .count();
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         let at = |key: &str| format!("{}: {key}", path.display());
+        // Keys a flag/env override replaces are not parsed or
+        // validated at all: a stale bad value in the file must not
+        // fail startup when the operator has overridden it.
+        let overridden_key = |key: &str| override_present(overrides, key);
+
+        if source.is_cwd_discovered() {
+            // ./poker-clock.toml is trusted wholesale, including
+            // the admin PIN and every path. Say so loudly when it
+            // actually sets security-relevant keys, so running the
+            // binary inside an extracted archive or shared folder
+            // is a conscious choice.
+            let sensitive: Vec<&str> = file
+                .present_keys()
+                .into_iter()
+                .filter(|key| {
+                    matches!(
+                        *key,
+                        "admin_pin"
+                            | "database_path"
+                            | "bind"
+                            | "tls_cert"
+                            | "tls_key"
+                            | "tls_dir"
+                            | "log_file"
+                            | "credit"
+                            | "http_admin"
+                    ) && !overridden_key(key)
+                })
+                .collect();
+            if !sensitive.is_empty() {
+                extra_warnings.push(format!(
+                    "WARNING: using {} from the current directory; it sets {} —                      only run poker-clock in directories you trust, or pass                      --config <path> / --no-config",
+                    path.display(),
+                    sensitive.join(", ")
+                ));
+            }
+        }
 
         if let Some(bind) = &file.server.bind {
-            settings.bind = bind.parse().map_err(|_| {
-                format!("{} = {bind:?} is not a valid IP address", at("server.bind"))
-            })?;
+            if !overridden_key("bind") {
+                settings.bind = bind.parse().map_err(|_| {
+                    format!("{} = {bind:?} is not a valid IP address", at("server.bind"))
+                })?;
+            }
         }
         if let Some(port) = file.server.port {
-            settings.port = port_from(port, "server.port", path)?;
+            if !overridden_key("port") {
+                settings.port = port_from(port, "server.port", path)?;
+            }
         }
         if let Some(db) = &file.server.database_path {
-            if db.trim().is_empty() {
-                return Err(format!("{} must not be empty", at("server.database_path")));
+            if !overridden_key("database_path") {
+                if db.trim().is_empty() {
+                    return Err(format!("{} must not be empty", at("server.database_path")));
+                }
+                database_explicit = true;
+                // ":memory:" is not a relative path; keep it intact
+                // so validation can reject it instead of resolving
+                // it into a file literally named ":memory:".
+                settings.database_path = if db == ":memory:" {
+                    db.clone()
+                } else {
+                    resolve_relative(base, PathBuf::from(db))
+                        .to_string_lossy()
+                        .into_owned()
+                };
             }
-            database_explicit = true;
-            settings.database_path = resolve_relative(base, PathBuf::from(db))
-                .to_string_lossy()
-                .into_owned();
         }
         if let Some(pin) = &file.server.admin_pin {
-            settings.admin_pin = Some(pin.clone());
-            pin_from_config = true;
+            if !overridden_key("admin_pin") {
+                settings.admin_pin = Some(pin.clone());
+                pin_from_config = true;
+            }
         }
         if let Some(v) = file.tls.enabled {
             settings.tls = v;
@@ -474,7 +556,9 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
             settings.tls_dir = Some(resolve_relative(base, p));
         }
         if let Some(port) = file.tls.http_port {
-            settings.http_port = port_from(port, "tls.http_port", path)?;
+            if !overridden_key("http_port") {
+                settings.http_port = port_from(port, "tls.http_port", path)?;
+            }
         }
         if let Some(v) = file.tls.http_admin {
             settings.http_admin = v;
@@ -483,22 +567,28 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
             settings.mdns_enabled = v;
         }
         if let Some(name) = &file.mdns.name {
-            settings.mdns_name =
-                crate::mdns::parse_name(name).map_err(|e| format!("{}: {e}", at("mdns.name")))?;
+            if !overridden_key("mdns_name") {
+                settings.mdns_name = crate::mdns::parse_name(name)
+                    .map_err(|e| format!("{}: {e}", at("mdns.name")))?;
+            }
         }
         if let Some(v) = file.modules.credit {
             settings.credit = v;
         }
         if let Some(level) = &file.logging.level {
-            settings.log_level =
-                LogLevel::parse(level).map_err(|e| format!("{}: {e}", at("logging.level")))?;
+            if !overridden_key("log_level") {
+                settings.log_level =
+                    LogLevel::parse(level).map_err(|e| format!("{}: {e}", at("logging.level")))?;
+            }
         }
         if let Some(p) = file.logging.file {
             settings.log_file = Some(resolve_relative(base, p));
         }
         if let Some(format) = &file.logging.format {
-            settings.log_format =
-                LogFormat::parse(format).map_err(|e| format!("{}: {e}", at("logging.format")))?;
+            if !overridden_key("log_format") {
+                settings.log_format = LogFormat::parse(format)
+                    .map_err(|e| format!("{}: {e}", at("logging.format")))?;
+            }
         }
         if let Some(v) = file.logging.stderr {
             settings.log_stderr = v;
@@ -507,9 +597,11 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
             settings.update_check = v;
         }
         if let Some(filter) = &file.logging.filter {
-            crate::logging::parse_filter(filter)
-                .map_err(|e| format!("{}: {e}", at("logging.filter")))?;
-            settings.log_filter = Some(filter.clone());
+            if !overridden_key("log_filter") {
+                crate::logging::parse_filter(filter)
+                    .map_err(|e| format!("{}: {e}", at("logging.filter")))?;
+                settings.log_filter = Some(filter.clone());
+            }
         }
     }
 
@@ -570,7 +662,9 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
         settings.update_check = v;
     }
 
-    let (errors, warnings) = validate(&settings, source.path(), pin_from_config);
+    let (errors, mut warnings) = validate(&settings, source.path(), pin_from_config);
+    extra_warnings.append(&mut warnings);
+    let warnings = extra_warnings;
     Ok(Loaded {
         settings,
         source,
@@ -594,6 +688,56 @@ pub fn validate(
     let where_ = source
         .map(|p| format!("{}: ", p.display()))
         .unwrap_or_default();
+
+    // An empty PIN from any source (config, env, flag) must never
+    // silently mean "no PIN": that is exactly how a templating
+    // mistake turns into a wide-open admin.
+    if settings.admin_pin.as_deref() == Some("") {
+        errors.push(
+            "admin_pin is empty; set a PIN or remove it entirely \
+             (an empty PIN does not disable the PIN check)"
+                .into(),
+        );
+    }
+    if settings.database_path.trim().is_empty() {
+        errors.push("database_path must not be empty".into());
+    } else if settings.database_path == ":memory:" {
+        errors.push(
+            "database_path = \":memory:\" would lose all data on restart; \
+             use a file path, or --ephemeral for a throwaway in-memory run"
+                .into(),
+        );
+    }
+    if settings.port == 0 {
+        // Legal (the OS assigns a free port, printed in the
+        // listening line — test harnesses rely on it), but config
+        // check must not bless it silently: nothing else can know
+        // the port in advance, including healthcheck derivation.
+        warnings.push(
+            "port = 0: the OS will assign a free port at startup; \
+             clients and `healthcheck` cannot know it in advance"
+                .into(),
+        );
+    }
+    let tls_enabled = settings.tls || settings.tls_cert.is_some();
+    if tls_enabled && settings.http_port != 0 && settings.http_port == settings.port {
+        errors.push(format!(
+            "tls.http_port ({}) equals the HTTPS port; the plain-HTTP \
+             TV listener cannot bind the same port (set http_port to a \
+             different port, or 0 to disable it)",
+            settings.http_port
+        ));
+    }
+    for (label, path) in [
+        ("tls.cert", &settings.tls_cert),
+        ("tls.key", &settings.tls_key),
+        ("tls.dir", &settings.tls_dir),
+        ("logging.file", &settings.log_file),
+    ] {
+        if path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            errors.push(format!("{where_}{label} must not be empty"));
+        }
+    }
 
     match (&settings.tls_cert, &settings.tls_key) {
         (Some(_), None) => errors.push(format!(
@@ -927,6 +1071,133 @@ mod tests {
             Path::new("/work")
         )
         .is_err());
+    }
+
+    #[test]
+    fn empty_pin_is_an_error_from_every_source() {
+        // Config file.
+        let (_dir, path) = temp_config("[server]\nadmin_pin = \"\"\n");
+        let loaded = load(ConfigSource::Explicit(path), &Overrides::default()).unwrap();
+        assert!(
+            loaded
+                .errors
+                .iter()
+                .any(|e| e.contains("admin_pin is empty")),
+            "{:?}",
+            loaded.errors
+        );
+        // Flag/env override layer.
+        let overrides = Overrides {
+            admin_pin: Some(String::new()),
+            ..Default::default()
+        };
+        let loaded = load(ConfigSource::None, &overrides).unwrap();
+        assert!(loaded
+            .errors
+            .iter()
+            .any(|e| e.contains("admin_pin is empty")));
+        // A real PIN overriding an empty config value is fine.
+        let (_dir, path) = temp_config("[server]\nadmin_pin = \"\"\n");
+        let overrides = Overrides {
+            admin_pin: Some("1234".into()),
+            ..Default::default()
+        };
+        let loaded = load(ConfigSource::Explicit(path), &overrides).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        assert_eq!(loaded.settings.admin_pin.as_deref(), Some("1234"));
+    }
+
+    #[test]
+    fn semantic_validation_catches_unusable_settings() {
+        for (contents, needle) in [
+            ("[server]\ndatabase_path = \":memory:\"\n", ":memory:"),
+            // port = 0 is a warning, checked separately below.
+            (
+                "[server]\nport = 3000\n[tls]\nenabled = true\nhttp_port = 3000\n",
+                "http_port",
+            ),
+        ] {
+            let (_dir, path) = temp_config(contents);
+            let loaded = load(ConfigSource::Explicit(path), &Overrides::default()).unwrap();
+            assert!(
+                loaded.errors.iter().any(|e| e.contains(needle)),
+                "{contents:?} -> {:?}",
+                loaded.errors
+            );
+        }
+        // http_port = 0 (TV listener disabled) and equal ports with
+        // TLS off are both fine.
+        let (_dir, path) = temp_config("[tls]\nenabled = true\nhttp_port = 0\n");
+        let loaded = load(ConfigSource::Explicit(path), &Overrides::default()).unwrap();
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        // Overrides are validated too (config check sees them).
+        let overrides = Overrides {
+            port: Some(0),
+            database_path: Some(":memory:".into()),
+            ..Default::default()
+        };
+        let loaded = load(ConfigSource::None, &overrides).unwrap();
+        assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("port = 0")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn overridden_bad_config_values_do_not_fail_startup() {
+        let (_dir, path) = temp_config(
+            "[server]\nbind = \"not-an-ip\"\nport = 70000\ndatabase_path = \"\"\n\
+             [logging]\nlevel = \"chatty\"\nfilter = \"poker_clock=banana\"\n",
+        );
+        let overrides = Overrides {
+            bind: Some("127.0.0.1".parse().unwrap()),
+            port: Some(4000),
+            database_path: Some("/tmp/game.db".into()),
+            log_level: Some(LogLevel::Info),
+            log_filter: Some("poker_clock=info".into()),
+            ..Default::default()
+        };
+        let loaded = load(ConfigSource::Explicit(path.clone()), &overrides).unwrap();
+        assert_eq!(loaded.settings.port, 4000);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        // Without the overrides the same file still errors.
+        assert!(load(ConfigSource::Explicit(path), &Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn cwd_config_with_sensitive_keys_warns_loudly() {
+        let dir = tempfile_dir::Dir::new();
+        let path = dir.path().join("poker-clock.toml");
+        std::fs::write(
+            &path,
+            "[server]\nadmin_pin = \"9999\"\ndatabase_path = \"game.db\"\n[modules]\ncredit = true\n",
+        )
+        .unwrap();
+        let env = env_from(&[("HOME", "/nonexistent-home")]);
+        let source = resolve_source(None, false, OsKind::Linux, &env, dir.path()).unwrap();
+        assert!(source.is_cwd_discovered(), "{source:?}");
+        let loaded = load(source, &Overrides::default()).unwrap();
+        let warning = loaded
+            .warnings
+            .iter()
+            .find(|w| w.contains("current directory"))
+            .expect("cwd trust warning");
+        assert!(warning.contains("admin_pin"), "{warning}");
+        assert!(warning.contains("database_path"), "{warning}");
+        assert!(!warning.contains("9999"), "PIN value leaked: {warning}");
+        // The same file named explicitly is a conscious choice: no
+        // cwd warning.
+        let loaded = load(ConfigSource::Explicit(path), &Overrides::default()).unwrap();
+        assert!(
+            !loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("current directory")),
+            "{:?}",
+            loaded.warnings
+        );
     }
 
     #[test]
