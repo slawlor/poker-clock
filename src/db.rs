@@ -32,7 +32,19 @@ pub fn tighten_permissions(path: &str) {
     let _ = path;
 }
 
+/// Open with the credit module's tables created (test helper;
+/// production goes through `open_with_credit`).
+#[cfg(test)]
 pub fn open(path: &str) -> Result<Connection> {
+    open_with_credit(path, true)
+}
+
+/// Open the database. The optional credit module's tables are only
+/// created when `credit_enabled`; a fresh database with the module
+/// off never grows them. Tables from an earlier enabled run are
+/// left exactly as they are (never dropped), so toggling the
+/// module off and back on preserves the ledger intact.
+pub fn open_with_credit(path: &str, credit_enabled: bool) -> Result<Connection> {
     if path != ":memory:" {
         // Create a new database owner-only from the start rather
         // than chmod-ing after SQLite has written to it, and tighten
@@ -59,7 +71,7 @@ pub fn open(path: &str) -> Result<Connection> {
          -- rate of a home game makes FULL essentially free.
          PRAGMA synchronous = FULL;",
     )?;
-    migrate(&conn)?;
+    migrate(&conn, credit_enabled)?;
     let tx = conn.unchecked_transaction()?;
     seed(&tx)?;
     // Normalize legacy template names before matching their blind schedules.
@@ -94,7 +106,7 @@ pub fn open(path: &str) -> Result<Connection> {
     Ok(conn)
 }
 
-fn migrate(conn: &Connection) -> Result<()> {
+fn migrate(conn: &Connection, credit_enabled: bool) -> Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS players (
@@ -270,6 +282,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             created_at INTEGER NOT NULL
         );
 
+
         CREATE INDEX IF NOT EXISTS idx_entries_tournament ON entries(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);
@@ -303,6 +316,43 @@ fn migrate(conn: &Connection) -> Result<()> {
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=NEW.tournament_id; END;
         CREATE TRIGGER IF NOT EXISTS arrival_delete AFTER DELETE ON arrivals BEGIN
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=OLD.tournament_id; END;")?;
+    if credit_enabled {
+        // Optional host credit ledger (admin-only; --credit).
+        // One account per player; the balance is always the sum of
+        // credit_transactions (positive = host holds the player's
+        // money on deposit, negative = player owes the host). Rows
+        // are never deleted: corrections are offsetting entries.
+        // Created only when the module is enabled; existing tables
+        // are never dropped, so toggling preserves the ledger.
+        conn.execute_batch(
+            r#"
+        CREATE TABLE IF NOT EXISTS credit_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            settings TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE IF NOT EXISTS credit_accounts (
+            player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
+            -- NULL = use the host-wide default limit.
+            credit_limit_cents INTEGER,
+            cash_buyins_paid INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS credit_transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            tournament_id INTEGER REFERENCES tournaments(id) ON DELETE SET NULL,
+            reverses_id INTEGER,
+            interest_through_at INTEGER,
+            created_at INTEGER NOT NULL,
+            recorded_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_credit_txns_player
+            ON credit_transactions(player_id, created_at, id);
+        "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -1662,9 +1712,43 @@ mod tests {
     }
 
     #[test]
+    fn credit_tables_only_created_when_module_enabled() {
+        let tables = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table'                      AND name LIKE 'credit_%' ORDER BY name",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        // Fresh DB, module off: no credit tables at all.
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn, false).unwrap();
+        assert!(tables(&conn).is_empty());
+        // Enabling later creates them; data then survives a
+        // disabled run (tables are never dropped).
+        migrate(&conn, true).unwrap();
+        assert_eq!(tables(&conn).len(), 3);
+        conn.execute(
+            "INSERT INTO credit_settings(id, settings) VALUES (1, '{}')",
+            [],
+        )
+        .unwrap();
+        migrate(&conn, false).unwrap();
+        assert_eq!(tables(&conn).len(), 3);
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM credit_settings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
+
+    #[test]
     fn legacy_template_labels_preserve_custom_notes_and_levels() {
         let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
+        migrate(&conn, true).unwrap();
         let levels = standard_structure();
         let settings = Settings::default();
         let stock = insert_profile(
@@ -1696,7 +1780,7 @@ mod tests {
     #[test]
     fn upgrade_converts_only_original_schedules_once() {
         let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
+        migrate(&conn, true).unwrap();
         let settings = Settings::builder().game("PLO").build();
         let mut levels = standard_structure();
         let stock = insert_profile(&conn, "PLO $100 Re-Entry", "", &settings, &levels).unwrap();
@@ -1790,7 +1874,7 @@ mod tests {
              INSERT INTO profiles (name) VALUES ('old profile');",
         )
         .unwrap();
-        migrate(&conn).unwrap();
+        migrate(&conn, true).unwrap();
         for table in ["profiles", "tournaments"] {
             let mut stmt = conn
                 .prepare(&format!("PRAGMA table_info({table})"))
@@ -1815,6 +1899,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(promo, 0);
-        migrate(&conn).unwrap();
+        migrate(&conn, true).unwrap();
     }
 }

@@ -14,6 +14,33 @@
   editable and applies only on explicit **Apply plan**
   (`POST /api/structure/plan`; the existing generate endpoint is
   unchanged).
+- **Host credit ledger** (optional module, off by default; enable with
+  `--credit` / `CREDIT_ENABLED=1`. When off: credit routes 404, no
+  credit UI, exports omit credit data, imports skip it with a note in
+  the report, and fresh databases don't create the credit tables —
+  existing ledger data is preserved for re-enabling. When on:
+  Admin → Credit, admin-only): per-player bank
+  accounts with signed balances (positive = held on deposit, negative =
+  owed to the host) over an immutable transaction ledger — deposits,
+  withdrawals, borrowing, repayments, interest and adjustments, with
+  void-by-offsetting-entry corrections and optional backdating /
+  tournament links. Configurable policy: host name, currency symbol,
+  statement length, cash buy-ins before credit (warning), same-night
+  repayment reminder, grace period (21 days by default) with overdue
+  flags and FIFO debt ageing, optional annual interest (off by
+  default; previewed, then posted explicitly, never double-charged),
+  per-player credit limits with a host-wide default (warn-and-confirm
+  or block over-limit borrows), and payment-instructions text.
+  Plain-text statements / payment notices in the classic
+  `<Player Name>.txt` format (current balance, recent transactions
+  newest first with running balances, prior-balance row), single or
+  combined download, copy to clipboard, prefilled email when the
+  player has an email on file, and validated all-or-nothing import of
+  an existing statement to seed an empty account. The control room
+  shows entered players' balances with quick borrow / paid-back /
+  withdraw actions that never touch tournament pools. Credit data
+  travels in all-data and players JSON exports (deduped on re-import);
+  older exports import unchanged.
 
 ## v0.6.0 — 2026-12-19
 

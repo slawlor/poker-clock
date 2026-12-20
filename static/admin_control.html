@@ -214,6 +214,18 @@
     <div id="player-cards" class="muted">Loading…</div>
   </section>
 
+
+  <section class="card" id="credit-card" style="display:none">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Host credit</h2>
+      <a class="btn small" href="/admin/credit">Open credit ledger</a>
+    </div>
+    <p class="muted">Entered players' bank balances. Quick borrow / repay /
+      withdraw actions record ledger entries only — they never change the
+      prize or bounty pools.</p>
+    <div id="credit-accounts" class="muted" style="overflow:auto">Loading…</div>
+  </section>
+
   <section class="card" id="deal-card">
     <div class="row" style="justify-content:space-between">
       <h2 style="margin:0">Chip counts &amp; deal calculator</h2>
@@ -939,12 +951,79 @@ function connect() {
       serverSkewMs = data.server_now * 1000 - Date.now();
       render();
       loadRegisterOptions().catch(() => {});
+      // Credit balances only change with the entered-player set;
+      // the clock heartbeat arrives every second, so guard on it.
+      const creditKey = (data.players || []).map(p => p.player_id).join(",");
+      if (creditKey !== window.__creditKey) {
+        window.__creditKey = creditKey;
+        loadCredit().catch(() => {});
+      }
     } catch (_) {}
   };
   ws.onclose = () => { setTimeout(connect, reconnectMs); reconnectMs = Math.min(reconnectMs * 2, 10000); };
   ws.onerror = () => { try { ws.close(); } catch (_) {} };
 }
 connect();
+
+// Host credit for entered players (admin-only endpoint; balances are
+// never part of the public tournament state or clock feed).
+async function loadCredit() {
+  const features = await loadFeatures();
+  if (!features.credit) return;
+  document.getElementById("credit-card").style.display = "";
+  const box = document.getElementById("credit-accounts");
+  try {
+    const d = await api(`/api/tournaments/${id}/credit`);
+    box.innerHTML = d.accounts.length === 0
+      ? "No entered players yet."
+      : `<table><tr><th>Player</th><th class="num">Balance</th><th>Status</th><th></th></tr>` +
+        d.accounts.map(a => `<tr>
+          <td>${esc(a.name)}</td>
+          <td class="num">${money(a.balance_cents)}</td>
+          <td>${a.status === "owes_host" ? '<span class="neg">Owes host</span>'
+            : a.status === "on_deposit" ? '<span class="pos">On deposit</span>' : "Square"}
+            ${a.overdue ? ' <span class="badge paused">overdue</span>' : ""}</td>
+          <td class="row">
+            <button class="small" onclick="creditAction(${a.player_id}, 'borrow', ${esc(JSON.stringify(a.name))})">Borrow</button>
+            <button class="small" onclick="creditAction(${a.player_id}, 'repayment', ${esc(JSON.stringify(a.name))})">Paid back</button>
+            <button class="small" onclick="creditAction(${a.player_id}, 'withdrawal', ${esc(JSON.stringify(a.name))})">Withdraw</button>
+          </td></tr>`).join("") + "</table>";
+  } catch (e) {
+    box.innerHTML = `<span class="error">${esc(e.message)}</span>`;
+  }
+}
+async function creditAction(playerId, kind, name, confirmWarnings, amountCents) {
+  const labels = { borrow: "Borrow", repayment: "Paid back", withdrawal: "Withdraw from deposit" };
+  let cents = amountCents;
+  if (cents == null) {
+    const entered = prompt(`${labels[kind]} — amount for ${name}:`);
+    if (entered == null) return;
+    cents = dollarsToCents(entered);
+    if (!(cents > 0)) { err(new Error("Enter a positive amount.")); return; }
+  }
+  clearErr();
+  try {
+    const res = await fetch(`/api/credit/players/${playerId}/transactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind, amount_cents: cents, tournament_id: Number(id),
+        confirm: !!confirmWarnings,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.requires_confirmation) {
+      if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
+        return creditAction(playerId, kind, name, true, cents);
+      }
+      return;
+    }
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    if (data.reminder) alert(data.reminder);
+    await loadCredit();
+  } catch (e) { err(e); }
+}
+loadCredit().catch(() => {});
 </script>
 </body>
 </html>

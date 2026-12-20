@@ -25,6 +25,50 @@ struct Archive {
     /// assignments survive the trip. Absent in older files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sounds: Vec<SoundExport>,
+    /// Host credit ledger (settings, accounts, transactions).
+    /// Included in "all" and "players" exports only when the
+    /// optional credit module is enabled (--credit); omitted
+    /// entirely otherwise, and skipped on import while disabled.
+    /// Absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credit: Option<CreditExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreditExport {
+    settings: crate::credit::CreditSettings,
+    accounts: Vec<CreditAccountExport>,
+    transactions: Vec<CreditTxnExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreditAccountExport {
+    player_id: i64,
+    credit_limit_cents: Option<i64>,
+    #[serde(default)]
+    cash_buyins_paid: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreditTxnExport {
+    id: i64,
+    player_id: i64,
+    kind: String,
+    amount_cents: i64,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    tournament_id: Option<i64>,
+    #[serde(default)]
+    reverses_id: Option<i64>,
+    #[serde(default)]
+    interest_through_at: Option<i64>,
+    created_at: i64,
+    #[serde(default)]
+    recorded_at: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,7 +149,7 @@ pub struct Selection {
 
 #[cfg(test)]
 fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError> {
-    Ok(archive_snapshot(conn, selection)?.into_archive())
+    Ok(archive_snapshot(conn, selection, false)?.into_archive())
 }
 
 /// Snapshot rows under the caller's lock/connection; the logo and
@@ -140,7 +184,11 @@ impl Snapshot {
     }
 }
 
-fn archive_snapshot(conn: &Connection, selection: Selection) -> Result<Snapshot, ApiError> {
+fn archive_snapshot(
+    conn: &Connection,
+    selection: Selection,
+    credit_enabled: bool,
+) -> Result<Snapshot, ApiError> {
     let mut data = Archive {
         format: FORMAT.into(),
         version: VERSION,
@@ -151,6 +199,7 @@ fn archive_snapshot(conn: &Connection, selection: Selection) -> Result<Snapshot,
         tournaments: vec![],
         branding: None,
         sounds: vec![],
+        credit: None,
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -254,6 +303,48 @@ fn archive_snapshot(conn: &Connection, selection: Selection) -> Result<Snapshot,
     } else {
         Vec::new()
     };
+    if credit_enabled && matches!(scope, "all" | "players") {
+        let exported_players: HashSet<i64> = data.players.iter().map(|p| p.id).collect();
+        let exported_tournaments: HashSet<i64> =
+            data.tournaments.iter().map(|e| e.tournament.id).collect();
+        let mut accounts = Vec::new();
+        let mut transactions = Vec::new();
+        for player in &data.players {
+            let account = super::credit::load_account(conn, player.id)?;
+            // Only export an account row when it carries settings;
+            // a default account is recreated implicitly on import.
+            if account.credit_limit_cents.is_some() || account.cash_buyins_paid != 0 {
+                accounts.push(CreditAccountExport {
+                    player_id: player.id,
+                    credit_limit_cents: account.credit_limit_cents,
+                    cash_buyins_paid: account.cash_buyins_paid,
+                });
+            }
+            for txn in super::credit::load_txns(conn, player.id)? {
+                transactions.push(CreditTxnExport {
+                    id: txn.id,
+                    player_id: player.id,
+                    kind: txn.kind,
+                    amount_cents: txn.amount_cents,
+                    note: txn.note,
+                    // Only reference tournaments that travel in the file.
+                    tournament_id: txn
+                        .tournament_id
+                        .filter(|id| exported_tournaments.contains(id)),
+                    reverses_id: txn.reverses_id,
+                    interest_through_at: txn.interest_through_at,
+                    created_at: txn.created_at,
+                    recorded_at: txn.recorded_at,
+                });
+            }
+        }
+        let _ = exported_players;
+        data.credit = Some(CreditExport {
+            settings: super::credit::load_settings(conn)?,
+            accounts,
+            transactions,
+        });
+    }
     Ok(Snapshot { data, logo, sounds })
 }
 
@@ -284,17 +375,18 @@ pub async fn export(
     // the clock engine and every other request — is never held for
     // the duration of a large export.
     let job_state = state.clone();
+    let credit_enabled = state.credit_enabled;
     let data = tokio::task::spawn_blocking(move || -> Result<Archive, ApiError> {
         let snapshot = match &job_state.db_path {
             Some(path) => {
                 let conn = second_connection(path)?;
                 conn.execute_batch("BEGIN")
                     .map_err(|e| internal(e.into()))?;
-                let snapshot = archive_snapshot(&conn, selection);
+                let snapshot = archive_snapshot(&conn, selection, credit_enabled);
                 let _ = conn.execute_batch("ROLLBACK");
                 snapshot?
             }
-            None => archive_snapshot(&job_state.lock_db(), selection)?,
+            None => archive_snapshot(&job_state.lock_db(), selection, credit_enabled)?,
         };
         Ok(snapshot.into_archive())
     })
@@ -556,6 +648,7 @@ struct Report {
     seasons: Counts,
     tournaments: Counts,
     sounds: Counts,
+    credit_transactions: Counts,
     paused: usize,
     entries: usize,
     results: usize,
@@ -593,7 +686,7 @@ struct DecodedSound {
 /// This is the feeder fix for C4/C11: imported rows must satisfy the
 /// same invariants the live code maintains, or state the rest of the
 /// code assumes impossible gets in.
-fn validate_archive(data: &Archive) -> Result<Validated, ApiError> {
+fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, ApiError> {
     if data.format != FORMAT || data.version != VERSION {
         return Err(bad(
             "Unsupported file. Choose a Poker Clock version 1 export.",
@@ -605,6 +698,7 @@ fn validate_archive(data: &Archive) -> Result<Validated, ApiError> {
         && data.tournaments.is_empty()
         && data.branding.is_none()
         && data.sounds.is_empty()
+        && data.credit.is_none()
     {
         return Err(bad("The file contains no records"));
     }
@@ -662,6 +756,56 @@ fn validate_archive(data: &Archive) -> Result<Validated, ApiError> {
         validate_event(event, &player_ids, &profile_ids, &season_ids)?;
         if event.tournament.id <= 0 || !tournament_ids.insert(event.tournament.id) {
             return Err(bad("Duplicate or invalid tournament ID"));
+        }
+    }
+    // Credit data in the file is only validated (and later
+    // applied) when the optional module is enabled; while
+    // disabled it is skipped wholesale, so a file from a
+    // credit-enabled install still imports cleanly here.
+    if credit_enabled {
+        if let Some(credit) = &data.credit {
+            credit.settings.validate().map_err(bad)?;
+            if credit.accounts.len() > limits::MAX_IMPORT_PLAYERS
+                || credit.transactions.len() > limits::MAX_CREDIT_TRANSACTIONS
+            {
+                return Err(bad("The file contains too many credit records"));
+            }
+            let mut account_players = HashSet::new();
+            for account in &credit.accounts {
+                if !player_ids.contains(&account.player_id)
+                    || !account_players.insert(account.player_id)
+                    || account
+                        .credit_limit_cents
+                        .is_some_and(|l| !(0..=limits::MAX_AMOUNT_CENTS).contains(&l))
+                    || !(0..=100_000).contains(&account.cash_buyins_paid)
+                {
+                    return Err(bad("Invalid credit account in file"));
+                }
+            }
+            let txn_ids: HashSet<i64> = credit.transactions.iter().map(|t| t.id).collect();
+            if txn_ids.len() != credit.transactions.len() {
+                return Err(bad("Duplicate credit transaction ID in file"));
+            }
+            for txn in &credit.transactions {
+                if txn.id <= 0
+                    || !player_ids.contains(&txn.player_id)
+                    || !crate::credit::KINDS.contains(&txn.kind.as_str())
+                    || txn.amount_cents == 0
+                    || txn.amount_cents.abs() > limits::MAX_AMOUNT_CENTS
+                    || !limits::timestamp_ok(txn.created_at)
+                    || (txn.recorded_at != 0 && !limits::timestamp_ok(txn.recorded_at))
+                    || txn
+                        .interest_through_at
+                        .is_some_and(|t| !limits::timestamp_ok(t))
+                    || txn.reverses_id.is_some_and(|id| !txn_ids.contains(&id))
+                    || txn
+                        .tournament_id
+                        .is_some_and(|id| !tournament_ids.contains(&id))
+                {
+                    return Err(bad("Invalid credit transaction in file"));
+                }
+                check_len(&txn.note, limits::MAX_NOTES_CHARS, "Credit note")?;
+            }
         }
     }
     let branding = match &data.branding {
@@ -913,9 +1057,20 @@ fn validate_event(
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn import_data(conn: &Connection, data: Archive, apply: bool) -> Result<Report, ApiError> {
-    let validated = validate_archive(&data)?;
-    import_validated(conn, data, apply, validated)
+    import_data_with_credit(conn, data, apply, false)
+}
+
+#[cfg(test)]
+fn import_data_with_credit(
+    conn: &Connection,
+    data: Archive,
+    apply: bool,
+    credit_enabled: bool,
+) -> Result<Report, ApiError> {
+    let validated = validate_archive(&data, credit_enabled)?;
+    import_validated(conn, data, apply, validated, credit_enabled)
 }
 
 /// Merge sounds by audio content (type + bytes), consuming each
@@ -988,6 +1143,7 @@ fn import_validated(
     mut data: Archive,
     apply: bool,
     validated: Validated,
+    credit_enabled: bool,
 ) -> Result<Report, ApiError> {
     let Validated { branding, sounds } = validated;
     let tx = conn.unchecked_transaction()?;
@@ -1035,19 +1191,20 @@ fn import_validated(
         |s| write_season(&tx, None, &json!(s)),
     )?;
     let identity = |t: &db::Tournament| (t.name.clone(), t.scheduled_at.clone(), t.created_at);
-    let mut existing = HashMap::new();
+    let mut existing: HashMap<_, Vec<i64>> = HashMap::new();
     for t in db::list_tournaments(&tx).map_err(internal)? {
-        *existing.entry(identity(&t)).or_insert(0usize) += 1;
+        existing.entry(identity(&t)).or_default().push(t.id);
     }
+    let mut tournament_ids: IdMap = HashMap::new();
     let mut seen = HashSet::new();
     for event in &mut data.tournaments {
         let t = &event.tournament;
         if t.id <= 0 || !seen.insert(t.id) {
             return Err(bad("Duplicate or invalid tournament ID"));
         }
-        let count = existing.entry(identity(t)).or_default();
-        if *count > 0 {
-            *count -= 1;
+        let matches = existing.entry(identity(t)).or_default();
+        if !matches.is_empty() {
+            tournament_ids.insert(t.id, matches.remove(0));
             report.tournaments.matched += 1;
             report.skipped.push(t.name.clone());
             continue;
@@ -1059,7 +1216,102 @@ fn import_validated(
         report.bounties += event.bounty_events.len();
         report.arrivals += event.arrivals.len();
         let tid = event.restore(&tx, data.exported_at, &players, &profiles, &seasons)?;
+        tournament_ids.insert(event.tournament.id, tid);
         report.added_tournament_ids.push(tid);
+    }
+    if data.credit.is_some() && !credit_enabled {
+        // Optional module off: skip the ledger wholesale (nothing
+        // partially applied) and say so in the report. Re-import
+        // the same file with --credit to bring it in.
+        report.skipped.push(
+            "Host credit ledger (credit module disabled; restart with --credit              or CREDIT_ENABLED=1 and import again to include it)"
+                .to_owned(),
+        );
+    }
+    if credit_enabled {
+        if let Some(credit) = &data.credit {
+            super::credit::save_settings(&tx, &credit.settings)?;
+            for account in &credit.accounts {
+                let player_id = mapped(&players, account.player_id)?;
+                tx.execute(
+                    "INSERT INTO credit_accounts(player_id, credit_limit_cents, cash_buyins_paid)
+                 VALUES (?1,?2,?3)
+                 ON CONFLICT(player_id) DO UPDATE SET
+                   credit_limit_cents=excluded.credit_limit_cents,
+                   cash_buyins_paid=excluded.cash_buyins_paid",
+                    params![
+                        player_id,
+                        account.credit_limit_cents,
+                        account.cash_buyins_paid
+                    ],
+                )?;
+            }
+            // Dedupe by content, consuming each local match once, so
+            // re-importing the same file never doubles the ledger.
+            let mut local_keys: HashMap<String, Vec<i64>> = HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, player_id, kind, amount_cents, note, created_at
+                 FROM credit_transactions ORDER BY id",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id, pid, kind, amount, note, created) = row?;
+                    local_keys
+                        .entry(format!("{pid}|{kind}|{amount}|{created}|{note}"))
+                        .or_default()
+                        .push(id);
+                }
+            }
+            let mut txn_ids: IdMap = HashMap::new();
+            let mut ordered: Vec<&CreditTxnExport> = credit.transactions.iter().collect();
+            ordered.sort_by_key(|t| t.id);
+            for txn in ordered {
+                let player_id = mapped(&players, txn.player_id)?;
+                let key = format!(
+                    "{}|{}|{}|{}|{}",
+                    player_id, txn.kind, txn.amount_cents, txn.created_at, txn.note
+                );
+                if let Some(local_id) = local_keys
+                    .get_mut(&key)
+                    .filter(|ids| !ids.is_empty())
+                    .map(|ids| ids.remove(0))
+                {
+                    txn_ids.insert(txn.id, local_id);
+                    report.credit_transactions.matched += 1;
+                    continue;
+                }
+                let id = super::credit::insert_txn(
+                    &tx,
+                    player_id,
+                    &crate::credit::CreditTxn {
+                        id: 0,
+                        kind: txn.kind.clone(),
+                        amount_cents: txn.amount_cents,
+                        note: txn.note.clone(),
+                        tournament_id: txn
+                            .tournament_id
+                            .map(|id| mapped(&tournament_ids, id))
+                            .transpose()?,
+                        reverses_id: txn.reverses_id.and_then(|id| txn_ids.get(&id).copied()),
+                        interest_through_at: txn.interest_through_at,
+                        created_at: txn.created_at,
+                        recorded_at: txn.recorded_at,
+                    },
+                )?;
+                txn_ids.insert(txn.id, id);
+                report.credit_transactions.added += 1;
+            }
+        }
     }
     if let Some((bytes, content_type)) = &branding {
         super::branding::set_logo(&tx, bytes, content_type).map_err(internal)?;
@@ -1099,16 +1351,17 @@ pub async fn import(
     // busy_timeout). In-memory installs fall back to the mutex.
     let job_state = state.clone();
     let apply = mode.apply;
+    let credit_enabled = state.credit_enabled;
     let report = tokio::task::spawn_blocking(move || -> Result<Report, ApiError> {
         let data: Archive = serde_json::from_slice(&body)
             .map_err(|e| bad(format!("Invalid Poker Clock file: {e}")))?;
-        let validated = validate_archive(&data)?;
+        let validated = validate_archive(&data, credit_enabled)?;
         match &job_state.db_path {
             Some(path) => {
                 let conn = second_connection(path)?;
-                import_validated(&conn, data, apply, validated)
+                import_validated(&conn, data, apply, validated, credit_enabled)
             }
-            None => import_validated(&job_state.lock_db(), data, apply, validated),
+            None => import_validated(&job_state.lock_db(), data, apply, validated, credit_enabled),
         }
     })
     .await

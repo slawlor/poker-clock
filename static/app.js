@@ -103,6 +103,18 @@ function pathId() {
   return parts[parts.length - 1];
 }
 
+// Optional modules (server switches, like /api/tls): fetched once,
+// cached on window. The credit link/card only appear when the
+// deployment enabled the module (--credit); default is hidden.
+function loadFeatures() {
+  if (!window.__featuresPromise) {
+    window.__featuresPromise = api("/api/features")
+      .then(d => { window.__features = d; return d; })
+      .catch(() => { window.__features = {}; return {}; });
+  }
+  return window.__featuresPromise;
+}
+
 function nav(active) {
   const links = [
     ["/", "Dashboard"],
@@ -114,6 +126,23 @@ function nav(active) {
     ["/admin/data", "Data"],
     ["/admin", "Admin"],
   ];
+  if (window.__features?.credit) {
+    links.splice(6, 0, ["/admin/credit", "Credit"]);
+  } else if (!window.__features) {
+    // First render before the switch is known: add the link in
+    // place if the module turns out to be enabled.
+    loadFeatures().then(d => {
+      if (!d.credit) return;
+      const navEl = document.querySelector("header.top nav");
+      if (!navEl || navEl.querySelector('a[href="/admin/credit"]')) return;
+      const a = document.createElement("a");
+      a.href = "/admin/credit";
+      a.textContent = "Credit";
+      if (active === "Credit") a.style.cssText = "color:var(--text);font-weight:700";
+      const dataLink = navEl.querySelector('a[href="/admin/data"]');
+      navEl.insertBefore(a, dataLink);
+    });
+  }
   return `<header class="top">
     <a class="brand" href="/">${logoImg()}<span class="logo-fallback" aria-hidden="true">♠</span> Poker Clock</a>
     <nav>${links.map(([href, label]) =>

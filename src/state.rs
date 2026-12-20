@@ -181,6 +181,11 @@ pub struct AppState {
     pub auth: Arc<crate::auth::AdminAuth>,
     /// Public TLS details when HTTPS is enabled (never key material).
     pub tls: Option<crate::tls::TlsInfo>,
+    /// Optional host credit ledger module (--credit /
+    /// CREDIT_ENABLED). Off by default: credit routes 404, the UI
+    /// hides every credit surface, and exports omit credit data.
+    #[builder(default)]
+    pub credit_enabled: bool,
     /// Database file path when file-backed. Import/export open a
     /// second connection to it so bulk work does not hold the global
     /// DB mutex (WAL readers keep running). None = in-memory/tests.

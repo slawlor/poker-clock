@@ -5,6 +5,7 @@
 
 mod api;
 mod auth;
+mod credit;
 mod db;
 mod limits;
 mod mdns;
@@ -98,6 +99,16 @@ struct Args {
     /// Do not advertise an mDNS/Bonjour name.
     #[arg(long, env = "NO_MDNS")]
     no_mdns: bool,
+
+    /// Enable the optional host credit ledger module (player bank:
+    /// deposits, borrowing, repayments, statements). Off by
+    /// default; most deployments never need it. When off, credit
+    /// routes return 404, the admin UI hides credit entirely, and
+    /// exports omit credit data (existing credit tables and data
+    /// are left untouched, so re-enabling restores them).
+    #[arg(long, env = "CREDIT_ENABLED",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    credit: bool,
 }
 
 /// Take the advisory single-instance lock next to the database file.
@@ -256,7 +267,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(acquire_instance_lock(&args.database_path)?)
     };
-    let conn = db::open(db_path)?;
+    let conn = db::open_with_credit(db_path, args.credit)?;
 
     // Admin sessions (tower-sessions) in the same SQLite file, so
     // logins survive restarts. Ephemeral mode gets its own in-memory
@@ -294,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .auth(std::sync::Arc::new(admin_auth))
         .maybe_tls(tls_setup.as_ref().map(|setup| setup.info.clone()))
+        .credit_enabled(args.credit)
         .build();
     {
         let store = session_store.clone();
@@ -336,6 +348,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/health", get(pages::health))
         .route("/api/tls", get(tls::status))
+        .route("/api/features", get(api::features))
         .route("/cert.pem", get(tls::download_cert))
         .route("/favicon.ico", get(api::branding::favicon))
         // WebSocket clock feed
@@ -384,11 +397,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/profiles/{id}", get(pages::admin_profile_edit))
         .route("/admin/seasons", get(pages::admin_seasons))
         .route("/admin/sounds", get(pages::admin_sounds))
+        .route("/admin/credit", get(pages::admin_credit))
         .route("/admin/tournaments", get(pages::admin_tournaments))
         .route("/admin/tournaments/{id}", get(pages::admin_control))
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             auth::require_admin_page,
+        ))
+        // Optional-module guard runs first: with credit disabled the
+        // credit page is a plain 404, signed in or not.
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            api::credit::require_enabled,
         ));
 
     // Protected API: mutations, check-in desk, data transfer.
@@ -458,13 +478,54 @@ async fn main() -> anyhow::Result<()> {
             ),
         )
         .route("/api/sounds/{id}", delete(api::sounds::delete))
+        .route("/api/credit", get(api::credit::overview))
+        .route("/api/credit/settings", put(api::credit::update_settings))
+        .route(
+            "/api/credit/statements.txt",
+            get(api::credit::statements_all),
+        )
+        .route("/api/credit/players/{id}", get(api::credit::player_detail))
+        .route(
+            "/api/credit/players/{id}/account",
+            put(api::credit::update_account),
+        )
+        .route(
+            "/api/credit/players/{id}/transactions",
+            post(api::credit::create_transaction),
+        )
+        .route(
+            "/api/credit/players/{id}/transactions/{txn}/void",
+            post(api::credit::void_transaction),
+        )
+        .route(
+            "/api/credit/players/{id}/post-interest",
+            post(api::credit::post_interest),
+        )
+        .route(
+            "/api/credit/players/{id}/statement.txt",
+            get(api::credit::statement),
+        )
+        .route(
+            "/api/credit/players/{id}/import-statement",
+            post(api::credit::import_statement),
+        )
+        .route(
+            "/api/tournaments/{id}/credit",
+            get(api::credit::tournament_credit),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             auth::require_admin,
         ))
         // CSRF: cross-origin mutations are refused before auth, so a
         // hostile page cannot ride the admin's cookie (see auth.rs).
-        .route_layer(axum::middleware::from_fn(auth::csrf_guard));
+        .route_layer(axum::middleware::from_fn(auth::csrf_guard))
+        // Optional-module guard runs first: with credit disabled
+        // every credit route is a plain 404, signed in or not.
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            api::credit::require_enabled,
+        ));
 
     let app = public
         .merge(auth_routes)
@@ -481,6 +542,9 @@ async fn main() -> anyhow::Result<()> {
         let addr = listener.local_addr()?;
         let port = addr.port();
         println!("poker-clock listening on https://{addr}  (db: {db_path})");
+        if args.credit {
+            println!("  host credit module: enabled (--credit)");
+        }
         for ip in tls::lan_ips() {
             println!("  phones (installable app): https://{ip}:{port}/");
             if args.http_port != 0 {
@@ -611,6 +675,9 @@ async fn main() -> anyhow::Result<()> {
         let addr = listener.local_addr()?;
         let port = addr.port();
         println!("poker-clock listening on http://{addr}  (db: {db_path})");
+        if args.credit {
+            println!("  host credit module: enabled (--credit)");
+        }
         println!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
         println!("  admin:          http://<this-machine>:{port}/admin");
         let advertiser = register_mdns(
