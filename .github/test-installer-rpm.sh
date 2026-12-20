@@ -13,7 +13,7 @@ rpm -qpl "$rpm_file" | grep -qx /usr/bin/poker-clock
 rpm -qpl "$rpm_file" | grep -qx /usr/lib/systemd/system/poker-clock.service
 rpm -qpl "$rpm_file" | grep -qx /etc/poker-clock/config.toml
 
-rpm -i "$rpm_file"
+rpm --nosignature -i "$rpm_file"
 test -x /usr/bin/poker-clock
 poker-clock version
 echo "# ci-marker" >>/etc/poker-clock/config.toml
@@ -27,7 +27,7 @@ grep -q ci-marker /etc/poker-clock/config.toml.rpmsave
 # Reinstall with the saved config restored: %config(noreplace)
 # keeps the local edit.
 mv /etc/poker-clock/config.toml.rpmsave /etc/poker-clock/config.toml
-rpm -i "$rpm_file"
+rpm --nosignature -i "$rpm_file"
 grep -q ci-marker /etc/poker-clock/config.toml
 poker-clock version
 rpm -e poker-clock

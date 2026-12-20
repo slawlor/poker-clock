@@ -30,10 +30,11 @@ services:
       - "3000:3000"
       # Plain-HTTP TV listener, only used when TLS is enabled:
       # - "3001:3001"
-    environment:
-      # ADMIN_PIN: "change-me"
-      # CREDIT_ENABLED: "1"
-      # POKER_CLOCK_CONFIG: /etc/poker-clock/config.toml
+    # Uncomment as needed:
+    # environment:
+    #   ADMIN_PIN: "change-me"
+    #   CREDIT_ENABLED: "1"
+    #   POKER_CLOCK_CONFIG: /etc/poker-clock/config.toml
     volumes:
       - poker-clock-data:/data
       # - ./poker-clock.toml:/etc/poker-clock/config.toml:ro

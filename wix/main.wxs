@@ -13,7 +13,7 @@
   `service uninstall`, so firewall rules, the virtual service
   account and recovery settings are exactly the Phase 2 ones.
   Uninstall deregisters the service but preserves config/data/
-  logs under %ProgramData%\Poker Clock (no --purge), matching
+  logs under %ProgramData%\Poker Clock (no purge), matching
   `service uninstall` semantics.
 
   cargo-wix variables: Version (from Cargo.toml),
