@@ -251,7 +251,10 @@ jobs:
             | jq 'del(.rekorTlogUrls)' > /tmp/signing-config.json
           cosign sign-blob --yes --signing-config /tmp/signing-config.json \
             --bundle /tmp/SHA256SUMS.sigstore.json /tmp/SHA256SUMS
-          cosign verify-blob \
+          # --insecure-ignore-tlog only here: the dry-run bundle
+          # deliberately has no transparency-log entry. Release
+          # verification (README) does not use it.
+          cosign verify-blob --insecure-ignore-tlog \
             --bundle /tmp/SHA256SUMS.sigstore.json \
             --certificate-identity-regexp 'https://github.com/slawlor/poker-clock/\.github/workflows/ci\.yml@.*' \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
