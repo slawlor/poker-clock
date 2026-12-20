@@ -114,6 +114,13 @@ on the TV and drive from your phone.
   previewed and posted explicitly), per-player credit limits with a
   host-wide default (over-limit borrows warn or block, per policy), and
   payment-instructions text. Debt ageing is FIFO against repayments.
+  Credit limits apply to negative adjustments as well as borrows
+  ("block" mode blocks both), entries cannot be future-dated, and
+  backdating to before the last interest posting asks for
+  confirmation. Voiding an interest posting makes its period
+  chargeable again. Currency symbols may be letters (`kr`, `CHF`)
+  as well as symbols (`$`, `€`); statements round-trip through
+  import either way.
   Generate a plain-text statement / payment notice per player
   (`<Player Name>.txt`: current balance, recent transactions newest
   first with running balances, prior-balance row, payment instructions
@@ -304,8 +311,18 @@ the flag/env-only behaviour.
 | `--update-check` / `--no-update-check` | `UPDATE_CHECK` | On | Daily GitHub Releases check for the Admin update banner |
 
 Boolean env vars accept the usual spellings (`1/true/yes/on`,
-`0/false/no/off`). Use either a database path or `--ephemeral`.
-Prefer `ADMIN_PIN` over a command-line PIN to keep it out of process
+`0/false/no/off`). The `--no-*` flags (`--no-credit`, `--no-tls`,
+`--no-mdns`, `--no-http-admin`, `--no-update-check`) override both
+the config file and the corresponding env var, so they work as an
+escape hatch in service units/compose files that set the env var;
+if both spellings are given, the `--no-*` form wins. Use either a
+database path or `--ephemeral` (`database_path = ":memory:"` in a
+config file is an error — it would silently lose data on restart.
+`port = 0` lets the OS assign a free port, which `config check`
+warns about since clients/healthcheck cannot know it in advance;
+`http_port = 0` disables the TV listener). An empty PIN (`admin_pin = ""`, `ADMIN_PIN=`,
+`--admin-pin ""`) is a startup error, never "no PIN". Prefer
+`ADMIN_PIN` over a command-line PIN to keep it out of process
 listings.
 
 ```sh
@@ -323,7 +340,15 @@ Discovery order: `--config`/`POKER_CLOCK_CONFIG`, then
 `/Library/Application Support/Poker Clock/config.toml`, or
 `%ProgramData%\Poker Clock\config.toml`). The startup banner names
 the file used. Relative paths in the file resolve relative to the
-file's directory. See
+file's directory. **Trust note:** `./poker-clock.toml` in the
+working directory is trusted wholesale — it can set the admin PIN,
+database/TLS/log paths, bind address and modules — so only run
+the binary in directories you trust (not inside an extracted
+archive or shared folder), or pass `--config <path>`/`--no-config`.
+When a working-directory config sets those keys, startup prints a
+loud warning naming them. `config check` validates the same
+flag/env override layer `serve` would run with, and prints the
+effective bind/port/database. See
 [`docs/poker-clock.example.toml`](docs/poker-clock.example.toml), or
 generate one:
 
@@ -662,12 +687,20 @@ a blank CSV. CSV transfers roster information only.
 
 Everything lives in the single SQLite file at `DATABASE_PATH`, kept
 owner-only (`0600`, including WAL sidecars) because it holds player
-emails/notes and live session IDs. Back it up by copying the file
-(stop the server first, or use
-`sqlite3 poker-clock.db ".backup backup.db"`); treat backups as
-private for the same reason. The `<database>.secret` file next to it
-keys the PIN verifier — back it up too if you want logins to survive
-a restore, or delete it to sign every device out. Databases from
+emails/notes and live session IDs. `poker-clock backup [dir]`
+writes a bundle (consistent database snapshot, PIN secret, TLS
+files — symlinked cert/key files are copied by content, with any
+skipped entries named in `MANIFEST.txt`) and is safe while
+serving; `poker-clock restore <dir> [--force]` refuses while a
+server holds the database, replaces files atomically without
+following symlinks, and refuses to silently keep a PIN secret
+that does not match the bundle (with `--force` the old secret is
+removed so a fresh one is generated). Treat backups as private.
+The `<database>.secret` file next to it keys the PIN verifier —
+back it up too if you want logins to survive a restore, or delete
+it to sign every device out. Symlinked database paths are
+resolved to the real file, so the instance lock, secret and WAL
+sidecars always sit next to the actual database. Databases from
 older versions are upgraded in place on startup (new columns are added
 with defaults; existing profiles/tournaments keep working, with a $0
 promo portion until edited).
@@ -928,7 +961,10 @@ linking to it. Nothing is downloaded or installed automatically.
 The check is a single unauthenticated HTTPS GET to
 `api.github.com/repos/slawlor/poker-clock/releases` with a
 `User-Agent: poker-clock/<version>` header — no identifiers, no
-usage data, no request body. The result is cached in the
+usage data, no request body. Redirects are not followed and
+proxy environment variables (`ALL_PROXY`/`HTTPS_PROXY`/…) are
+ignored, so the request only ever goes directly to that endpoint.
+The result is cached in the
 database; offline hosts simply never see a banner (failures also
 back off for a day). Prereleases are only offered to hosts already
 running a prerelease. Turn it off for a fully offline host:

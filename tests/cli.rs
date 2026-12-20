@@ -821,3 +821,195 @@ fn second_instance_cannot_regenerate_running_servers_certificate() {
     child.wait().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+fn http_get(port: u16, path: &str) -> String {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+fn no_flags_override_env_and_empty_pin_is_an_error() {
+    let dir = temp_dir("no-flags");
+    // --no-credit works even when CREDIT_ENABLED is set (either way):
+    // it is the documented escape hatch for service units.
+    for env_value in ["true", "false"] {
+        let port = free_port();
+        let port_s = port.to_string();
+        let mut child = command()
+            .env("CREDIT_ENABLED", env_value)
+            .env("TLS", "true")
+            .env("NO_MDNS", "true")
+            .args([
+                "--no-config",
+                "--ephemeral",
+                "--bind",
+                "127.0.0.1",
+                "--no-credit",
+                "--no-tls",
+                "--mdns",
+                "--port",
+                &port_s,
+            ])
+            .current_dir(&dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_healthy(port);
+        let features = http_get(port, "/api/features");
+        assert!(
+            features.contains("\"credit\":false"),
+            "CREDIT_ENABLED={env_value} with --no-credit: {features}"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    // The other --no-* flags likewise override their env vars
+    // (checked via config check, which shares serve's flag layer).
+    for (env_key, flag) in [
+        ("HTTP_ADMIN", "--no-http-admin"),
+        ("UPDATE_CHECK", "--no-update-check"),
+        ("CREDIT_ENABLED", "--no-credit"),
+        ("TLS", "--no-tls"),
+        ("MDNS_ENABLED", "--no-mdns"),
+    ] {
+        let out = command()
+            .env(env_key, "true")
+            .args(["config", "check", "--no-config", flag])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{env_key}=true with {flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // --no-mdns beats MDNS_ENABLED; invalid NO_MDNS is a clean error.
+    let out = command()
+        .env("NO_MDNS", "banana")
+        .args(["--no-config", "--ephemeral"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("NO_MDNS"));
+
+    // Empty PIN: config file, env and flag all error, never "no PIN".
+    let cfg = dir.join("empty-pin.toml");
+    std::fs::write(&cfg, "[server]\nadmin_pin = \"\"\n").unwrap();
+    for args in [
+        vec!["config", "check", "--config", cfg.to_str().unwrap()],
+        vec!["config", "check", "--no-config", "--admin-pin", ""],
+    ] {
+        let out = command().args(&args).current_dir(&dir).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("admin_pin is empty"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = command()
+        .env("ADMIN_PIN", "")
+        .args(["config", "check", "--no-config"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("admin_pin is empty"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn config_check_sees_env_overrides_and_semantic_errors() {
+    let dir = temp_dir("config-check");
+    // :memory: database and port 0 are errors, not "ok".
+    let cfg = dir.join("bad.toml");
+    std::fs::write(&cfg, "[server]\ndatabase_path = \":memory:\"\nport = 0\n").unwrap();
+    let out = command()
+        .args(["config", "check", "--config"])
+        .arg(&cfg)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(":memory:"), "{stderr}");
+    // Env overrides are part of what check validates: PORT=0 is
+    // legal but warned about, not silently blessed.
+    let out = command()
+        .env("PORT", "0")
+        .args(["config", "check", "--no-config"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("port = 0"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // A bad config value overridden by env does not fail the check.
+    let cfg = dir.join("stale.toml");
+    std::fs::write(&cfg, "[logging]\nfilter = \"poker_clock=banana\"\n").unwrap();
+    let out = command()
+        .args(["config", "check", "--config"])
+        .arg(&cfg)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "bad filter alone must fail");
+    let out = command()
+        .env("RUST_LOG", "poker_clock=info")
+        .args(["config", "check", "--config"])
+        .arg(&cfg)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "overridden bad filter: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("port: 3000"), "{stdout}");
+    assert!(stdout.trim_end().ends_with("ok"), "{stdout}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn cwd_config_trust_warning_is_loud() {
+    let dir = temp_dir("cwd-config");
+    std::fs::write(
+        dir.join("poker-clock.toml"),
+        "[server]\nadmin_pin = \"9999\"\n[modules]\ncredit = true\n[mdns]\nenabled = false\n",
+    )
+    .unwrap();
+    let port = free_port();
+    let port_s = port.to_string();
+    let mut child = command()
+        .env("RUST_LOG", "")
+        .args(["--ephemeral", "--port", &port_s])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_healthy(port);
+    child.kill().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("WARNING"), "{stderr}");
+    assert!(stderr.contains("current directory"), "{stderr}");
+    assert!(stderr.contains("admin_pin"), "{stderr}");
+    assert!(!stderr.contains("9999"), "PIN leaked: {stderr}");
+    std::fs::remove_dir_all(&dir).ok();
+}

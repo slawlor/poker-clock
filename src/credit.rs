@@ -88,13 +88,35 @@ impl Default for CreditSettings {
 
 impl CreditSettings {
     pub fn validate(&self) -> Result<(), String> {
+        // The host name is embedded in the statement's balance line
+        // ("… owed to <host>" / "<host> owes you"), which statement
+        // import parses back. Newlines/control characters or the
+        // direction phrases themselves would make that line
+        // ambiguous or inject fake statement structure.
+        let host_lower = self.host_name.to_ascii_lowercase();
         if self.host_name.trim().is_empty()
             || !limits::str_ok(&self.host_name, limits::MAX_NAME_CHARS)
+            || self.host_name.chars().any(char::is_control)
+            || host_lower.contains("owed to")
+            || host_lower.contains("owes you")
         {
-            return Err("Host name is required (max 200 characters)".into());
+            return Err("Host name is required (max 200 characters, no newlines, \
+                 and it must not contain \"owed to\" or \"owes you\")"
+                .into());
         }
-        if self.currency_symbol.trim().is_empty() || !limits::str_ok(&self.currency_symbol, 8) {
-            return Err("Currency symbol is required (max 8 characters)".into());
+        // Symbols like "$", "€", "kr" or "CHF" all round-trip
+        // through statement import; digits, signs, spaces and
+        // decimal/grouping punctuation would not parse back.
+        if self.currency_symbol.trim().is_empty()
+            || !limits::str_ok(&self.currency_symbol, 8)
+            || !self
+                .currency_symbol
+                .chars()
+                .all(|c| c.is_alphabetic() || CURRENCY_SYMBOL_CHARS.contains(c))
+        {
+            return Err("Currency symbol must be 1-8 letters or currency symbols \
+                 (e.g. $, €, kr, CHF; no digits, spaces or signs)"
+                .into());
         }
         if !(1..=200).contains(&self.statement_recent_count) {
             return Err("Statement transactions must be between 1 and 200".into());
@@ -119,9 +141,28 @@ impl CreditSettings {
         if !limits::str_ok(&self.payment_instructions, limits::MAX_NOTES_CHARS) {
             return Err("Payment instructions are too long".into());
         }
+        // Instructions are printed on the statement, which import
+        // parses back: they must not contain lines that look like
+        // statement structure (a fake balance / prior-balance line
+        // would corrupt or block re-import).
+        if self.payment_instructions.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("CURRENT BALANCE:") || line.contains("Prior Balance")
+        }) {
+            return Err(
+                "Payment instructions must not contain \"CURRENT BALANCE:\" \
+                 or \"Prior Balance\" lines"
+                    .into(),
+            );
+        }
         Ok(())
     }
 }
+
+/// Punctuation accepted in a currency symbol (letters are always
+/// accepted, for symbols like `kr`/`CHF`). Statement import scans
+/// for a token of these/letters immediately before an amount.
+const CURRENCY_SYMBOL_CHARS: &str = "$€£¥₹¢₽₩₺₴₸₪₱฿₫₦₲₵₡₭₮₼₾₿";
 
 /// One ledger entry. `amount_cents` is the signed balance delta.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,7 +187,10 @@ pub struct CreditTxn {
 }
 
 pub fn balance(txns: &[CreditTxn]) -> i64 {
-    txns.iter().map(|t| t.amount_cents).sum()
+    // Saturating: amounts are capped at every input boundary, but a
+    // hand-crafted database must not panic the ledger views.
+    txns.iter()
+        .fold(0i64, |sum, t| sum.saturating_add(t.amount_cents))
 }
 
 /// Chronological order: effective time, then insertion order.
@@ -154,10 +198,21 @@ pub fn chronological(txns: &mut [CreditTxn]) {
     txns.sort_by_key(|t| (t.created_at, t.id));
 }
 
+/// One unpaid principal lot. `recorded_at` is when the entry was
+/// recorded in the ledger (as opposed to `created_at`, its effective
+/// date, which may be backdated): an interest posting only covers
+/// lots that were already recorded when it was made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lot {
+    pub created_at: i64,
+    pub recorded_at: i64,
+    pub cents: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ageing {
-    /// Unpaid principal lots, oldest first: (borrowed_at, cents).
-    pub lots: Vec<(i64, i64)>,
+    /// Unpaid principal lots, oldest first.
+    pub lots: Vec<Lot>,
     /// Unpaid posted interest, in cents.
     pub interest_owed_cents: i64,
     pub oldest_debt_at: Option<i64>,
@@ -165,7 +220,20 @@ pub struct Ageing {
 
 impl Ageing {
     pub fn principal_owed_cents(&self) -> i64 {
-        self.lots.iter().map(|(_, c)| c).sum()
+        self.lots
+            .iter()
+            .fold(0i64, |sum, lot| sum.saturating_add(lot.cents))
+    }
+}
+
+/// When an entry entered the ledger. Rows written before
+/// `recorded_at` existed (or parsed from a statement, not yet
+/// inserted) carry 0; their effective date is the best estimate.
+fn effective_recorded_at(txn: &CreditTxn) -> i64 {
+    if txn.recorded_at > 0 {
+        txn.recorded_at
+    } else {
+        txn.created_at
     }
 }
 
@@ -174,68 +242,122 @@ impl Ageing {
 /// any deposit first; the remainder is a new principal lot (interest
 /// postings are tracked separately so interest never bears interest).
 pub fn ageing(txns: &[CreditTxn]) -> Ageing {
-    let mut sorted: Vec<CreditTxn> = txns.to_vec();
-    chronological(&mut sorted);
+    let mut sorted: Vec<&CreditTxn> = txns.iter().collect();
+    sorted.sort_by_key(|t| (t.created_at, t.id));
     let mut deposit: i64 = 0;
-    let mut out = Ageing::default();
-    for txn in &sorted {
+    let mut lots: std::collections::VecDeque<Lot> = std::collections::VecDeque::new();
+    let mut interest_owed: i64 = 0;
+    for txn in sorted {
         if txn.amount_cents >= 0 {
             let mut left = txn.amount_cents;
-            let pay_interest = left.min(out.interest_owed_cents);
-            out.interest_owed_cents -= pay_interest;
+            let pay_interest = left.min(interest_owed);
+            interest_owed -= pay_interest;
             left -= pay_interest;
-            while left > 0 && !out.lots.is_empty() {
-                let pay = left.min(out.lots[0].1);
-                out.lots[0].1 -= pay;
+            // VecDeque: repaying the oldest lot is O(1), so ageing a
+            // large imported ledger stays linear.
+            while left > 0 {
+                let Some(front) = lots.front_mut() else { break };
+                let pay = left.min(front.cents);
+                front.cents -= pay;
                 left -= pay;
-                if out.lots[0].1 == 0 {
-                    out.lots.remove(0);
+                if front.cents == 0 {
+                    lots.pop_front();
                 }
             }
-            deposit += left;
+            deposit = deposit.saturating_add(left);
         } else if txn.kind == "interest" {
-            out.interest_owed_cents += -txn.amount_cents;
+            interest_owed = interest_owed.saturating_add(txn.amount_cents.saturating_neg());
         } else {
-            let mut owed = -txn.amount_cents;
+            let mut owed = txn.amount_cents.saturating_neg();
             let spend = owed.min(deposit);
             deposit -= spend;
             owed -= spend;
             if owed > 0 {
-                out.lots.push((txn.created_at, owed));
+                lots.push_back(Lot {
+                    created_at: txn.created_at,
+                    recorded_at: effective_recorded_at(txn),
+                    cents: owed,
+                });
             }
         }
     }
-    out.oldest_debt_at = out.lots.first().map(|(at, _)| *at);
-    out
+    let lots: Vec<Lot> = lots.into();
+    Ageing {
+        oldest_debt_at: lots.first().map(|lot| lot.created_at),
+        lots,
+        interest_owed_cents: interest_owed,
+    }
 }
 
 pub fn days_owing(ageing: &Ageing, now: i64) -> Option<i64> {
-    ageing.oldest_debt_at.map(|at| ((now - at).max(0)) / 86_400)
+    ageing
+        .oldest_debt_at
+        .map(|at| now.saturating_sub(at).max(0) / 86_400)
 }
 
 /// Simple interest on unpaid principal, accruing only for whole days
-/// beyond the grace period and only since the last interest posting.
-/// Exact integer-cent math, rounded half-up per lot.
+/// beyond the grace period. Exact integer-cent math, rounded
+/// half-up per lot.
+///
+/// Coverage is per lot: an interest posting covers a lot only if
+/// the lot was already recorded when the posting was recorded, and
+/// then only through the posting's `interest_through_at`. So
+/// voiding an interest posting makes its period chargeable again,
+/// and debt backdated in after a posting still accrues from its
+/// own grace expiry instead of being suppressed by that posting.
 pub fn accrued_interest_cents(txns: &[CreditTxn], settings: &CreditSettings, now: i64) -> i64 {
+    accrued_interest_with_ageing(txns, &ageing(txns), settings, now)
+}
+
+/// [`accrued_interest_cents`] reusing an already-computed ageing,
+/// so account views age each ledger once.
+pub fn accrued_interest_with_ageing(
+    txns: &[CreditTxn],
+    ageing: &Ageing,
+    settings: &CreditSettings,
+    now: i64,
+) -> i64 {
     if settings.interest_rate_bps <= 0 {
         return 0;
     }
-    let last_through = txns
+    // Interest postings that have not been voided. A void is an
+    // offsetting entry whose `reverses_id` names the posting.
+    let reversed: std::collections::HashSet<i64> =
+        txns.iter().filter_map(|t| t.reverses_id).collect();
+    let postings: Vec<(i64, i64)> = txns
         .iter()
-        .filter(|t| t.kind == "interest")
-        .filter_map(|t| t.interest_through_at)
-        .max()
-        .unwrap_or(0);
+        .filter(|t| t.kind == "interest" && t.amount_cents < 0 && !reversed.contains(&t.id))
+        .map(|t| {
+            // Legacy/imported interest rows may lack a through-date;
+            // they charged interest as of their own date. A
+            // through-date after the posting itself is nonsense
+            // (crafted archive) and must not suppress accrual.
+            let through = t
+                .interest_through_at
+                .unwrap_or(t.created_at)
+                .min(t.created_at);
+            (effective_recorded_at(t), through)
+        })
+        .collect();
     let grace_secs = settings.grace_days.saturating_mul(86_400);
     let mut total: i128 = 0;
-    for (at, principal) in ageing(txns).lots {
-        let start = (at + grace_secs).max(last_through);
-        let days = (now - start).max(0) / 86_400;
-        if days == 0 || principal <= 0 {
+    for lot in &ageing.lots {
+        let covered_through = postings
+            .iter()
+            .filter(|(recorded_at, _)| lot.recorded_at <= *recorded_at)
+            .map(|(_, through)| *through)
+            .max()
+            .unwrap_or(0);
+        let start = lot
+            .created_at
+            .saturating_add(grace_secs)
+            .max(covered_through);
+        let days = now.saturating_sub(start).max(0) / 86_400;
+        if days == 0 || lot.cents <= 0 {
             continue;
         }
         // principal * bps/10000 * days/365, rounded half-up.
-        let numerator = principal as i128 * settings.interest_rate_bps as i128 * days as i128;
+        let numerator = lot.cents as i128 * settings.interest_rate_bps as i128 * days as i128;
         let denominator: i128 = 10_000 * 365;
         total += (numerator + denominator / 2) / denominator;
     }
@@ -290,10 +412,12 @@ fn parse_datetime(s: &str, tz_offset_minutes: i64) -> Option<i64> {
     if b.len() != 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' {
         return None;
     }
-    let num = |a: usize, b2: usize| s[a..b2].parse::<i64>().ok();
+    // get() rather than slicing: hostile input may place a
+    // multibyte character across these byte offsets.
+    let num = |a: usize, b2: usize| s.get(a..b2)?.parse::<i64>().ok();
     let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (mut h, min) = (num(11, 13)?, num(14, 16)?);
-    match &s[17..19] {
+    match s.get(17..19)? {
         "AM" => {
             if h == 12 {
                 h = 0;
@@ -326,7 +450,7 @@ fn parse_datetime(s: &str, tz_offset_minutes: i64) -> Option<i64> {
 // Statement rendering
 // ---------------------------------------------------------------------------
 
-fn grouped(cents_abs: i64) -> String {
+fn grouped(cents_abs: u64) -> String {
     let dollars = cents_abs / 100;
     let rem = cents_abs % 100;
     let digits = dollars.to_string();
@@ -345,7 +469,7 @@ fn money_col(cents: i64, symbol: &str, width: usize) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     format!(
         "{sign}{symbol} {:>width$}",
-        grouped(cents.abs()),
+        grouped(cents.unsigned_abs()),
         width = width
     )
 }
@@ -369,15 +493,15 @@ pub fn statement(
     settings: &CreditSettings,
     tz_offset_minutes: i64,
 ) -> String {
-    let mut sorted: Vec<CreditTxn> = txns.to_vec();
-    chronological(&mut sorted);
-    let total = balance(&sorted);
+    let mut sorted: Vec<&CreditTxn> = txns.iter().collect();
+    sorted.sort_by_key(|t| (t.created_at, t.id));
+    let total = balance(txns);
     let sym = &settings.currency_symbol;
     let mut out = String::new();
     if total < 0 {
         out += &format!(
             "CURRENT BALANCE: {} owed to {}\n",
-            money_col(-total, sym, 8),
+            money_col(total.saturating_neg(), sym, 8),
             settings.host_name
         );
     } else if total > 0 {
@@ -406,7 +530,7 @@ pub fn statement(
     let mut running = 0i64;
     let mut rows: Vec<(&CreditTxn, i64)> = Vec::new();
     for txn in &sorted {
-        running += txn.amount_cents;
+        running = running.saturating_add(txn.amount_cents);
         rows.push((txn, running));
     }
     let recent = (settings.statement_recent_count.max(0) as usize).min(rows.len());
@@ -444,7 +568,7 @@ pub fn statement(
             .payment_instructions
             .replace("{host}", &settings.host_name)
             .replace("{player}", player_name)
-            .replace("{amount}", money_col(-total, sym, 0).trim());
+            .replace("{amount}", money_col(total.saturating_neg(), sym, 0).trim());
         if !instructions.trim().is_empty() {
             out += instructions.trim_end();
             out += "\n";
@@ -474,37 +598,71 @@ pub struct ParsedStatement {
     pub final_balance_cents: i64,
 }
 
-/// Find every money amount in a line: optional '-', currency symbol
-/// (any non-digit run up to the number), grouped digits with cents.
-/// Returns (byte index where the amount starts, signed cents).
-fn amounts_in(line: &str) -> Vec<(usize, i64)> {
-    let bytes = line.as_bytes();
+/// One money amount found in a line: byte range (including a
+/// leading '-') and signed cents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FoundAmount {
+    start: usize,
+    end: usize,
+    cents: i64,
+}
+
+/// Find every money amount in a line: optional '-', a currency
+/// symbol token (letters and/or currency punctuation, e.g. `$`,
+/// `€`, `kr`, `CHF`, `R$`), optional spaces, then grouped digits
+/// with exactly two cent digits — the shape [`statement`] renders.
+/// Scanning by `char_indices` keeps multibyte text (accented host
+/// or player names) from panicking on a non-char-boundary slice.
+fn amounts_in(line: &str) -> Vec<FoundAmount> {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let byte_at = |idx: usize| chars.get(idx).map_or(line.len(), |(at, _)| *at);
+    let is_symbol = |c: char| c.is_alphabetic() || CURRENCY_SYMBOL_CHARS.contains(c);
     let mut out = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'$') || line[i..].starts_with(['€', '£', '¥', '₹']) {
-            // Number after optional spaces.
-            let mut j = i + line[i..].chars().next().map_or(1, |c| c.len_utf8());
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            let start = j;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_digit() || bytes[j] == b',' || bytes[j] == b'.')
-            {
-                j += 1;
-            }
-            if j > start {
-                if let Some(cents) = parse_amount(&line[start..j]) {
-                    let negative = i > 0 && bytes[i - 1] == b'-';
-                    let at = if negative { i - 1 } else { i };
-                    out.push((at, if negative { -cents } else { cents }));
-                }
-            }
-            i = j.max(i + 1);
-        } else {
+    while i < chars.len() {
+        if !is_symbol(chars[i].1) {
+            i += 1;
+            continue;
+        }
+        // Consume the symbol token, then spaces, then the number.
+        let token_start = chars[i].0;
+        while i < chars.len() && is_symbol(chars[i].1) {
             i += 1;
         }
+        let mut j = i;
+        while j < chars.len() && chars[j].1 == ' ' {
+            j += 1;
+        }
+        let number_start = byte_at(j);
+        let mut k = j;
+        while k < chars.len() && (chars[k].1.is_ascii_digit() || chars[k].1 == ',') {
+            k += 1;
+        }
+        // Exactly ".cc" must follow (a bare integer after a word is
+        // prose — a date, a table number — not an amount).
+        let has_cents = k > j
+            && k + 2 < chars.len()
+            && chars[k].1 == '.'
+            && chars[k + 1].1.is_ascii_digit()
+            && chars[k + 2].1.is_ascii_digit()
+            && (k + 3 >= chars.len() || !chars[k + 3].1.is_ascii_digit());
+        if !has_cents {
+            continue;
+        }
+        let number_end = byte_at(k + 3);
+        if let Some(cents) = parse_amount(&line[number_start..number_end]) {
+            let negative = token_start > 0 && line.as_bytes()[token_start - 1] == b'-';
+            out.push(FoundAmount {
+                start: if negative {
+                    token_start - 1
+                } else {
+                    token_start
+                },
+                end: number_end,
+                cents: if negative { -cents } else { cents },
+            });
+        }
+        i = k + 3;
     }
     out
 }
@@ -543,50 +701,63 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
         let line = raw.trim_end();
         let at = |msg: &str| format!("Line {}: {msg}", lineno + 1);
         if let Some(rest) = line.strip_prefix("CURRENT BALANCE:") {
-            let lower = rest.to_ascii_lowercase();
-            declared = Some(if lower.contains("square") {
-                0
-            } else {
-                let amounts = amounts_in(rest);
-                if amounts.len() != 1 {
+            if declared.is_some() {
+                return Err(at("duplicate CURRENT BALANCE line"));
+            }
+            let amounts = amounts_in(rest);
+            declared = Some(if amounts.is_empty() {
+                if rest.trim().eq_ignore_ascii_case("We are all square") {
+                    0
+                } else {
                     return Err(at("cannot read the current balance amount"));
                 }
-                let cents = amounts[0].1.abs();
-                if lower.contains("owed to") {
-                    -cents
-                } else if lower.contains("owes you") {
-                    cents
+            } else if amounts.len() == 1 {
+                // Direction comes from the words immediately after
+                // the amount ("… owed to <host>" vs
+                // "<host> owes you"), never from the host name.
+                let amount = amounts[0];
+                let after = rest[amount.end..].trim().to_ascii_lowercase();
+                if after == "owed to" || after.starts_with("owed to ") {
+                    -(amount.cents.unsigned_abs() as i64)
+                } else if after.ends_with("owes you") {
+                    amount.cents.unsigned_abs() as i64
                 } else {
                     return Err(at(
                         "current balance must say \"owed to\", \"owes you\" or \"all square\"",
                     ));
                 }
+            } else {
+                return Err(at("cannot read the current balance amount"));
             });
             continue;
         }
         if line.contains("Prior Balance") {
+            if prior.is_some() {
+                return Err(at("duplicate Prior Balance line"));
+            }
             let amounts = amounts_in(line);
             if amounts.len() != 1 {
                 return Err(at("cannot read the prior balance amount"));
             }
-            prior = Some(amounts[0].1);
+            prior = Some(amounts[0].cents);
             continue;
         }
-        // Transaction rows start with a date.
-        if line.len() < 19
-            || parse_datetime(&line[..19.min(line.len())], tz_offset_minutes).is_none()
-        {
+        // Transaction rows start with a date. get() keeps a
+        // multibyte character straddling byte 19 from panicking.
+        let Some(created_at) = line
+            .get(..19)
+            .and_then(|head| parse_datetime(head, tz_offset_minutes))
+        else {
             continue;
-        }
-        let created_at = parse_datetime(&line[..19], tz_offset_minutes).unwrap();
+        };
         let amounts = amounts_in(line);
         if amounts.len() != 2 {
             return Err(at("expected a transaction amount and a running balance"));
         }
-        let description = line[19..amounts[0].0].trim();
+        let description = line[19..amounts[0].start].trim();
         let kind = kind_from_label(description)
             .ok_or_else(|| at(&format!("unknown description \"{description}\"")))?;
-        let delta = amounts[0].1;
+        let delta = amounts[0].cents;
         if delta == 0 {
             return Err(at("transaction amount is zero"));
         }
@@ -596,7 +767,7 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
         if kind != "adjustment" && (delta < 0) != expect_negative {
             return Err(at("amount sign does not match the description"));
         }
-        rows.push((created_at, kind, delta, amounts[1].1));
+        rows.push((created_at, kind, delta, amounts[1].cents));
         if rows.len() > limits::MAX_CREDIT_IMPORT_ROWS {
             return Err("Statement has too many transactions".into());
         }
@@ -604,7 +775,9 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
     let declared = declared.ok_or("No CURRENT BALANCE line found")?;
     rows.reverse(); // oldest first
     let derived_prior = match rows.first() {
-        Some((_, _, delta, bal)) => bal - delta,
+        Some((_, _, delta, bal)) => bal
+            .checked_sub(*delta)
+            .ok_or("Statement amounts overflow")?,
         None => declared,
     };
     if let Some(prior) = prior {
@@ -617,7 +790,7 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
     let mut running = derived_prior;
     let mut txns = Vec::new();
     if derived_prior != 0 {
-        let at = rows.first().map(|r| r.0 - 1).unwrap_or(0);
+        let at = rows.first().map(|r| r.0.saturating_sub(1)).unwrap_or(0);
         txns.push(CreditTxn {
             id: 0,
             kind: "adjustment".into(),
@@ -631,7 +804,9 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
         });
     }
     for (created_at, kind, delta, bal) in rows {
-        running += delta;
+        running = running
+            .checked_add(delta)
+            .ok_or("Statement amounts overflow")?;
         if running != bal {
             return Err(format!(
                 "Running balance mismatch at {}: statement says {bal} cents, transactions add up to {running} cents",
@@ -645,7 +820,10 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
             note: "Imported statement".into(),
             tournament_id: None,
             reverses_id: None,
-            interest_through_at: None,
+            // An imported interest line already charged interest
+            // through its own date; without this, accrual would
+            // re-charge the whole period on top of it.
+            interest_through_at: (kind == "interest").then_some(created_at),
             created_at,
             recorded_at: 0,
         });
@@ -695,7 +873,14 @@ mod tests {
         assert_eq!(balance(&txns), -2_000);
         let age = ageing(&txns);
         // FIFO: first lot (5000) fully repaid, second lot 3000 -> 2000.
-        assert_eq!(age.lots, vec![(3 * DAY, 2_000)]);
+        assert_eq!(
+            age.lots,
+            vec![Lot {
+                created_at: 3 * DAY,
+                recorded_at: 3 * DAY,
+                cents: 2_000
+            }]
+        );
         assert_eq!(age.oldest_debt_at, Some(3 * DAY));
         assert_eq!(days_owing(&age, 13 * DAY), Some(10));
         // Repay the rest and deposit: no lots.
@@ -850,6 +1035,172 @@ DATE/TIME               DESCRIPTION        WITHDRAWLS     DEPOSITS              
         assert!(parse_statement(&unknown, 0).is_err());
         let wrong_sign = bad.replace("-$   500.00", "$   500.00");
         assert!(parse_statement(&wrong_sign, 0).is_err());
+    }
+
+    #[test]
+    fn voided_interest_is_chargeable_again_and_backdated_debt_accrues() {
+        let settings = CreditSettings {
+            grace_days: 0,
+            interest_rate_bps: 1000, // 10%/year
+            ..Default::default()
+        };
+        // Borrow $365 at day 0, post a year's interest ($36.50) at
+        // day 365, then void the posting: the period must become
+        // chargeable again instead of being forgiven forever.
+        let mut borrow = txn("borrow", -36_500, 0);
+        borrow.id = 1;
+        let mut interest = txn("interest", -3_650, 365 * DAY);
+        interest.id = 2;
+        interest.interest_through_at = Some(365 * DAY);
+        let posted = vec![borrow.clone(), interest.clone()];
+        assert_eq!(accrued_interest_cents(&posted, &settings, 365 * DAY), 0);
+        let mut void = txn("adjustment", 3_650, 365 * DAY);
+        void.id = 3;
+        void.reverses_id = Some(2);
+        let voided = vec![borrow.clone(), interest, void];
+        assert_eq!(balance(&voided), -36_500);
+        assert_eq!(
+            accrued_interest_cents(&voided, &settings, 365 * DAY),
+            3_650,
+            "voiding the posting restores the accrual"
+        );
+
+        // Debt backdated in *after* a posting (recorded later,
+        // effective earlier) was not covered by that posting and
+        // accrues from its own grace expiry.
+        let mut backdated = txn("adjustment", -36_500, 0);
+        backdated.id = 4;
+        backdated.recorded_at = 400 * DAY;
+        let mut txns = posted.clone();
+        txns.push(backdated);
+        // Original lot: covered through day 365, 35 more days at
+        // day 400 -> 36500*10%*35/365 = 350. Backdated lot: full
+        // 400 days -> 4000. Total 4350.
+        assert_eq!(accrued_interest_cents(&txns, &settings, 400 * DAY), 4_350);
+    }
+
+    #[test]
+    fn statement_import_interest_does_not_double_charge() {
+        // Borrowed $400 a year ago, $1.00 interest already charged
+        // today: importing must not make a full year re-accrue.
+        let settings = CreditSettings {
+            host_name: "José".into(),
+            grace_days: 0,
+            interest_rate_bps: 1000,
+            ..Default::default()
+        };
+        let t = |s: &str| parse_datetime(s, 0).unwrap();
+        let mut interest = txn("interest", -100, t("2026-10-28 02:24 AM"));
+        interest.interest_through_at = Some(interest.created_at);
+        let txns = vec![txn("borrow", -40_000, t("2025-10-28 02:24 AM")), interest];
+        let text = statement("Player", &txns, &settings, 0);
+        assert!(text.contains("owed to José"), "{text}");
+        let parsed = parse_statement(&text, 0).unwrap();
+        assert_eq!(parsed.final_balance_cents, -40_100);
+        let imported_interest = parsed.txns.iter().find(|t| t.kind == "interest").unwrap();
+        assert_eq!(
+            imported_interest.interest_through_at,
+            Some(imported_interest.created_at)
+        );
+        let now = t("2026-10-28 02:24 AM");
+        assert_eq!(accrued_interest_cents(&parsed.txns, &settings, now), 0);
+        // A year later exactly one more year accrues on principal.
+        assert_eq!(
+            accrued_interest_cents(&parsed.txns, &settings, now + 365 * DAY),
+            4_000
+        );
+    }
+
+    #[test]
+    fn statement_round_trips_non_ascii_and_letter_currency_symbols() {
+        for symbol in ["kr", "CHF", "€", "R$"] {
+            let settings = CreditSettings {
+                host_name: "José Ñoño".into(),
+                currency_symbol: symbol.into(),
+                statement_recent_count: 17,
+                ..Default::default()
+            };
+            settings.validate().unwrap();
+            let t = |s: &str| parse_datetime(s, 0).unwrap();
+            let txns = vec![
+                txn("deposit", 10_000, t("2026-10-20 08:00 PM")),
+                txn("borrow", -25_000, t("2026-10-28 12:14 AM")),
+            ];
+            let text = statement("José Ñoño", &txns, &settings, 0);
+            let parsed = parse_statement(&text, 0)
+                .unwrap_or_else(|e| panic!("symbol {symbol}: {e}\n{text}"));
+            assert_eq!(parsed.final_balance_cents, -15_000, "symbol {symbol}");
+            assert_eq!(parsed.txns.len(), 2, "symbol {symbol}");
+            // Host-owes direction also round-trips.
+            let owed = statement(
+                "P",
+                &[txn("deposit", 5_000, t("2026-10-20 08:00 PM"))],
+                &settings,
+                0,
+            );
+            assert_eq!(
+                parse_statement(&owed, 0).unwrap().final_balance_cents,
+                5_000
+            );
+        }
+        // Multibyte characters straddling byte 19 of a line and in
+        // prose must not panic the parser.
+        let hostile = "CURRENT BALANCE: $ 1.00 owed to José\n\
+                       2026-10-28 02:24 éé Borrowed -$ 1.00 -$ 1.00\n\
+                       éééééééééééééééééééé $ 9.99\n";
+        let _ = parse_statement(hostile, 0);
+        // Duplicate structural lines are rejected, not last-wins.
+        let dup = "CURRENT BALANCE: We are all square\nCURRENT BALANCE: $ 1.00 owed to Host\n";
+        assert!(parse_statement(dup, 0).is_err());
+    }
+
+    #[test]
+    fn credit_settings_reject_statement_breaking_values() {
+        let base = CreditSettings::default();
+        for host in ["Bad\nHost", "owed to Bob", "Bob owes you", ""] {
+            let settings = CreditSettings {
+                host_name: host.into(),
+                ..base.clone()
+            };
+            assert!(settings.validate().is_err(), "host {host:?}");
+        }
+        for symbol in ["", "$5", "U S", "-$", "1.5", "a,b"] {
+            let settings = CreditSettings {
+                currency_symbol: symbol.into(),
+                ..base.clone()
+            };
+            assert!(settings.validate().is_err(), "symbol {symbol:?}");
+        }
+        let settings = CreditSettings {
+            payment_instructions: "Pay up.\nCURRENT BALANCE: $ 0.00 owed to Host".into(),
+            ..base.clone()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn ageing_large_ledger_and_extreme_amounts_do_not_panic() {
+        // 20k lots repaid FIFO: linear with the deque (the old
+        // Vec::remove(0) loop was quadratic under the DB lock).
+        let mut txns = Vec::new();
+        for i in 0..20_000i64 {
+            let mut t = txn("borrow", -100, i);
+            t.id = i + 1;
+            txns.push(t);
+        }
+        for i in 0..20_000i64 {
+            let mut t = txn("repayment", 100, 20_000 + i);
+            t.id = 20_001 + i;
+            txns.push(t);
+        }
+        assert!(ageing(&txns).lots.is_empty());
+        assert_eq!(balance(&txns), 0);
+        // A crafted i64::MIN row (rejected at input boundaries)
+        // must not panic the views if it ever reaches them.
+        let extreme = vec![txn("adjustment", i64::MIN, 0)];
+        assert_eq!(balance(&extreme), i64::MIN);
+        assert_eq!(ageing(&extreme).principal_owed_cents(), i64::MAX);
+        let _ = statement("P", &extreme, &CreditSettings::default(), 0);
     }
 
     #[test]

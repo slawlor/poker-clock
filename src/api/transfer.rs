@@ -794,18 +794,60 @@ fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, A
             if txn_ids.len() != credit.transactions.len() {
                 return Err(bad("Duplicate credit transaction ID in file"));
             }
+            // Reversal links must be structurally sound before any
+            // insert: same player, not self, at most one reversal
+            // per target, and the reversal must exactly offset its
+            // target (that is what a void writes). Anything else
+            // would let a crafted archive create money by voiding
+            // the same entry twice.
+            let by_id: std::collections::HashMap<i64, &CreditTxnExport> =
+                credit.transactions.iter().map(|t| (t.id, t)).collect();
+            let mut reversal_targets = HashSet::new();
             for txn in &credit.transactions {
+                if let Some(target_id) = txn.reverses_id {
+                    let Some(target) = by_id.get(&target_id) else {
+                        return Err(bad("Invalid credit transaction in file"));
+                    };
+                    if target_id == txn.id
+                        || target.player_id != txn.player_id
+                        || !reversal_targets.insert(target_id)
+                        || txn.amount_cents.checked_neg() != Some(target.amount_cents)
+                    {
+                        return Err(bad("Invalid credit transaction reversal in file"));
+                    }
+                }
+            }
+            for txn in &credit.transactions {
+                // Sign must agree with kind (adjustments may go
+                // either way), mirroring statement import: a
+                // negative "deposit" would otherwise become an
+                // interest-bearing principal lot, a positive
+                // "interest" row free money.
+                let sign_ok = match txn.kind.as_str() {
+                    "deposit" | "repayment" => txn.amount_cents > 0,
+                    "withdrawal" | "borrow" | "interest" => txn.amount_cents < 0,
+                    "adjustment" => txn.amount_cents != 0,
+                    _ => false,
+                };
                 if txn.id <= 0
                     || !player_ids.contains(&txn.player_id)
-                    || !crate::credit::KINDS.contains(&txn.kind.as_str())
-                    || txn.amount_cents == 0
-                    || txn.amount_cents.abs() > limits::MAX_AMOUNT_CENTS
+                    || !sign_ok
+                    // Range comparison, not abs(): i64::MIN.abs()
+                    // panics in debug and wraps past the cap in
+                    // release.
+                    || !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS)
+                        .contains(&txn.amount_cents)
                     || !limits::timestamp_ok(txn.created_at)
                     || (txn.recorded_at != 0 && !limits::timestamp_ok(txn.recorded_at))
-                    || txn
-                        .interest_through_at
-                        .is_some_and(|t| !limits::timestamp_ok(t))
-                    || txn.reverses_id.is_some_and(|id| !txn_ids.contains(&id))
+                    || txn.interest_through_at.is_some_and(|t| {
+                        // Only interest postings carry a through-date,
+                        // and it cannot be after the posting itself
+                        // (a year-2100 through-date would suppress
+                        // all future accrual).
+                        txn.kind != "interest"
+                            || !limits::timestamp_ok(t)
+                            || t > txn.created_at
+                    })
                     || txn
                         .tournament_id
                         .is_some_and(|id| !tournament_ids.contains(&id))
@@ -1798,7 +1840,11 @@ fn import_validated(
             let mut txn_ids: IdMap = HashMap::new();
             let mut ordered: Vec<&CreditTxnExport> = credit.transactions.iter().collect();
             ordered.sort_by_key(|t| t.id);
-            for txn in ordered {
+            // Pass 1: insert/match every transaction with no
+            // reversal link. A void may precede its target in ID
+            // order; resolving links inline silently dropped those,
+            // and the target could then be voided a second time.
+            for txn in &ordered {
                 let player_id = mapped(&players, txn.player_id)?;
                 let key = format!(
                     "{}|{}|{}|{}|{}",
@@ -1829,7 +1875,9 @@ fn import_validated(
                         tournament_id: txn
                             .tournament_id
                             .and_then(|id| tournament_ids.get(&id).copied()),
-                        reverses_id: txn.reverses_id.and_then(|id| txn_ids.get(&id).copied()),
+                        // Reversal links are patched in pass 2
+                        // below, once every target has a local ID.
+                        reverses_id: None,
                         interest_through_at: txn.interest_through_at,
                         created_at: txn.created_at,
                         recorded_at: txn.recorded_at,
@@ -1837,6 +1885,50 @@ fn import_validated(
                 )?;
                 txn_ids.insert(txn.id, id);
                 report.credit_transactions.added += 1;
+            }
+            // Pass 2: patch reversal links now that every target
+            // has a local ID. Refuse (rolling the whole import
+            // back) if the link would double-void: the row already
+            // reverses something else, or another local row already
+            // reverses the target.
+            for txn in &ordered {
+                let Some(target_file_id) = txn.reverses_id else {
+                    continue;
+                };
+                let local_id = mapped(&txn_ids, txn.id)?;
+                let target_local_id = mapped(&txn_ids, target_file_id)?;
+                let existing: Option<Option<i64>> = match tx.query_row(
+                    "SELECT reverses_id FROM credit_transactions WHERE id=?1",
+                    params![local_id],
+                    |r| r.get(0),
+                ) {
+                    Ok(value) => Some(value),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(err) => return Err(err.into()),
+                };
+                match existing {
+                    Some(Some(current)) if current == target_local_id => continue,
+                    Some(Some(_)) => {
+                        return Err(bad("Credit transaction in file reverses a different \
+                             transaction than the matching local entry"));
+                    }
+                    Some(None) => {}
+                    None => return Err(bad("Invalid credit transaction in file")),
+                }
+                let other_reversals: i64 = tx.query_row(
+                    "SELECT count(*) FROM credit_transactions \
+                     WHERE reverses_id=?1 AND id<>?2",
+                    params![target_local_id, local_id],
+                    |r| r.get(0),
+                )?;
+                if other_reversals > 0 {
+                    return Err(bad("Credit transaction in file would void an entry \
+                         that is already voided"));
+                }
+                tx.execute(
+                    "UPDATE credit_transactions SET reverses_id=?1 WHERE id=?2",
+                    params![target_local_id, local_id],
+                )?;
             }
         }
     }
@@ -2638,6 +2730,142 @@ mod tests {
         }
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn credit_archive(txns: Vec<CreditTxnExport>) -> Archive {
+        Archive {
+            format: FORMAT.into(),
+            version: VERSION,
+            exported_at: 1_700_000_000,
+            players: vec![
+                db::Player {
+                    id: 7,
+                    name: "Ann".into(),
+                    nickname: String::new(),
+                    email: String::new(),
+                    notes: String::new(),
+                    active: true,
+                    created_at: 1_700_000_000,
+                },
+                db::Player {
+                    id: 8,
+                    name: "Ben".into(),
+                    nickname: String::new(),
+                    email: String::new(),
+                    notes: String::new(),
+                    active: true,
+                    created_at: 1_700_000_000,
+                },
+            ],
+            seasons: vec![],
+            profiles: vec![],
+            tournaments: vec![],
+            branding: None,
+            sounds: vec![],
+            credit: Some(CreditExport {
+                settings: crate::credit::CreditSettings::default(),
+                accounts: vec![],
+                transactions: txns,
+            }),
+        }
+    }
+
+    fn credit_txn(id: i64, kind: &str, amount_cents: i64) -> CreditTxnExport {
+        CreditTxnExport {
+            id,
+            player_id: 7,
+            kind: kind.into(),
+            amount_cents,
+            note: format!("txn {id}"),
+            tournament_id: None,
+            reverses_id: None,
+            interest_through_at: None,
+            created_at: 1_700_000_000 + id,
+            recorded_at: 1_700_000_000 + id,
+        }
+    }
+
+    #[test]
+    fn credit_import_void_before_target_keeps_reversal_link() {
+        // The void (id 1) precedes its target borrow (id 2) in ID
+        // order. The link must survive import, or the borrow could
+        // be voided a second time and create money.
+        let mut void = credit_txn(1, "adjustment", 5_000);
+        void.reverses_id = Some(2);
+        let borrow = credit_txn(2, "borrow", -5_000);
+        let dest = app();
+        let db = dest.lock_db();
+        let report =
+            import_data_with_credit(&db, credit_archive(vec![void, borrow]), true, true).unwrap();
+        assert_eq!(report.credit_transactions.added, 2);
+        let txns = super::credit::load_txns(&db, 1).unwrap();
+        assert_eq!(crate::credit::balance(&txns), 0);
+        let local_void = txns.iter().find(|t| t.amount_cents == 5_000).unwrap();
+        let local_borrow = txns.iter().find(|t| t.amount_cents == -5_000).unwrap();
+        assert_eq!(local_void.reverses_id, Some(local_borrow.id));
+        // Re-import dedupes and keeps the link (no double-void).
+        let mut void = credit_txn(1, "adjustment", 5_000);
+        void.reverses_id = Some(2);
+        let report = import_data_with_credit(
+            &db,
+            credit_archive(vec![void, credit_txn(2, "borrow", -5_000)]),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.credit_transactions.added, 0);
+        assert_eq!(super::credit::load_txns(&db, 1).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn credit_import_rejects_hostile_transactions() {
+        let dest = app();
+        let db = dest.lock_db();
+        let mut cases: Vec<Vec<CreditTxnExport>> = vec![
+            // Sign/kind mismatches.
+            vec![credit_txn(1, "deposit", -7_000)],
+            vec![credit_txn(1, "interest", 999)],
+            vec![credit_txn(1, "borrow", 5_000)],
+            // i64::MIN must not panic or bypass the amount cap.
+            vec![credit_txn(1, "adjustment", i64::MIN)],
+            vec![credit_txn(1, "adjustment", i64::MAX)],
+        ];
+        // interest_through_at in year 2100 / on a non-interest row.
+        let mut future_through = credit_txn(1, "interest", -100);
+        future_through.interest_through_at = Some(4_102_444_800);
+        cases.push(vec![future_through]);
+        let mut wrong_kind = credit_txn(1, "borrow", -100);
+        wrong_kind.interest_through_at = Some(wrong_kind.created_at);
+        cases.push(vec![wrong_kind]);
+        // Self-reversal, duplicate reversal, inexact reversal.
+        let mut self_rev = credit_txn(1, "adjustment", 5_000);
+        self_rev.reverses_id = Some(1);
+        cases.push(vec![self_rev]);
+        let mut v1 = credit_txn(1, "adjustment", 5_000);
+        v1.reverses_id = Some(3);
+        let mut v2 = credit_txn(2, "adjustment", 5_000);
+        v2.reverses_id = Some(3);
+        cases.push(vec![v1, v2, credit_txn(3, "borrow", -5_000)]);
+        let mut inexact = credit_txn(1, "adjustment", 4_999);
+        inexact.reverses_id = Some(2);
+        cases.push(vec![inexact, credit_txn(2, "borrow", -5_000)]);
+        // Reversal of another player's transaction.
+        let mut cross = credit_txn(1, "adjustment", 5_000);
+        cross.reverses_id = Some(2);
+        let mut other = credit_txn(2, "borrow", -5_000);
+        other.player_id = 8;
+        cases.push(vec![cross, other]);
+        for case in cases {
+            assert!(
+                import_data_with_credit(&db, credit_archive(case), true, true).is_err(),
+                "hostile credit archive must be rejected"
+            );
+        }
+        // Nothing was applied by any rejected import.
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM credit_transactions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]

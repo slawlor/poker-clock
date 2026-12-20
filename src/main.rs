@@ -106,12 +106,11 @@ enum ConfigAction {
         #[arg(long)]
         force: bool,
     },
-    /// Parse and validate the config that would be loaded.
+    /// Parse and validate the config that would be loaded,
+    /// including flag/env overrides (same layer `serve` uses).
     Check {
-        #[arg(long, env = "POKER_CLOCK_CONFIG")]
-        config: Option<PathBuf>,
-        #[arg(long)]
-        no_config: bool,
+        #[command(flatten)]
+        serve: Box<ServeArgs>,
     },
     /// Print which config file would be loaded.
     Path {
@@ -280,8 +279,7 @@ struct ServeArgs {
     /// self-signed certificate is generated on first run and reused.
     /// Needed for the PWA install prompt on a LAN (secure context).
     #[arg(long, env = "TLS", num_args = 0..=1, default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_tls")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     tls: Option<bool>,
 
     /// Do not serve HTTPS (overrides config/env).
@@ -323,8 +321,7 @@ struct ServeArgs {
     /// admin works there as before.)
     #[arg(long, env = "HTTP_ADMIN", num_args = 0..=1,
           default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_http_admin")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     http_admin: Option<bool>,
 
     /// Do not allow admin on the plain-HTTP listener (overrides config).
@@ -342,12 +339,12 @@ struct ServeArgs {
     /// Advertise an mDNS/Bonjour name (the default; overrides config).
     #[arg(long, env = "MDNS_ENABLED", num_args = 0..=1,
           default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_mdns")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     mdns: Option<bool>,
 
-    /// Do not advertise an mDNS/Bonjour name.
-    #[arg(long, env = "NO_MDNS", num_args = 0..=1,
+    /// Do not advertise an mDNS/Bonjour name (overrides config/env;
+    /// the NO_MDNS env var also disables it).
+    #[arg(long = "no-mdns", num_args = 0..=1,
           default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     no_mdns: Option<bool>,
@@ -360,8 +357,7 @@ struct ServeArgs {
     /// are left untouched, so re-enabling restores them).
     #[arg(long, env = "CREDIT_ENABLED", num_args = 0..=1,
           default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_credit")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     credit: Option<bool>,
 
     /// Disable the host credit ledger module (overrides config/env).
@@ -393,8 +389,7 @@ struct ServeArgs {
     /// HTTPS GET; nothing is downloaded automatically.
     #[arg(long = "update-check", env = "UPDATE_CHECK", num_args = 0..=1,
           default_missing_value = "true",
-          value_parser = clap::builder::BoolishValueParser::new(),
-          conflicts_with = "no_update_check")]
+          value_parser = clap::builder::BoolishValueParser::new())]
     update_check: Option<bool>,
 
     /// Never check for updates (fully offline host).
@@ -425,11 +420,18 @@ impl ServeArgs {
             } else {
                 self.http_admin
             },
-            mdns_enabled: match (self.mdns, self.no_mdns) {
-                (_, Some(true)) => Some(false),
-                (Some(v), _) => Some(v),
-                (_, Some(false)) => Some(true),
-                (None, None) => None,
+            mdns_enabled: if let Some(no_mdns) = self.no_mdns {
+                Some(!no_mdns)
+            } else if self.mdns.is_some() {
+                self.mdns
+            } else {
+                // NO_MDNS env, read here rather than env-folded by
+                // clap (see the field). Invalid values are rejected
+                // in load() before this is consulted for serving.
+                std::env::var("NO_MDNS")
+                    .ok()
+                    .and_then(|v| parse_boolish(&v))
+                    .map(|no_mdns| !no_mdns)
             },
             mdns_name: self.mdns_name.clone(),
             credit: if self.no_credit {
@@ -440,7 +442,12 @@ impl ServeArgs {
             log_level: self.log_level,
             log_file: self.log_file.clone(),
             log_format: self.log_format,
-            log_filter: self.log_filter.clone(),
+            // An empty RUST_LOG (common in templated service
+            // units) means "unset", not "silence everything".
+            log_filter: self
+                .log_filter
+                .clone()
+                .filter(|filter| !filter.trim().is_empty()),
             update_check: if self.no_update_check {
                 Some(false)
             } else {
@@ -450,7 +457,26 @@ impl ServeArgs {
     }
 
     fn load(&self) -> anyhow::Result<Loaded> {
+        if self.no_mdns.is_none() && self.mdns.is_none() {
+            if let Ok(value) = std::env::var("NO_MDNS") {
+                if !value.trim().is_empty() && parse_boolish(&value).is_none() {
+                    anyhow::bail!(
+                        "NO_MDNS={value:?} is not a boolean (use true/false, yes/no, on/off or 1/0)"
+                    );
+                }
+            }
+        }
         load_settings(self.config.clone(), self.no_config, &self.overrides())
+    }
+}
+
+/// Boolean spellings accepted for env vars clap does not fold
+/// (currently NO_MDNS), matching clap's BoolishValueParser.
+fn parse_boolish(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" | "y" | "t" => Some(true),
+        "false" | "no" | "off" | "0" | "n" | "f" => Some(false),
+        _ => None,
     }
 }
 
@@ -476,7 +502,16 @@ fn locate_settings(locate: &LocateArgs) -> anyhow::Result<Loaded> {
         port: locate.port,
         ..Default::default()
     };
-    load_settings(locate.config.clone(), locate.no_config, &overrides)
+    let loaded = load_settings(locate.config.clone(), locate.no_config, &overrides)?;
+    // Surface warnings (notably the cwd-config trust warning: it
+    // decides which database backup/restore will touch). Semantic
+    // config errors do not block ops commands — a rescue backup
+    // must work even with a broken PIN/port setting; `config
+    // check` and `serve` are where those fail.
+    for warning in &loaded.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(loaded)
 }
 
 fn print_config_banner(loaded: &Loaded) {
@@ -499,9 +534,12 @@ fn print_config_banner(loaded: &Loaded) {
 
 /// Take the advisory single-instance lock next to the database file.
 pub(crate) fn acquire_instance_lock(database_path: &str) -> anyhow::Result<std::fs::File> {
+    // Canonical spelling, so a symlinked alias of the database
+    // derives the same lock file as the real path.
+    let canonical = ops::canonical_database_path(database_path);
     acquire_lock_file(
-        &format!("{database_path}.lock"),
-        &format!("another poker-clock instance is already using {database_path}"),
+        &format!("{canonical}.lock"),
+        &format!("another poker-clock instance is already using {canonical}"),
     )
 }
 
@@ -759,8 +797,8 @@ fn run_cli() -> anyhow::Result<u8> {
                 service,
                 force,
             } => ops::config_init(path, service, force),
-            ConfigAction::Check { config, no_config } => {
-                let loaded = load_settings(config, no_config, &Overrides::default())?;
+            ConfigAction::Check { serve } => {
+                let loaded = serve.load()?;
                 ops::config_check(&loaded)
             }
             ConfigAction::Path { config, no_config } => ops::config_path(config, no_config),
@@ -948,7 +986,27 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                 .into_owned();
         }
     }
+    if !ephemeral {
+        // One canonical spelling for the DB file and everything
+        // derived from it (lock, secret, WAL, TLS dir), so
+        // symlinked aliases cannot split them.
+        loaded.settings.database_path =
+            ops::canonical_database_path(&loaded.settings.database_path);
+    }
     let settings = loaded.settings.clone();
+    // The cwd-config trust warning must survive log filtering
+    // (RUST_LOG= etc.) and show even if the instance lock below
+    // refuses startup: stderr, unconditionally, before logging is
+    // initialized (which happens after the lock, so a refused
+    // second instance creates no log file). All warnings are
+    // also logged via tracing once logging is up.
+    if loaded.source.is_cwd_discovered() {
+        for warning in &loaded.warnings {
+            if warning.starts_with("WARNING:") {
+                eprintln!("warning: {warning}");
+            }
+        }
+    }
     let db_path_owned;
     let db_path = if ephemeral {
         ":memory:"
@@ -1043,7 +1101,9 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     let secret = auth::server_secret(db_path)?;
     let admin_auth = auth::AdminAuth::load(
         &conn,
-        settings.admin_pin.clone().filter(|pin| !pin.is_empty()),
+        // Empty PINs are a config error (see config::validate);
+        // never silently downgrade them to "no PIN".
+        settings.admin_pin.clone(),
         &secret,
     )?;
     let app_state = AppState::builder()

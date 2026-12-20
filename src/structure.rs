@@ -146,8 +146,10 @@ pub fn generate(params: &GenerateParams) -> Result<Generated, String> {
     if !(0..=200).contains(&params.ante_from_level) {
         return Err("Ante-from level must be between 0 and 200".into());
     }
-    if !(2..=10_000).contains(&params.entries) {
-        return Err("Expected entries must be between 2 and 10,000".into());
+    // 20,000 = the planner's players (10,000) plus extra stacks
+    // (10,000); the planner passes their sum as entries.
+    if !(2..=20_000).contains(&params.entries) {
+        return Err("Expected entries must be between 2 and 20,000".into());
     }
     if !(1..=120).contains(&params.level_minutes) {
         return Err("Level length must be between 1 and 120 minutes".into());
@@ -992,6 +994,33 @@ mod tests {
         })
         .is_err());
     }
+    #[test]
+    fn plan_accepts_players_plus_extra_stacks_over_10000() {
+        // Regression: entries and extra_entries each validate to
+        // 10,000, but their sum was passed to generate() whose cap
+        // rejected the plan with a message about the wrong field.
+        let params = PlanParams {
+            entries: 6_000,
+            extra_entries: 6_000,
+            ..PlanParams::default()
+        };
+        let planned = plan(&params).unwrap();
+        assert_eq!(planned.entries, 6_000);
+        assert_eq!(planned.extra_entries, 6_000);
+        let maxed = PlanParams {
+            entries: 10_000,
+            extra_entries: 10_000,
+            ..PlanParams::default()
+        };
+        assert!(plan(&maxed).is_ok());
+        // Direct generate() beyond the combined cap still errors.
+        let generated = generate(&GenerateParams {
+            entries: 20_001,
+            ..GenerateParams::default()
+        });
+        assert!(generated.is_err());
+    }
+
     #[test]
     fn plan_suggests_denominations_stack_and_breakdown() {
         let p = plan(&PlanParams {
