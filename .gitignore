@@ -31,3 +31,6 @@
 /mockups/
 /feature-comparison-*.md
 /run/
+
+# Internal audit reports (not part of the public repo)
+/audit-*.md
