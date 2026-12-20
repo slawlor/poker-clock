@@ -21,7 +21,7 @@ mod tls;
 
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use config::{Loaded, LogFormat, LogLevel, Overrides, Settings};
 use state::AppState;
 use std::net::IpAddr;
@@ -69,6 +69,25 @@ enum Command {
     },
     /// Print version and exit.
     Version,
+    /// Generate the man page / shell completions from the CLI
+    /// definition (used by the Linux/macOS packaging; hidden
+    /// because it is a build-time helper, not a user command).
+    #[command(hide = true)]
+    Generate {
+        #[command(subcommand)]
+        action: GenerateAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum GenerateAction {
+    /// Write the poker-clock(1) man page (roff) to stdout.
+    Man,
+    /// Write shell completions for the given shell to stdout.
+    Completions {
+        /// bash, elvish, fish, powershell or zsh.
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Subcommand)]
@@ -659,6 +678,23 @@ fn run_cli() -> anyhow::Result<u8> {
         },
         Some(Command::Version) => {
             println!("poker-clock {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        Some(Command::Generate { action }) => {
+            use std::io::Write;
+            let mut cmd = Cli::command();
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            match action {
+                GenerateAction::Man => {
+                    clap_mangen::Man::new(cmd).render(&mut out)?;
+                }
+                GenerateAction::Completions { shell } => {
+                    let name = cmd.get_name().to_string();
+                    clap_complete::generate(shell, &mut cmd, name, &mut out);
+                }
+            }
+            out.flush()?;
             Ok(0)
         }
     }

@@ -1,0 +1,66 @@
+# nfpm template for the .deb/.rpm packages. Rendered by
+# packaging/build-linux-packages.sh (sed replaces the @TOKENS@);
+# nfpm itself is pinned + checksum-verified in CI.
+name: poker-clock
+arch: "@ARCH@"
+platform: linux
+version: "@VERSION@"
+release: 1
+maintainer: "Sean Lawlor <slawlor@slawlor.com>"
+description: |-
+  Poker tournament clock for home games: single Rust binary,
+  SQLite, web UI for TV + phone. Runs the clock, tracks buy-ins,
+  rebuys, re-entries, bounties and payouts, and keeps season
+  points standings.
+homepage: "https://github.com/slawlor/poker-clock"
+license: MIT
+
+contents:
+  - src: "@BINARY@"
+    dst: /usr/bin/poker-clock
+    file_info:
+      mode: 0755
+  # Shipped but NOT enabled by installation (see postinstall).
+  - src: packaging/linux/poker-clock.service
+    dst: /usr/lib/systemd/system/poker-clock.service
+    file_info:
+      mode: 0644
+  # Conffile: upgrades never clobber local edits.
+  - src: packaging/linux/config.toml
+    dst: /etc/poker-clock/config.toml
+    type: config|noreplace
+    file_info:
+      mode: 0644
+  - src: "@STAGE@/poker-clock.1.gz"
+    dst: /usr/share/man/man1/poker-clock.1.gz
+    file_info:
+      mode: 0644
+  - src: "@STAGE@/completions/poker-clock.bash"
+    dst: /usr/share/bash-completion/completions/poker-clock
+    file_info:
+      mode: 0644
+  - src: "@STAGE@/completions/_poker-clock"
+    dst: /usr/share/zsh/vendor-completions/_poker-clock
+    file_info:
+      mode: 0644
+  - src: "@STAGE@/completions/poker-clock.fish"
+    dst: /usr/share/fish/vendor_completions.d/poker-clock.fish
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/poker-clock/README.md
+    file_info:
+      mode: 0644
+  - src: docs/poker-clock.example.toml
+    dst: /usr/share/doc/poker-clock/poker-clock.example.toml
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/doc/poker-clock/LICENSE
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/linux/scripts/postinstall.sh
+  preremove: packaging/linux/scripts/preremove.sh
+  postremove: packaging/linux/scripts/postremove.sh
