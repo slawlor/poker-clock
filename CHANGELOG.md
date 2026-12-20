@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Service integration.** `poker-clock service
+  install|uninstall|start|stop|status` registers the binary with
+  the OS service manager, same UX on every platform: systemd
+  per-user unit by default (journald logs) or a hardened
+  `--system` unit (`DynamicUser`, `StateDirectory`,
+  `ProtectSystem=strict`, `PrivateTmp`, `NoNewPrivileges`,
+  restart on failure); launchd LaunchAgent by default (starts at
+  login) or `--system` LaunchDaemon (starts at boot, `_pokerclock`
+  account used when present), logs in `~/Library/Logs` (or
+  `/Library/Logs`); a real Windows Service (delayed auto-start,
+  SCM recovery restart on failure, virtual service account
+  `NT SERVICE\PokerClock` with a documented LocalSystem fallback,
+  named firewall rules for the configured ports plus mDNS,
+  rotating log file, SCM stop wired into graceful shutdown).
+  Install creates the platform config/data/log locations, never
+  overwrites an existing config, and re-running it is the upgrade
+  path; uninstall deregisters and preserves config/data/logs
+  unless `--purge`. `service status` reports state plus
+  config/data/log locations with scriptable exit codes (0
+  running, 3 installed-not-running, 4 not installed). The log
+  file sink now rotates by size (10 MiB × 4) instead of appending
+  forever. CI runs real install/start/healthcheck/stop/uninstall
+  cycles per OS (Windows virtual account + firewall rules
+  verified, macOS LaunchAgent, Linux systemd user/system units).
+
 - **Config file + subcommands.** Optional TOML config
   (`--config`/`POKER_CLOCK_CONFIG`, `./poker-clock.toml`, per-user and
   system locations; precedence flag > env > config > default;
@@ -15,9 +40,9 @@
   dir; restore refuses while a server holds the DB), `healthcheck`,
   `version`. Example config in `docs/poker-clock.example.toml`.
   Logging is `tracing`-based: timestamped, level-gated lines to
-  stderr (colours only on a terminal) plus an optional append-only
-  file sink (`[logging] file`, parent directories created, no
-  built-in rotation — use logrotate/journald); `RUST_LOG`-style
+  stderr (colours only on a terminal) plus an optional file sink
+  (`[logging] file`, parent directories created, size-rotated);
+ `RUST_LOG`-style
   filter directives (`--log-filter`/`RUST_LOG`/`[logging] filter`)
   override the level, and `[logging] format = "json"` emits JSON
   lines. Stdout keeps only contract output: the listening line,

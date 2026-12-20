@@ -64,9 +64,16 @@ grep -q "smoke marker" "$CONFIG" || fail "reinstall overwrote the config"
 wait_healthy
 
 note "second instance on the same DB is refused"
-if timeout 10 "$BIN" serve --config "$CONFIG" >/tmp/service-smoke.out 2>&1; then
+# No GNU timeout on macOS: background + watchdog.
+"$BIN" serve --config "$CONFIG" >/tmp/service-smoke.out 2>&1 &
+second_pid=$!
+( sleep 10; kill "$second_pid" 2>/dev/null ) &
+watchdog_pid=$!
+if wait "$second_pid"; then
+    kill "$watchdog_pid" 2>/dev/null
     fail "second instance unexpectedly started"
 fi
+kill "$watchdog_pid" 2>/dev/null
 grep -q "already using" /tmp/service-smoke.out \
     || fail "second-instance error unclear: $(cat /tmp/service-smoke.out)"
 

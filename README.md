@@ -298,10 +298,11 @@ for per-target control — `--log-filter`, the `RUST_LOG` env var, or
 `[logging] format = "json"` (or `--log-format json`) emits JSON
 lines for log collectors. `[logging] file = "/path/pc.log"` (or
 `--log-file`) also appends to a file, creating parent directories;
-stderr stays on unless `[logging] stderr = false`. The file sink is
-append-only with no built-in rotation — let logrotate/newsyslog or
-your service manager's journal handle retention. A log file that
-cannot be opened fails startup, naming the path.
+stderr stays on unless `[logging] stderr = false`. The file sink
+rotates by size (10 MiB, keeping `pc.log.1` … `pc.log.3`), which is
+what the Windows/macOS service installs use; systemd installs log
+to the journal instead. A log file that cannot be opened fails
+startup, naming the path.
 
 **Subcommands.** Bare `poker-clock` (with or without flags) serves,
 exactly as before; `serve` is the same thing spelled out.
@@ -313,7 +314,88 @@ exactly as before; `serve` is the same thing spelled out.
 | `poker-clock backup [dir]` | Consistent backup bundle (database + PIN secret + TLS dir); safe while serving |
 | `poker-clock restore <dir> [--force]` | Restore a bundle; refuses while a server holds the database |
 | `poker-clock healthcheck [--url …]` | Exit 0 if a running instance answers `/health` (for Docker/systemd) |
+| `poker-clock service install\|uninstall\|start\|stop\|status` | Manage the OS service (next section) |
 | `poker-clock version` | Print version |
+
+### Running as a service
+
+`poker-clock service install` registers the binary with your OS
+service manager so the clock starts at boot/login, restarts if it
+crashes, and stops gracefully (a tournament in progress resumes
+from the database on the next start — clock state is persisted).
+The same commands work everywhere:
+
+```sh
+./poker-clock service install            # register + enable + start
+./poker-clock service status             # state + config/data/log locations
+./poker-clock service stop               # stop (stays installed)
+./poker-clock service start
+./poker-clock service uninstall          # deregister; config/data/logs kept
+./poker-clock service uninstall --purge  # …and delete config, database, logs
+```
+
+Install creates the platform config file (with an absolute
+database path) and data/log directories if they don't exist, and
+**never overwrites an existing config** — re-running install after
+replacing the binary is the upgrade path: it updates the
+registration and restarts the service. `install --no-start`
+registers without starting; `install --config <path>` points the
+service at a config file of your choosing (created if absent).
+After editing the config, restart with `service stop` +
+`service start`. `service status` exit codes are scriptable:
+**0** running, **3** installed but not running, **4** not
+installed. While the service is running, a second copy on the
+same database refuses to start and says so (single-instance lock).
+
+| | Linux (systemd) | macOS (launchd) | Windows (Service) |
+| --- | --- | --- | --- |
+| Default install | per-user unit, starts at login, no sudo | LaunchAgent, starts at login, no sudo | system service, delayed auto-start at boot, needs Administrator |
+| System-wide | `service install --system` (sudo): hardened unit, `DynamicUser`, starts at boot | `service install --system` (sudo): LaunchDaemon, starts at boot | — (already system-wide) |
+| Registration | `~/.config/systemd/user/poker-clock.service` or `/etc/systemd/system/poker-clock.service` | `~/Library/LaunchAgents/com.pokerclock.server.plist` or `/Library/LaunchDaemons/…` | service `PokerClock` ("Poker Clock") in the SCM |
+| Config | `~/.config/poker-clock/config.toml` or `/etc/poker-clock/config.toml` | `~/Library/Application Support/Poker Clock/config.toml` or `/Library/Application Support/Poker Clock/config.toml` | `%ProgramData%\Poker Clock\config.toml` |
+| Database | `~/.local/state/poker-clock/` or `/var/lib/poker-clock/` | next to the config | `%ProgramData%\Poker Clock\data\` |
+| Logs | journald: `journalctl [--user] -u poker-clock.service -f` | `~/Library/Logs/Poker Clock/poker-clock.log` (rotating; `/Library/Logs/…` for the daemon) | `%ProgramData%\Poker Clock\logs\poker-clock.log` (rotating) |
+| Runs as | you (user unit) / a dynamic user (system unit) | you (agent) / root, or `_pokerclock` if that account exists (daemon) | virtual service account `NT SERVICE\PokerClock` |
+| Restart on failure | `Restart=on-failure` | `KeepAlive` on crash | SCM recovery: restart after 5s/15s/60s |
+
+Platform notes:
+
+- **Linux:** a user service only runs while you have a session
+  unless you run `loginctl enable-linger $USER` (headless boxes).
+  For `--system`, put the binary somewhere the dynamic service
+  user can execute — `/usr/local/bin` is ideal; a binary inside a
+  `0750` home directory will fail to start (install warns about
+  this). The system unit is hardened (`ProtectSystem=strict`,
+  `PrivateTmp`, `NoNewPrivileges`, empty capability set unless
+  you configure a port below 1024, only the data directory
+  writable), so keep the database in `/var/lib/poker-clock`. If
+  systemd is unavailable, install still writes the config and
+  unit and tells you how to finish by hand.
+- **macOS:** the LaunchAgent is the right default for a laptop or
+  desktop that sleeps; use `--system` for an always-on machine
+  that must serve before anyone logs in. On first start macOS may
+  ask for **Local Network** permission for the binary (System
+  Settings → Privacy & Security → Local Network) — LAN access and
+  the `pokerclock.local` name need it granted. The daemon runs as
+  root unless a `_pokerclock` account exists, in which case
+  install uses it and chowns the data/log directories to it.
+- **Windows:** run install/uninstall from an elevated terminal
+  (PowerShell → Run as Administrator). Install also adds named
+  inbound firewall rules — **"Poker Clock"** (TCP, your configured
+  port, plus the plain-HTTP TV port when TLS is on) and
+  **"Poker Clock (mDNS)"** (UDP 5353), private/domain profiles
+  only — and uninstall removes them. If you change the port in
+  the config, re-run `service install` so the rule follows. The
+  service runs as the virtual account `NT SERVICE\PokerClock`
+  with modify access only to its data/log directories (falling
+  back to LocalSystem, with a warning, if virtual-account
+  creation is refused). There is no console or Event Log source:
+  the rotating log file above is the log, and the generated
+  config points at it — don't remove the `[logging] file` lines.
+- **Unsigned binaries:** releases are currently unsigned, so
+  Windows SmartScreen / macOS Gatekeeper may warn about a
+  downloaded binary before you can install it as a service. The
+  service registration itself needs no signing.
 
 ### Install as an app (PWA)
 

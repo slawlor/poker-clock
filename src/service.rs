@@ -2251,9 +2251,9 @@ mod windows {
 
     // -- SCM entry point ---------------------------------------------------
 
-    static SERVICE_BODY: std::sync::OnceLock<
-        std::sync::Mutex<Option<Box<dyn FnOnce() -> anyhow::Result<()> + Send>>>,
-    > = std::sync::OnceLock::new();
+    type ServiceBody = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+    static SERVICE_BODY: std::sync::OnceLock<std::sync::Mutex<Option<ServiceBody>>> =
+        std::sync::OnceLock::new();
 
     /// Run `body` (the server) under the Service Control
     /// Manager. Blocks until the service stops. Only succeeds
@@ -2261,7 +2261,7 @@ mod windows {
     /// registration passes `--windows-service`); from a console
     /// it fails with a clear message instead of serving.
     pub fn run_as_service(
-        body: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
+        body: ServiceBody,
     ) -> anyhow::Result<()> {
         let slot = SERVICE_BODY.get_or_init(|| std::sync::Mutex::new(None));
         *slot.lock().unwrap() = Some(body);

@@ -20,7 +20,16 @@ BIN="$(realpath "$1")"
 HEALTH_URL="http://127.0.0.1:3000/health"
 REAL_CYCLE_OK=0
 
-fail() { echo "FAIL: $*" >&2; exit 1; }
+fail() {
+    echo "FAIL: $*" >&2
+    echo "--- systemctl --user status poker-clock.service ---" >&2
+    systemctl --user status poker-clock.service --no-pager >&2 || true
+    echo "--- journalctl --user -u poker-clock.service ---" >&2
+    journalctl --user -u poker-clock.service -n 30 --no-pager >&2 || true
+    echo "--- sudo journalctl -u poker-clock.service ---" >&2
+    sudo journalctl -u poker-clock.service -n 30 --no-pager >&2 || true
+    exit 1
+}
 note() { echo "== $*"; }
 
 expect_exit() { # expect_exit <wanted> <description> <cmd...>

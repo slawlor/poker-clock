@@ -672,9 +672,9 @@ fn clock_resumes_after_restart_and_second_instance_is_refused() {
     }
     #[cfg(not(unix))]
     child.kill().unwrap();
-    let status = child.wait().unwrap();
+    let _status = child.wait().unwrap();
     #[cfg(unix)]
-    assert!(status.success(), "graceful SIGTERM exit: {status}");
+    assert!(_status.success(), "graceful SIGTERM exit: {_status}");
 
     let mut child = spawn_server(&args, &dir);
     wait_healthy(port);
