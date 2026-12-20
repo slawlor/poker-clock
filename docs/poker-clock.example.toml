@@ -30,4 +30,5 @@ level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL
 # format = "text"         # text|json (--log-format / LOG_FORMAT)
 # stderr = true           # set false to log only to the file below
 # file = "/var/log/poker-clock.log"  # also append logs here (--log-file / LOG_FILE);
-                          # parent directories are created. Default: stderr only.
+                          # parent directories are created; the file rotates
+                          # at 10 MiB keeping 3 backups. Default: stderr only.

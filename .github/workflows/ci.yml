@@ -92,6 +92,49 @@ jobs:
       - run: docker build -t poker-clock .
       - run: bash .github/test-docker.sh
 
+  service-smoke:
+    # Real service-manager cycles on every PR: Windows Service
+    # (virtual account + firewall rules verified), macOS
+    # LaunchAgent, and systemd on Linux (user unit when a user
+    # manager is reachable, system unit via sudo; the script
+    # fails unless at least one real systemd cycle completes).
+    # This also compiles + clippy-checks the cfg(windows) and
+    # cfg(macos) code paths, which the Linux-only build job
+    # cannot see.
+    name: service smoke (${{ matrix.name }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux systemd
+            runner: ubuntu-latest
+            binary: target/debug/poker-clock
+            smoke: bash .github/test-service-linux.sh target/debug/poker-clock
+          - name: macos launchd
+            runner: macos-15
+            binary: target/debug/poker-clock
+            smoke: bash .github/test-service-macos.sh target/debug/poker-clock
+          - name: windows service
+            runner: windows-latest
+            binary: target/debug/poker-clock.exe
+            smoke: pwsh .github/test-service-windows.ps1 target/debug/poker-clock.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build
+        run: cargo build --locked
+      - name: Service install/start/healthcheck/stop/uninstall cycle
+        run: ${{ matrix.smoke }}
+
   binaries:
     name: Package ${{ matrix.platform }}
     if: github.event_name != 'pull_request' && github.event_name != 'schedule'

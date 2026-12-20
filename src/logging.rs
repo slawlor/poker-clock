@@ -10,12 +10,12 @@
 //! config) overrides it with per-target directives, e.g.
 //! `poker_clock=debug,mdns_sd=warn`.
 //!
-//! Rotation is deliberately not built in: the file sink appends
-//! forever, so point it at a path your OS log rotator manages
-//! (logrotate/newsyslog) or a service manager's journal. Size-based
-//! rotation arrives with the service-integration phase if needed;
-//! `tracing-appender` was weighed and skipped for now to keep the
-//! dependency tree small.
+//! The file sink rotates by size (10 MiB, 3 backups:
+//! `poker-clock.log.1` … `.3`), hand-rolled below — a Windows
+//! service has no journal, so its log file must not grow forever,
+//! and `tracing-appender` was weighed and skipped to keep the
+//! dependency tree small. systemd installs log to the journal via
+//! stderr instead and don't use the file sink by default.
 
 use crate::config::{LogFormat, LogLevel, Settings};
 use std::io::IsTerminal;
@@ -53,9 +53,97 @@ fn resolve_filter(settings: &Settings) -> Result<EnvFilter, String> {
     }
 }
 
-/// Append-only file writer shared by every log event.
+/// Rotate the log file at this size, keeping `LOG_BACKUPS` backups.
+pub const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+pub const LOG_BACKUPS: usize = 3;
+
+/// Size-rotating append file. Rotation happens before a write that
+/// would cross the cap: `log.2` → `log.3`, `log.1` → `log.2`,
+/// `log` → `log.1`, then a fresh `log`. The handle is closed before
+/// renaming because Windows cannot rename an open file. A failed
+/// rotation keeps appending to the current file rather than losing
+/// log lines (the next write retries).
+struct RotatingFile {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    size: u64,
+    max_bytes: u64,
+    backups: usize,
+}
+
+impl RotatingFile {
+    fn open(path: &Path, max_bytes: u64, backups: usize) -> anyhow::Result<Self> {
+        let file = open_log_file(path)?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: Some(file),
+            size,
+            max_bytes,
+            backups,
+        })
+    }
+
+    fn backup_path(&self, n: usize) -> std::path::PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(format!(".{n}"));
+        std::path::PathBuf::from(name)
+    }
+
+    fn rotate(&mut self) {
+        // Close first: Windows refuses to rename an open file.
+        self.file = None;
+        for n in (1..self.backups).rev() {
+            let _ = std::fs::rename(self.backup_path(n), self.backup_path(n + 1));
+        }
+        if self.backups > 0 {
+            let _ = std::fs::rename(&self.path, self.backup_path(1));
+        }
+        match open_log_file(&self.path) {
+            Ok(file) => {
+                self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                self.file = Some(file);
+            }
+            Err(_) => {
+                // Keep the size over the cap so the next write
+                // retries rotation instead of silently discarding.
+                self.size = self.max_bytes;
+            }
+        }
+    }
+}
+
+impl std::io::Write for RotatingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.max_bytes > 0
+            && self.size > 0
+            && self.size.saturating_add(buf.len() as u64) > self.max_bytes
+        {
+            self.rotate();
+        }
+        match &mut self.file {
+            Some(file) => {
+                let written = file.write(buf)?;
+                self.size += written as u64;
+                Ok(written)
+            }
+            None => Err(std::io::Error::other(format!(
+                "log file {} could not be reopened after rotation",
+                self.path.display()
+            ))),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.file {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Rotating file writer shared by every log event.
 #[derive(Clone)]
-struct FileWriter(Arc<Mutex<std::fs::File>>);
+struct FileWriter(Arc<Mutex<RotatingFile>>);
 
 impl std::io::Write for FileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -109,7 +197,7 @@ fn stderr_layer(format: LogFormat) -> BoxedLayer {
     }
 }
 
-fn file_layer(format: LogFormat, file: std::fs::File) -> BoxedLayer {
+fn file_layer(format: LogFormat, file: RotatingFile) -> BoxedLayer {
     let writer = FileWriter(Arc::new(Mutex::new(file)));
     match format {
         LogFormat::Text => tracing_subscriber::fmt::layer()
@@ -133,7 +221,10 @@ pub fn init(settings: &Settings) -> anyhow::Result<()> {
         layers.push(stderr_layer(settings.log_format));
     }
     if let Some(path) = &settings.log_file {
-        layers.push(file_layer(settings.log_format, open_log_file(path)?));
+        layers.push(file_layer(
+            settings.log_format,
+            RotatingFile::open(path, LOG_MAX_BYTES, LOG_BACKUPS)?,
+        ));
     }
     // Boxed layers are `Layer<Registry>`, so they go on first and
     // the filter wraps the whole stack.
@@ -263,16 +354,46 @@ mod tests {
         ));
         let path = dir.join("nested/pc.log");
         {
-            let mut w = FileWriter(Arc::new(Mutex::new(open_log_file(&path).unwrap())));
+            let mut w = RotatingFile::open(&path, LOG_MAX_BYTES, LOG_BACKUPS).unwrap();
             writeln!(w, "first").unwrap();
         }
         {
             // Reopening appends; it does not truncate.
-            let mut w = FileWriter(Arc::new(Mutex::new(open_log_file(&path).unwrap())));
+            let mut w = RotatingFile::open(&path, LOG_MAX_BYTES, LOG_BACKUPS).unwrap();
             writeln!(w, "second").unwrap();
         }
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "first\nsecond\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_sink_rotates_by_size_keeping_backups() {
+        let dir = std::env::temp_dir().join(format!(
+            "poker-clock-log-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("pc.log");
+        // 16-byte cap, 2 backups: each 8-byte line fits twice.
+        let mut w = RotatingFile::open(&path, 16, 2).unwrap();
+        for line in ["aaaaaaa", "bbbbbbb", "ccccccc", "ddddddd", "eeeeeee"] {
+            writeln!(w, "{line}").unwrap();
+        }
+        drop(w);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "eeeeeee\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pc.log.1")).unwrap(),
+            "ccccccc\nddddddd\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pc.log.2")).unwrap(),
+            "aaaaaaa\nbbbbbbb\n"
+        );
+        assert!(!dir.join("pc.log.3").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

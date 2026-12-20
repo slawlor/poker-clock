@@ -458,3 +458,239 @@ fn logging_stderr_file_filter_and_json() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---- Phase 2: service integration ------------------------------------------
+
+#[test]
+fn service_subcommand_help_and_flag_validation() {
+    let help = command().args(["service", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    for name in ["install", "uninstall", "start", "stop", "status"] {
+        assert!(help.contains(name), "service help missing {name}: {help}");
+    }
+    let install_help = command()
+        .args(["service", "install", "--help"])
+        .output()
+        .unwrap();
+    let install_help = String::from_utf8(install_help.stdout).unwrap();
+    assert!(install_help.contains("--system") && install_help.contains("--no-start"));
+    // Conflicting scopes are a clap error, before touching the OS.
+    for args in [
+        &["service", "install", "--system", "--user"][..],
+        &["service", "status", "--system", "--user"][..],
+        &["service", "bogus"][..],
+    ] {
+        let out = command().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+    // The internal SCM flag is a clean error off Windows, and is
+    // hidden from help everywhere.
+    let serve_help = command().args(["serve", "--help"]).output().unwrap();
+    assert!(!String::from_utf8(serve_help.stdout)
+        .unwrap()
+        .contains("windows-service"));
+    #[cfg(not(windows))]
+    {
+        let out = command()
+            .args(["serve", "--windows-service", "--no-config", "--ephemeral"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("only valid on Windows"));
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn service_status_start_uninstall_when_not_installed() {
+    // A temp HOME means no registration exists, on Linux or macOS.
+    let dir = temp_dir("service-absent");
+    let run = |args: &[&str]| {
+        command()
+            .args(args)
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_STATE_HOME", dir.join(".local/state"))
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["service", "status"]);
+    assert_eq!(out.status.code(), Some(4), "status exit code: {out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("installed: no"), "{stdout}");
+    assert!(stdout.contains("config:"), "{stdout}");
+    assert!(stdout.contains("logs:"), "{stdout}");
+
+    let out = run(&["service", "start"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("service install"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["service", "stop"]);
+    assert!(!out.status.success());
+
+    // Uninstall is idempotent, with and without --purge.
+    let out = run(&["service", "uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("not installed"));
+    let out = run(&["service", "uninstall", "--purge"]);
+    assert!(out.status.success(), "{out:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn http_json(port: u16, method: &str, path: &str, body: Option<&str>) -> serde_json::Value {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let body = body.unwrap_or("");
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (headers, payload) = response.split_once("\r\n\r\n").expect(&response);
+    assert!(headers.contains(" 200"), "{method} {path}: {headers}");
+    let payload = if headers
+        .to_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        // Minimal chunked decoding: hex size lines + chunks.
+        let mut decoded = String::new();
+        let mut rest = payload;
+        loop {
+            let (size, tail) = rest.split_once("\r\n").expect(payload);
+            let size = usize::from_str_radix(size.trim(), 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            decoded.push_str(&tail[..size]);
+            rest = &tail[size + 2..];
+        }
+        decoded
+    } else {
+        payload.to_string()
+    };
+    serde_json::from_str(&payload).unwrap_or_else(|e| panic!("{method} {path}: {e}: {payload}"))
+}
+
+/// Stop-during-tournament: the clock state is DB-backed, so a
+/// service stop/start (or crash/restart) mid-level resumes the
+/// same level with the same absolute end time. Also covers the
+/// single-instance lock conflict a second copy hits while the
+/// service is running.
+#[test]
+fn clock_resumes_after_restart_and_second_instance_is_refused() {
+    let dir = temp_dir("resume");
+    let db = dir.join("game.db");
+    let port = free_port();
+    let port_s = port.to_string();
+    let args = [
+        "--no-config",
+        "--no-mdns",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        &port_s,
+        "--database-path",
+        db.to_str().unwrap(),
+    ];
+    let mut child = spawn_server(&args, &dir);
+    wait_healthy(port);
+
+    // A second instance on the same database is refused clearly.
+    let out = command()
+        .args([
+            "--no-config",
+            "--no-mdns",
+            "--port",
+            &free_port().to_string(),
+            "--database-path",
+            db.to_str().unwrap(),
+        ])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("already using"), "{stderr}");
+    assert!(stderr.contains("service status"), "{stderr}");
+
+    // Start a tournament clock.
+    let profiles = http_json(port, "GET", "/api/profiles", None);
+    let profile_id = profiles["profiles"][0]["id"].as_i64().unwrap();
+    let created = http_json(
+        port,
+        "POST",
+        "/api/tournaments",
+        Some(&format!(
+            "{{\"profile_id\":{profile_id},\"name\":\"resume test\"}}"
+        )),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for name in ["Player One", "Player Two"] {
+        let player = http_json(
+            port,
+            "POST",
+            "/api/players",
+            Some(&format!("{{\"name\":\"{name}\"}}")),
+        );
+        let player_id = player["player"]["id"].as_i64().unwrap();
+        http_json(
+            port,
+            "POST",
+            &format!("/api/tournaments/{tid}/register"),
+            Some(&format!("{{\"player_id\":{player_id}}}")),
+        );
+    }
+    http_json(
+        port,
+        "POST",
+        &format!("/api/tournaments/{tid}/clock"),
+        Some("{\"action\":\"start\"}"),
+    );
+    let before = http_json(port, "GET", &format!("/api/tournaments/{tid}/state"), None);
+    assert_eq!(before["status"], "running", "{before}");
+    let ends_at = before["level_ends_at"].as_i64().unwrap();
+    let remaining_before = before["seconds_remaining"].as_i64().unwrap();
+    assert!(remaining_before > 0, "{before}");
+
+    // Stop the "service" (SIGTERM on Unix, like systemd/launchd;
+    // hard kill elsewhere) and start it again on the same DB.
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let out = Command::new("kill").args(["-TERM", &pid]).output().unwrap();
+        assert!(out.status.success());
+    }
+    #[cfg(not(unix))]
+    child.kill().unwrap();
+    let _status = child.wait().unwrap();
+    #[cfg(unix)]
+    assert!(_status.success(), "graceful SIGTERM exit: {_status}");
+
+    let mut child = spawn_server(&args, &dir);
+    wait_healthy(port);
+    let after = http_json(port, "GET", &format!("/api/tournaments/{tid}/state"), None);
+    assert_eq!(after["status"], "running", "{after}");
+    assert_eq!(after["level_ends_at"].as_i64().unwrap(), ends_at, "{after}");
+    assert_eq!(
+        after["current_play_level"], before["current_play_level"],
+        "{after}"
+    );
+    let remaining_after = after["seconds_remaining"].as_i64().unwrap();
+    assert!(
+        remaining_after <= remaining_before && remaining_after > remaining_before - 60,
+        "remaining {remaining_before} -> {remaining_after}"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
