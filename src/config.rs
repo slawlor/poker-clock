@@ -99,6 +99,8 @@ pub struct Settings {
     pub log_stderr: bool,
     /// `RUST_LOG`-style filter directives; overrides `log_level`.
     pub log_filter: Option<String>,
+    /// Daily GitHub Releases check for the Admin update banner.
+    pub update_check: bool,
 }
 
 impl Default for Settings {
@@ -122,6 +124,7 @@ impl Default for Settings {
             log_format: LogFormat::Text,
             log_stderr: true,
             log_filter: None,
+            update_check: true,
         }
     }
 }
@@ -146,6 +149,7 @@ pub struct Overrides {
     pub log_file: Option<PathBuf>,
     pub log_format: Option<LogFormat>,
     pub log_filter: Option<String>,
+    pub update_check: Option<bool>,
 }
 
 // ---- TOML file shape -------------------------------------------------------
@@ -158,6 +162,7 @@ pub struct FileConfig {
     pub mdns: MdnsSection,
     pub modules: ModulesSection,
     pub logging: LoggingSection,
+    pub updates: UpdatesSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -191,6 +196,12 @@ pub struct MdnsSection {
 #[serde(deny_unknown_fields, default)]
 pub struct ModulesSection {
     pub credit: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpdatesSection {
+    pub check: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -230,6 +241,7 @@ impl FileConfig {
         push(self.logging.format.is_some(), "log_format");
         push(self.logging.stderr.is_some(), "log_stderr");
         push(self.logging.filter.is_some(), "log_filter");
+        push(self.updates.check.is_some(), "update_check");
         keys
     }
 }
@@ -255,6 +267,7 @@ fn override_present(overrides: &Overrides, key: &str) -> bool {
         // log_stderr has no flag/env override; log_filter's is RUST_LOG.
         "log_stderr" => false,
         "log_filter" => overrides.log_filter.is_some(),
+        "update_check" => overrides.update_check.is_some(),
         _ => false,
     }
 }
@@ -490,6 +503,9 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
         if let Some(v) = file.logging.stderr {
             settings.log_stderr = v;
         }
+        if let Some(v) = file.updates.check {
+            settings.update_check = v;
+        }
         if let Some(filter) = &file.logging.filter {
             crate::logging::parse_filter(filter)
                 .map_err(|e| format!("{}: {e}", at("logging.filter")))?;
@@ -549,6 +565,9 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
     }
     if let Some(v) = &overrides.log_filter {
         settings.log_filter = Some(v.clone());
+    }
+    if let Some(v) = overrides.update_check {
+        settings.update_check = v;
     }
 
     let (errors, warnings) = validate(&settings, source.path(), pin_from_config);
@@ -723,6 +742,13 @@ level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL
 # format = "text"         # text|json (--log-format / LOG_FORMAT)
 {stderr_line}
 {file_line}
+
+[updates]
+check = true              # daily GitHub Releases check for the Admin
+                          # "update available" banner (--update-check /
+                          # --no-update-check / UPDATE_CHECK). One HTTPS
+                          # GET a day, nothing downloaded automatically;
+                          # set false for a fully offline host.
                           # parent directories are created; the file rotates
                           # at 10 MiB keeping 3 backups. Default: stderr only.
 "#,

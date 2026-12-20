@@ -213,6 +213,46 @@ jobs:
       - name: Service install/start/healthcheck/stop/uninstall cycle
         run: ${{ matrix.smoke }}
 
+  distribution:
+    # Free distribution polish: package-manager manifests parse,
+    # and the cosign keyless signing used on release tags is
+    # dry-run against a dummy file (no transparency-log upload)
+    # so a broken signing step fails here, not mid-release.
+    name: distribution manifests + signing dry run
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Keyless signing exchanges this OIDC token for a short-lived
+      # Fulcio certificate; no signing keys exist anywhere.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Homebrew formula parses
+        run: ruby -c packaging/homebrew/poker-clock.rb
+      - name: winget manifests parse as YAML
+        run: |
+          ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f); puts "ok #{f}" }' \
+            packaging/winget/manifests/s/SeanLawlor/PokerClock/*/*.yaml
+      - name: Scoop manifest parses as JSON
+        run: python3 -m json.tool packaging/scoop/poker-clock.json > /dev/null
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.5'
+      # Fork PRs get no OIDC token; same-repo branches and pushes do.
+      - name: Keyless sign + verify a dummy file (dry run)
+        if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+        run: |
+          echo "dummy checksums" > /tmp/SHA256SUMS
+          cosign sign-blob --yes --tlog-upload=false \
+            --bundle /tmp/SHA256SUMS.sigstore.json /tmp/SHA256SUMS
+          cosign verify-blob \
+            --bundle /tmp/SHA256SUMS.sigstore.json \
+            --certificate-identity-regexp 'https://github.com/slawlor/poker-clock/\.github/workflows/ci\.yml@.*' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            /tmp/SHA256SUMS
+
   binaries:
     # Release archives + native installers per platform, built and
     # smoke-tested on every PR (installers must be verifiable
@@ -354,7 +394,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Keyless (Sigstore) signing of SHA256SUMS: the OIDC token
+      # is exchanged for a short-lived certificate, so releases
+      # are verifiably built by this workflow with no signing keys
+      # to store or pay for. See README "Verifying downloads".
+      id-token: write
     steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.5'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: poker-clock-*
@@ -371,6 +419,11 @@ jobs:
           # platform archives plus .msi, .pkg, .deb x2, .rpm x2.
           sha256sum $(ls | grep -v '^SHA256SUMS$') > SHA256SUMS
           cat SHA256SUMS
+          # Keyless Sigstore signature over the checksums (see
+          # README "Verifying downloads"); the bundle is uploaded
+          # alongside everything else below.
+          cosign sign-blob --yes \
+            --bundle SHA256SUMS.sigstore.json SHA256SUMS
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber $(ls)
           else

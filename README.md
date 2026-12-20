@@ -301,6 +301,7 @@ the flag/env-only behaviour.
 | `--log-filter` | `RUST_LOG` | Unset | `RUST_LOG`-style filter directives; overrides log level |
 | `--log-format` | `LOG_FORMAT` | `text` | `text` or `json` log lines |
 | `--log-file` | `LOG_FILE` | Unset | Also append log lines to this file |
+| `--update-check` / `--no-update-check` | `UPDATE_CHECK` | On | Daily GitHub Releases check for the Admin update banner |
 
 Boolean env vars accept the usual spellings (`1/true/yes/on`,
 `0/false/no/off`). Use either a database path or `--ephemeral`.
@@ -909,6 +910,53 @@ schedule in order. Play rows use `small_blind`, `big_blind`, `ante` and
 Profiles and tournaments use `registration_until_level` of -1 for close at
 start, 0 for no cutoff, or a positive play level. Live state reports
 `registration_open`. A closed registration request returns HTTP 409.
+
+## Updates and verifying downloads
+
+**Update banner.** Once a day at most, the server checks whether a
+newer release exists and shows a dismissible banner in Admin
+linking to it. Nothing is downloaded or installed automatically.
+The check is a single unauthenticated HTTPS GET to
+`api.github.com/repos/slawlor/poker-clock/releases` with a
+`User-Agent: poker-clock/<version>` header — no identifiers, no
+usage data, no request body. The result is cached in the
+database; offline hosts simply never see a banner (failures also
+back off for a day). Prereleases are only offered to hosts already
+running a prerelease. Turn it off for a fully offline host:
+
+```toml
+[updates]
+check = false
+```
+
+(or `--no-update-check` / `UPDATE_CHECK=false`.)
+
+**Verifying downloads.** Every release ships `SHA256SUMS` covering
+all artifacts, plus `SHA256SUMS.sigstore.json`: a keyless
+[Sigstore](https://www.sigstore.dev/) signature proving the
+checksums were produced by this repo's GitHub Actions release
+workflow (no signing keys exist to steal). With
+[cosign](https://github.com/sigstore/cosign) installed:
+
+```sh
+cosign verify-blob \
+  --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp 'https://github.com/slawlor/poker-clock/\.github/workflows/ci\.yml@refs/tags/v.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+The binaries and installers themselves are unsigned (no paid
+Apple/Microsoft signing certificates), so Windows SmartScreen and
+macOS Gatekeeper may ask for a one-time click-through on first
+run — *More info → Run anyway* on Windows, right-click → *Open*
+(or System Settings → Privacy & Security) on macOS. The checksum
++ signature check above is the stronger guarantee anyway.
+
+**Package managers.** Ready-to-publish Homebrew, winget and Scoop
+manifests live in [`packaging/`](packaging/README.md), with the
+one-time tap/bucket/submission steps for the repo owner.
 
 ## Architecture
 

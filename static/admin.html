@@ -17,6 +17,14 @@
 <div id="nav"></div>
 <main>
   <h1>Admin</h1>
+  <section class="card" id="update-banner" style="display:none">
+    <p style="margin:0"><b>Update available:</b> <span id="update-text"></span>
+      <a class="btn small primary" id="update-link" href="#" target="_blank" rel="noopener">View release</a>
+      <button class="small" id="update-dismiss">Dismiss</button></p>
+    <p class="muted" style="margin-bottom:0">Checked once a day against GitHub
+      Releases; nothing is downloaded automatically. Turn the check off with
+      <code>[updates] check = false</code> in the config file.</p>
+  </section>
   <div class="grid">
     <section class="card">
       <h2 style="margin-top:0"><a href="/admin/tournaments">Tournaments</a></h2>
@@ -125,6 +133,18 @@ async function removeLogo() {
   await loadLogo();
 }
 loadLogo().catch(e => showError(document.getElementById("logo-status"), e));
+
+api("/api/update").then(d => {
+  if (!d.update_available) return;
+  document.getElementById("update-text").textContent =
+    "version " + d.latest_version + " (you are running " + d.current_version + ").";
+  document.getElementById("update-link").href = d.release_url;
+  document.getElementById("update-banner").style.display = "";
+  document.getElementById("update-dismiss").onclick = async () => {
+    await post("/api/update/dismiss", { version: d.latest_version });
+    document.getElementById("update-banner").style.display = "none";
+  };
+}).catch(() => {});
 
 loadFeatures().then(d => {
   if (d.credit) document.getElementById("credit-card").style.display = "";

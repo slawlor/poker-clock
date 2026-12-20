@@ -32,3 +32,10 @@ level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL
 # file = "/var/log/poker-clock.log"  # also append logs here (--log-file / LOG_FILE);
                           # parent directories are created; the file rotates
                           # at 10 MiB keeping 3 backups. Default: stderr only.
+
+[updates]
+check = true              # daily GitHub Releases check for the Admin
+                          # "update available" banner (--update-check /
+                          # --no-update-check / UPDATE_CHECK). One HTTPS
+                          # GET a day, nothing downloaded automatically;
+                          # set false for a fully offline host.
