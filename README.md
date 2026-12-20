@@ -600,14 +600,22 @@ Re-entry and rebuy windows are independent.
   applying needs an explicit confirmation — stale counts expire when
   chips move (a hunter's count clears on a bust, rebuys/add-ons add to a
   recorded count).
-- **Blind structure calculator**: **Generate structure…** in the blind
-  structure editor builds levels from starting stack, expected entries,
-  level length, an optional target duration, starting big blind, ante
-  style and break cadence. Blinds grow geometrically to the level where
-  the field holds ~20 big blinds in total, snapped to chip-friendly
-  values (and multiples of your smallest denomination, with colour-up
-  suggestions filled in). Generated levels stay fully editable and save
-  with the profile like any hand-written structure.
+- **Structure planner**: **Plan my structure…** in the blind structure
+  editor starts from how many players you expect and how long you want
+  to play. Pick a stack depth (turbo ~100, standard ~250 or deep ~400
+  big blinds), a level length or let it derive one from the duration,
+  ante style and break cadence — then either use your own chip
+  denominations or have a set suggested (smallest chip and count are
+  yours to choose; the default ladder is 25/100/500/1000/5000). It
+  proposes a starting stack and blinds, an exact per-player chip
+  breakdown, and the total chips needed for the field including extra
+  stacks for re-entries/add-ons — with a warning if that exceeds the
+  inventory counts you enter. Blinds grow geometrically to the level
+  where the field holds ~20 big blinds in total, snapped to the
+  denominations still in play at each level, with colour-up levels
+  filled in. The preview is editable and nothing changes until you
+  press **Apply plan**; applied levels, denominations and stack then
+  save with the profile like any hand-written structure.
 - The clock and control room show time to the next break and registration
   cutoff in `h:mm:ss`. Toggle **Show estimated finish** in the control
   room to show or hide the estimate and schedule-end fallback on every

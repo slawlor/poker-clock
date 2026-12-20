@@ -3059,6 +3059,26 @@ pub async fn generate_structure(Json(params): Json<structure::GenerateParams>) -
     ))
 }
 
+pub async fn plan_structure(Json(params): Json<structure::PlanParams>) -> ApiResult {
+    // Same off-worker, timed-out compute as generate_structure.
+    let planned = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || structure::plan(&params)),
+    )
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::REQUEST_TIMEOUT,
+            "structure planning timed out".into(),
+        )
+    })?
+    .map_err(|e| internal(e.into()))?
+    .map_err(bad)?;
+    Ok(Json(
+        serde_json::to_value(planned).map_err(|e| internal(e.into()))?,
+    ))
+}
+
 pub async fn finalize(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     {
         let conn = state.lock_db();

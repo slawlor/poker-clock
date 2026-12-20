@@ -462,6 +462,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/tournaments/{id}/deal/apply", post(api::apply_deal))
         .route("/api/structure/generate", post(api::generate_structure))
+        .route("/api/structure/plan", post(api::plan_structure))
         .route(
             "/api/branding/logo",
             post(api::branding::upload_logo)
