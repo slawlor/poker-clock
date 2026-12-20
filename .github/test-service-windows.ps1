@@ -93,7 +93,7 @@ Wait-Healthy
 
 Note "second instance on the same DB is refused"
 $errFile = Join-Path $env:TEMP "poker-clock-second-instance.err"
-$proc = Start-Process $Bin -ArgumentList @("serve", "--config", $Config) `
+$proc = Start-Process $Bin -ArgumentList "serve --config `"$Config`"" `
     -PassThru -NoNewWindow -RedirectStandardError $errFile `
     -RedirectStandardOutput (Join-Path $env:TEMP "poker-clock-second-instance.out")
 if (-not $proc.WaitForExit(10000)) {
