@@ -9,7 +9,9 @@
 //! check is a single unauthenticated HTTPS GET to
 //! `api.github.com/repos/slawlor/poker-clock/releases` with a
 //! `User-Agent: poker-clock/<version>` header. No identifiers, no
-//! usage data, no request body. The result (and the attempt time,
+//! usage data, no request body. Redirects are not followed and
+//! proxy environment variables are ignored, so the request can
+//! only ever go directly to that one HTTPS endpoint. The result (and the attempt time,
 //! so an offline host does not retry on every Admin page load) is
 //! cached in the database; any failure is silent. Opt out with
 //! `[updates] check = false`, `--no-update-check`, or
@@ -155,7 +157,7 @@ pub fn parse_releases(body: &str) -> Result<Vec<Release>, String> {
         };
         // Only ever link to the project's own release pages, even
         // if the API response were somehow tampered with.
-        if !url.starts_with("https://github.com/slawlor/poker-clock/releases/") {
+        if !valid_release_url(url) {
             continue;
         }
         let prerelease = item.get("prerelease").and_then(Value::as_bool) == Some(true)
@@ -168,6 +170,22 @@ pub fn parse_releases(body: &str) -> Result<Vec<Release>, String> {
         });
     }
     Ok(releases)
+}
+
+/// The only URLs the banner may ever link to: this project's own
+/// GitHub release pages. Applied both when a fetch is parsed and
+/// when the cached value is read back — the cache lives in the
+/// database, so a crafted restore bundle must not be able to
+/// plant a `javascript:` (or any other) banner link.
+fn valid_release_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://github.com/slawlor/poker-clock/releases/") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains("..")
+        && !rest
+            .chars()
+            .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '"' || c == '<' || c == '>')
 }
 
 /// The newest release worth telling this host about: strictly newer
@@ -281,7 +299,7 @@ fn status_json(enabled: bool, cache: &Cache) -> Value {
     // Re-validate the cached tag against the running version: after
     // upgrading, a stale cache must not keep nagging.
     let update = match (&cache.latest_tag, &cache.latest_url, &current) {
-        (Some(tag), Some(url), Some(current)) => Version::parse(tag)
+        (Some(tag), Some(url), Some(current)) if valid_release_url(url) => Version::parse(tag)
             .filter(|v| v > current)
             .filter(|v| current.is_prerelease() || !v.is_prerelease())
             .map(|_| (tag.clone(), url.clone())),
@@ -309,21 +327,35 @@ fn now_secs() -> i64 {
 
 /// The one outbound request. Blocking (ureq); call via
 /// `spawn_blocking`. See the module docs for exactly what is sent.
+/// HTTP agent for the one outbound request, pinned to the privacy
+/// contract: HTTPS only, no redirects (a redirect could downgrade
+/// to plain HTTP or another host), and no proxy from the
+/// environment (ureq's default honours ALL_PROXY/HTTPS_PROXY,
+/// which would silently reroute the request).
+fn agent_config() -> ureq::config::Config {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
+        .user_agent(concat!("poker-clock/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .max_redirects(0)
+        .proxy(None)
+        .build()
+}
+
 fn fetch_releases() -> Result<String, String> {
     // Reuse the ring provider the TLS stack already depends on;
     // ureq is built without a bundled crypto provider.
     #[allow(deprecated)] // ring provider, as in tls.rs
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(5)))
-        .user_agent(concat!("poker-clock/", env!("CARGO_PKG_VERSION")))
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent: ureq::Agent = agent_config().into();
     let mut response = agent
         .get(RELEASES_URL)
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("update check HTTP {}", response.status()));
+    }
     response
         .body_mut()
         .with_config()
@@ -503,6 +535,36 @@ mod tests {
         cache.latest_tag = Some(format!("v{CURRENT_VERSION}"));
         cache.dismissed_tag = None;
         assert_eq!(status_json(true, &cache)["update_available"], false);
+    }
+
+    #[test]
+    fn cached_url_is_revalidated_before_serving() {
+        // A crafted database/restore bundle plants a javascript:
+        // banner link in the cache; it must never be served.
+        for url in [
+            "javascript:alert(document.domain)",
+            "http://github.com/slawlor/poker-clock/releases/tag/v99.0.0",
+            "https://example.com/slawlor/poker-clock/releases/tag/v99.0.0",
+            "https://github.com/slawlor/poker-clock/releases/../../evil",
+            "https://github.com/other/repo/releases/tag/v99.0.0",
+        ] {
+            let cache = Cache {
+                latest_tag: Some("v99.0.0".into()),
+                latest_url: Some(url.into()),
+                ..Cache::default()
+            };
+            let status = status_json(true, &cache);
+            assert_eq!(status["update_available"], false, "url {url}");
+            assert!(status["release_url"].is_null(), "url {url}");
+        }
+    }
+
+    #[test]
+    fn fetch_agent_is_https_only_no_redirects_no_proxy() {
+        let config = agent_config();
+        assert!(config.https_only());
+        assert_eq!(config.max_redirects(), 0);
+        assert!(config.proxy().is_none());
     }
 
     #[test]
