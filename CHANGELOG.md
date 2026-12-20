@@ -21,12 +21,14 @@
   `EnvironmentFile` secrets file (`poker-clock.env`, mode 0600)
   for `ADMIN_PIN`, optional `ReadWritePaths`, and TLS-dir
   writability; log files are owner-only and symlinks are refused;
-  the compose example pins the image version, requires
-  `ADMIN_PIN`, and runs hardened (read-only rootfs, dropped
-  capabilities). Behaviour changes: `service install --system`
-  on macOS now requires the `_pokerclock` account, on Linux
-  requires a root-owned binary/config, and `--purge` keeps (and
-  reports) database/TLS paths outside the service directories.
+  the compose example pins the image version, binds localhost
+  only by default (LAN use needs `ADMIN_PIN` plus a
+  port-binding edit), and runs hardened (read-only rootfs,
+  dropped capabilities). Behaviour changes: `service install
+  --system` on macOS now requires the `_pokerclock` account,
+  on Linux requires a root-owned binary/config, and `--purge`
+  keeps (and reports) database/TLS paths outside the service
+  directories.
 
 - **Installers + Docker registry.** Releases now ship native
   installers alongside the five platform archives, all unsigned

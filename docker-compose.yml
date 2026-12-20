@@ -1,17 +1,17 @@
 # Poker Clock via Docker Compose.
 #
-#   ADMIN_PIN=<your-pin> docker compose up -d
+#   docker compose up -d
 #   open http://localhost:3000
 #
-# ADMIN_PIN is required: the port below is published on all
-# interfaces so phones/TVs on your LAN can reach the clock, and
-# without a PIN anyone on the LAN could open the admin pages.
-# Put ADMIN_PIN in a .env file next to this one (mode 0600) if
-# you don't want it in your shell history; note it is still
+# By default the port is bound to localhost only, so the clock
+# is reachable from this machine but not the LAN. For game
+# night (phones/TVs on your LAN), do BOTH of these:
+#   1. set ADMIN_PIN (below / .env file mode 0600 / shell env)
+#      so LAN users cannot open the admin pages, and
+#   2. switch the ports: binding from 127.0.0.1:3000 to 3000.
+# Publishing on all interfaces without a PIN would expose an
+# unauthenticated admin UI to the whole LAN. Note ADMIN_PIN is
 # visible via `docker inspect` to anyone with Docker access.
-# For a localhost-only deployment, bind the port to 127.0.0.1
-# (see ports:) — then the PIN matters less, but phones/TVs on
-# the LAN cannot connect.
 #
 # The image is published to GHCR on release tags (multi-arch:
 # linux/amd64 + linux/arm64) and pinned to a version tag here —
@@ -41,13 +41,16 @@ services:
     container_name: poker-clock
     restart: unless-stopped
     ports:
-      - "3000:3000"
-      # Localhost-only alternative:
-      # - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3000:3000"
+      # LAN deployment (set ADMIN_PIN first, see header):
+      # - "3000:3000"
       # Plain-HTTP TV listener, only used when TLS is enabled:
       # - "3001:3001"
     environment:
-      ADMIN_PIN: "${ADMIN_PIN:?ADMIN_PIN must be set (see the header of this file)}"
+      # Passed through from the shell/.env when set; unset
+      # means no PIN (fine for the localhost-only default,
+      # required before publishing to the LAN).
+      - ADMIN_PIN
       # CREDIT_ENABLED: "1"
       # POKER_CLOCK_CONFIG: /etc/poker-clock/config.toml
     volumes:

@@ -1664,6 +1664,7 @@ fn check_system_registration_paths(
     exe: &Path,
     prepared: &Prepared,
 ) -> anyhow::Result<()> {
+    let _ = layout; // used by the Unix branch below
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

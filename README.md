@@ -167,8 +167,9 @@ docker pull ghcr.io/slawlor/poker-clock:latest   # or :<version>
 ```
 
 Or use the [compose example](docker-compose.yml) in this repo —
-`ADMIN_PIN=<your-pin> docker compose up -d` (the PIN is required:
-the port is published to the LAN), named volume for the
+`docker compose up -d` (localhost-only by default; set
+`ADMIN_PIN` and switch the port binding for LAN access),
+named volume for the
 database, version-pinned image, hardened container
 (read-only rootfs, dropped capabilities), healthcheck wired
 to `poker-clock healthcheck`. To build the image yourself from a
