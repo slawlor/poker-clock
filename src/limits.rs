@@ -52,6 +52,11 @@ pub const MAX_IMPORT_PROFILES: usize = 1_000;
 pub const MAX_IMPORT_SEASONS: usize = 1_000;
 pub const MAX_IMPORT_TOURNAMENTS: usize = 5_000;
 
+/// Credit ledger ceilings: transactions per player in one import,
+/// and rows accepted from one imported statement file.
+pub const MAX_CREDIT_TRANSACTIONS: usize = 100_000;
+pub const MAX_CREDIT_IMPORT_ROWS: usize = 100_000;
+
 // Custom sound library ceilings. The total keeps an all-data export
 // (base64 inflates by 4/3) comfortably inside the 64 MiB import cap.
 pub const MAX_SOUND_BYTES: usize = 5 * 1024 * 1024;

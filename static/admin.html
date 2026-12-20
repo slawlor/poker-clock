@@ -38,6 +38,10 @@
       <h2 style="margin-top:0"><a href="/admin/sounds">Custom sounds</a></h2>
       <p class="muted">Upload audio clips and assign them to clock events — level changes, breaks, the bubble, the winner — in profiles and tournament setup.</p>
     </section>
+    <section class="card" id="credit-card" style="display:none">
+      <h2 style="margin-top:0"><a href="/admin/credit">Host credit</a></h2>
+      <p class="muted">Player bank: deposits, withdrawals, borrowing and repayments, credit limits, debt ageing and interest, and plain-text statements / payment notices.</p>
+    </section>
     <section class="card">
       <h2 style="margin-top:0"><a href="/admin/data">Import &amp; export</a></h2>
       <p class="muted">Transfer players, seasons, tournament templates and records. Preview imports before saving.</p>
@@ -121,6 +125,10 @@ async function removeLogo() {
   await loadLogo();
 }
 loadLogo().catch(e => showError(document.getElementById("logo-status"), e));
+
+loadFeatures().then(d => {
+  if (d.credit) document.getElementById("credit-card").style.display = "";
+});
 
 api("/api/tls").then(d => {
   if (!d.enabled) return;

@@ -2,7 +2,13 @@ use std::process::Command;
 
 fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_poker-clock"));
-    for key in ["ADMIN_PIN", "PORT", "BIND_ADDRESS", "DATABASE_PATH"] {
+    for key in [
+        "ADMIN_PIN",
+        "PORT",
+        "BIND_ADDRESS",
+        "DATABASE_PATH",
+        "CREDIT_ENABLED",
+    ] {
         command.env_remove(key);
     }
     command
@@ -19,6 +25,7 @@ fn help_describes_storage_and_hides_pin() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--database-path") && help.contains("--ephemeral"));
     assert!(help.contains("--mdns-name") && help.contains("--no-mdns"));
+    assert!(help.contains("--credit") && help.contains("CREDIT_ENABLED"));
     assert!(help.contains("ADMIN_PIN") && !help.contains("private-test-pin"));
 }
 
@@ -36,4 +43,11 @@ fn invalid_configuration_exits_before_opening_the_database() {
         let result = command().args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(2), "{args:?}");
     }
+    // CREDIT_ENABLED takes the usual boolean spellings, and only those.
+    let result = command()
+        .env("CREDIT_ENABLED", "banana")
+        .arg("--ephemeral")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
 }
