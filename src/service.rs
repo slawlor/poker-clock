@@ -556,17 +556,31 @@ pub fn systemd_unit(spec: &UnitSpec) -> String {
             "DynamicUser=yes\nStateDirectory=poker-clock\nConfigurationDirectory=poker-clock\n",
         );
     }
+    // The full hardening set is system-only. Several directives
+    // (PrivateDevices, ProtectKernel*, ProtectClock/Hostname,
+    // RestrictRealtime/SUIDSGID, CapabilityBoundingSet) make
+    // systemd drop capabilities from the bounding set, which a
+    // user manager cannot do without CAP_SETPCAP — the unit then
+    // fails with status=218/CAPABILITIES in restricted
+    // environments (observed on GitHub-hosted runners). The user
+    // unit keeps the namespace/seccomp directives that need no
+    // capability changes; an unprivileged user process holds no
+    // capabilities anyway.
     unit.push_str(
-        "NoNewPrivileges=yes\nPrivateTmp=yes\nPrivateDevices=yes\n\
+        "NoNewPrivileges=yes\nPrivateTmp=yes\n\
          ProtectSystem=strict\nProtectHome=read-only\n\
-         ProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\n\
-         ProtectControlGroups=yes\nProtectClock=yes\nProtectHostname=yes\n\
-         LockPersonality=yes\nMemoryDenyWriteExecute=yes\nRestrictRealtime=yes\n\
-         RestrictSUIDSGID=yes\nSystemCallArchitectures=native\n\
+         LockPersonality=yes\nMemoryDenyWriteExecute=yes\n\
+         SystemCallArchitectures=native\n\
          RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n",
     );
     if system {
-        unit.push_str("RemoveIPC=yes\n");
+        unit.push_str(
+            "PrivateDevices=yes\n\
+             ProtectKernelTunables=yes\nProtectKernelModules=yes\n\
+             ProtectKernelLogs=yes\nProtectControlGroups=yes\n\
+             ProtectClock=yes\nProtectHostname=yes\n\
+             RestrictRealtime=yes\nRestrictSUIDSGID=yes\nRemoveIPC=yes\n",
+        );
     }
     if system {
         // CapabilityBoundingSet is system-only: a user manager
