@@ -568,13 +568,19 @@ pub fn systemd_unit(spec: &UnitSpec) -> String {
     if system {
         unit.push_str("RemoveIPC=yes\n");
     }
-    if privileged_port && system {
-        unit.push_str(
-            "AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
-             CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n",
-        );
-    } else {
-        unit.push_str("CapabilityBoundingSet=\n");
+    if system {
+        // CapabilityBoundingSet is system-only: a user manager
+        // cannot drop the bounding set (no CAP_SETPCAP), and the
+        // unit fails with status=218/CAPABILITIES. An unprivileged
+        // user process holds no capabilities anyway.
+        if privileged_port {
+            unit.push_str(
+                "AmbientCapabilities=CAP_NET_BIND_SERVICE\n\
+                 CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n",
+            );
+        } else {
+            unit.push_str("CapabilityBoundingSet=\n");
+        }
     }
     for dir in spec.writable_dirs {
         unit.push_str(&format!(
@@ -2260,9 +2266,7 @@ mod windows {
     /// when the process was actually launched by the SCM (the
     /// registration passes `--windows-service`); from a console
     /// it fails with a clear message instead of serving.
-    pub fn run_as_service(
-        body: ServiceBody,
-    ) -> anyhow::Result<()> {
+    pub fn run_as_service(body: ServiceBody) -> anyhow::Result<()> {
         let slot = SERVICE_BODY.get_or_init(|| std::sync::Mutex::new(None));
         *slot.lock().unwrap() = Some(body);
         service_dispatcher::start(WINDOWS_SERVICE_NAME, ffi_service_main).map_err(|e| {
@@ -2534,6 +2538,7 @@ mod tests {
         assert!(!unit.contains("DynamicUser"), "{unit}");
         assert!(!unit.contains("StateDirectory"), "{unit}");
         assert!(!unit.contains("AmbientCapabilities"), "{unit}");
+        assert!(!unit.contains("CapabilityBoundingSet"), "{unit}");
         assert!(unit.contains("WantedBy=default.target"), "{unit}");
         assert!(unit.contains("ProtectSystem=strict"), "{unit}");
         assert!(unit.contains("Restart=on-failure"), "{unit}");
