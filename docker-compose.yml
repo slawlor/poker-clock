@@ -1,0 +1,48 @@
+# Poker Clock via Docker Compose.
+#
+#   docker compose up -d
+#   open http://localhost:3000
+#
+# The image is published to GHCR on release tags (multi-arch:
+# linux/amd64 + linux/arm64). To build from this checkout instead,
+# uncomment the build: lines and drop the image: line.
+#
+# Notes:
+# - The database (plus PIN secret and TLS material) lives on the
+#   poker-clock-data volume at /data; back that volume up.
+# - Set ADMIN_PIN to protect the admin pages; CREDIT_ENABLED=1
+#   turns on the optional host credit ledger.
+# - Optional TOML config: uncomment the volume mount below and
+#   POKER_CLOCK_CONFIG; environment variables still win over the
+#   config file. Use the PORT environment variable (not a --port
+#   flag) if you change the port, so the image HEALTHCHECK —
+#   which runs `poker-clock healthcheck` — derives the same port.
+# - mDNS (pokerclock.local) is multicast and does not cross the
+#   default bridge network; use the host's IP, or on Linux switch
+#   to `network_mode: host` (and drop the ports: mapping).
+services:
+  poker-clock:
+    image: ghcr.io/slawlor/poker-clock:latest
+    # build: .
+    container_name: poker-clock
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+      # Plain-HTTP TV listener, only used when TLS is enabled:
+      # - "3001:3001"
+    environment:
+      # ADMIN_PIN: "change-me"
+      # CREDIT_ENABLED: "1"
+      # POKER_CLOCK_CONFIG: /etc/poker-clock/config.toml
+    volumes:
+      - poker-clock-data:/data
+      # - ./poker-clock.toml:/etc/poker-clock/config.toml:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/poker-clock", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  poker-clock-data:

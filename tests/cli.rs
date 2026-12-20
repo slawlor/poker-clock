@@ -143,6 +143,35 @@ fn subcommands_in_help_and_version() {
     assert!(String::from_utf8(version.stdout)
         .unwrap()
         .starts_with("poker-clock "));
+    // The packaging helper stays out of --help (the word itself
+    // appears in --tls-regenerate, so match the command line).
+    assert!(
+        !help
+            .lines()
+            .any(|line| line.trim_start().starts_with("generate ")),
+        "{help}"
+    );
+}
+
+#[test]
+fn generate_man_page_and_completions() {
+    let man = command().args(["generate", "man"]).output().unwrap();
+    assert!(man.status.success());
+    let man = String::from_utf8(man.stdout).unwrap();
+    assert!(man.contains(".TH poker-clock 1"), "{man:.200}");
+    assert!(man.contains("database\\-path"));
+    for shell in ["bash", "zsh", "fish"] {
+        let out = command()
+            .args(["generate", "completions", shell])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{shell}");
+        let out = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.contains("poker-clock") || out.contains("poker__clock"),
+            "{shell}"
+        );
+    }
 }
 
 #[test]

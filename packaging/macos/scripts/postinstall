@@ -1,0 +1,24 @@
+#!/bin/sh
+# Poker Clock .pkg postinstall. Deliberately does NOT register a
+# service: installing files and choosing how the server runs
+# (foreground `run`, per-user LaunchAgent, system LaunchDaemon)
+# are separate decisions. Print the options instead.
+set -e
+
+cat <<'EOF'
+Poker Clock installed to /usr/local/bin/poker-clock.
+
+Game night, foreground (QR code + browser):
+    poker-clock run
+
+Always-on service at login (no sudo):
+    poker-clock service install
+
+Always-on service at boot (sudo):
+    sudo poker-clock service install --system
+
+Docs: /usr/local/share/doc/poker-clock/README.md
+Uninstall: sudo /usr/local/share/doc/poker-clock/uninstall.sh
+EOF
+
+exit 0

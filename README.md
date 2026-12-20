@@ -159,7 +159,18 @@ on the TV and drive from your phone.
 
 ### Docker
 
-Build the image in the repository root.
+Published multi-arch images (linux/amd64 + linux/arm64) are on
+GHCR with every release:
+
+```sh
+docker pull ghcr.io/slawlor/poker-clock:latest   # or :<version>
+```
+
+Or use the [compose example](docker-compose.yml) in this repo —
+`docker compose up -d`, named volume for the database,
+`ADMIN_PIN` / `CREDIT_ENABLED` environment, healthcheck wired
+to `poker-clock healthcheck`. To build the image yourself from a
+checkout:
 
 ```sh
 docker build -t poker-clock .
@@ -212,6 +223,41 @@ first, then extract the platform archive inside.
 
 Use a writable directory for the database. The binaries are unsigned.
 Release downloads include a separate `SHA256SUMS` file for verification.
+
+### Installers
+
+Releases also ship native installers (all unsigned — see the
+click-through notes below). Every installer is built and
+install-tested in CI on each pull request.
+
+| Platform | File | Installs |
+| --- | --- | --- |
+| Windows x86_64 | `poker-clock-<version>-windows-x86_64.msi` | Per-machine to `Program Files\Poker Clock`, Start Menu shortcuts ("Poker Clock" = `run` mode, "Poker Clock Admin" = browser), system PATH entry, and — unless you uncheck it in the Customize dialog — the Windows Service registered and started (firewall rules included). Silent: `msiexec /i <file>.msi /qn` (add `ADDLOCAL=Application,PathFeature` to skip the service). Uninstall deregisters the service and firewall rules but keeps config/data/logs in `%ProgramData%\Poker Clock`. |
+| macOS universal | `poker-clock-<version>-macos-universal.pkg` | Universal (Apple silicon + Intel) binary to `/usr/local/bin/poker-clock`, man page, shell completions, docs in `/usr/local/share/doc/poker-clock/`. Does **not** register a service; run `poker-clock run`, or `poker-clock service install` (login) / `sudo poker-clock service install --system` (boot). Uninstall: `sudo /usr/local/share/doc/poker-clock/uninstall.sh` (`--purge` also deletes config/data/logs). |
+| Debian/Ubuntu amd64 + arm64 | `poker-clock_<version>-1_<arch>.deb` | Binary to `/usr/bin`, systemd unit (shipped, **not** auto-enabled), conffile `/etc/poker-clock/config.toml`, man page + bash/zsh/fish completions. `sudo apt install ./poker-clock_*.deb`, then `sudo systemctl enable --now poker-clock`. Remove keeps config + `/var/lib/poker-clock` data; `apt purge` deletes them. |
+| Fedora/RHEL x86_64 + aarch64 | `poker-clock-<version>-1.<arch>.rpm` | Same layout as the .deb. `sudo dnf install ./poker-clock-*.rpm`, then enable the service as above. Erase keeps config (modified conffile saved as `.rpmsave`) and data. |
+
+**Unsigned installers — the click-through.** Signing certificates
+cost money this project doesn't spend, so the downloads are
+unsigned and your OS will warn once:
+
+- **Windows SmartScreen:** "Windows protected your PC" →
+  **More info** → **Run anyway**. (Verify `SHA256SUMS` first if
+  you want to be sure the file is the one CI built.)
+- **macOS Gatekeeper:** right-click (or Control-click) the `.pkg`
+  → **Open** → **Open** again in the dialog. If macOS still
+  refuses ("cannot be opened because the developer cannot be
+  verified" with no Open button), go to **System Settings →
+  Privacy & Security**, scroll to the blocked-installer message,
+  and click **Open Anyway**, then re-open the `.pkg`. The
+  installed binary itself is not quarantined once the package
+  installs; on first service start macOS may separately ask for
+  **Local Network** permission (needed for LAN access and
+  `pokerclock.local`).
+
+After installing, see [Running as a service](#running-as-a-service)
+for service management, config/data/log locations per platform,
+and the admin PIN.
 
 ### Build from source
 
@@ -905,7 +951,12 @@ standings), asserting pools, payouts and points at each step.
 The frontend tests syntax-check every script in `static/` and
 unit-test the pure helpers in `static/app.js`.
 
-CI (`.github/workflows/ci.yml`) tests both Docker storage modes and checks pushes and pull requests to `main`.
-Pushes to `main`, version tags and manual runs also build five platform
-archives. Pushing a `v*` tag publishes the archives and checksums as a
-GitHub Release after checks and builds pass.
+CI (`.github/workflows/ci.yml`) checks pushes and pull requests to
+`main`: unit/API/CLI/frontend tests, cargo audit, real service-manager
+cycles per OS, both Docker storage modes plus the image healthcheck
+on amd64 and arm64, the five platform archives, and every installer
+(.deb/.rpm/.msi/.pkg) built and put through a real
+install/run/uninstall cycle on its native runner. Pushing a `v*` tag
+(which must match the Cargo version) publishes the archives,
+installers and `SHA256SUMS` as a GitHub Release and the multi-arch
+image to GHCR, after all checks pass.

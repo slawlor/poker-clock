@@ -1,0 +1,219 @@
+<?xml version='1.0' encoding='windows-1252'?>
+<!--
+  Poker Clock MSI, built with cargo-wix (WiX Toolset v3, the
+  variant preinstalled on GitHub's windows runners) from
+  wix/main.wxs. Unsigned: README documents the SmartScreen
+  click-through. Per-machine install to Program Files\Poker Clock.
+
+  The Windows Service is an optional feature (checked by default
+  in the Customize dialog; silent installs can drop it with
+  ADDLOCAL=Application or keep only it off via
+  REMOVE=WindowsService on the msiexec command line). Its custom
+  actions call the binary's own `service install` /
+  `service uninstall`, so firewall rules, the virtual service
+  account and recovery settings are exactly the Phase 2 ones.
+  Uninstall deregisters the service but preserves config/data/
+  logs under %ProgramData%\Poker Clock (no --purge), matching
+  `service uninstall` semantics.
+
+  cargo-wix variables: Version (from Cargo.toml),
+  CargoTargetBinDir (directory containing poker-clock.exe).
+-->
+<?if $(sys.BUILDARCH) = x64 or $(sys.BUILDARCH) = arm64 ?>
+    <?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
+<?else ?>
+    <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
+<?endif ?>
+
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+
+    <Product
+        Id='*'
+        Name='Poker Clock'
+        UpgradeCode='1332DEAC-0FD8-4BFD-BFC2-9B1AEFDF4CDB'
+        Manufacturer='Sean Lawlor'
+        Language='1033'
+        Codepage='1252'
+        Version='$(var.Version)'>
+
+        <Package Id='*'
+            Keywords='Installer'
+            Description='Poker tournament clock for home games'
+            Manufacturer='Sean Lawlor'
+            InstallerVersion='450'
+            Languages='1033'
+            Compressed='yes'
+            InstallScope='perMachine'
+            SummaryCodepage='1252'
+            />
+
+        <MajorUpgrade
+            Schedule='afterInstallInitialize'
+            DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
+
+        <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
+
+        <Property Id='DiskPrompt' Value='Poker Clock Installation'/>
+        <Property Id='ARPHELPLINK' Value='https://github.com/slawlor/poker-clock'/>
+        <Property Id='ARPURLINFOABOUT' Value='https://github.com/slawlor/poker-clock'/>
+
+        <Directory Id='TARGETDIR' Name='SourceDir'>
+            <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
+                <Directory Id='INSTALLFOLDER' Name='Poker Clock'>
+
+                    <Component Id='Binary' Guid='26CAE095-7E25-420E-AE59-EFF26A5FFABD'>
+                        <File
+                            Id='PokerClockExe'
+                            Name='poker-clock.exe'
+                            DiskId='1'
+                            Source='$(var.CargoTargetBinDir)\poker-clock.exe'
+                            KeyPath='yes'/>
+                    </Component>
+
+                    <Component Id='Docs' Guid='531F3472-5B53-4BE6-A17F-E4D52E38012F'>
+                        <File Id='Readme' Name='README.md' DiskId='1'
+                              Source='README.md' KeyPath='yes'/>
+                        <File Id='License' Name='LICENSE' DiskId='1'
+                              Source='LICENSE'/>
+                        <File Id='ExampleConfig' Name='poker-clock.example.toml' DiskId='1'
+                              Source='docs\poker-clock.example.toml'/>
+                    </Component>
+
+                    <Component Id='Path' Guid='EF67F330-EF44-498D-99F6-991C743CE864' KeyPath='yes'>
+                        <Environment
+                            Id='PATH'
+                            Name='PATH'
+                            Value='[INSTALLFOLDER]'
+                            Permanent='no'
+                            Part='last'
+                            Action='set'
+                            System='yes'/>
+                    </Component>
+
+                    <!-- Marker component for the optional service
+                         feature; the work is done by the custom
+                         actions below. -->
+                    <Component Id='ServiceMarker' Guid='0816DEC4-DFF3-47E6-8824-8C66225514FC'>
+                        <RegistryValue
+                            Root='HKLM'
+                            Key='Software\Poker Clock'
+                            Name='ServiceInstalled'
+                            Type='integer'
+                            Value='1'
+                            KeyPath='yes'/>
+                    </Component>
+
+                </Directory>
+            </Directory>
+
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='StartMenuFolder' Name='Poker Clock'>
+                    <Component Id='Shortcuts' Guid='5554F73C-F1B1-4766-B042-DE93BD12DDF9'>
+                        <Shortcut
+                            Id='RunShortcut'
+                            Name='Poker Clock'
+                            Description='Game night: foreground clock with QR code and browser'
+                            Target='[INSTALLFOLDER]poker-clock.exe'
+                            Arguments='run'
+                            WorkingDirectory='INSTALLFOLDER'/>
+                        <File
+                            Id='AdminShortcut'
+                            Name='Poker Clock Admin.url'
+                            DiskId='1'
+                            Source='packaging\windows\Poker Clock Admin.url'/>
+                        <RemoveFolder Id='RemoveStartMenuFolder' On='uninstall'/>
+                        <RegistryValue
+                            Root='HKLM'
+                            Key='Software\Poker Clock'
+                            Name='ShortcutsInstalled'
+                            Type='integer'
+                            Value='1'
+                            KeyPath='yes'/>
+                    </Component>
+                </Directory>
+            </Directory>
+        </Directory>
+
+        <Feature
+            Id='Application'
+            Title='Poker Clock'
+            Description='The poker-clock binary, docs and Start Menu shortcuts.'
+            Level='1'
+            ConfigurableDirectory='INSTALLFOLDER'
+            AllowAdvertise='no'
+            Display='expand'
+            Absent='disallow'>
+
+            <ComponentRef Id='Binary'/>
+            <ComponentRef Id='Docs'/>
+            <ComponentRef Id='Shortcuts'/>
+
+            <Feature
+                Id='PathFeature'
+                Title='PATH Environment Variable'
+                Description='Add the install folder to the system PATH so poker-clock can be called from any terminal.'
+                Level='1'
+                Absent='allow'>
+                <ComponentRef Id='Path'/>
+            </Feature>
+
+            <Feature
+                Id='WindowsService'
+                Title='Windows Service'
+                Description='Register and start the Poker Clock Windows Service (starts at boot, firewall rules included). Uncheck to install files only and run poker-clock run yourself.'
+                Level='1'
+                Absent='allow'>
+                <ComponentRef Id='ServiceMarker'/>
+            </Feature>
+        </Feature>
+
+        <!-- Service registration via the binary itself. Deferred,
+             no impersonation: the installer is already elevated
+             (per-machine), and service install needs it. -->
+        <CustomAction
+            Id='InstallService'
+            FileKey='PokerClockExe'
+            ExeCommand='service install'
+            Execute='deferred'
+            Impersonate='no'
+            Return='check'/>
+        <CustomAction
+            Id='UninstallService'
+            FileKey='PokerClockExe'
+            ExeCommand='service uninstall'
+            Execute='deferred'
+            Impersonate='no'
+            Return='ignore'/>
+
+        <InstallExecuteSequence>
+            <!-- Deregister before files go away: covers uninstall
+                 and the old product's removal during a major
+                 upgrade (the new product re-registers below, so
+                 the service never points at a locked/replaced
+                 binary). Return=ignore: the service may not exist
+                 if the feature was never selected. -->
+            <Custom Action='UninstallService' Before='RemoveFiles'>
+                REMOVE="ALL"
+            </Custom>
+            <!-- Register after files land, when the feature is
+                 being installed (fresh install, upgrade, repair).
+                 &amp;WindowsService=3 is "feature action: install
+                 locally". -->
+            <Custom Action='InstallService' After='InstallFiles'>
+                &amp;WindowsService=3 AND NOT REMOVE="ALL"
+            </Custom>
+        </InstallExecuteSequence>
+
+        <SetProperty Id='ARPINSTALLLOCATION' Value='[INSTALLFOLDER]' After='CostFinalize'/>
+
+        <UI>
+            <UIRef Id='WixUI_FeatureTree'/>
+            <!-- No EULA dialog (MIT); Welcome goes straight to the
+                 Customize dialog where the service/PATH features
+                 are checkboxes. -->
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='CustomizeDlg' Order='99'>1</Publish>
+            <Publish Dialog='CustomizeDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='99'>1</Publish>
+        </UI>
+
+    </Product>
+</Wix>

@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Installers + Docker registry.** Releases now ship native
+  installers alongside the five platform archives, all unsigned
+  (README documents the SmartScreen/Gatekeeper click-through):
+  Windows `.msi` (cargo-wix/WiX v3; per-machine, Start Menu
+  shortcuts, PATH entry, optional Windows Service feature whose
+  custom actions call `service install`/`uninstall`, data
+  preserved on uninstall); macOS universal (arm64 + x86_64)
+  `.pkg` to `/usr/local/bin` with man page/completions/docs and
+  an uninstall script, no auto-registered service; Linux
+  `.deb`/`.rpm` for amd64 + arm64 via nfpm (binary, shipped but
+  not auto-enabled systemd unit, conffile
+  `/etc/poker-clock/config.toml`, man page and bash/zsh/fish
+  completions generated from the CLI definition via a hidden
+  `generate` subcommand, maintainer scripts that preserve
+  config/data on remove and delete them on purge). Docker image
+  is published multi-arch to `ghcr.io/slawlor/poker-clock` on
+  release tags (per-arch native builds merged into a manifest),
+  with a compose example, an image `HEALTHCHECK` running
+  `poker-clock healthcheck`, and digest-pinned base images. CI
+  builds and install-tests every installer on its native runner
+  on each PR (silent MSI install with service + firewall
+  verification, .pkg install/run/uninstall, .deb
+  install/enable/remove/reinstall/purge, .rpm cycle in a Fedora
+  container), and fails a release tag that does not match the
+  Cargo version. `SHA256SUMS` now covers archives and installers.
+
 - **Service integration.** `poker-clock service
   install|uninstall|start|stop|status` registers the binary with
   the OS service manager, same UX on every platform: systemd

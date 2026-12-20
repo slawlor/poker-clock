@@ -1,0 +1,30 @@
+# poker-clock configuration — every key is optional.
+# Installed by the .deb/.rpm package as a conffile: package
+# upgrades never overwrite your edits. The full annotated example
+# is in /usr/share/doc/poker-clock/poker-clock.example.toml.
+# Precedence: command-line flag > environment variable > this file
+# > default. Relative paths resolve relative to this file's
+# directory. After editing, restart the service:
+#   sudo systemctl restart poker-clock
+
+[server]
+bind = "0.0.0.0"
+port = 3000
+database_path = "/var/lib/poker-clock/poker-clock.db"
+# admin_pin = "..."   # prefer the ADMIN_PIN environment variable;
+                      # if set here, keep this file owner-only.
+
+[tls]
+enabled = false
+http_port = 3001      # plain-HTTP TV listener when TLS is on (0 = off)
+http_admin = false
+
+[mdns]
+enabled = true
+name = "pokerclock"   # advertised as pokerclock.local
+
+[modules]
+credit = false        # optional host credit ledger
+
+[logging]
+level = "info"        # error|warn|info|debug|trace; stderr -> journald

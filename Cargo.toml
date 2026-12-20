@@ -41,6 +41,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "ansi", "env-filter", "fmt", "json", "registry", "std",
 ] }
+# Man page + shell completions for the Linux/macOS packages,
+# generated from the clap definition itself (hidden `generate`
+# subcommand) so they can never drift from --help. Both are the
+# official clap companion crates.
+clap_complete = "4.6"
+clap_mangen = "0.3"
 
 [dev-dependencies]
 serde_json = "1"
