@@ -109,7 +109,7 @@
 
             <Directory Id='ProgramMenuFolder'>
               <Directory Id='ProgramsFolder' Name='Programs'>
-                <Directory Id='StartMenuFolder' Name='Poker Clock'>
+                <Directory Id='AppMenuFolder' Name='Poker Clock'>
                     <Component Id='Shortcuts' Guid='5554F73C-F1B1-4766-B042-DE93BD12DDF9'>
                         <Shortcut
                             Id='RunShortcut'
@@ -123,7 +123,7 @@
                             Name='Poker Clock Admin.url'
                             DiskId='1'
                             Source='packaging\windows\Poker Clock Admin.url'/>
-                        <RemoveFolder Id='RemoveStartMenuFolder' On='uninstall'/>
+                        <RemoveFolder Id='RemoveAppMenuFolder' On='uninstall'/>
                         <RemoveFolder Id='RemoveProgramsFolder' Directory='ProgramsFolder' On='uninstall'/>
                         <!-- HKCU keypath: ICE38/43/57 require it for
                              shortcut components; with ALLUSERS=1 the
