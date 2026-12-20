@@ -126,4 +126,12 @@ if (-not (Test-Path (Join-Path $BaseDir "data\poker-clock.db"))) {
 Expect-Exit 0 "uninstall --purge" @("service", "uninstall", "--purge") | Out-Null
 if (Test-Path $BaseDir) { Fail "--purge left $BaseDir" }
 
+Note "install --no-start registers without starting"
+Expect-Exit 0 "install --no-start" @("service", "install", "--no-start") | Out-Null
+Expect-Exit 3 "status installed-not-running" @("service", "status") | Out-Null
+Expect-Exit 0 "start after --no-start" @("service", "start") | Out-Null
+Wait-Healthy
+Expect-Exit 0 "final uninstall --purge" @("service", "uninstall", "--purge") | Out-Null
+if (Test-Path $BaseDir) { Fail "final --purge left $BaseDir" }
+
 Note "Windows Service smoke test passed"

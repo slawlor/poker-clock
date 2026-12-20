@@ -89,8 +89,49 @@ expect_exit 4 "status after uninstall" "$BIN" service status
 [ -f "$CONFIG" ] || fail "uninstall deleted the config without --purge"
 [ -f "$DATA_DIR/poker-clock.db" ] || fail "uninstall deleted the database without --purge"
 
+note "install --no-start registers without starting"
+expect_exit 0 "install --no-start" "$BIN" service install --no-start
+expect_exit 3 "status installed-not-running" "$BIN" service status
+expect_exit 0 "start after --no-start" "$BIN" service start
+wait_healthy
+
 expect_exit 0 "uninstall --purge" "$BIN" service uninstall --purge
 [ ! -e "$DATA_DIR" ] || fail "--purge left the data/config dir"
 [ ! -e "$HOME/Library/Logs/Poker Clock" ] || fail "--purge left the log dir"
 
 note "macOS LaunchAgent smoke test passed"
+
+# ---- LaunchDaemon (--system) cycle -------------------------------------
+# Real system-domain registration via sudo: plist in
+# /Library/LaunchDaemons, config/data in
+# /Library/Application Support/Poker Clock, logs in /Library/Logs.
+note "LaunchDaemon cycle (sudo, system domain)"
+sudo "$BIN" service uninstall --system --purge >/dev/null 2>&1 || true
+expect_exit 4 "daemon status before install" sudo "$BIN" service status --system
+expect_exit 0 "daemon install" sudo "$BIN" service install --system
+[ -f /Library/LaunchDaemons/com.pokerclock.server.plist ] \
+    || fail "daemon plist not written"
+plutil -lint /Library/LaunchDaemons/com.pokerclock.server.plist \
+    || fail "plutil rejected the daemon plist"
+wait_healthy
+expect_exit 0 "daemon status running" sudo "$BIN" service status --system
+launchctl print system/com.pokerclock.server | grep -q "state = running" \
+    || fail "launchctl does not report the daemon running"
+[ -f "/Library/Logs/Poker Clock/poker-clock.log" ] \
+    || fail "daemon log file not created"
+expect_exit 0 "daemon stop" sudo "$BIN" service stop --system
+expect_exit 3 "daemon status stopped" sudo "$BIN" service status --system
+expect_exit 0 "daemon start" sudo "$BIN" service start --system
+wait_healthy
+expect_exit 0 "daemon uninstall" sudo "$BIN" service uninstall --system
+expect_exit 4 "daemon status after uninstall" sudo "$BIN" service status --system
+[ ! -e /Library/LaunchDaemons/com.pokerclock.server.plist ] \
+    || fail "daemon uninstall left the plist"
+sudo test -f "/Library/Application Support/Poker Clock/config.toml" \
+    || fail "daemon uninstall deleted the config without --purge"
+expect_exit 0 "daemon uninstall --purge" sudo "$BIN" service uninstall --system --purge
+sudo test ! -e "/Library/Application Support/Poker Clock" \
+    || fail "daemon --purge left the data/config dir"
+sudo test ! -e "/Library/Logs/Poker Clock" \
+    || fail "daemon --purge left the log dir"
+note "macOS LaunchDaemon smoke test passed"

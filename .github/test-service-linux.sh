@@ -91,6 +91,11 @@ if systemctl --user show-environment >/dev/null 2>&1; then
     expect_exit 4 "user status after uninstall" "$BIN" service status
     [ -f "$HOME/.config/poker-clock/config.toml" ] \
         || fail "uninstall deleted the config without --purge"
+    note "install --no-start registers without starting (user)"
+    expect_exit 0 "user install --no-start" "$BIN" service install --no-start
+    expect_exit 3 "user status installed-not-running" "$BIN" service status
+    expect_exit 0 "user start after --no-start" "$BIN" service start
+    wait_healthy
     expect_exit 0 "user uninstall --purge" "$BIN" service uninstall --purge
     [ ! -e "$HOME/.config/poker-clock" ] || fail "--purge left the config dir"
     [ ! -e "$HOME/.local/state/poker-clock" ] || fail "--purge left the data dir"
