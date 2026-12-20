@@ -177,14 +177,11 @@ async fn handle_ws(
     _guard: crate::state::WsGuard,
 ) {
     // Initial full state (subscribed first, so no update is missed
-    // between the snapshot and the subscription).
-    let initial = {
-        let conn = state.lock_db();
-        crate::state::tournament_state(&conn, tournament_id)
-            .ok()
-            .flatten()
-            .map(|s| s.to_string())
-    };
+    // between the snapshot and the subscription). The snapshot is
+    // stamped with the current broadcast revision so a broadcast
+    // queued before it was read cannot regress the screen when it
+    // is delivered after it (see AppState::snapshot).
+    let initial = state.snapshot(tournament_id).map(|s| s.to_string());
     match initial {
         Some(msg) => {
             if socket.send(Message::Text(msg.into())).await.is_err() {
@@ -223,12 +220,10 @@ async fn handle_ws(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Fell behind: resync with a fresh full state.
-                        let fresh = {
-                            let conn = state.lock_db();
-                            crate::state::tournament_state(&conn, tournament_id)
-                                .ok().flatten().map(|s| s.to_string())
-                        };
+                        // Fell behind: resync with a fresh full state,
+                        // revision-stamped like the initial snapshot so
+                        // frames queued behind it cannot regress it.
+                        let fresh = state.snapshot(tournament_id).map(|s| s.to_string());
                         if let Some(msg) = fresh {
                             if socket.send(Message::Text(msg.into())).await.is_err() {
                                 break;

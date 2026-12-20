@@ -940,13 +940,16 @@ let ws, reconnectMs = 1000;
 function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(proto + "//" + location.host + "/ws/tournaments/" + id);
-  ws.onopen = () => { window.__rev = 0; reconnectMs = 1000; };
+  ws.onopen = () => { window.__rev = -1; reconnectMs = 1000; };
   ws.onmessage = (ev) => {
     try {
       const data = JSON.parse(ev.data);
       if (data.error) { err(new Error(data.error)); return; }
-      if (data.revision && data.revision < (window.__rev || 0)) return;
-      window.__rev = data.revision || window.__rev;
+      // Drop frames at or below the last revision seen: the
+      // initial snapshot is stamped with the current revision,
+      // so a broadcast queued before it must not regress us.
+      if (data.revision != null && data.revision <= (window.__rev ?? -1)) return;
+      if (data.revision != null) window.__rev = data.revision;
       state = data;
       serverSkewMs = data.server_now * 1000 - Date.now();
       render();

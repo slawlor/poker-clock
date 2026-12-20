@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Core audit fixes (2026-12-20).** Serve flags placed before a
+  subcommand (`poker-clock --admin-pin 9999 serve`) are now a clear
+  error instead of being silently discarded (environment variables
+  are unaffected). The single-instance lock is taken before TLS
+  setup, so a second instance can no longer regenerate the running
+  server's certificate. Finalize asserts bounty conservation for
+  every bounty type, and imports reconcile finished tournaments
+  (positions, payouts, bounties, points, entry amounts) against
+  their pools instead of accepting invented amounts. Import
+  preview merges into a scratch database copy and never blocks
+  clock writes; a writer that times out behind an import apply
+  gets a retryable 409, and a timed-out import no longer applies
+  after the client saw the failure. A tournament whose identity
+  matches a local one but whose contents changed is reported as a
+  conflict and can be imported as a separate copy instead of
+  being silently skipped. WebSocket initial/resync snapshots carry
+  the broadcast revision, so a queued older frame cannot regress
+  a screen.
+
 - **Installers + Docker registry.** Releases now ship native
   installers alongside the five platform archives, all unsigned
   (README documents the SmartScreen/Gatekeeper click-through):

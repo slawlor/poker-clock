@@ -656,7 +656,15 @@ struct Report {
     arrivals: usize,
     /// The file carries a club logo that will replace the current one.
     branding: bool,
+    /// Tournaments already present with identical content; skipped.
     skipped: Vec<String>,
+    /// Tournaments whose identity (name, scheduled time, creation
+    /// time) matches a local tournament but whose content differs.
+    /// They are not imported (and credit transactions referencing
+    /// them are not attached to the local tournament) unless the
+    /// import is applied with `changed_as_copy`, in which case each
+    /// is added as a separate copy and still listed here.
+    conflicts: Vec<String>,
     /// Local IDs of tournaments added by an applied import, for
     /// broadcasting to watching screens. Not part of the API report.
     #[serde(skip)]
@@ -1053,6 +1061,245 @@ fn validate_event(
             return Err(bad("Invalid check-in in file"));
         }
     }
+    reconcile_event(event, &settings)
+}
+
+/// Money reconciliation for one imported tournament: the archive is
+/// a trust boundary, so recorded amounts must satisfy the same
+/// conservation invariants the live code maintains, not just
+/// per-field range caps. Entry amounts are tied to the tournament
+/// settings snapshot (the live code always records exactly the
+/// configured cost), pools are recomputed from the entries, and:
+///
+/// - unfinished: no payout/bounty/points may be recorded yet (only
+///   finalize writes them), bounty events cannot exceed the pool,
+///   and progressive heads still in play plus cash collected plus
+///   surrendered heads equal the total bounty funded;
+/// - finished: positions are exactly 1..=n with nobody alive,
+///   payouts match the payout table (or a recorded deal covering
+///   the top places) and sum to the prize pool, bounties match the
+///   bounty events (winner takes the residual settlement) and sum
+///   to the bounty pool, and points match the formula exactly.
+///
+/// One legacy concession: exports predating the recorded
+/// surrendered-bounty amount carry no value on surrender entries.
+/// For a finished progressive tournament the true surrendered head
+/// is then unknowable, so the prize/bounty split is checked by
+/// total conservation (payouts + bounties = collected − promo,
+/// less any removed surrendered heads) instead of per-pool
+/// equality. Money still cannot be invented; only the split
+/// between the two pools is taken on trust for those old files.
+fn reconcile_event(event: &Event, settings: &Settings) -> Result<(), ApiError> {
+    let t = &event.tournament;
+    let bad_money = |what: &str| {
+        bad(format!(
+            "Tournament “{}” in file does not reconcile: {what}",
+            t.name
+        ))
+    };
+    // Entry amounts are the configured costs, exactly as recorded
+    // by register/rebuy/re-entry/surrender/add-on.
+    for e in &event.entries {
+        let expected = match e.kind.as_str() {
+            "buyin" => settings.buyin_cents,
+            "reentry" | "surrender" => settings.reentry_cost_cents,
+            "rebuy" => settings.rebuy_cost_cents,
+            "addon" => settings.addon_cost_cents,
+            _ => unreachable!("entry kinds validated above"),
+        };
+        if e.amount_cents != expected {
+            return Err(bad_money(
+                "an entry amount does not match the tournament settings",
+            ));
+        }
+        if e.kind == "surrender" {
+            if let Some(surrendered) = e.surrendered_bounty_cents {
+                // Fixed bounties surrender exactly the standard head;
+                // progressive heads start there and only grow.
+                let ok = if settings.options.progressive {
+                    surrendered >= settings.bounty_cents
+                } else {
+                    surrendered == settings.bounty_cents
+                };
+                if !ok {
+                    return Err(bad_money("a surrendered bounty amount is impossible"));
+                }
+            }
+        }
+    }
+    let entries_count = event
+        .entries
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "buyin" | "reentry" | "surrender"))
+        .count() as i64;
+    let total_amount: i128 = event.entries.iter().map(|e| e.amount_cents as i128).sum();
+    // Surrendered heads, with the legacy backfill (starting head)
+    // where an old export did not record the amount.
+    let legacy_surrender = settings.options.progressive
+        && event
+            .entries
+            .iter()
+            .any(|e| e.kind == "surrender" && e.surrendered_bounty_cents.is_none());
+    let surrendered: i128 = event
+        .entries
+        .iter()
+        .filter(|e| e.kind == "surrender")
+        .map(|e| e.surrendered_bounty_cents.unwrap_or(settings.bounty_cents) as i128)
+        .sum();
+    let (prize_pool, bounty_pool, promo_pool) = money::pools(
+        total_amount.min(i64::MAX as i128) as i64,
+        entries_count,
+        settings.bounty_cents,
+        settings.promo_cents,
+        surrendered.min(i64::MAX as i128) as i64,
+        settings.options.surrender_bounty,
+    );
+    if prize_pool < 0 || bounty_pool < 0 {
+        return Err(bad_money("the prize or bounty pool is negative"));
+    }
+    let mut events_by_hunter: HashMap<i64, i128> = HashMap::new();
+    let mut events_total: i128 = 0;
+    for b in &event.bounty_events {
+        *events_by_hunter.entry(b.hunter_player_id).or_default() += b.amount_cents as i128;
+        events_total += b.amount_cents as i128;
+        if !settings.options.progressive && b.carried_cents != 0 {
+            return Err(bad_money("a bounty carry in a non-progressive tournament"));
+        }
+    }
+    if settings.bounty_cents == 0 && events_total != 0 {
+        return Err(bad_money("bounty events in a tournament with no bounty"));
+    }
+    if events_total > bounty_pool as i128 {
+        return Err(bad_money("bounty events exceed the bounty pool"));
+    }
+
+    if t.status != "finished" {
+        // Only finalize writes payouts/bounties/points; a recorded
+        // amount on an unfinished tournament is invented display
+        // money (state shows max(stored, live events)).
+        if event
+            .results
+            .iter()
+            .any(|r| r.payout_cents != 0 || r.bounty_cents != 0 || r.points != 0.0)
+        {
+            return Err(bad_money(
+                "payouts, bounties or points recorded before the tournament finished",
+            ));
+        }
+        if settings.options.progressive {
+            // Heads in play + cash collected + surrendered heads =
+            // every bounty funded. This is the invariant finalize
+            // relies on; an imported head that breaks it could
+            // never finalize honestly.
+            let alive_heads: i128 = event
+                .results
+                .iter()
+                .filter(|r| r.alive)
+                .map(|r| r.head_cents as i128)
+                .sum();
+            let funded = settings.bounty_cents as i128 * entries_count as i128;
+            if alive_heads + events_total + surrendered != funded {
+                return Err(bad_money(
+                    "progressive bounty heads do not add up to the bounty funded",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    // Finished: exact positions, nobody alive.
+    let n = event.results.len();
+    if n == 0 || event.results.iter().any(|r| r.alive) {
+        return Err(bad_money(
+            "finished tournament with no results or players alive",
+        ));
+    }
+    let mut places: Vec<i64> = event
+        .results
+        .iter()
+        .map(|r| r.finish_position.unwrap_or(0))
+        .collect();
+    places.sort_unstable();
+    if places != (1..=n as i64).collect::<Vec<_>>() {
+        return Err(bad_money(
+            "finish positions are not exactly 1 to the field size",
+        ));
+    }
+    for r in &event.results {
+        let place = r.finish_position.expect("positions checked above");
+        let expected_points = money::points_for(&settings.points_formula, entries_count, place);
+        if (r.points - expected_points).abs() > 1e-9 {
+            return Err(bad_money("points do not match the points formula"));
+        }
+    }
+    let payout_sum: i128 = event.results.iter().map(|r| r.payout_cents as i128).sum();
+    let bounty_sum: i128 = event.results.iter().map(|r| r.bounty_cents as i128).sum();
+    if legacy_surrender {
+        // Total conservation only (see the legacy note above).
+        let distributable = total_amount - promo_pool as i128;
+        let ok = match settings.options.surrender_bounty {
+            db::SurrenderBounty::Removed => payout_sum + bounty_sum <= distributable - surrendered,
+            _ => payout_sum + bounty_sum == distributable,
+        };
+        if !ok {
+            return Err(bad_money(
+                "payouts plus bounties exceed the money collected",
+            ));
+        }
+    } else {
+        if payout_sum != prize_pool as i128 {
+            return Err(bad_money("payouts do not add up to the prize pool"));
+        }
+        if bounty_sum != bounty_pool as i128 {
+            return Err(bad_money("bounties do not add up to the bounty pool"));
+        }
+        // Per-place payouts: the table, or a recorded deal covering
+        // the top places contiguously (as finalize requires).
+        let mut deal_places: Vec<i64> = event
+            .results
+            .iter()
+            .filter(|r| r.deal_payout_cents >= 0)
+            .map(|r| r.finish_position.expect("positions checked above"))
+            .collect();
+        deal_places.sort_unstable();
+        if deal_places != (1..=deal_places.len() as i64).collect::<Vec<_>>() {
+            return Err(bad_money("deal payouts do not cover the top places"));
+        }
+        let percents = money::payout_percents(&settings.payout_structure, entries_count, n as i64);
+        let table = money::compute_payouts(prize_pool, &percents);
+        for r in &event.results {
+            let place = r.finish_position.expect("positions checked above");
+            let expected = if r.deal_payout_cents >= 0 {
+                r.deal_payout_cents
+            } else {
+                table.get((place - 1) as usize).copied().unwrap_or(0)
+            };
+            if r.payout_cents != expected {
+                return Err(bad_money(
+                    "a payout does not match the payout table or deal",
+                ));
+            }
+        }
+    }
+    // Per-player bounties: everyone but the winner has exactly what
+    // their bounty events paid; the winner additionally takes the
+    // residual settlement (own head / surrendered heads / final
+    // mystery envelope / unclaimed fixed heads), which the pool
+    // sum above already bounds. Mystery per-player amounts are
+    // additionally reconciled against the envelope pool in restore.
+    if !settings.options.mystery {
+        for r in &event.results {
+            let collected = events_by_hunter.get(&r.player_id).copied().unwrap_or(0);
+            let ok = if r.finish_position == Some(1) {
+                r.bounty_cents as i128 >= collected
+            } else {
+                r.bounty_cents as i128 == collected
+            };
+            if !ok {
+                return Err(bad_money("a bounty does not match the recorded knockouts"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1069,8 +1316,27 @@ fn import_data_with_credit(
     apply: bool,
     credit_enabled: bool,
 ) -> Result<Report, ApiError> {
+    import_data_options(conn, data, apply, credit_enabled, false)
+}
+
+#[cfg(test)]
+fn import_data_options(
+    conn: &Connection,
+    data: Archive,
+    apply: bool,
+    credit_enabled: bool,
+    changed_as_copy: bool,
+) -> Result<Report, ApiError> {
     let validated = validate_archive(&data, credit_enabled)?;
-    import_validated(conn, data, apply, validated, credit_enabled)
+    import_validated(
+        conn,
+        data,
+        apply,
+        validated,
+        credit_enabled,
+        changed_as_copy,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
 }
 
 /// Merge sounds by audio content (type + bytes), consuming each
@@ -1136,14 +1402,199 @@ fn merge_sounds(
     Ok(ids)
 }
 
+/// Canonical content string for one tournament event, for telling
+/// "already imported, identical" apart from "same identity,
+/// different content" (M5). IDs are normalized: the tournament's
+/// own ID is zeroed and player/profile/season references are mapped
+/// through the given maps (identity maps for a local event), so an
+/// archive event and the local tournament it produced compare
+/// equal. Settings/levels go through the same normalization the
+/// restore path applies, a running clock is normalized to the
+/// paused form an import produces, and legacy surrender entries
+/// get the same backfilled amount restore would write.
+fn canonical_event(
+    event: &Event,
+    players: &IdMap,
+    profiles: &IdMap,
+    seasons: &IdMap,
+    exported_at: i64,
+) -> Result<String, ApiError> {
+    let (settings, levels) = tournament_structure(
+        &Value::Null,
+        event.tournament.settings.clone(),
+        event.levels.clone(),
+    )?;
+    let mut value = json!(event);
+    let obj = value
+        .as_object_mut()
+        .expect("Event serializes to a JSON object");
+    obj.insert("levels".into(), json!(levels));
+    let tournament = obj
+        .get_mut("tournament")
+        .and_then(Value::as_object_mut)
+        .expect("tournament serializes to a JSON object");
+    tournament.insert("id".into(), json!(0));
+    if let Some(profile_id) = event.tournament.profile_id {
+        tournament.insert("profile_id".into(), json!(mapped(profiles, profile_id)?));
+    }
+    if let Some(season_id) = event.tournament.season_id {
+        tournament.insert("season_id".into(), json!(mapped(seasons, season_id)?));
+    }
+    if let Value::Object(fields) = json!(settings) {
+        for (key, field) in fields {
+            tournament.insert(key, field);
+        }
+    }
+    if event.tournament.status == "running" {
+        let remaining = event
+            .tournament
+            .level_ends_at
+            .map(|end| end.saturating_sub(exported_at));
+        tournament.insert("status".into(), json!("paused"));
+        tournament.insert("level_ends_at".into(), Value::Null);
+        tournament.insert("paused_remaining_secs".into(), json!(remaining));
+    }
+    let remap = |rows: &mut Value, fields: &[&str]| -> Result<(), ApiError> {
+        if let Some(rows) = rows.as_array_mut() {
+            for row in rows {
+                for field in fields {
+                    if let Some(id) = row.get(*field).and_then(Value::as_i64) {
+                        row[*field] = json!(mapped(players, id)?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    remap(&mut value["entries"], &["player_id"])?;
+    remap(
+        &mut value["results"],
+        &["player_id", "eliminated_by_player_id"],
+    )?;
+    remap(
+        &mut value["bounty_events"],
+        &["hunter_player_id", "victim_player_id"],
+    )?;
+    remap(&mut value["arrivals"], &["player_id"])?;
+    // Legacy surrender backfill, matching Event::restore.
+    if let Some(entries) = value["entries"].as_array_mut() {
+        for (row, entry) in entries.iter_mut().zip(&event.entries) {
+            if entry.surrendered_bounty_cents.is_none() {
+                row["surrendered_bounty_cents"] = json!(if entry.kind == "surrender" {
+                    settings.bounty_cents
+                } else {
+                    0
+                });
+            }
+        }
+    }
+    Ok(value.to_string())
+}
+
+/// Canonical content string for a tournament already in the local
+/// database (identity ID maps).
+fn canonical_local_event(
+    conn: &Connection,
+    tournament_id: i64,
+    exported_at: i64,
+) -> Result<String, ApiError> {
+    let tournament = db::get_tournament(conn, tournament_id)
+        .map_err(internal)?
+        .ok_or_else(|| internal(anyhow::anyhow!("tournament {tournament_id} vanished")))?;
+    let event = Event {
+        levels: db::tournament_levels(conn, tournament_id).map_err(internal)?,
+        entries: Entry::load(conn, tournament_id)?,
+        results: Finish::load(conn, tournament_id)?,
+        bounty_events: Bounty::load(conn, tournament_id)?,
+        arrivals: Arrival::load(conn, tournament_id)?,
+        tournament,
+    };
+    let identity = |ids: Vec<i64>| -> IdMap { ids.into_iter().map(|id| (id, id)).collect() };
+    let players = identity(
+        event
+            .results
+            .iter()
+            .map(|r| r.player_id)
+            .chain(event.arrivals.iter().map(|a| a.player_id))
+            .collect(),
+    );
+    let profiles = identity(event.tournament.profile_id.into_iter().collect());
+    let seasons = identity(event.tournament.season_id.into_iter().collect());
+    canonical_event(&event, &players, &profiles, &seasons, exported_at)
+}
+
+/// Disposable scratch copy of the database for import *preview*.
+/// Preview used to run the merge in a write transaction on the real
+/// database and roll back, holding the WAL write lock for the whole
+/// merge: clock writes queued on busy_timeout and then failed with
+/// "database is locked" during a large preview that was supposed
+/// to be read-only (M3). Preview now merges into a `VACUUM INTO`
+/// snapshot instead; the real database only ever sees a reader.
+/// The scratch file lives next to the database (same directory
+/// permissions; it contains the same player/credit data), is
+/// tightened to owner-only, and is deleted on drop.
+struct ScratchDb {
+    path: std::path::PathBuf,
+}
+
+impl Drop for ScratchDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+        }
+    }
+}
+
+fn preview_scratch(
+    source: &Connection,
+    dir: &std::path::Path,
+) -> Result<(Connection, ScratchDb), ApiError> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = format!(
+        ".poker-clock-import-preview-{}-{}-{}.db",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let scratch = ScratchDb {
+        path: dir.join(unique),
+    };
+    // VACUUM INTO takes a consistent snapshot under a read
+    // transaction (WAL writers proceed) and requires the
+    // destination not to pre-exist. The path is ours; quote-escape
+    // it like the backup path in ops.rs.
+    let dest = scratch.path.to_string_lossy().replace('\'', "''");
+    source
+        .execute_batch(&format!("VACUUM INTO '{dest}'"))
+        .map_err(|e| internal(e.into()))?;
+    db::tighten_permissions(&scratch.path.to_string_lossy());
+    let conn = Connection::open(&scratch.path).map_err(|e| internal(e.into()))?;
+    // The scratch copy is disposable: no fsync or journal durability
+    // needed, which also makes the preview merge faster.
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = MEMORY;
+         PRAGMA synchronous = OFF;",
+    )
+    .map_err(|e| internal(e.into()))?;
+    Ok((conn, scratch))
+}
+
 /// Merge/insert an already-validated archive in one transaction
-/// (preview = same work, rolled back).
+/// (preview runs the same merge against a scratch copy; see
+/// `preview_scratch`).
 fn import_validated(
     conn: &Connection,
     mut data: Archive,
     apply: bool,
     validated: Validated,
     credit_enabled: bool,
+    changed_as_copy: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Report, ApiError> {
     let Validated { branding, sounds } = validated;
     let tx = conn.unchecked_transaction()?;
@@ -1190,34 +1641,106 @@ fn import_validated(
         &mut report.seasons,
         |s| write_season(&tx, None, &json!(s)),
     )?;
+    // Tournament identity is (name, scheduled_at, created_at), but
+    // identity alone no longer decides the merge (M5): a tournament
+    // that matches by identity *and* content is skipped as already
+    // imported, while same identity with different content is a
+    // conflict — reported by name and only imported as a separate
+    // copy when the caller explicitly asks (`changed_as_copy`).
+    // Previously the changed version was silently dropped and any
+    // credit transactions in the file attached to the local
+    // tournament. Each local candidate is consumed once, so
+    // duplicate tournaments in one file round-trip; identical
+    // matches are resolved for the whole file before conflicts, so
+    // archive order cannot steal a candidate from an identical
+    // tournament later in the file.
     let identity = |t: &db::Tournament| (t.name.clone(), t.scheduled_at.clone(), t.created_at);
     let mut existing: HashMap<_, Vec<i64>> = HashMap::new();
     for t in db::list_tournaments(&tx).map_err(internal)? {
         existing.entry(identity(&t)).or_default().push(t.id);
     }
-    let mut tournament_ids: IdMap = HashMap::new();
+    #[derive(Clone, Copy)]
+    enum Decision {
+        Matched(i64),
+        Conflict,
+        Add,
+    }
+    let mut decisions: Vec<Option<Decision>> = vec![None; data.tournaments.len()];
     let mut seen = HashSet::new();
-    for event in &mut data.tournaments {
-        let t = &event.tournament;
-        if t.id <= 0 || !seen.insert(t.id) {
+    for event in &data.tournaments {
+        if event.tournament.id <= 0 || !seen.insert(event.tournament.id) {
             return Err(bad("Duplicate or invalid tournament ID"));
         }
-        let matches = existing.entry(identity(t)).or_default();
-        if !matches.is_empty() {
-            tournament_ids.insert(t.id, matches.remove(0));
-            report.tournaments.matched += 1;
-            report.skipped.push(t.name.clone());
+    }
+    let mut local_canonical: HashMap<i64, String> = HashMap::new();
+    for (index, event) in data.tournaments.iter().enumerate() {
+        let candidates = existing
+            .get(&identity(&event.tournament))
+            .cloned()
+            .unwrap_or_default();
+        if candidates.is_empty() {
             continue;
         }
-        report.tournaments.added += 1;
-        report.paused += usize::from(t.status == "running");
-        report.entries += event.entries.len();
-        report.results += event.results.len();
-        report.bounties += event.bounty_events.len();
-        report.arrivals += event.arrivals.len();
-        let tid = event.restore(&tx, data.exported_at, &players, &profiles, &seasons)?;
-        tournament_ids.insert(event.tournament.id, tid);
-        report.added_tournament_ids.push(tid);
+        let incoming = canonical_event(event, &players, &profiles, &seasons, data.exported_at)?;
+        for candidate in candidates {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                local_canonical.entry(candidate)
+            {
+                slot.insert(canonical_local_event(&tx, candidate, data.exported_at)?);
+            }
+            if local_canonical[&candidate] == incoming {
+                decisions[index] = Some(Decision::Matched(candidate));
+                if let Some(remaining) = existing.get_mut(&identity(&event.tournament)) {
+                    remaining.retain(|id| *id != candidate);
+                }
+                break;
+            }
+        }
+    }
+    for (index, event) in data.tournaments.iter().enumerate() {
+        if decisions[index].is_none() {
+            let remaining = existing.entry(identity(&event.tournament)).or_default();
+            decisions[index] = Some(if remaining.is_empty() {
+                Decision::Add
+            } else {
+                {
+                    remaining.remove(0);
+                    Decision::Conflict
+                }
+            });
+        }
+    }
+    let mut tournament_ids: IdMap = HashMap::new();
+    for (event, decision) in data.tournaments.iter_mut().zip(decisions) {
+        let t = &event.tournament;
+        match decision.expect("every tournament decided above") {
+            Decision::Matched(local_id) => {
+                tournament_ids.insert(t.id, local_id);
+                report.tournaments.matched += 1;
+                report.skipped.push(t.name.clone());
+            }
+            Decision::Conflict if !changed_as_copy => {
+                // Not imported, and deliberately absent from
+                // tournament_ids so credit transactions referencing
+                // it are not attached to the different local
+                // tournament (they import unlinked instead).
+                report.conflicts.push(t.name.clone());
+            }
+            Decision::Conflict | Decision::Add => {
+                if matches!(decision, Some(Decision::Conflict)) {
+                    report.conflicts.push(t.name.clone());
+                }
+                report.tournaments.added += 1;
+                report.paused += usize::from(t.status == "running");
+                report.entries += event.entries.len();
+                report.results += event.results.len();
+                report.bounties += event.bounty_events.len();
+                report.arrivals += event.arrivals.len();
+                let tid = event.restore(&tx, data.exported_at, &players, &profiles, &seasons)?;
+                tournament_ids.insert(event.tournament.id, tid);
+                report.added_tournament_ids.push(tid);
+            }
+        }
     }
     if data.credit.is_some() && !credit_enabled {
         // Optional module off: skip the ledger wholesale (nothing
@@ -1298,10 +1821,14 @@ fn import_validated(
                         kind: txn.kind.clone(),
                         amount_cents: txn.amount_cents,
                         note: txn.note.clone(),
+                        // A conflicted tournament that was not
+                        // imported as a copy has no local ID: the
+                        // transaction imports unlinked rather than
+                        // attaching to the different local tournament
+                        // that shares its identity (M5).
                         tournament_id: txn
                             .tournament_id
-                            .map(|id| mapped(&tournament_ids, id))
-                            .transpose()?,
+                            .and_then(|id| tournament_ids.get(&id).copied()),
                         reverses_id: txn.reverses_id.and_then(|id| txn_ids.get(&id).copied()),
                         interest_through_at: txn.interest_through_at,
                         created_at: txn.created_at,
@@ -1317,6 +1844,16 @@ fn import_validated(
         super::branding::set_logo(&tx, bytes, content_type).map_err(internal)?;
     }
     if apply {
+        // The HTTP layer may have timed the request out (408) while
+        // this merge ran on the blocking pool; applying after the
+        // client was told it failed would be a nasty surprise, so
+        // honour cancellation up to the commit itself.
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            tx.rollback()?;
+            return Err(conflict(
+                "import was cancelled before it was applied; nothing was imported",
+            ));
+        }
         tx.commit()?;
     } else {
         tx.rollback()?;
@@ -1328,6 +1865,11 @@ fn import_validated(
 pub struct ImportMode {
     #[serde(default)]
     apply: bool,
+    /// Import tournaments whose identity matches a local tournament
+    /// but whose content differs as separate copies, instead of
+    /// skipping them as conflicts (see Report::conflicts).
+    #[serde(default)]
+    changed_as_copy: bool,
 }
 
 pub async fn import(
@@ -1343,29 +1885,122 @@ pub async fn import(
     {
         return Err(bad("Upload a JSON file"));
     }
-    // Parse + validate + merge on the blocking pool. With a
-    // file-backed DB the merge runs on a second connection, so a
-    // large preview/apply never holds the global DB mutex: clock,
-    // broadcasts and other requests keep running (WAL readers are
-    // unaffected by the import write transaction; writers queue on
-    // busy_timeout). In-memory installs fall back to the mutex.
+    // Parse + validate + merge on the blocking pool, never holding
+    // the global DB mutex for the merge itself:
+    // - preview merges into a scratch VACUUM INTO snapshot, so the
+    //   real database only sees a reader and clock writes are never
+    //   blocked behind a supposedly read-only preview (M3);
+    // - apply merges in one write transaction on a second
+    //   connection (atomicity for money/credit beats availability
+    //   for a deliberate admin action; concurrent writers queue on
+    //   busy_timeout and then get a retryable 409, see internal()).
+    // In-memory installs snapshot under the mutex (a file copy
+    // only), then merge on the scratch copy like everyone else.
+    //
+    // Cancellation: if this handler future is dropped before it
+    // completes (the request-guard timeout returning 408 is the
+    // realistic case), the blocking merge is told not to commit,
+    // so an import cannot apply after the client saw a failure.
+    struct CancelOnDrop {
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        done: bool,
+    }
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            if !self.done {
+                self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut cancel_guard = CancelOnDrop {
+        flag: cancelled.clone(),
+        done: false,
+    };
     let job_state = state.clone();
     let apply = mode.apply;
+    let changed_as_copy = mode.changed_as_copy;
     let credit_enabled = state.credit_enabled;
     let report = tokio::task::spawn_blocking(move || -> Result<Report, ApiError> {
         let data: Archive = serde_json::from_slice(&body)
             .map_err(|e| bad(format!("Invalid Poker Clock file: {e}")))?;
         let validated = validate_archive(&data, credit_enabled)?;
-        match &job_state.db_path {
-            Some(path) => {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(conflict(
+                "import was cancelled before it was applied; nothing was imported",
+            ));
+        }
+        match (&job_state.db_path, apply) {
+            (Some(path), true) => {
                 let conn = second_connection(path)?;
-                import_validated(&conn, data, apply, validated, credit_enabled)
+                import_validated(
+                    &conn,
+                    data,
+                    apply,
+                    validated,
+                    credit_enabled,
+                    changed_as_copy,
+                    &cancelled,
+                )
             }
-            None => import_validated(&job_state.lock_db(), data, apply, validated, credit_enabled),
+            (Some(path), false) => {
+                let source = second_connection(path)?;
+                let dir = std::path::Path::new(path)
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.to_path_buf())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let (conn, _scratch) = preview_scratch(&source, &dir)?;
+                drop(source);
+                import_validated(
+                    &conn,
+                    data,
+                    apply,
+                    validated,
+                    credit_enabled,
+                    changed_as_copy,
+                    &cancelled,
+                )
+            }
+            (None, _) => {
+                // Ephemeral/in-memory: snapshot under the mutex,
+                // merge on the scratch copy without it. Apply also
+                // goes through the scratch copy first as a dry run
+                // would change semantics (the real merge must land
+                // in the in-memory database), so apply merges under
+                // the mutex as before — there is no second
+                // connection to an in-memory database.
+                if apply {
+                    import_validated(
+                        &job_state.lock_db(),
+                        data,
+                        apply,
+                        validated,
+                        credit_enabled,
+                        changed_as_copy,
+                        &cancelled,
+                    )
+                } else {
+                    let (conn, _scratch) = {
+                        let source = job_state.lock_db();
+                        preview_scratch(&source, &std::env::temp_dir())?
+                    };
+                    import_validated(
+                        &conn,
+                        data,
+                        apply,
+                        validated,
+                        credit_enabled,
+                        changed_as_copy,
+                        &cancelled,
+                    )
+                }
+            }
         }
     })
     .await
     .map_err(|e| internal(e.into()))??;
+    cancel_guard.done = true;
     if apply {
         for id in &report.added_tournament_ids {
             state.broadcast(*id);
@@ -1924,7 +2559,10 @@ mod tests {
             import(
                 State(import_state),
                 headers,
-                Query(ImportMode { apply: false }),
+                Query(ImportMode {
+                    apply: false,
+                    changed_as_copy: false,
+                }),
                 body,
             )
             .await
@@ -1940,6 +2578,28 @@ mod tests {
         assert!(
             !import_task.is_finished(),
             "import finished before probe; test data too small to prove concurrency"
+        );
+        // Regression (M3): a *writer* must also proceed during
+        // preview. Preview used to hold the WAL write lock for the
+        // whole merge (insert-then-rollback on the real database),
+        // so a clock write queued on busy_timeout and then failed
+        // with "database is locked". Preview now merges into a
+        // scratch snapshot; the real database only sees a reader.
+        let write_started = std::time::Instant::now();
+        state
+            .lock_db()
+            .execute(
+                "INSERT INTO players (name, created_at) VALUES ('Probe', 1)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            write_started.elapsed() < std::time::Duration::from_secs(2),
+            "concurrent writer blocked behind import preview"
+        );
+        assert!(
+            !import_task.is_finished(),
+            "import finished before writer probe; test data too small"
         );
         let report = import_task.await.unwrap().unwrap().0;
         assert_eq!(report["players"]["added"], 30_000);
@@ -1960,9 +2620,268 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(list["players"].as_array().unwrap().len(), 0);
+        // Only the writer probe landed; the 30,000 previewed
+        // players did not, and no scratch file is left behind.
+        let names: Vec<&str> = list["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Probe"]);
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains("import-preview"),
+                "scratch left behind: {name}"
+            );
+        }
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finished_import_must_reconcile_money_positions_and_points() {
+        // Regression (M2): a finished tournament in an archive was
+        // accepted with invented positions/payouts/bounties/points
+        // (positions 1/50/99 and ~100M-cent payouts against an
+        // 11,100c pool in the audit). Every tampering below must be
+        // rejected with nothing imported; the clean file imports
+        // and re-imports as identical.
+        let from = app();
+        let _ = create_tournament(
+            State(from.clone()),
+            Json(json!({"profile_id":1,"name":"Final","buyin_cents":10000,
+                        "bounty_cents":2500,"promo_cents":0})),
+        )
+        .await
+        .unwrap();
+        for name in ["A", "B", "C"] {
+            let _ = register_player(State(from.clone()), Path(1), Json(json!({"name":name})))
+                .await
+                .unwrap();
+        }
+        let _ = bust_player(
+            State(from.clone()),
+            Path(1),
+            Json(json!({"player_id":3,"eliminated_by_player_id":2})),
+        )
+        .await
+        .unwrap();
+        // Unfinished: invented recorded payout is rejected too.
+        let unfinished = file(&from, "tournaments", Some(1));
+        let mut invented = read(&unfinished);
+        invented.tournaments[0].results[0].payout_cents = 99_999;
+        assert!(import_data(&app().lock_db(), invented, true).is_err());
+
+        let _ = bust_player(
+            State(from.clone()),
+            Path(1),
+            Json(json!({"player_id":2,"eliminated_by_player_id":1})),
+        )
+        .await
+        .unwrap();
+        let _ = finalize(State(from.clone()), Path(1)).await.unwrap();
+        let bytes = file(&from, "tournaments", Some(1));
+
+        type Tamper = Box<dyn Fn(&mut Archive)>;
+        let tamperings: Vec<(&str, Tamper)> = vec![
+            (
+                "positions 1/50/99",
+                Box::new(|a: &mut Archive| {
+                    a.tournaments[0].results[1].finish_position = Some(50);
+                    a.tournaments[0].results[2].finish_position = Some(99);
+                }),
+            ),
+            (
+                "invented payout",
+                Box::new(|a: &mut Archive| {
+                    a.tournaments[0].results[0].payout_cents = 99_999_999;
+                }),
+            ),
+            (
+                "payout shifted between places, sum kept",
+                Box::new(|a: &mut Archive| {
+                    a.tournaments[0].results[0].payout_cents -= 100;
+                    a.tournaments[0].results[1].payout_cents += 100;
+                }),
+            ),
+            (
+                "invented bounty",
+                Box::new(|a: &mut Archive| {
+                    a.tournaments[0].results[0].bounty_cents = 66_666_666;
+                }),
+            ),
+            (
+                "bounty shifted to a non-winner, sum kept",
+                Box::new(|a: &mut Archive| {
+                    a.tournaments[0].results[0].bounty_cents -= 100;
+                    a.tournaments[0].results[2].bounty_cents += 100;
+                }),
+            ),
+            (
+                "invented points",
+                Box::new(|a: &mut Archive| {
+                    a.tournaments[0].results[0].points = 5000.0;
+                }),
+            ),
+            (
+                "entry amount off settings",
+                Box::new(|a: &mut Archive| {
+                    a.tournaments[0].entries[0].amount_cents += 1;
+                }),
+            ),
+            (
+                "still alive",
+                Box::new(|a: &mut Archive| {
+                    a.tournaments[0].results[0].alive = true;
+                    a.tournaments[0].results[0].finish_position = None;
+                }),
+            ),
+        ];
+        for (label, tamper) in tamperings {
+            let dest = app();
+            let mut archive = read(&bytes);
+            tamper(&mut archive);
+            assert!(
+                import_data(&dest.lock_db(), archive, true).is_err(),
+                "{label} must be rejected"
+            );
+            assert!(
+                db::list_tournaments(&dest.lock_db()).unwrap().is_empty(),
+                "{label}: nothing may land"
+            );
+        }
+        // Clean file imports; identical re-import is matched/skipped
+        // with no conflict.
+        let dest = app();
+        let report = import_data(&dest.lock_db(), read(&bytes), true).unwrap();
+        assert_eq!(report.tournaments.added, 1);
+        let again = import_data(&dest.lock_db(), read(&bytes), true).unwrap();
+        assert_eq!(again.tournaments.matched, 1);
+        assert_eq!(again.skipped, vec!["Final".to_string()]);
+        assert!(again.conflicts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn changed_tournament_is_a_conflict_until_imported_as_copy() {
+        // Regression (M5): identity (name, scheduled_at, created_at)
+        // alone decided the merge, so a changed tournament was
+        // silently skipped and credit transactions attached to the
+        // different local tournament.
+        let from = app();
+        let _ = create_tournament(
+            State(from.clone()),
+            Json(json!({"profile_id":1,"name":"Weekly","buyin_cents":10000,
+                        "bounty_cents":0,"promo_cents":0})),
+        )
+        .await
+        .unwrap();
+        for name in ["A", "B"] {
+            let _ = register_player(State(from.clone()), Path(1), Json(json!({"name":name})))
+                .await
+                .unwrap();
+        }
+        let bytes = file(&from, "tournaments", Some(1));
+        let dest = app();
+        import_data(&dest.lock_db(), read(&bytes), true).unwrap();
+
+        // Same identity, different content: buy-in changed, with the
+        // entry amounts changed to match (a self-consistent file).
+        let mut changed = read(&bytes);
+        changed.tournaments[0].tournament.settings.buyin_cents = 55_500;
+        for entry in &mut changed.tournaments[0].entries {
+            entry.amount_cents = 55_500;
+        }
+        // A credit transaction referencing the changed tournament.
+        changed.credit = Some(CreditExport {
+            settings: crate::credit::CreditSettings::default(),
+            accounts: vec![],
+            transactions: vec![CreditTxnExport {
+                id: 1,
+                player_id: changed.players[0].id,
+                kind: "deposit".into(),
+                amount_cents: 10_000,
+                note: "buy-in".into(),
+                tournament_id: Some(changed.tournaments[0].tournament.id),
+                reverses_id: None,
+                interest_through_at: None,
+                created_at: 1_700_000_000,
+                recorded_at: 0,
+            }],
+        });
+        let changed_bytes = serde_json::to_vec(&changed).unwrap();
+
+        // Preview reports the conflict and adds nothing.
+        let preview =
+            import_data_with_credit(&dest.lock_db(), read(&changed_bytes), false, true).unwrap();
+        assert_eq!(preview.conflicts, vec!["Weekly".to_string()]);
+        assert_eq!(preview.tournaments.added, 0);
+        assert_eq!(preview.tournaments.matched, 0);
+
+        // Apply without the copy opt-in: local tournament untouched,
+        // credit transaction imports unlinked, not attached to it.
+        let applied =
+            import_data_with_credit(&dest.lock_db(), read(&changed_bytes), true, true).unwrap();
+        assert_eq!(applied.conflicts, vec!["Weekly".to_string()]);
+        assert_eq!(applied.tournaments.added, 0);
+        {
+            let db = dest.lock_db();
+            let tournaments = db::list_tournaments(&db).unwrap();
+            assert_eq!(tournaments.len(), 1);
+            assert_eq!(tournaments[0].settings.buyin_cents, 10_000);
+            let linked: Option<i64> = db
+                .query_row("SELECT tournament_id FROM credit_transactions", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                linked, None,
+                "credit must not attach to the local tournament"
+            );
+        }
+
+        // Apply as copy: both versions exist, identity fields kept
+        // so a later re-import of the changed file matches the copy
+        // instead of duplicating it.
+        let copied =
+            import_data_options(&dest.lock_db(), read(&changed_bytes), true, true, true).unwrap();
+        assert_eq!(copied.tournaments.added, 1);
+        assert_eq!(copied.conflicts, vec!["Weekly".to_string()]);
+        {
+            let db = dest.lock_db();
+            let mut buyins: Vec<i64> = db::list_tournaments(&db)
+                .unwrap()
+                .iter()
+                .map(|t| t.settings.buyin_cents)
+                .collect();
+            buyins.sort_unstable();
+            assert_eq!(buyins, vec![10_000, 55_500]);
+        }
+        let again =
+            import_data_with_credit(&dest.lock_db(), read(&changed_bytes), true, true).unwrap();
+        assert_eq!(again.tournaments.matched, 1);
+        assert!(again.conflicts.is_empty());
+        assert_eq!(db::list_tournaments(&dest.lock_db()).unwrap().len(), 2);
+
+        // Imported as a copy from the start, the credit transaction
+        // attaches to the copy, not the pre-existing tournament.
+        let dest2 = app();
+        import_data(&dest2.lock_db(), read(&bytes), true).unwrap();
+        import_data_options(&dest2.lock_db(), read(&changed_bytes), true, true, true).unwrap();
+        let db = dest2.lock_db();
+        let copy_id = db::list_tournaments(&db)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.settings.buyin_cents == 55_500)
+            .unwrap()
+            .id;
+        let linked: Option<i64> = db
+            .query_row("SELECT tournament_id FROM credit_transactions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(linked, Some(copy_id));
     }
 
     #[tokio::test]
