@@ -544,7 +544,7 @@ fn christmas_pko_surrender_and_mystery_rejection() {
 #[test]
 fn hand_for_hand_freezes_clock() {
     let server = Server::start(None);
-    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
     let tid = server.start_tournament("NLHE $100 Re-Entry", &players, None);
 
     let state = server.clock(tid, json!({ "action": "hand_for_hand_on" }));
@@ -1023,6 +1023,239 @@ fn admin_pin_gates_mutations() {
     assert_eq!(status, 200);
     let (status, _) = server.json("POST", "/api/players", Some(json!({ "name": "Cat" })));
     assert_eq!(status, 401, "flushed session rejected after logout");
+}
+
+#[test]
+fn credit_ledger_end_to_end() {
+    // Credit is admin-only: page redirects, API 401s without a session.
+    let pinned = Server::start(Some("4242"));
+    for path in [
+        "/api/credit",
+        "/api/credit/players/1/statement.txt",
+        "/api/credit/statements.txt",
+        "/api/tournaments/1/credit",
+    ] {
+        let (status, _, _) = pinned.raw("GET", path, None, "application/json");
+        assert_eq!(status, 401, "GET {path} requires admin");
+    }
+    let (status, headers, _) = pinned.raw("GET", "/admin/credit", None, "text/html");
+    assert_eq!(status, 303);
+    assert!(headers["location"].ends_with("/admin/login"));
+    drop(pinned);
+
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
+    let (ann, ben, cat, dan) = (players[0], players[1], players[2], players[3]);
+    let txn = |pid: i64, body: Value| {
+        server.json(
+            "POST",
+            &format!("/api/credit/players/{pid}/transactions"),
+            Some(body),
+        )
+    };
+
+    // Deposit / withdraw against the bank.
+    let (status, v) = txn(ann, json!({"kind": "deposit", "amount_cents": 50000}));
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["balance_cents"], 50000);
+    assert_eq!(v["status"], "on_deposit");
+    let (status, v) = txn(ann, json!({"kind": "withdrawal", "amount_cents": 10000}));
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["balance_cents"], 40000);
+    let (status, _) = txn(ann, json!({"kind": "withdrawal", "amount_cents": 40001}));
+    assert_eq!(status, 400, "withdrawal beyond deposit refused");
+
+    // Cash-buy-ins-first policy warns, then confirms.
+    let (status, v) = txn(ben, json!({"kind": "borrow", "amount_cents": 20000}));
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["requires_confirmation"], true);
+    let (status, v) = txn(
+        ben,
+        json!({"kind": "borrow", "amount_cents": 20000, "confirm": true}),
+    );
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["balance_cents"], -20000);
+    assert_eq!(v["status"], "owes_host");
+    assert!(v["reminder"].as_str().unwrap().contains("same night"));
+
+    // Credit limit: warn mode confirms, block mode refuses.
+    let (status, _) = server.json(
+        "PUT",
+        &format!("/api/credit/players/{ben}/account"),
+        Some(json!({"credit_limit_cents": 25000, "cash_buyins_paid": 1})),
+    );
+    assert_eq!(status, 200);
+    let (status, v) = txn(ben, json!({"kind": "borrow", "amount_cents": 10000}));
+    assert_eq!(status, 409, "over-limit borrow warns: {v}");
+    let (status, v) = txn(
+        ben,
+        json!({"kind": "borrow", "amount_cents": 10000, "confirm": true}),
+    );
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["headroom_cents"], -5000);
+    let (status, _) = server.json(
+        "PUT",
+        "/api/credit/settings",
+        Some(json!({"credit_limit_mode": "block"})),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = txn(
+        ben,
+        json!({"kind": "borrow", "amount_cents": 100, "confirm": true}),
+    );
+    assert_eq!(status, 400, "block mode refuses over-limit borrow");
+    let (status, _) = server.json(
+        "PUT",
+        "/api/credit/settings",
+        Some(json!({"credit_limit_mode": "warn", "interest_rate_bps": 1000, "grace_days": 21})),
+    );
+    assert_eq!(status, 200);
+    let (status, v) = txn(ben, json!({"kind": "repayment", "amount_cents": 30000}));
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["status"], "square");
+
+    // Backdated borrow accrues interest; posting charges it once.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (status, v) = txn(
+        dan,
+        json!({"kind": "borrow", "amount_cents": 36500, "created_at": now - 386 * 86400, "confirm": true}),
+    );
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        v["accrued_interest_cents"], 3650,
+        "10%/yr, 365 days past grace"
+    );
+    assert_eq!(v["overdue"], true);
+    let posted = server.post(
+        &format!("/api/credit/players/{dan}/post-interest"),
+        json!({}),
+    );
+    assert_eq!(posted["posted_interest_cents"], 3650);
+    assert_eq!(posted["balance_cents"], -40150);
+    assert_eq!(posted["accrued_interest_cents"], 0);
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/credit/players/{dan}/post-interest"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 400, "interest is not charged twice");
+
+    // Statement download: filename, owed line, payment instructions.
+    let (status, headers, body) = server.raw(
+        "GET",
+        &format!("/api/credit/players/{dan}/statement.txt"),
+        None,
+        "text/plain",
+    );
+    assert_eq!(status, 200);
+    assert!(
+        headers["content-disposition"].contains("Dan.txt"),
+        "{headers:?}"
+    );
+    let text = String::from_utf8(body).unwrap();
+    assert!(text.contains("owed to Host"), "{text}");
+    assert!(text.contains("Borrowed"), "{text}");
+    assert!(text.contains("Please arrange payment"), "{text}");
+    assert!(text.contains("Interest of 10% per year"), "{text}");
+
+    // Void writes an offsetting adjustment; double-void conflicts.
+    let detail = server.get(&format!("/api/credit/players/{ann}"));
+    let deposit_id = detail["transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "deposit")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let voided = server.post(
+        &format!("/api/credit/players/{ann}/transactions/{deposit_id}/void"),
+        json!({}),
+    );
+    assert_eq!(voided["balance_cents"], -10000);
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/credit/players/{ann}/transactions/{deposit_id}/void"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "double void refused");
+
+    // Statement import seeds an empty account, all-or-nothing.
+    let statement = "\
+CURRENT BALANCE: $   195.00 owed to Host
+
+
+Recent Transactions:
+
+DATE/TIME               DESCRIPTION         WITHDRAWLS      DEPOSITS               BALANCE
+---------------------   ---------------    -----------   -----------        --------------
+2026-10-28 02:24 AM     Paid Back                         $   840.00           -$  195.00
+2026-10-28 12:14 AM     Borrowed           -$   500.00                        -$ 1,035.00
+                        Prior Balance                                          -$  535.00
+";
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/credit/players/{cat}/import-statement"),
+        Some(json!({"text": statement, "tz_offset_minutes": 0})),
+    );
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["balance_cents"], -19500);
+    assert_eq!(v["imported_transactions"], 3);
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/credit/players/{cat}/import-statement"),
+        Some(json!({"text": statement, "tz_offset_minutes": 0})),
+    );
+    assert_eq!(status, 409, "import into a non-empty account refused");
+
+    // Overview totals.
+    let overview = server.get("/api/credit");
+    assert_eq!(
+        overview["totals"]["owed_to_host_cents"],
+        40150 + 10000 + 19500
+    );
+    assert_eq!(overview["totals"]["held_for_players_cents"], 0);
+
+    // Control-room credit: entered players only, pools untouched.
+    let tid = server.start_tournament("NLHE $100 Bounty", &[ann, ben], None);
+    let pool_before = server.state(tid)["prize_pool_cents"].clone();
+    let credit = server.get(&format!("/api/tournaments/{tid}/credit"));
+    assert_eq!(credit["accounts"].as_array().unwrap().len(), 2);
+    let (status, _) = txn(
+        ann,
+        json!({"kind": "borrow", "amount_cents": 5000, "tournament_id": tid, "confirm": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(server.state(tid)["prize_pool_cents"], pool_before);
+
+    // Export carries the ledger; import restores it without doubling.
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert!(archive["credit"]["transactions"].as_array().unwrap().len() >= 8);
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive.clone()));
+    assert_eq!(status, 200, "{report}");
+    assert!(report["credit_transactions"]["added"].as_u64().unwrap() >= 8);
+    let imported = dest.get("/api/credit");
+    assert_eq!(
+        imported["totals"]["owed_to_host_cents"],
+        overview["totals"]["owed_to_host_cents"].as_i64().unwrap() + 5000
+    );
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(
+        report["credit_transactions"]["added"], 0,
+        "re-import dedupes"
+    );
 }
 
 #[test]

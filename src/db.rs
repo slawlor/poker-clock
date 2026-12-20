@@ -270,6 +270,37 @@ fn migrate(conn: &Connection) -> Result<()> {
             created_at INTEGER NOT NULL
         );
 
+
+        -- Host credit ledger (admin-only). One account per player;
+        -- the balance is always the sum of credit_transactions
+        -- (positive = host holds the player's money on deposit,
+        -- negative = player owes the host). Rows are never deleted:
+        -- corrections are offsetting adjustment entries.
+        CREATE TABLE IF NOT EXISTS credit_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            settings TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE IF NOT EXISTS credit_accounts (
+            player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
+            -- NULL = use the host-wide default limit.
+            credit_limit_cents INTEGER,
+            cash_buyins_paid INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS credit_transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            tournament_id INTEGER REFERENCES tournaments(id) ON DELETE SET NULL,
+            reverses_id INTEGER,
+            interest_through_at INTEGER,
+            created_at INTEGER NOT NULL,
+            recorded_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_credit_txns_player
+            ON credit_transactions(player_id, created_at, id);
+
         CREATE INDEX IF NOT EXISTS idx_entries_tournament ON entries(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);

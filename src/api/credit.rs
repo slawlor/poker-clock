@@ -1,0 +1,623 @@
+//! Admin-only host credit ledger API. Every route here is mounted
+//! behind the admin middleware in main; nothing credit-related is
+//! served on public/clock routes.
+
+use super::*;
+use crate::credit::{self, CreditSettings, CreditTxn};
+
+pub fn load_settings(conn: &Connection) -> Result<CreditSettings, ApiError> {
+    let raw: Option<String> = conn
+        .query_row("SELECT settings FROM credit_settings WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .ok();
+    match raw {
+        Some(raw) => serde_json::from_str(&raw).map_err(|e| internal(e.into())),
+        None => Ok(CreditSettings::default()),
+    }
+}
+
+pub fn save_settings(conn: &Connection, settings: &CreditSettings) -> Result<(), ApiError> {
+    settings.validate().map_err(bad)?;
+    conn.execute(
+        "INSERT INTO credit_settings(id, settings) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET settings=excluded.settings",
+        params![json!(settings).to_string()],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Account {
+    pub credit_limit_cents: Option<i64>,
+    pub cash_buyins_paid: i64,
+}
+
+pub fn load_account(conn: &Connection, player_id: i64) -> Result<Account, ApiError> {
+    let row = conn
+        .query_row(
+            "SELECT credit_limit_cents, cash_buyins_paid FROM credit_accounts WHERE player_id=?1",
+            params![player_id],
+            |r| {
+                Ok(Account {
+                    credit_limit_cents: r.get(0)?,
+                    cash_buyins_paid: r.get(1)?,
+                })
+            },
+        )
+        .ok();
+    Ok(row.unwrap_or_default())
+}
+
+pub fn load_txns(conn: &Connection, player_id: i64) -> Result<Vec<CreditTxn>, ApiError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, amount_cents, note, tournament_id, reverses_id,
+                interest_through_at, created_at, recorded_at
+         FROM credit_transactions WHERE player_id=?1 ORDER BY created_at, id",
+    )?;
+    let rows = stmt.query_map(params![player_id], |r| {
+        Ok(CreditTxn {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            amount_cents: r.get(2)?,
+            note: r.get(3)?,
+            tournament_id: r.get(4)?,
+            reverses_id: r.get(5)?,
+            interest_through_at: r.get(6)?,
+            created_at: r.get(7)?,
+            recorded_at: r.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn insert_txn(conn: &Connection, player_id: i64, txn: &CreditTxn) -> Result<i64, ApiError> {
+    conn.execute(
+        "INSERT INTO credit_transactions
+         (player_id, kind, amount_cents, note, tournament_id, reverses_id,
+          interest_through_at, created_at, recorded_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            player_id,
+            txn.kind,
+            txn.amount_cents,
+            txn.note,
+            txn.tournament_id,
+            txn.reverses_id,
+            txn.interest_through_at,
+            txn.created_at,
+            if txn.recorded_at > 0 {
+                txn.recorded_at
+            } else {
+                db::now_secs()
+            },
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn ensure_player(conn: &Connection, player_id: i64) -> Result<db::Player, ApiError> {
+    db::get_player(conn, player_id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Player not found"))
+}
+
+/// Summary view of one player's account (no transaction list).
+fn account_view(
+    conn: &Connection,
+    player: &db::Player,
+    settings: &CreditSettings,
+    now: i64,
+) -> Result<Value, ApiError> {
+    let account = load_account(conn, player.id)?;
+    let txns = load_txns(conn, player.id)?;
+    let balance = credit::balance(&txns);
+    let ageing = credit::ageing(&txns);
+    let days = credit::days_owing(&ageing, now);
+    let limit = account
+        .credit_limit_cents
+        .or(settings.default_credit_limit_cents);
+    let debt = (-balance).max(0);
+    Ok(json!({
+        "player_id": player.id,
+        "name": player.name,
+        "nickname": player.nickname,
+        "email": player.email,
+        "active": player.active,
+        "balance_cents": balance,
+        "status": if balance < 0 { "owes_host" } else if balance > 0 { "on_deposit" } else { "square" },
+        "credit_limit_cents": account.credit_limit_cents,
+        "effective_limit_cents": limit,
+        "headroom_cents": limit.map(|l| l - debt),
+        "cash_buyins_paid": account.cash_buyins_paid,
+        "oldest_debt_at": ageing.oldest_debt_at,
+        "days_owing": days,
+        "overdue": days.is_some_and(|d| d > settings.grace_days),
+        "principal_owed_cents": ageing.principal_owed_cents(),
+        "interest_owed_cents": ageing.interest_owed_cents,
+        "accrued_interest_cents": credit::accrued_interest_cents(&txns, settings, now),
+        "transaction_count": txns.len(),
+    }))
+}
+
+pub async fn overview(State(state): State<AppState>) -> ApiResult {
+    let conn = state.lock_db();
+    let settings = load_settings(&conn)?;
+    let now = db::now_secs();
+    let mut accounts = Vec::new();
+    let (mut owed, mut held) = (0i64, 0i64);
+    for player in db::list_players(&conn, true).map_err(internal)? {
+        let view = account_view(&conn, &player, &settings, now)?;
+        let balance = view["balance_cents"].as_i64().unwrap_or(0);
+        if balance < 0 {
+            owed += -balance;
+        } else {
+            held += balance;
+        }
+        accounts.push(view);
+    }
+    // Debtors first (largest debt), then deposits, then square.
+    accounts.sort_by_key(|a| a["balance_cents"].as_i64().unwrap_or(0));
+    Ok(Json(json!({
+        "settings": settings,
+        "accounts": accounts,
+        "totals": {
+            "owed_to_host_cents": owed,
+            "held_for_players_cents": held,
+            "net_cents": held - owed,
+        },
+    })))
+}
+
+pub async fn update_settings(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
+    let settings: CreditSettings =
+        serde_json::from_value(body).map_err(|e| bad(format!("Invalid credit settings: {e}")))?;
+    let conn = state.lock_db();
+    save_settings(&conn, &settings)?;
+    Ok(Json(json!({"settings": settings})))
+}
+
+pub async fn player_detail(State(state): State<AppState>, Path(player_id): Path<i64>) -> ApiResult {
+    let conn = state.lock_db();
+    let player = ensure_player(&conn, player_id)?;
+    let settings = load_settings(&conn)?;
+    let now = db::now_secs();
+    let mut view = account_view(&conn, &player, &settings, now)?;
+    let mut txns = load_txns(&conn, player_id)?;
+    // Running balance per transaction, newest first for display.
+    let mut running = 0i64;
+    let mut rows: Vec<Value> = Vec::new();
+    credit::chronological(&mut txns);
+    for txn in &txns {
+        running += txn.amount_cents;
+        let mut row = json!(txn);
+        row["balance_after_cents"] = json!(running);
+        row["label"] = json!(credit::kind_label(&txn.kind));
+        rows.push(row);
+    }
+    rows.reverse();
+    view["transactions"] = json!(rows);
+    view["settings"] = json!(settings);
+    Ok(Json(view))
+}
+
+pub async fn update_account(
+    State(state): State<AppState>,
+    Path(player_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let conn = state.lock_db();
+    ensure_player(&conn, player_id)?;
+    let current = load_account(&conn, player_id)?;
+    let limit = match body.get("credit_limit_cents") {
+        None => current.credit_limit_cents,
+        Some(Value::Null) => None,
+        Some(v) => {
+            let limit = v
+                .as_i64()
+                .filter(|l| (0..=limits::MAX_AMOUNT_CENTS).contains(l))
+                .ok_or_else(|| bad("Credit limit must be a non-negative amount or null"))?;
+            Some(limit)
+        }
+    };
+    let cash_buyins = match body.get("cash_buyins_paid") {
+        None => current.cash_buyins_paid,
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (0..=100_000).contains(n))
+            .ok_or_else(|| bad("Cash buy-ins paid must be between 0 and 100000"))?,
+    };
+    conn.execute(
+        "INSERT INTO credit_accounts(player_id, credit_limit_cents, cash_buyins_paid)
+         VALUES (?1,?2,?3)
+         ON CONFLICT(player_id) DO UPDATE SET
+           credit_limit_cents=excluded.credit_limit_cents,
+           cash_buyins_paid=excluded.cash_buyins_paid",
+        params![player_id, limit, cash_buyins],
+    )?;
+    let player = ensure_player(&conn, player_id)?;
+    let settings = load_settings(&conn)?;
+    Ok(Json(account_view(
+        &conn,
+        &player,
+        &settings,
+        db::now_secs(),
+    )?))
+}
+
+fn warning_response(warnings: Vec<String>) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": warnings.join(" "),
+            "warnings": warnings,
+            "requires_confirmation": true,
+        })),
+    )
+        .into_response()
+}
+
+/// Record a deposit / withdrawal / borrow / repayment / adjustment.
+/// Amount is a positive magnitude, except adjustments which are
+/// signed. Borrows that break policy (cash buy-ins first, credit
+/// limit) return 409 with warnings unless confirmed; in "block"
+/// mode an over-limit borrow is refused outright.
+pub async fn create_transaction(
+    State(state): State<AppState>,
+    Path(player_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let mut conn = state.lock_db();
+    ensure_player(&conn, player_id)?;
+    let settings = load_settings(&conn)?;
+    let kind = body["kind"]
+        .as_str()
+        .filter(|k| credit::KINDS.contains(k) && *k != "interest")
+        .ok_or_else(|| bad("Kind must be deposit, withdrawal, borrow, repayment or adjustment"))?
+        .to_string();
+    let amount = body["amount_cents"]
+        .as_i64()
+        .ok_or_else(|| bad("Enter an amount"))?;
+    if amount == 0 || amount.abs() > limits::MAX_AMOUNT_CENTS {
+        return Err(bad("Amount is out of range"));
+    }
+    let delta = match kind.as_str() {
+        "deposit" | "repayment" => {
+            if amount < 0 {
+                return Err(bad("Amount must be positive"));
+            }
+            amount
+        }
+        "withdrawal" | "borrow" => {
+            if amount < 0 {
+                return Err(bad("Amount must be positive"));
+            }
+            -amount
+        }
+        _ => amount, // adjustment: signed
+    };
+    let note = body["note"].as_str().unwrap_or("").trim().to_string();
+    check_len(&note, limits::MAX_NOTES_CHARS, "Note")?;
+    let now = db::now_secs();
+    let created_at = match body.get("created_at") {
+        None | Some(Value::Null) => now,
+        Some(v) => v
+            .as_i64()
+            .filter(|t| limits::timestamp_ok(*t))
+            .ok_or_else(|| bad("Invalid transaction time"))?,
+    };
+    let tournament_id = match body.get("tournament_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let id = v.as_i64().ok_or_else(|| bad("Invalid tournament"))?;
+            if db::get_tournament(&conn, id).map_err(internal)?.is_none() {
+                return Err(not_found("Tournament not found"));
+            }
+            Some(id)
+        }
+    };
+
+    let txns = load_txns(&conn, player_id)?;
+    let balance = credit::balance(&txns);
+    if kind == "withdrawal" && amount > balance.max(0) {
+        return Err(bad(
+            "Withdrawal exceeds the player's deposit; record the rest as a borrow",
+        ));
+    }
+    // Policy warnings for new borrowing.
+    let mut warnings = Vec::new();
+    if kind == "borrow" {
+        let account = load_account(&conn, player_id)?;
+        if account.cash_buyins_paid < settings.cash_buyins_required {
+            warnings.push(format!(
+                "Policy: the first {} buy-in(s) should be cash before credit ({} recorded).",
+                settings.cash_buyins_required, account.cash_buyins_paid
+            ));
+        }
+        let limit = account
+            .credit_limit_cents
+            .or(settings.default_credit_limit_cents);
+        if let Some(limit) = limit {
+            let new_debt = (-(balance + delta)).max(0);
+            if new_debt > limit {
+                let msg = format!(
+                    "This borrow takes the debt to {} cents, over the {} cent credit limit.",
+                    new_debt, limit
+                );
+                if settings.credit_limit_mode == "block" {
+                    return Err(bad(msg));
+                }
+                warnings.push(msg);
+            }
+        }
+    }
+    if !warnings.is_empty() && body["confirm"].as_bool() != Some(true) {
+        return Ok(warning_response(warnings));
+    }
+
+    let tx = conn.transaction()?;
+    let id = insert_txn(
+        &tx,
+        player_id,
+        &CreditTxn {
+            id: 0,
+            kind: kind.clone(),
+            amount_cents: delta,
+            note,
+            tournament_id,
+            reverses_id: None,
+            interest_through_at: None,
+            created_at,
+            recorded_at: now,
+        },
+    )?;
+    tx.commit()?;
+    let player = ensure_player(&conn, player_id)?;
+    let mut view = account_view(&conn, &player, &settings, now)?;
+    view["transaction_id"] = json!(id);
+    if kind == "borrow" && settings.same_night_reminder {
+        view["reminder"] = json!(
+            "Remind the player to repay borrowed funds the same night at cash-out if they can."
+        );
+    }
+    Ok(Json(view).into_response())
+}
+
+/// Void a transaction with an offsetting adjustment entry. The
+/// original row stays; the ledger keeps the full story.
+pub async fn void_transaction(
+    State(state): State<AppState>,
+    Path((player_id, txn_id)): Path<(i64, i64)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let mut conn = state.lock_db();
+    ensure_player(&conn, player_id)?;
+    let txns = load_txns(&conn, player_id)?;
+    let original = txns
+        .iter()
+        .find(|t| t.id == txn_id)
+        .ok_or_else(|| not_found("Transaction not found"))?;
+    if txns.iter().any(|t| t.reverses_id == Some(txn_id)) {
+        return Err(conflict("That transaction has already been voided"));
+    }
+    let note = body["note"].as_str().unwrap_or("").trim().to_string();
+    check_len(&note, limits::MAX_NOTES_CHARS, "Note")?;
+    let now = db::now_secs();
+    let tx = conn.transaction()?;
+    let id = insert_txn(
+        &tx,
+        player_id,
+        &CreditTxn {
+            id: 0,
+            kind: "adjustment".into(),
+            amount_cents: -original.amount_cents,
+            note: if note.is_empty() {
+                format!("Void of transaction #{txn_id}")
+            } else {
+                note
+            },
+            tournament_id: original.tournament_id,
+            reverses_id: Some(txn_id),
+            interest_through_at: None,
+            created_at: now,
+            recorded_at: now,
+        },
+    )?;
+    tx.commit()?;
+    let player = ensure_player(&conn, player_id)?;
+    let settings = load_settings(&conn)?;
+    let mut view = account_view(&conn, &player, &settings, now)?;
+    view["transaction_id"] = json!(id);
+    Ok(Json(view))
+}
+
+/// Post accrued interest (per settings) as an interest transaction.
+pub async fn post_interest(State(state): State<AppState>, Path(player_id): Path<i64>) -> ApiResult {
+    let mut conn = state.lock_db();
+    ensure_player(&conn, player_id)?;
+    let settings = load_settings(&conn)?;
+    let now = db::now_secs();
+    let txns = load_txns(&conn, player_id)?;
+    let accrued = credit::accrued_interest_cents(&txns, &settings, now);
+    if accrued <= 0 {
+        return Err(bad(
+            "No interest has accrued (check the rate and grace period in settings)",
+        ));
+    }
+    let tx = conn.transaction()?;
+    let id = insert_txn(
+        &tx,
+        player_id,
+        &CreditTxn {
+            id: 0,
+            kind: "interest".into(),
+            amount_cents: -accrued,
+            note: format!(
+                "Interest at {}% per year after {} days",
+                settings.interest_rate_bps as f64 / 100.0,
+                settings.grace_days
+            ),
+            tournament_id: None,
+            reverses_id: None,
+            interest_through_at: Some(now),
+            created_at: now,
+            recorded_at: now,
+        },
+    )?;
+    tx.commit()?;
+    let player = ensure_player(&conn, player_id)?;
+    let mut view = account_view(&conn, &player, &settings, now)?;
+    view["transaction_id"] = json!(id);
+    view["posted_interest_cents"] = json!(accrued);
+    Ok(Json(view))
+}
+
+fn tz_offset(query: &HashMap<String, String>) -> i64 {
+    query
+        .get("tz_offset_minutes")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| (-14 * 60..=14 * 60).contains(v))
+        .unwrap_or(0)
+}
+
+fn statement_filename(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = clean.trim();
+    format!("{}.txt", if clean.is_empty() { "player" } else { clean })
+}
+
+fn text_download(filename: &str, body: String) -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn statement(
+    State(state): State<AppState>,
+    Path(player_id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db();
+    let player = ensure_player(&conn, player_id)?;
+    let settings = load_settings(&conn)?;
+    let txns = load_txns(&conn, player_id)?;
+    let body = credit::statement(&player.name, &txns, &settings, tz_offset(&query));
+    Ok(text_download(&statement_filename(&player.name), body))
+}
+
+/// All statements in one combined .txt, each headed by the filename
+/// it would download as on its own. Players who are square with no
+/// history are skipped unless `?all=1`.
+pub async fn statements_all(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db();
+    let settings = load_settings(&conn)?;
+    let include_all = query.get("all").map(|v| v == "1").unwrap_or(false);
+    let mut out = String::new();
+    for player in db::list_players(&conn, true).map_err(internal)? {
+        let txns = load_txns(&conn, player.id)?;
+        if !include_all && txns.is_empty() {
+            continue;
+        }
+        out += &format!("===== {} =====\n\n", statement_filename(&player.name));
+        out += &credit::statement(&player.name, &txns, &settings, tz_offset(&query));
+        out += "\n\n";
+    }
+    if out.is_empty() {
+        out = "No credit statements yet.\n".into();
+    }
+    Ok(text_download("credit-statements.txt", out))
+}
+
+/// Import an existing statement .txt to seed a player's ledger.
+/// All-or-nothing, and only into an account with no transactions yet
+/// so an existing book can never be silently doubled.
+pub async fn import_statement(
+    State(state): State<AppState>,
+    Path(player_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let mut conn = state.lock_db();
+    ensure_player(&conn, player_id)?;
+    if !load_txns(&conn, player_id)?.is_empty() {
+        return Err(conflict(
+            "This player already has credit transactions; statement import only seeds an empty account",
+        ));
+    }
+    let text = body["text"]
+        .as_str()
+        .ok_or_else(|| bad("Paste or upload the statement text"))?;
+    let offset = body["tz_offset_minutes"].as_i64().unwrap_or(0);
+    if !(-14 * 60..=14 * 60).contains(&offset) {
+        return Err(bad("Invalid timezone offset"));
+    }
+    let parsed = credit::parse_statement(text, offset).map_err(bad)?;
+    let now = db::now_secs();
+    let tx = conn.transaction()?;
+    for txn in &parsed.txns {
+        let mut txn = txn.clone();
+        txn.recorded_at = now;
+        insert_txn(&tx, player_id, &txn)?;
+    }
+    tx.commit()?;
+    let player = ensure_player(&conn, player_id)?;
+    let settings = load_settings(&conn)?;
+    let mut view = account_view(&conn, &player, &settings, now)?;
+    view["imported_transactions"] = json!(parsed.txns.len());
+    Ok(Json(view))
+}
+
+/// Entered players' credit status for the tournament control room.
+/// Display + quick actions only: credit entries never touch the
+/// tournament prize/bounty pools.
+pub async fn tournament_credit(
+    State(state): State<AppState>,
+    Path(tournament_id): Path<i64>,
+) -> ApiResult {
+    let conn = state.lock_db();
+    if db::get_tournament(&conn, tournament_id)
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err(not_found("Tournament not found"));
+    }
+    let settings = load_settings(&conn)?;
+    let now = db::now_secs();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT p.id FROM results r JOIN players p ON p.id=r.player_id
+         WHERE r.tournament_id=?1 ORDER BY p.name",
+    )?;
+    let ids = stmt
+        .query_map(params![tournament_id], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut accounts = Vec::new();
+    for id in ids {
+        let player = ensure_player(&conn, id)?;
+        accounts.push(account_view(&conn, &player, &settings, now)?);
+    }
+    Ok(Json(json!({"accounts": accounts, "settings": settings})))
+}

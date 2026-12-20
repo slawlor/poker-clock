@@ -5,6 +5,7 @@
 
 mod api;
 mod auth;
+mod credit;
 mod db;
 mod limits;
 mod mdns;
@@ -384,6 +385,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/profiles/{id}", get(pages::admin_profile_edit))
         .route("/admin/seasons", get(pages::admin_seasons))
         .route("/admin/sounds", get(pages::admin_sounds))
+        .route("/admin/credit", get(pages::admin_credit))
         .route("/admin/tournaments", get(pages::admin_tournaments))
         .route("/admin/tournaments/{id}", get(pages::admin_control))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -457,6 +459,41 @@ async fn main() -> anyhow::Result<()> {
             ),
         )
         .route("/api/sounds/{id}", delete(api::sounds::delete))
+        .route("/api/credit", get(api::credit::overview))
+        .route("/api/credit/settings", put(api::credit::update_settings))
+        .route(
+            "/api/credit/statements.txt",
+            get(api::credit::statements_all),
+        )
+        .route("/api/credit/players/{id}", get(api::credit::player_detail))
+        .route(
+            "/api/credit/players/{id}/account",
+            put(api::credit::update_account),
+        )
+        .route(
+            "/api/credit/players/{id}/transactions",
+            post(api::credit::create_transaction),
+        )
+        .route(
+            "/api/credit/players/{id}/transactions/{txn}/void",
+            post(api::credit::void_transaction),
+        )
+        .route(
+            "/api/credit/players/{id}/post-interest",
+            post(api::credit::post_interest),
+        )
+        .route(
+            "/api/credit/players/{id}/statement.txt",
+            get(api::credit::statement),
+        )
+        .route(
+            "/api/credit/players/{id}/import-statement",
+            post(api::credit::import_statement),
+        )
+        .route(
+            "/api/tournaments/{id}/credit",
+            get(api::credit::tournament_credit),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             auth::require_admin,

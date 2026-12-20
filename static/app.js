@@ -111,6 +111,7 @@ function nav(active) {
     ["/admin/profiles", "Profiles"],
     ["/admin/seasons", "Seasons"],
     ["/admin/sounds", "Sounds"],
+    ["/admin/credit", "Credit"],
     ["/admin/data", "Data"],
     ["/admin", "Admin"],
   ];

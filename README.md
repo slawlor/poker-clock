@@ -96,6 +96,31 @@ on the TV and drive from your phone.
   tournament's surrender disposition (above), and finalize conserves
   money exactly in every mode. Finalize refuses to run unless finish
   positions are exactly 1st..last and payouts add up to the pool.
+- **Host credit** (`/admin/credit`, admin-only): a player bank for hosts
+  who run credit. Each player has a signed balance — positive is money
+  held on deposit for them, negative is money they owe the host — backed
+  by an immutable transaction ledger (deposited / withdrew / borrowed /
+  paid back / interest / adjustment; corrections are offsetting entries,
+  never deletions). Configurable policy: host name and currency symbol
+  for statements, cash buy-ins required before credit (warning),
+  same-night repayment reminder, grace period (default 21 days) after
+  which debts flag overdue, optional annual interest rate (off by
+  default; simple interest on unpaid principal past the grace period,
+  previewed and posted explicitly), per-player credit limits with a
+  host-wide default (over-limit borrows warn or block, per policy), and
+  payment-instructions text. Debt ageing is FIFO against repayments.
+  Generate a plain-text statement / payment notice per player
+  (`<Player Name>.txt`: current balance, recent transactions newest
+  first with running balances, prior-balance row, payment instructions
+  when money is owed), download all statements combined, copy one to
+  the clipboard, or open a prefilled email when the player has an email
+  on file. An existing statement in the same format can be imported to
+  seed an empty account (running balances validated, all-or-nothing).
+  The tournament control room shows entered players' balances with
+  quick borrow / paid-back / withdraw actions; credit entries never
+  touch prize or bounty pools. Credit settings, accounts and
+  transactions travel in all-data (and players) JSON exports and are
+  deduped on re-import; older exports import unchanged.
 - **Admin PIN** (optional): set `ADMIN_PIN` and the admin pages plus all
   mutating API calls require it. Clock/dashboard/standings stay public —
   handy on a home LAN. Login creates a server-side session
@@ -396,7 +421,8 @@ include linked players, seasons, templates, level snapshots, entries,
 results, bounty history, seats, check-ins, waitlists and any custom
 sounds they assign (all-data exports carry the whole sound library). Standings are
 computed from the imported results. Treat files as private because they
-include player emails and notes. The admin PIN stays outside the file.
+include player emails, notes and (in all-data/players exports) the
+credit ledger. The admin PIN stays outside the file.
 
 Choose a file and **Preview import** to see additions and matches. The
 preview runs in a rolled-back transaction. **Import records** validates
@@ -643,6 +669,18 @@ GET    /api/sounds                     sound library list (admin)
 POST   /api/sounds?name=Air%20horn     upload sound (raw audio body, admin)
 GET    /api/sounds/:id                 sound audio (ETag/range, public for clocks)
 DELETE /api/sounds/:id                 delete + unassign everywhere (admin)
+GET    /api/credit                     admin credit overview + policy
+PUT    /api/credit/settings            admin credit policy
+GET    /api/credit/players/:id         admin account + history
+PUT    /api/credit/players/:id/account admin limit / cash buy-ins
+POST   /api/credit/players/:id/transactions  {kind, amount_cents, note?,
+                                        created_at?, tournament_id?, confirm?}
+POST   /api/credit/players/:id/transactions/:txn/void  offsetting entry
+POST   /api/credit/players/:id/post-interest  post accrued interest
+GET    /api/credit/players/:id/statement.txt  admin statement download
+GET    /api/credit/statements.txt      admin all statements, combined
+POST   /api/credit/players/:id/import-statement  {text, tz_offset_minutes}
+GET    /api/tournaments/:id/credit     admin entered players' balances
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
 POST   /admin/logout                   clear the session cookie

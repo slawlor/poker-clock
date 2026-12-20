@@ -126,6 +126,7 @@ admin_page!(admin_seasons, "admin_seasons.html");
 admin_page!(admin_tournaments, "admin_tournaments.html");
 admin_page!(admin_control, "admin_control.html");
 admin_page!(admin_sounds, "admin_sounds.html");
+admin_page!(admin_credit, "admin_credit.html");
 
 /// Live clock feed for concurrent screens. Sends full state on connect,
 /// then every broadcast update.

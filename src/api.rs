@@ -3,6 +3,7 @@
 //! (see auth.rs); handlers here assume the caller is authorized.
 
 pub mod branding;
+pub mod credit;
 mod desk;
 pub mod sounds;
 pub mod transfer;
