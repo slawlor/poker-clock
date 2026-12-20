@@ -53,6 +53,7 @@
 
         <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
 
+        <Property Id='ALLUSERS' Value='1'/>
         <Property Id='DiskPrompt' Value='Poker Clock Installation'/>
         <Property Id='ARPHELPLINK' Value='https://github.com/slawlor/poker-clock'/>
         <Property Id='ARPURLINFOABOUT' Value='https://github.com/slawlor/poker-clock'/>
@@ -122,8 +123,12 @@
                             DiskId='1'
                             Source='packaging\windows\Poker Clock Admin.url'/>
                         <RemoveFolder Id='RemoveStartMenuFolder' On='uninstall'/>
+                        <!-- HKCU keypath: ICE38/43/57 require it for
+                             shortcut components; with ALLUSERS=1 the
+                             shortcuts themselves land in the
+                             all-users Start Menu. -->
                         <RegistryValue
-                            Root='HKLM'
+                            Root='HKCU'
                             Key='Software\Poker Clock'
                             Name='ShortcutsInstalled'
                             Type='integer'
