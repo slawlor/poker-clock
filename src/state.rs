@@ -666,7 +666,7 @@ pub fn advance_clock(conn: &Connection, t: &Tournament, now: i64) -> Result<bool
             behind_secs / 60,
             new_level
         );
-        eprintln!("tournament {}: {notice}", t.id);
+        tracing::info!(tournament = t.id, "{notice}");
         conn.execute(
             "UPDATE tournaments SET current_level = ?1, level_ends_at = ?2, \
              clock_notice = ?3 WHERE id = ?4",
@@ -742,7 +742,7 @@ pub async fn run_engine(state: AppState) {
                         match advance_clock(&conn, t, now) {
                             Ok(true) => changed.push(t.id),
                             Ok(false) => {}
-                            Err(e) => eprintln!("clock advance error: {e:#}"),
+                            Err(e) => tracing::error!("clock advance error: {e:#}"),
                         }
                     }
                 }

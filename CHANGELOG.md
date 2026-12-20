@@ -6,7 +6,7 @@
   (`--config`/`POKER_CLOCK_CONFIG`, `./poker-clock.toml`, per-user and
   system locations; precedence flag > env > config > default;
   tri-state booleans with `--no-tls`/`--no-http-admin`/`--no-credit`
-  negations; `[modules] credit`, `[logging] level/file`; unknown keys
+  negations; `[modules] credit`, `[logging] level/file/format/stderr/filter`; unknown keys
   are errors; startup banner names the file used). No config file =
   previous behaviour unchanged. New subcommands: `serve` (default,
   bare flags still work), `run` (game night: per-user persistent DB,
@@ -14,6 +14,14 @@
   `backup`/`restore` (WAL-consistent bundle with PIN secret + TLS
   dir; restore refuses while a server holds the DB), `healthcheck`,
   `version`. Example config in `docs/poker-clock.example.toml`.
+  Logging is `tracing`-based: timestamped, level-gated lines to
+  stderr (colours only on a terminal) plus an optional append-only
+  file sink (`[logging] file`, parent directories created, no
+  built-in rotation — use logrotate/journald); `RUST_LOG`-style
+  filter directives (`--log-filter`/`RUST_LOG`/`[logging] filter`)
+  override the level, and `[logging] format = "json"` emits JSON
+  lines. Stdout keeps only contract output: the listening line,
+  `run`-mode URLs/QR code, and subcommand results.
 - **Structure planner.** **Plan my structure…** in the blind structure
   editor replaces the levels-only generator with a guided flow: players,
   target duration, level length (or derived), stack depth, ante/break

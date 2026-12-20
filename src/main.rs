@@ -21,7 +21,7 @@ mod tls;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use clap::{Parser, Subcommand};
-use config::{Loaded, LogLevel, Overrides, Settings};
+use config::{Loaded, LogFormat, LogLevel, Overrides, Settings};
 use state::AppState;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -280,11 +280,23 @@ struct ServeArgs {
     #[arg(long = "no-credit")]
     no_credit: bool,
 
-    /// Log level: error, warn, info or debug.
+    /// Log level: error, warn, info, debug or trace. Logs go to
+    /// stderr (plus the log file, if set); CLI output stays stdout.
     #[arg(long, env = "LOG_LEVEL", value_parser = LogLevel::parse)]
     log_level: Option<LogLevel>,
 
-    /// Also append log lines to this file.
+    /// RUST_LOG-style filter directives (e.g.
+    /// "poker_clock=debug,mdns_sd=warn"); overrides --log-level
+    /// and [logging] level/filter.
+    #[arg(long, env = "RUST_LOG")]
+    log_filter: Option<String>,
+
+    /// Log format: text or json.
+    #[arg(long, env = "LOG_FORMAT", value_parser = LogFormat::parse)]
+    log_format: Option<LogFormat>,
+
+    /// Also append log lines to this file (parent directories are
+    /// created; append-only, no built-in rotation).
     #[arg(long, env = "LOG_FILE")]
     log_file: Option<PathBuf>,
 }
@@ -320,6 +332,8 @@ impl ServeArgs {
             },
             log_level: self.log_level,
             log_file: self.log_file.clone(),
+            log_format: self.log_format,
+            log_filter: self.log_filter.clone(),
         }
     }
 
@@ -357,17 +371,17 @@ fn print_config_banner(loaded: &Loaded) {
     match loaded.source.path() {
         Some(path) => {
             if loaded.overridden > 0 {
-                log_info!(
+                tracing::info!(
                     "config: {} ({} key{} overridden by env/flags)",
                     path.display(),
                     loaded.overridden,
                     if loaded.overridden == 1 { "" } else { "s" }
                 );
             } else {
-                log_info!("config: {}", path.display());
+                tracing::info!("config: {}", path.display());
             }
         }
-        None => log_info!("config: none (flags/env/defaults)"),
+        None => tracing::info!("config: none (flags/env/defaults)"),
     }
 }
 
@@ -446,14 +460,16 @@ fn register_mdns(
         return None;
     }
     if bind.is_loopback() {
-        log_info!("  mDNS: skipped (bound to loopback; {name}.local would not reach this server)");
+        tracing::info!(
+            "  mDNS: skipped (bound to loopback; {name}.local would not reach this server)"
+        );
         return None;
     }
     match mdns::start(name, bind, services) {
         Ok(advertiser) => Some(advertiser),
         Err(err) => {
-            log_warn!(
-                "warning: mDNS registration failed ({err});                  use the IP URLs above (--no-mdns silences this)"
+            tracing::warn!(
+                "mDNS registration failed ({err});                  use the IP URLs above (--no-mdns silences this)"
             );
             None
         }
@@ -558,7 +574,7 @@ fn bind_main(
             match std::net::TcpListener::bind((settings.bind, port)) {
                 Ok(listener) => {
                     if offset > 0 {
-                        log_info!("port {} was busy; using {port}", settings.port);
+                        tracing::info!("port {} was busy; using {port}", settings.port);
                     }
                     return Ok(listener);
                 }
@@ -580,8 +596,8 @@ fn run_banner(run: &Option<RunOpts>, scheme: &str, port: u16) {
     let Some(run) = run else { return };
     let lan = tls::lan_ips();
     for ip in &lan {
-        log_info!("  dashboard:      {scheme}://{ip}:{port}/");
-        log_info!("  admin:          {scheme}://{ip}:{port}/admin");
+        println!("  dashboard:      {scheme}://{ip}:{port}/");
+        println!("  admin:          {scheme}://{ip}:{port}/admin");
     }
     let host = lan
         .first()
@@ -598,7 +614,7 @@ fn run_banner(run: &Option<RunOpts>, scheme: &str, port: u16) {
             ops::open_browser(&url);
         });
     }
-    log_info!("press Ctrl-C to stop");
+    println!("press Ctrl-C to stop");
 }
 
 async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
@@ -626,11 +642,11 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         }
     }
     let settings = loaded.settings.clone();
-    logging::init(settings.log_level, settings.log_file.as_deref())?;
-    // Config banner prints after the listening line in each branch,
-    // preserving the first-stdout-line contract scripts parse.
+    logging::init(&settings)?;
+    // The listening line stays plain stdout (first-line contract
+    // scripts parse); everything else logs to stderr via tracing.
     for warning in &loaded.warnings {
-        log_warn!("warning: {warning}");
+        tracing::warn!("{warning}");
     }
     let db_path_owned;
     let db_path = if ephemeral {
@@ -954,23 +970,23 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         let listener = bind_main(&settings, &run, loaded.port_explicit)?;
         let addr = listener.local_addr()?;
         let port = addr.port();
-        log_info!("poker-clock listening on https://{addr}  (db: {db_path})");
+        println!("poker-clock listening on https://{addr}  (db: {db_path})");
         print_config_banner(&loaded);
         if settings.credit {
-            log_info!("  host credit module: enabled (--credit)");
+            tracing::info!("  host credit module: enabled (--credit)");
         }
         for ip in tls::lan_ips() {
-            log_info!("  phones (installable app): https://{ip}:{port}/");
+            tracing::info!("  phones (installable app): https://{ip}:{port}/");
             if settings.http_port != 0 {
-                log_info!(
+                tracing::info!(
                     "  TV displays (plain HTTP): http://{ip}:{}/clock/<tournament-id>",
                     settings.http_port
                 );
             }
         }
-        log_info!("  clock display:  https://<this-machine>:{port}/clock/<tournament-id>");
-        log_info!("  admin:          https://<this-machine>:{port}/admin");
-        log_info!(
+        tracing::info!("  clock display:  https://<this-machine>:{port}/clock/<tournament-id>");
+        tracing::info!("  admin:          https://<this-machine>:{port}/admin");
+        tracing::info!(
             "  certificate:    {} ({})",
             setup.cert_path.display(),
             if setup.info.generated {
@@ -979,10 +995,10 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                 "provided"
             }
         );
-        log_info!("  SHA-256 fingerprint: {}", setup.info.fingerprint);
+        tracing::info!("  SHA-256 fingerprint: {}", setup.info.fingerprint);
         if setup.info.generated {
-            log_info!("  Devices warn until they trust it once: Admin -> HTTPS has");
-            log_info!("  the certificate download and per-device instructions.");
+            tracing::info!("  Devices warn until they trust it once: Admin -> HTTPS has");
+            tracing::info!("  the certificate download and per-device instructions.");
         }
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let mut http_bound_port = None;
@@ -998,16 +1014,16 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                     let http_addr = http_listener.local_addr()?;
                     http_bound_port = Some(http_addr.port());
                     if settings.http_admin {
-                        log_info!(
+                        tracing::info!(
                             "  also serving plain HTTP on http://{http_addr} (TV displays + admin)"
                         );
-                        log_warn!(
-                            "warning: --http-admin allows admin login over plain HTTP; \
+                        tracing::warn!(
+                            "--http-admin allows admin login over plain HTTP; \
                              the PIN and session cookie cross the network in cleartext \
                              and a sniffed session is valid on HTTPS too"
                         );
                     } else {
-                        log_info!(
+                        tracing::info!(
                             "  also serving plain HTTP on http://{http_addr} \
                              (TV displays, public/read-only; admin is HTTPS-only)"
                         );
@@ -1031,13 +1047,13 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                             })
                             .await;
                         if let Err(err) = served {
-                            log_warn!("warning: HTTP listener stopped: {err}");
+                            tracing::warn!("HTTP listener stopped: {err}");
                         }
                     });
                 }
                 Err(err) => {
-                    log_warn!(
-                        "warning: could not bind HTTP port {} ({err}); \
+                    tracing::warn!(
+                        "could not bind HTTP port {} ({err}); \
                          HTTPS only — TV displays unavailable",
                         settings.http_port
                     );
@@ -1060,12 +1076,12 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             &services,
         );
         if let Some(advertiser) = &advertiser {
-            log_info!(
+            tracing::info!(
                 "  phones (installable app): https://{}:{port}/",
                 advertiser.hostname
             );
             if let Some(http_port) = http_bound_port {
-                log_info!(
+                tracing::info!(
                     "  TV displays (plain HTTP): http://{}:{http_port}/clock/<tournament-id>",
                     advertiser.hostname
                 );
@@ -1096,13 +1112,13 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::from_std(std_listener)?;
         let addr = listener.local_addr()?;
         let port = addr.port();
-        log_info!("poker-clock listening on http://{addr}  (db: {db_path})");
+        println!("poker-clock listening on http://{addr}  (db: {db_path})");
         print_config_banner(&loaded);
         if settings.credit {
-            log_info!("  host credit module: enabled (--credit)");
+            tracing::info!("  host credit module: enabled (--credit)");
         }
-        log_info!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
-        log_info!("  admin:          http://<this-machine>:{port}/admin");
+        tracing::info!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
+        tracing::info!("  admin:          http://<this-machine>:{port}/admin");
         run_banner(&run, "http", port);
         let advertiser = register_mdns(
             &settings.mdns_name,
@@ -1111,7 +1127,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             &[mdns::AdvertisedService { tls: false, port }],
         );
         if let Some(advertiser) = &advertiser {
-            log_info!(
+            tracing::info!(
                 "  mDNS name:      http://{}:{port}/  (clock: /clock/<tournament-id>)",
                 advertiser.hostname
             );

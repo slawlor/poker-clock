@@ -283,7 +283,7 @@ pub fn print_qr(url: &str) {
             println!("{rendered}");
             println!("  scan to open {url}");
         }
-        Err(err) => eprintln!("warning: could not render QR code: {err}"),
+        Err(err) => tracing::warn!("could not render QR code: {err}"),
     }
 }
 
@@ -297,6 +297,6 @@ pub fn open_browser(url: &str) {
     #[cfg(not(any(target_os = "macos", windows)))]
     let result = std::process::Command::new("xdg-open").arg(url).spawn();
     if let Err(err) = result {
-        eprintln!("warning: could not open browser ({err}); open {url} yourself");
+        tracing::warn!("could not open browser ({err}); open {url} yourself");
     }
 }

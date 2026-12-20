@@ -48,7 +48,7 @@ fn conflict(msg: impl Into<String>) -> ApiError {
     ApiError(StatusCode::CONFLICT, msg.into())
 }
 fn internal(e: anyhow::Error) -> ApiError {
-    eprintln!("internal error: {e:#}");
+    tracing::error!("internal error: {e:#}");
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
 

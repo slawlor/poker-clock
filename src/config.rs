@@ -40,6 +40,26 @@ pub enum LogLevel {
     Warn,
     Info,
     Debug,
+    Trace,
+}
+
+/// Log line format (`[logging] format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            other => Err(format!(
+                "invalid logging format {other:?}: use text or json"
+            )),
+        }
+    }
 }
 
 impl LogLevel {
@@ -49,8 +69,9 @@ impl LogLevel {
             "warn" => Ok(Self::Warn),
             "info" => Ok(Self::Info),
             "debug" => Ok(Self::Debug),
+            "trace" => Ok(Self::Trace),
             other => Err(format!(
-                "invalid logging level {other:?}: use error, warn, info or debug"
+                "invalid logging level {other:?}: use error, warn, info, debug or trace"
             )),
         }
     }
@@ -74,6 +95,10 @@ pub struct Settings {
     pub credit: bool,
     pub log_level: LogLevel,
     pub log_file: Option<PathBuf>,
+    pub log_format: LogFormat,
+    pub log_stderr: bool,
+    /// `RUST_LOG`-style filter directives; overrides `log_level`.
+    pub log_filter: Option<String>,
 }
 
 impl Default for Settings {
@@ -94,6 +119,9 @@ impl Default for Settings {
             credit: false,
             log_level: LogLevel::Info,
             log_file: None,
+            log_format: LogFormat::Text,
+            log_stderr: true,
+            log_filter: None,
         }
     }
 }
@@ -116,6 +144,8 @@ pub struct Overrides {
     pub credit: Option<bool>,
     pub log_level: Option<LogLevel>,
     pub log_file: Option<PathBuf>,
+    pub log_format: Option<LogFormat>,
+    pub log_filter: Option<String>,
 }
 
 // ---- TOML file shape -------------------------------------------------------
@@ -168,6 +198,9 @@ pub struct ModulesSection {
 pub struct LoggingSection {
     pub level: Option<String>,
     pub file: Option<PathBuf>,
+    pub format: Option<String>,
+    pub stderr: Option<bool>,
+    pub filter: Option<String>,
 }
 
 impl FileConfig {
@@ -194,6 +227,9 @@ impl FileConfig {
         push(self.modules.credit.is_some(), "credit");
         push(self.logging.level.is_some(), "log_level");
         push(self.logging.file.is_some(), "log_file");
+        push(self.logging.format.is_some(), "log_format");
+        push(self.logging.stderr.is_some(), "log_stderr");
+        push(self.logging.filter.is_some(), "log_filter");
         keys
     }
 }
@@ -215,6 +251,10 @@ fn override_present(overrides: &Overrides, key: &str) -> bool {
         "credit" => overrides.credit.is_some(),
         "log_level" => overrides.log_level.is_some(),
         "log_file" => overrides.log_file.is_some(),
+        "log_format" => overrides.log_format.is_some(),
+        // log_stderr has no flag/env override; log_filter's is RUST_LOG.
+        "log_stderr" => false,
+        "log_filter" => overrides.log_filter.is_some(),
         _ => false,
     }
 }
@@ -443,6 +483,18 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
         if let Some(p) = file.logging.file {
             settings.log_file = Some(resolve_relative(base, p));
         }
+        if let Some(format) = &file.logging.format {
+            settings.log_format =
+                LogFormat::parse(format).map_err(|e| format!("{}: {e}", at("logging.format")))?;
+        }
+        if let Some(v) = file.logging.stderr {
+            settings.log_stderr = v;
+        }
+        if let Some(filter) = &file.logging.filter {
+            crate::logging::parse_filter(filter)
+                .map_err(|e| format!("{}: {e}", at("logging.filter")))?;
+            settings.log_filter = Some(filter.clone());
+        }
     }
 
     // Override layer (CLI flag > env, folded together by clap).
@@ -491,6 +543,12 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
     }
     if let Some(v) = &overrides.log_file {
         settings.log_file = Some(v.clone());
+    }
+    if let Some(v) = overrides.log_format {
+        settings.log_format = v;
+    }
+    if let Some(v) = &overrides.log_filter {
+        settings.log_filter = Some(v.clone());
     }
 
     let (errors, warnings) = validate(&settings, source.path(), pin_from_config);
@@ -567,6 +625,12 @@ pub fn validate(
             }
         }
     }
+    if !settings.log_stderr && settings.log_file.is_none() {
+        warnings.push(
+            "logging.stderr is false but no logging.file is set;              log output will be discarded"
+                .into(),
+        );
+    }
     if pin_from_config {
         if let Some(path) = source {
             #[cfg(unix)]
@@ -630,8 +694,12 @@ name = "pokerclock"       # --mdns-name / MDNS_NAME (<name>.local)
 credit = false            # --credit / CREDIT_ENABLED (host credit ledger)
 
 [logging]
-level = "info"            # error|warn|info|debug
-# file = "/var/log/poker-clock.log"  # default: stdout/stderr only
+level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL)
+# filter = "poker_clock=debug"  # RUST_LOG-style directives; overrides level
+# format = "text"         # text|json (--log-format / LOG_FORMAT)
+# stderr = true           # set false to log only to the file below
+# file = "/var/log/poker-clock.log"  # also append logs here (--log-file / LOG_FILE);
+                          # parent directories are created. Default: stderr only.
 "#,
         db = toml_string(&database_path.to_string_lossy())
     )
@@ -736,6 +804,8 @@ mod tests {
             "[server]\nbind = \"not-an-ip\"\n",
             "[mdns]\nname = \"bad name!\"\n",
             "[logging]\nlevel = \"chatty\"\n",
+            "[logging]\nformat = \"yaml\"\n",
+            "[logging]\nfilter = \"poker_clock=banana\"\n",
             "[server]\ndatabase_path = \"\"\n",
             "this is not toml",
         ] {

@@ -35,6 +35,12 @@ mdns-sd = "0.23"
 toml = "1.2"
 # Terminal QR code for `run` mode; no image rendering needed.
 qrcode = { version = "0.15", default-features = false }
+# Structured logging backbone; events go to stderr (and an optional
+# file) via tracing-subscriber. CLI contract output stays on stdout.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "ansi", "env-filter", "fmt", "json", "registry", "std",
+] }
 
 [dev-dependencies]
 serde_json = "1"

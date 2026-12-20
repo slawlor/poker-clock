@@ -251,7 +251,9 @@ the flag/env-only behaviour.
 | `--mdns-name` | `MDNS_NAME` | `pokerclock` | mDNS/Bonjour name to advertise (`<name>.local`) |
 | `--mdns` / `--no-mdns` | `MDNS_ENABLED` / `NO_MDNS` | On | Advertise an mDNS/Bonjour name |
 | `--credit` / `--no-credit` | `CREDIT_ENABLED` | Off | Enable the optional host credit ledger module |
-| `--log-level` | `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug` |
+| `--log-level` | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
+| `--log-filter` | `RUST_LOG` | Unset | `RUST_LOG`-style filter directives; overrides log level |
+| `--log-format` | `LOG_FORMAT` | `text` | `text` or `json` log lines |
 | `--log-file` | `LOG_FILE` | Unset | Also append log lines to this file |
 
 Boolean env vars accept the usual spellings (`1/true/yes/on`,
@@ -284,6 +286,22 @@ generate one:
 ./poker-clock config check           # validate what would be loaded
 ./poker-clock config path            # which file would be loaded
 ```
+
+**Logging.** Diagnostics go to **stderr** (timestamped, level-gated;
+colours only on a terminal), so stdout stays clean for the listening
+line, `run`-mode URLs/QR code and subcommand output. Set the level
+with `--log-level`/`LOG_LEVEL` or `[logging] level`
+(`error|warn|info|debug|trace`), or use `RUST_LOG`-style directives
+for per-target control — `--log-filter`, the `RUST_LOG` env var, or
+`[logging] filter`, e.g. `RUST_LOG=poker_clock=debug,mdns_sd=warn`
+(flag/env beats config; a filter overrides the level).
+`[logging] format = "json"` (or `--log-format json`) emits JSON
+lines for log collectors. `[logging] file = "/path/pc.log"` (or
+`--log-file`) also appends to a file, creating parent directories;
+stderr stays on unless `[logging] stderr = false`. The file sink is
+append-only with no built-in rotation — let logrotate/newsyslog or
+your service manager's journal handle retention. A log file that
+cannot be opened fails startup, naming the path.
 
 **Subcommands.** Bare `poker-clock` (with or without flags) serves,
 exactly as before; `serve` is the same thing spelled out.

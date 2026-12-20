@@ -136,15 +136,15 @@ pub fn start(
             while let Ok(event) = monitor.recv() {
                 match event {
                     DaemonEvent::NameChange(change) => {
-                        eprintln!(
-                            "warning: mDNS name conflict: {} is now {} \
+                        tracing::warn!(
+                            "mDNS name conflict: {} is now {} \
                              (another device already uses the name)",
                             change.original.trim_end_matches('.'),
                             change.new_name.trim_end_matches('.')
                         );
                     }
                     DaemonEvent::Error(err) => {
-                        eprintln!("warning: mDNS daemon error: {err}");
+                        tracing::warn!("mDNS daemon error: {err}");
                     }
                     _ => {}
                 }

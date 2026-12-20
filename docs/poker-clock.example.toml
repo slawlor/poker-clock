@@ -25,5 +25,9 @@ name = "pokerclock"       # --mdns-name / MDNS_NAME (<name>.local)
 credit = false            # --credit / CREDIT_ENABLED (host credit ledger)
 
 [logging]
-level = "info"            # error|warn|info|debug
-# file = "/var/log/poker-clock.log"  # default: stdout/stderr only
+level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL)
+# filter = "poker_clock=debug"  # RUST_LOG-style directives; overrides level
+# format = "text"         # text|json (--log-format / LOG_FORMAT)
+# stderr = true           # set false to log only to the file below
+# file = "/var/log/poker-clock.log"  # also append logs here (--log-file / LOG_FILE);
+                          # parent directories are created. Default: stderr only.

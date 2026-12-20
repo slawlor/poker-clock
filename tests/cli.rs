@@ -20,6 +20,8 @@ fn command() -> Command {
         "POKER_CLOCK_CONFIG",
         "LOG_LEVEL",
         "LOG_FILE",
+        "LOG_FORMAT",
+        "RUST_LOG",
     ] {
         command.env_remove(key);
     }
@@ -272,8 +274,12 @@ fn run_mode_falls_back_to_next_free_port() {
     wait_healthy(busy_port + 1);
     child.kill().unwrap();
     let out = child.wait_with_output().unwrap();
+    // Diagnostics log to stderr now; stdout keeps the listening
+    // line and run-mode URLs only.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("was busy"), "{stderr}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("was busy"), "{stdout}");
+    assert!(stdout.contains("listening on"), "{stdout}");
     drop(busy);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -356,5 +362,99 @@ fn backup_restore_round_trip_and_lock_refusal() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn logging_stderr_file_filter_and_json() {
+    let dir = temp_dir("logging");
+    let log = dir.join("nested/pc.log");
+    // Config: level=error (info banner suppressed), file sink on.
+    // RUST_LOG overrides the config level back to info.
+    let cfg = dir.join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[logging]\nlevel = \"error\"\nfile = \"{}\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    let port = free_port();
+    let port_s = port.to_string();
+    let mut child = command()
+        .args(["--config"])
+        .arg(&cfg)
+        .args(["--ephemeral", "--no-mdns", "--port", &port_s])
+        .env("RUST_LOG", "poker_clock=info")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_healthy(port);
+    child.kill().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("listening on"), "{stdout}");
+    assert!(
+        !stdout.contains("config:"),
+        "logs leaked to stdout: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("INFO") && stderr.contains("config:"),
+        "{stderr}"
+    );
+    // File sink got the same lines, parent dirs created.
+    let filed = std::fs::read_to_string(&log).unwrap();
+    assert!(filed.contains("config:"), "{filed}");
+
+    // Without RUST_LOG, config level=error suppresses the banner;
+    // JSON format makes stderr lines parse as JSON.
+    let mut child = command()
+        .args(["--config"])
+        .arg(&cfg)
+        .args([
+            "--ephemeral",
+            "--no-mdns",
+            "--port",
+            &port_s,
+            "--log-level",
+            "info",
+            "--log-format",
+            "json",
+        ])
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_healthy(port);
+    child.kill().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let first = stderr.lines().next().expect(&stderr);
+    assert!(
+        first.starts_with('{') && first.contains("\"level\":\"INFO\""),
+        "{first}"
+    );
+    // File appended, not truncated.
+    let filed = std::fs::read_to_string(&log).unwrap();
+    assert!(filed.matches("config:").count() >= 2, "{filed}");
+
+    // A log path that cannot be opened fails startup, naming it.
+    let out = command()
+        .args(["--no-config", "--ephemeral", "--no-mdns", "--log-file"])
+        .arg(&dir) // a directory, not a file
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot open log file"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

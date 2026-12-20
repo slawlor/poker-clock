@@ -76,8 +76,8 @@ pub async fn setup(
         Err(err) if generated && !regenerate => {
             // Persisted pair is corrupt/mismatched: replace it once
             // rather than refusing to start. (Devices must re-trust.)
-            eprintln!(
-                "warning: stored TLS certificate unusable ({err}); regenerating in {}",
+            tracing::warn!(
+                "stored TLS certificate unusable ({err}); regenerating in {}",
                 dir.display()
             );
             generate(dir, &cert_path, &key_path, bind, extra_names)?;
@@ -102,8 +102,8 @@ pub async fn setup(
         // A combined cert+key bundle is a common provider shape and
         // rustls accepts it, but the key half must never reach the
         // public /cert.pem download (see certificates_only_pem).
-        eprintln!(
-            "warning: TLS certificate file {} also contains a private key; \
+        tracing::warn!(
+            "TLS certificate file {} also contains a private key; \
              only the certificate will be served for device trust, but \
              consider splitting the bundle so the key lives in one place",
             cert_path.display()
@@ -114,8 +114,8 @@ pub async fn setup(
     if generated && !cert_has_name_constraints(&cert_pem) {
         // Certificates generated before name constraints were added
         // are unconstrained CAs on every device that trusts them.
-        eprintln!(
-            "warning: the stored self-signed certificate predates name \
+        tracing::warn!(
+            "the stored self-signed certificate predates name \
              constraints, so devices that trust it trust it for every \
              site. Run once with --tls-regenerate to replace it with a \
              constrained certificate (devices must re-trust it)."
