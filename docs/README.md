@@ -13,6 +13,12 @@ and for anyone helping run the room. Players mostly need a URL:
 the dashboard and clock screens are public on your LAN, and the
 admin pages can be locked behind a PIN.
 
+> **Reading this in the app?** The whole manual is built into
+> the binary: open `/help` on your Poker Clock server (the
+> **Help** link in the navigation) for the same chapters with
+> full-text search — no internet needed, and no admin PIN. Press
+> `/` or Ctrl-K to search.
+
 ## Start here
 
 - **First game night in 10 minutes** —

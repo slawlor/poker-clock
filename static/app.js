@@ -125,6 +125,7 @@ function nav(active) {
     ["/admin/sounds", "Sounds"],
     ["/admin/data", "Data"],
     ["/admin", "Admin"],
+    ["/help", "Help"],
   ];
   if (window.__features?.credit) {
     links.splice(6, 0, ["/admin/credit", "Credit"]);

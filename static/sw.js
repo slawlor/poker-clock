@@ -17,7 +17,7 @@
 // check for a new worker on every navigation.
 "use strict";
 
-const VERSION = "v1";
+const VERSION = "v2";
 const CACHE = `poker-clock-shell-${VERSION}`;
 const OFFLINE_URL = "/offline.html";
 const SHELL = [
@@ -26,6 +26,7 @@ const SHELL = [
   "/static/app.css",
   "/static/app.js",
   "/static/structure.js",
+  "/static/help.js",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
   "/static/icons/icon-maskable-512.png",

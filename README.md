@@ -14,7 +14,7 @@ on the TV and drive from your phone.
 📖 **[Read the manual](docs/README.md)** — installation, quick
 start, configuration, running as a service, tournaments, the
 credit ledger, mobile/PWA, backups, troubleshooting and the CLI
-reference, chapter by chapter.
+reference, chapter by chapter. The same manual is built into the app at `/help` (Help in the navigation) with full-text search, offline and without the admin PIN.
 
 [Get started](#running) · [Tournament setup](#tournament-setup-and-late-registration) · [Import and export](#portable-imports-and-exports)
 
