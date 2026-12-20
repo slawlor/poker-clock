@@ -107,8 +107,10 @@
                 </Directory>
             </Directory>
 
+            <!-- ProgramMenuFolder is the all-users Programs folder;
+                 do not name a directory StartMenuFolder, that is a
+                 reserved MSI folder property (Start Menu root). -->
             <Directory Id='ProgramMenuFolder'>
-              <Directory Id='ProgramsFolder' Name='Programs'>
                 <Directory Id='AppMenuFolder' Name='Poker Clock'>
                     <Component Id='Shortcuts' Guid='5554F73C-F1B1-4766-B042-DE93BD12DDF9'>
                         <Shortcut
@@ -124,7 +126,6 @@
                             DiskId='1'
                             Source='packaging\windows\Poker Clock Admin.url'/>
                         <RemoveFolder Id='RemoveAppMenuFolder' On='uninstall'/>
-                        <RemoveFolder Id='RemoveProgramsFolder' Directory='ProgramsFolder' On='uninstall'/>
                         <!-- HKCU keypath: ICE38/43/57 require it for
                              shortcut components; with ALLUSERS=1 the
                              shortcuts themselves land in the
@@ -138,7 +139,6 @@
                             KeyPath='yes'/>
                     </Component>
                 </Directory>
-              </Directory>
             </Directory>
         </Directory>
 
