@@ -1,0 +1,11 @@
+# winget version manifest. Submit the whole
+# manifests/s/SeanLawlor/PokerClock/<version>/ directory to
+# microsoft/winget-pkgs (see packaging/README.md). Per release:
+# copy this directory to the new version, bump PackageVersion,
+# point InstallerUrl at the new tag, and fill InstallerSha256
+# from that release's SHA256SUMS.
+PackageIdentifier: SeanLawlor.PokerClock
+PackageVersion: 0.6.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

@@ -27,6 +27,21 @@
   install/enable/remove/reinstall/purge, .rpm cycle in a Fedora
   container), and fails a release tag that does not match the
   Cargo version. `SHA256SUMS` now covers archives and installers.
+- **Distribution polish (free channels only).** Releases now sign
+  `SHA256SUMS` keylessly with Sigstore/cosign in the release
+  workflow (OIDC, no keys, no paid certificates; verification
+  commands in the README), with a dummy-file sign/verify dry run
+  in CI on every PR. Admin shows a dismissible "update available"
+  banner: a once-a-day unauthenticated GET to the GitHub Releases
+  API (documented exactly in the README), cached in the database,
+  silent offline, prereleases only offered to prerelease builds,
+  never downloads anything; opt out with `[updates] check = false`,
+  `--no-update-check`, or `UPDATE_CHECK=false`. Ready-to-publish
+  Homebrew formula, winget manifests (pointing at the MSI) and
+  Scoop manifest under `packaging/`, parse-checked in CI, with
+  the one-time tap/bucket/submission steps in
+  `packaging/README.md`. Installers stay unsigned with documented
+  SmartScreen/Gatekeeper click-through.
 
 - **Service integration.** `poker-clock service
   install|uninstall|start|stop|status` registers the binary with

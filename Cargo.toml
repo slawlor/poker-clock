@@ -47,6 +47,12 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # official clap companion crates.
 clap_complete = "4.6"
 clap_mangen = "0.3"
+# One HTTPS GET a day for the Admin "update available" banner
+# (src/updates.rs). Blocking client on the existing rustls+ring
+# stack: no aws-lc-rs, no async runtime coupling, webpki roots.
+ureq = { version = "3", default-features = false, features = [
+    "rustls-no-provider", "rustls-webpki-roots",
+] }
 
 [dev-dependencies]
 serde_json = "1"

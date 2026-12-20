@@ -283,6 +283,13 @@ fn migrate(conn: &Connection, credit_enabled: bool) -> Result<()> {
         );
 
 
+        -- Small key/value store for server bookkeeping that is not
+        -- game data (currently the update-check cache, src/updates.rs).
+        CREATE TABLE IF NOT EXISTS app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_entries_tournament ON entries(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);

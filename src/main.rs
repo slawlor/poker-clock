@@ -18,6 +18,7 @@ mod service;
 mod state;
 mod structure;
 mod tls;
+mod updates;
 
 use axum::routing::{delete, get, post, put};
 use axum::Router;
@@ -387,6 +388,19 @@ struct ServeArgs {
     #[arg(long, env = "LOG_FILE")]
     log_file: Option<PathBuf>,
 
+    /// Check GitHub Releases once a day for a newer version and
+    /// show a banner in Admin (the default). One unauthenticated
+    /// HTTPS GET; nothing is downloaded automatically.
+    #[arg(long = "update-check", env = "UPDATE_CHECK", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new(),
+          conflicts_with = "no_update_check")]
+    update_check: Option<bool>,
+
+    /// Never check for updates (fully offline host).
+    #[arg(long = "no-update-check")]
+    no_update_check: bool,
+
     /// Internal: run under the Windows Service Control Manager.
     /// Set by `service install` in the service registration;
     /// not for console use.
@@ -427,6 +441,11 @@ impl ServeArgs {
             log_file: self.log_file.clone(),
             log_format: self.log_format,
             log_filter: self.log_filter.clone(),
+            update_check: if self.no_update_check {
+                Some(false)
+            } else {
+                self.update_check
+            },
         }
     }
 
@@ -916,6 +935,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .auth(std::sync::Arc::new(admin_auth))
         .maybe_tls(tls_setup.as_ref().map(|setup| setup.info.clone()))
         .credit_enabled(settings.credit)
+        .update_check(settings.update_check)
         .build();
     {
         let store = session_store.clone();
@@ -1088,6 +1108,8 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             ),
         )
         .route("/api/sounds/{id}", delete(api::sounds::delete))
+        .route("/api/update", get(updates::status))
+        .route("/api/update/dismiss", post(updates::dismiss))
         .route("/api/credit", get(api::credit::overview))
         .route("/api/credit/settings", put(api::credit::update_settings))
         .route(

@@ -1,0 +1,30 @@
+{
+    "architecture": {
+        "64bit": {
+            "hash": "REPLACE_WITH_SHA256_OF_poker-clock-windows-x86_64.zip",
+            "url": "https://github.com/slawlor/poker-clock/releases/download/v0.6.0/poker-clock-windows-x86_64.zip"
+        }
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/slawlor/poker-clock/releases/download/v$version/poker-clock-windows-x86_64.zip"
+            }
+        },
+        "hash": {
+            "url": "https://github.com/slawlor/poker-clock/releases/download/v$version/SHA256SUMS"
+        }
+    },
+    "bin": "poker-clock.exe",
+    "checkver": {
+        "github": "https://github.com/slawlor/poker-clock"
+    },
+    "description": "Poker tournament clock: players, seasons, points, bounties, rebuys and re-entries \u2014 single Rust binary, SQLite, web UI",
+    "homepage": "https://github.com/slawlor/poker-clock",
+    "license": "MIT",
+    "notes": [
+        "Run a one-off game night: poker-clock run",
+        "Or install as a Windows service (from an elevated prompt): poker-clock service install"
+    ],
+    "version": "0.6.0"
+}

@@ -186,6 +186,9 @@ pub struct AppState {
     /// hides every credit surface, and exports omit credit data.
     #[builder(default)]
     pub credit_enabled: bool,
+    /// Daily update check for the Admin banner ([updates] check).
+    #[builder(default = true)]
+    pub update_check: bool,
     /// Database file path when file-backed. Import/export open a
     /// second connection to it so bulk work does not hold the global
     /// DB mutex (WAL readers keep running). None = in-memory/tests.
