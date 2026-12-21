@@ -237,8 +237,9 @@ fn tournament_nets(conn: &Connection, id: i64) -> Result<(db::Tournament, Vec<Ne
     let tournament = db::get_tournament(conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("Tournament not found"))?;
-    // Net = payout + bounty − everything paid in. The promo slice
-    // (and a removed surrendered bounty) leaves the pool, so the
+    // Net = payout + bounty − everything paid in. The promo and
+    // house-fee slices (and a removed surrendered bounty) leave
+    // the pool, so the
     // nets can sum below zero; that remainder is the residual,
     // shown rather than hidden.
     let mut stmt = conn.prepare(
@@ -274,7 +275,7 @@ fn tournament_nets(conn: &Connection, id: i64) -> Result<(db::Tournament, Vec<Ne
 
 fn residual_warning(residual: i64) -> String {
     format!(
-        "Nets sum to {}: money that left the pool (promo slice, removed \
+        "Nets sum to {}: money that left the pool (promo and house-fee slices, removed \
          surrendered bounties) is not owed between players. It stays as \
          the residual unless the host absorbs it or acts as the bank.",
         money_text(residual)
@@ -373,7 +374,7 @@ pub fn combined_nets(conn: &Connection, session_id: i64) -> Result<CombinedNets,
         if residual != 0 {
             warnings.push(format!(
                 "Combined nets sum to {}: money that left or entered \
-                 either pool (promo slice, removed surrendered \
+                 either pool (promo and house-fee slices, removed surrendered \
                  bounties, cash adjustments, chips still on the \
                  table) is not owed between players. It stays as the \
                  residual unless the host absorbs it or acts as the bank.",

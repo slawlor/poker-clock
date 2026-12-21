@@ -1584,7 +1584,7 @@ fn validate_event(
 /// surrendered-bounty amount carry no value on surrender entries.
 /// For a finished progressive tournament the true surrendered head
 /// is then unknowable, so the prize/bounty split is checked by
-/// total conservation (payouts + bounties = collected − promo,
+/// total conservation (payouts + bounties = collected − promo − house fee,
 /// less any removed surrendered heads) instead of per-pool
 /// equality. Money still cannot be invented; only the split
 /// between the two pools is taken on trust for those old files.
@@ -1645,14 +1645,20 @@ fn reconcile_event(event: &Event, settings: &Settings) -> Result<i64, ApiError> 
         .filter(|e| e.kind == "surrender")
         .map(|e| e.surrendered_bounty_cents.unwrap_or(settings.bounty_cents) as i128)
         .sum();
-    let (prize_pool, bounty_pool, promo_pool) = money::pools(
+    // Exports from before house fees existed carry no
+    // house_fee_cents; Settings defaults it to 0, so old files
+    // reconcile exactly as they did when written.
+    let pools = money::pools(
         total_amount.min(i64::MAX as i128) as i64,
         entries_count,
         settings.bounty_cents,
         settings.promo_cents,
+        settings.house_fee_cents,
         surrendered.min(i64::MAX as i128) as i64,
         settings.options.surrender_bounty,
     );
+    let (prize_pool, bounty_pool, promo_pool, house_pool) =
+        (pools.prize, pools.bounty, pools.promo, pools.house);
     if prize_pool < 0 || bounty_pool < 0 {
         return Err(bad_money("the prize or bounty pool is negative"));
     }
@@ -1736,7 +1742,7 @@ fn reconcile_event(event: &Event, settings: &Settings) -> Result<i64, ApiError> 
     let mut unpaid = 0;
     if legacy_surrender {
         // Total conservation only (see the legacy note above).
-        let distributable = total_amount - promo_pool as i128;
+        let distributable = total_amount - promo_pool as i128 - house_pool as i128;
         let ok = match settings.options.surrender_bounty {
             db::SurrenderBounty::Removed => payout_sum + bounty_sum <= distributable - surrendered,
             _ => payout_sum + bounty_sum == distributable,

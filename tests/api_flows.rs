@@ -4679,3 +4679,315 @@ fn mixed_night_gates_on_both_modules() {
     );
     assert_eq!(status, 200);
 }
+
+#[test]
+fn house_fee_finalize_discards_slice_and_settle_residual() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let (ann, ben, cat) = (players[0], players[1], players[2]);
+    let profile_id = server.profile_id("NLHE $100 Re-Entry");
+
+    // $100 = $60 prize + $25 bounty + $5 promo + $10 house fee.
+    // A fee that does not fit after bounty+promo, and a re-entry
+    // priced under bounty+promo+house, are both rejected.
+    for body in [
+        json!({"profile_id": profile_id, "bounty_cents": 2500,
+               "promo_cents": 500, "house_fee_cents": 7001}),
+        json!({"profile_id": profile_id, "bounty_cents": 2500,
+               "promo_cents": 500, "house_fee_cents": 1000,
+               "reentry_enabled": true, "reentry_cost_cents": 3999}),
+    ] {
+        let (status, v) = server.json("POST", "/api/tournaments", Some(body));
+        assert_eq!(status, 400, "invalid house-fee config rejected: {v}");
+    }
+
+    let created = server.post(
+        "/api/tournaments",
+        json!({"profile_id": profile_id, "name": "House fee test",
+               "buyin_cents": 10000, "bounty_cents": 2500,
+               "promo_cents": 500, "house_fee_cents": 1000,
+               "reentry_enabled": true, "reentry_cost_cents": 10000,
+               "reentry_chips": 25000}),
+    );
+    assert_eq!(created["tournament"]["house_fee_cents"], 1000);
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in &players {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    server.clock(tid, json!({"action": "start"}));
+    let state = server.state(tid);
+    assert_eq!(cents(&state["prize_pool_cents"]), 18_000);
+    assert_eq!(cents(&state["bounty_pool_cents"]), 7_500);
+    assert_eq!(cents(&state["promo_pool_cents"]), 1_500);
+    assert_eq!(cents(&state["house_fee_pool_cents"]), 3_000);
+    assert_eq!(cents(&state["house_fee_cents"]), 1_000);
+
+    // The dashboard live card carries the house-fee pool too.
+    let dash = server.get("/api/dashboard");
+    let live = dash["live"].as_array().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(cents(&live[0]["house_fee_pool_cents"]), 3_000);
+
+    // Cat busts and re-enters: every slice is funded again.
+    server.bust(tid, cat, ann);
+    server.post(
+        &format!("/api/tournaments/{tid}/entries"),
+        json!({"player_id": cat, "kind": "reentry"}),
+    );
+    let state = server.state(tid);
+    assert_eq!(state["total_entries"], 4);
+    assert_eq!(cents(&state["prize_pool_cents"]), 24_000);
+    assert_eq!(cents(&state["bounty_pool_cents"]), 10_000);
+    assert_eq!(cents(&state["promo_pool_cents"]), 2_000);
+    assert_eq!(cents(&state["house_fee_pool_cents"]), 4_000);
+
+    server.bust(tid, cat, ann);
+    server.bust(tid, ben, ann);
+    let done = server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    assert_eq!(done["status"], "finished");
+    // Finalize discards promo + house like displayed: payouts and
+    // bounties conserve collected ($400) minus those two slices.
+    let payouts: i64 = done["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| cents(&p["payout_cents"]))
+        .sum();
+    let bounties: i64 = done["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| cents(&p["bounty_cents"]))
+        .sum();
+    assert_eq!(payouts, 24_000);
+    assert_eq!(bounties, 10_000);
+    assert_eq!(payouts + bounties + 2_000 + 4_000, 40_000);
+
+    // Settle-up: promo + house slices are the residual, named as such.
+    let view = server.get(&format!("/api/tournaments/{tid}/settle"));
+    assert_eq!(view["residual_cents"], -6_000);
+    assert!(
+        view["warnings"][0].as_str().unwrap().contains("house-fee"),
+        "{view}"
+    );
+}
+
+#[test]
+fn seat_lookup_page_api_and_qr() {
+    let server = Server::start(None);
+    let ann = server.post(
+        "/api/players",
+        json!({"name": "Ann Example", "nickname": "Ace"}),
+    )["player"]["id"]
+        .as_i64()
+        .unwrap();
+    let others = server.add_players(&["Ben", "Cat", "Dan", "Eli"]);
+    let (ben, cat, dan, eli) = (others[0], others[1], others[2], others[3]);
+    let created = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "Seat test",
+               "options": {"seats_per_table": 2}}),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in [ann, ben, cat, dan] {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    // Eli only checked in (no buy-in): entered players only, so the
+    // lookup must not list him.
+    server.post(
+        &format!("/api/tournaments/{tid}/desk"),
+        json!({"action": "checkin", "player_id": eli}),
+    );
+    server.post(
+        &format!("/api/tournaments/{tid}/desk"),
+        json!({"action": "draw", "size": 2}),
+    );
+
+    // The public page and its QR target render without a PIN.
+    let (status, _, body) = server.raw("GET", &format!("/seat/{tid}"), None, "text/html");
+    assert_eq!(status, 200);
+    let page = String::from_utf8(body).unwrap();
+    assert!(page.contains("Find your seat"), "seat page renders");
+    let (status, headers, body) = server.raw(
+        "GET",
+        &format!("/api/qr.svg?path=%2Fseat%2F{tid}"),
+        None,
+        "image/svg+xml",
+    );
+    assert_eq!(status, 200);
+    assert!(
+        headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("svg")),
+        "QR is SVG: {headers:?}"
+    );
+    assert!(String::from_utf8_lossy(&body).contains("<svg"));
+
+    let view = server.get(&format!("/api/tournaments/{tid}/seats"));
+    assert_eq!(view["tournament"]["name"], "Seat test");
+    assert_eq!(view["tournament"]["seats_per_table"], 2);
+    let rows = view["players"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "checked-in Eli is not entered: {view}");
+    assert!(rows.iter().all(|r| r["name"] != "Eli"));
+    let ann_row = rows.iter().find(|r| r["name"] == "Ann Example").unwrap();
+    assert_eq!(ann_row["nickname"], "Ace", "nickname searchable");
+    // Every entered player holds a unique table/seat pair.
+    let mut pairs = std::collections::HashSet::new();
+    for row in rows {
+        assert_eq!(row["alive"], true);
+        let table = row["table"].as_i64().expect("table assigned");
+        let seat = row["seat"].as_i64().expect("seat assigned");
+        assert!((1..=2).contains(&table) && (1..=2).contains(&seat), "{row}");
+        assert!(pairs.insert((table, seat)), "duplicate seat {row}");
+        // No private fields ride along.
+        assert!(row.get("email").is_none() && row.get("payment_handle").is_none());
+    }
+
+    // A busted player shows as out with a finish, no table/seat.
+    server.clock(tid, json!({"action": "start"}));
+    server.bust(tid, dan, ann);
+    let view = server.get(&format!("/api/tournaments/{tid}/seats"));
+    let dan_row = view["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Dan")
+        .unwrap()
+        .clone();
+    assert_eq!(dan_row["alive"], false);
+    assert_eq!(dan_row["table"], Value::Null);
+    assert_eq!(dan_row["seat"], Value::Null);
+    assert_eq!(dan_row["finish_position"], 4);
+
+    // The clock-options toggle flips the QR display flag; the
+    // lookup page itself stays public either way.
+    let state = server.state(tid);
+    assert_eq!(state["options"]["seat_qr_enabled"], true);
+    server.post(
+        &format!("/api/tournaments/{tid}/desk"),
+        json!({"action": "appearance", "seat_qr_enabled": false}),
+    );
+    let state = server.state(tid);
+    assert_eq!(state["options"]["seat_qr_enabled"], false);
+    let (status, _, _) = server.raw("GET", &format!("/seat/{tid}"), None, "text/html");
+    assert_eq!(status, 200, "toggle hides the QR, not the page");
+
+    // Unknown tournament is a plain 404 with a reason.
+    let (status, v) = server.json("GET", "/api/tournaments/999/seats", None);
+    assert_eq!(status, 404);
+    assert!(v["error"].as_str().unwrap().contains("tournament"), "{v}");
+
+    // Tournaments module off: page and API are module-guard 404s.
+    let cash_only = Server::start_args(None, &["--no-tournaments"]);
+    for path in ["/seat/1", "/api/tournaments/1/seats"] {
+        let (status, v) = cash_only.json("GET", path, None);
+        assert_eq!(status, 404, "GET {path} with tournaments disabled");
+        assert_eq!(v["error"], "not found", "module guard 404: {v}");
+    }
+}
+
+/// Remove a key everywhere in an export, simulating a file written
+/// before that field existed.
+fn strip_key(value: &mut Value, key: &str) {
+    match value {
+        Value::Object(map) => {
+            map.remove(key);
+            for child in map.values_mut() {
+                strip_key(child, key);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                strip_key(child, key);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn old_export_without_house_fee_imports_as_zero_and_new_fee_travels() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+
+    // A finished no-house-fee tournament, exported then stripped of
+    // every house_fee_cents / seat_qr_enabled key: exactly the shape
+    // an older release wrote.
+    let tid = server.start_tournament("NLHE $100 Re-Entry", &players, None);
+    server.bust(tid, ben, ann);
+    server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    let mut old_archive = server.get("/api/data/export?scope=all");
+    strip_key(&mut old_archive, "house_fee_cents");
+    strip_key(&mut old_archive, "seat_qr_enabled");
+
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(old_archive));
+    assert_eq!(status, 200, "old export imports: {report}");
+    let tournaments = dest.get("/api/tournaments");
+    let imported = tournaments["tournaments"].as_array().unwrap();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0]["house_fee_cents"], 0, "defaults to no fee");
+    let imported_tid = imported[0]["id"].as_i64().unwrap();
+    let state = dest.state(imported_tid);
+    assert_eq!(state["status"], "finished");
+    assert_eq!(cents(&state["house_fee_pool_cents"]), 0);
+    // $95 prize slice x2, unchanged by the missing field.
+    assert_eq!(cents(&state["prize_pool_cents"]), 19_000);
+    assert_eq!(
+        state["options"]["seat_qr_enabled"], true,
+        "missing toggle defaults on"
+    );
+    let profiles = dest.get("/api/profiles");
+    assert!(
+        profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["house_fee_cents"] == 0),
+        "old profiles default to no house fee"
+    );
+
+    // A finished house-fee tournament in a new export carries the
+    // fee through import and reconciles (payouts = collected minus
+    // promo and house slices).
+    let created = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "House fee archive", "promo_cents": 500,
+               "bounty_cents": 0, "house_fee_cents": 1000}),
+    );
+    let house_tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in &players {
+        server.post(
+            &format!("/api/tournaments/{house_tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    server.clock(house_tid, json!({"action": "start"}));
+    server.bust(house_tid, ben, ann);
+    server.post(&format!("/api/tournaments/{house_tid}/finalize"), json!({}));
+    let archive = server.get("/api/data/export?scope=all");
+    let dest2 = Server::start(None);
+    let (status, report) = dest2.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "house-fee export imports: {report}");
+    let tournaments = dest2.get("/api/tournaments");
+    let house = tournaments["tournaments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "House fee archive")
+        .expect("house-fee tournament imported")
+        .clone();
+    assert_eq!(house["house_fee_cents"], 1000);
+    let state = dest2.state(house["id"].as_i64().unwrap());
+    assert_eq!(cents(&state["house_fee_pool_cents"]), 2_000);
+    assert_eq!(cents(&state["prize_pool_cents"]), 17_000);
+}

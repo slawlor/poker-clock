@@ -163,6 +163,9 @@
       <label class="check" id="panels-toggle" style="margin:0">
         <input type="checkbox" id="panels-enabled" data-option="panels_enabled" onchange="toggleAppearance(this)"> Rotating panels
       </label>
+      <label class="check" id="seat-qr-toggle" style="margin:0">
+        <input type="checkbox" id="seat-qr-enabled" data-option="seat_qr_enabled" onchange="toggleAppearance(this)"> Seat-lookup QR
+      </label>
     </div>
     <p id="mystery-info" hidden></p>
     <p id="chip-info" class="muted"></p>
@@ -197,6 +200,7 @@
       <span id="balance" class="muted"></span>
     </div>
     <div id="seating"></div>
+    <p class="muted" id="seat-lookup" style="margin-bottom:0"></p>
   </section>
 
   <section class="card" id="mixed-card" hidden>
@@ -654,6 +658,7 @@ function renderChips(t) {
     `<span class="chip">pool <b>${money(t.prize_pool_cents)}</b></span>`,
     t.bounty_cents > 0 ? `<span class="chip">bounties <b>${money(t.bounty_pool_cents)}</b></span>` : "",
     t.promo_cents > 0 ? `<span class="chip">promo <b>${money(t.promo_pool_cents)}</b></span>` : "",
+    t.house_fee_cents > 0 ? `<span class="chip">house fees <b>${money(t.house_fee_pool_cents)}</b></span>` : "",
     `<span class="chip">avg <b>${chips(t.average_stack)}</b></span>`,
     `<span class="chip">${t.players_remaining} / ${t.unique_players} left</span>`,
     toBreak ? `<span class="chip">${toBreak}</span>` : "",
@@ -732,6 +737,12 @@ function renderDesk(t, live) {
   }
   document.getElementById("seating").innerHTML = tables.map((names,i) =>
     `<p><b>Table ${i+1}</b> · ${names.join(" · ")}</p>`).join("");
+  document.getElementById("seat-lookup").innerHTML = size
+    ? `Players find their own seat at <a href="/seat/${t.id}" target="_blank">/seat/${t.id}</a>` +
+      (t.options.seat_qr_enabled !== false
+        ? " — the QR code for it is on the clock and dashboard."
+        : " — the QR code is switched off in clock options.")
+    : "";
   const key = t.arrival_revision + "/" + t.registration_open;
   if (key !== arrivalKey) {
     arrivalKey = key;
@@ -788,6 +799,7 @@ function render() {
     t.game + " · " + money(t.buyin_cents) + " buy-in · " + chips(t.starting_stack) + " stack" +
     (t.bounty_cents > 0 ? " · " + money(t.bounty_cents) + (t.mystery ? " mystery bounty" : t.options.progressive ? " progressive bounty" : " bounty") : "") +
     (t.promo_cents > 0 ? " · " + money(t.promo_cents) + " promo" : "") +
+    (t.house_fee_cents > 0 ? " · " + money(t.house_fee_cents) + " house fee" : "") +
     (t.scheduled_at ? " · " + t.scheduled_at : "");
 
   const lvl = t.current_level;
@@ -860,7 +872,8 @@ function render() {
     (t.rebuys ? " +" + t.rebuys + " rb" : "") + (t.addons ? " +" + t.addons + " ao" : "");
   document.getElementById("s-pool").textContent = money(t.prize_pool_cents) +
     (t.bounty_cents > 0 ? " + " + money(t.bounty_pool_cents) + " bounties" : "") +
-    (t.promo_cents > 0 ? " + " + money(t.promo_pool_cents) + " promo" : "");
+    (t.promo_cents > 0 ? " + " + money(t.promo_pool_cents) + " promo" : "") +
+    (t.house_fee_cents > 0 ? " + " + money(t.house_fee_pool_cents) + " house fees" : "");
   document.getElementById("s-avg").textContent = chips(t.average_stack);
   document.getElementById("s-paid").textContent = t.places_paid;
 

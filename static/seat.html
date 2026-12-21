@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Find your seat — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+  main { max-width: 640px; }
+  #q { width: 100%; font-size: 1.3rem; padding: 0.8rem 1rem; }
+  .seat-row {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 1rem; flex-wrap: wrap; padding: 0.9rem 0.2rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .seat-row:last-child { border-bottom: none; }
+  .seat-name { font-size: 1.25rem; font-weight: 700; overflow-wrap: anywhere; }
+  .seat-where { font-size: 1.25rem; font-weight: 800; color: var(--accent);
+    font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .seat-row.out { opacity: 0.62; }
+  .seat-row.out .seat-where { color: var(--muted); font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1 id="title" style="margin-bottom:0.2rem">Find your seat</h1>
+  <p class="muted" id="subtitle">Loading…</p>
+  <section class="card">
+    <label for="q">Your name</label>
+    <input id="q" type="search" autocomplete="off" autocapitalize="words"
+      placeholder="Start typing your name…">
+    <p class="muted" id="hint" style="margin-bottom:0">
+      Entered players only. Seats update as tables balance —
+      this page refreshes itself.
+    </p>
+  </section>
+  <section class="card">
+    <div id="results">Loading…</div>
+  </section>
+  <p class="muted">Watching the clock? <a id="clock-link" href="#">Open the tournament clock</a>.</p>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("");
+const id = pathId();
+document.getElementById("clock-link").href = "/clock/" + id;
+let data = null;
+
+function render() {
+  if (!data) return;
+  const t = data.tournament;
+  document.title = "Find your seat — " + t.name;
+  document.getElementById("title").textContent = t.name;
+  document.getElementById("subtitle").textContent =
+    t.game + " · " + t.status +
+    (t.seats_per_table ? " · " + t.seats_per_table + " seats per table" : " · seating off");
+  const query = document.getElementById("q").value;
+  const rows = data.players.filter(p => seatMatches(p, query));
+  const el = document.getElementById("results");
+  if (data.players.length === 0) {
+    el.innerHTML = `<p class="muted" style="margin:0">No players have entered yet.
+      Buy in with the host, then check back here for your seat.</p>`;
+    return;
+  }
+  if (rows.length === 0) {
+    el.innerHTML = `<p class="muted" style="margin:0">No entered player matches
+      “${esc(query.trim())}”. Check the spelling, or ask the host —
+      check-ins who have not bought in yet are not listed.</p>`;
+    return;
+  }
+  el.innerHTML = rows.map(p => `
+    <div class="seat-row${p.alive ? "" : " out"}">
+      <span class="seat-name">${esc(p.name)}${p.nickname ? ` <span class="muted">“${esc(p.nickname)}”</span>` : ""}</span>
+      <span class="seat-where">${esc(seatLookupText(p, t.seats_per_table))}</span>
+    </div>`).join("");
+}
+
+async function load() {
+  data = await api("/api/tournaments/" + id + "/seats");
+  render();
+}
+document.getElementById("q").addEventListener("input", render);
+load().catch(e => {
+  document.getElementById("results").innerHTML =
+    `<p class="error" style="margin:0">${esc(e.message)}</p>`;
+  document.getElementById("subtitle").textContent = "";
+});
+// Tables balance as players bust and re-enter; keep answers fresh
+// without stealing the search box focus.
+setInterval(() => load().catch(() => {}), 15000);
+</script>
+</body>
+</html>

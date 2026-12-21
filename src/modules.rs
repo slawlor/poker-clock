@@ -178,6 +178,8 @@ fn is_tournaments_path(path: &str) -> bool {
         || path == "/api/sounds"
         || path.starts_with("/api/sounds/")
         || path.starts_with("/clock/")
+        // Public seat lookup (QR target) is tournament seating.
+        || path.starts_with("/seat/")
         || path == "/tv"
         || path.starts_with("/ws/tournaments/")
         || path.starts_with("/tournaments/")
@@ -235,6 +237,8 @@ mod tests {
             "/api/sounds",
             "/api/sounds/1",
             "/clock/3",
+            "/seat/3",
+            "/api/tournaments/3/seats",
             "/ws/tournaments/3",
             "/tournaments/3/structure",
             "/profiles/2/structure",

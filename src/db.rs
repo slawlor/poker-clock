@@ -139,6 +139,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             starting_stack INTEGER NOT NULL DEFAULT 20000,
             bounty_cents INTEGER NOT NULL DEFAULT 0,
             promo_cents INTEGER NOT NULL DEFAULT 0,
+            house_fee_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_enabled INTEGER NOT NULL DEFAULT 0,
             rebuy_cost_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_chips INTEGER NOT NULL DEFAULT 0,
@@ -190,6 +191,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             starting_stack INTEGER NOT NULL DEFAULT 0,
             bounty_cents INTEGER NOT NULL DEFAULT 0,
             promo_cents INTEGER NOT NULL DEFAULT 0,
+            house_fee_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_enabled INTEGER NOT NULL DEFAULT 0,
             rebuy_cost_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_chips INTEGER NOT NULL DEFAULT 0,
@@ -312,6 +314,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
     // Columns added after the first release: add them to pre-existing DBs.
     for table in ["profiles", "tournaments"] {
         add_column_if_missing(conn, table, "promo_cents")?;
+        add_column_if_missing(conn, table, "house_fee_cents")?;
         add_column_if_missing(conn, table, "registration_until_level")?;
         add_column_if_missing(conn, table, "options")?;
     }
@@ -844,6 +847,12 @@ pub struct Options {
     /// Seconds each rotating panel stays up.
     #[serde(default = "default_panel_interval")]
     pub panel_interval_secs: u64,
+    /// Show the seat-lookup QR code (linking to the public
+    /// `/seat/{id}` page) on the clock and dashboard. Only shown
+    /// while automatic seating is on; absent in older
+    /// profiles/exports, where it defaults on.
+    #[serde(default = "default_true")]
+    pub seat_qr_enabled: bool,
 }
 
 /// Deserialization shape for [`Options`], including the legacy
@@ -880,6 +889,8 @@ struct OptionsWire {
     panels_enabled: bool,
     #[serde(default = "default_panel_interval")]
     panel_interval_secs: u64,
+    #[serde(default = "default_true")]
+    seat_qr_enabled: bool,
 }
 
 impl From<OptionsWire> for Options {
@@ -910,6 +921,7 @@ impl From<OptionsWire> for Options {
             sound_modes,
             panels_enabled: wire.panels_enabled,
             panel_interval_secs: wire.panel_interval_secs,
+            seat_qr_enabled: wire.seat_qr_enabled,
         }
     }
 }
@@ -951,6 +963,7 @@ impl Default for Options {
             sound_modes: SoundModes::default(),
             panels_enabled: true,
             panel_interval_secs: default_panel_interval(),
+            seat_qr_enabled: true,
         }
     }
 }
@@ -980,6 +993,12 @@ pub struct Settings {
     /// Portion of each buy-in / re-entry that goes to a promotions jackpot
     /// instead of the prize pool. 0 = none.
     pub promo_cents: i64,
+    /// Portion of each buy-in / re-entry kept as a house fee instead
+    /// of the prize pool. 0 = none. Like the promo slice it leaves
+    /// the pool: finalize discards it and settle-up treats it as
+    /// residual. Absent in exports from before house fees existed.
+    #[serde(default)]
+    pub house_fee_cents: i64,
     pub rebuy_enabled: bool,
     pub rebuy_cost_cents: i64,
     pub rebuy_chips: i64,
@@ -1061,7 +1080,7 @@ pub struct Tournament {
 const SETTINGS_COLS: &str = "game, buyin_cents, starting_stack, bounty_cents, promo_cents, \
     rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
     reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
-    addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options";
+    addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options, house_fee_cents";
 
 fn settings_from_row(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<Settings> {
     let parse = |s: String| serde_json::from_str(&s).unwrap_or_else(|_| json!({}));
@@ -1094,6 +1113,10 @@ fn settings_from_row(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<Set
         addon_chips: row.get(offset + 17)?,
         payout_structure: parse(row.get(offset + 18)?),
         points_formula: parse(row.get(offset + 19)?),
+        // Appended last in SETTINGS_COLS so every earlier offset
+        // (and the tournament row indices after the settings block,
+        // shifted by exactly one) stays put.
+        house_fee_cents: row.get(offset + 22)?,
     })
 }
 
@@ -1278,14 +1301,16 @@ fn tournament_from_row(r: &rusqlite::Row) -> rusqlite::Result<Tournament> {
         scheduled_at: r.get(4)?,
         status: r.get(5)?,
         settings: settings_from_row(r, 6)?,
-        current_level: r.get(28)?,
-        level_ends_at: r.get(29)?,
-        paused_remaining_secs: r.get(30)?,
-        created_at: r.get(31)?,
-        finished_at: r.get(32)?,
-        hand_for_hand: r.get(33)?,
-        h4h_hands: r.get(34)?,
-        clock_notice: r.get(35)?,
+        // Settings block is 23 columns (6..=28) since house_fee_cents
+        // was appended to SETTINGS_COLS; the clock fields follow it.
+        current_level: r.get(29)?,
+        level_ends_at: r.get(30)?,
+        paused_remaining_secs: r.get(31)?,
+        created_at: r.get(32)?,
+        finished_at: r.get(33)?,
+        hand_for_hand: r.get(34)?,
+        h4h_hands: r.get(35)?,
+        clock_notice: r.get(36)?,
     })
 }
 
@@ -1437,8 +1462,8 @@ fn insert_profile(
         "INSERT INTO profiles (name, notes, game, buyin_cents, starting_stack, bounty_cents, \
          promo_cents, rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
          reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
-         addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+         addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options, house_fee_cents) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
         params![
             name,
             notes,
@@ -1464,6 +1489,7 @@ fn insert_profile(
             s.points_formula.to_string(),
             s.registration_until_level,
             serde_json::to_string(&s.options).unwrap_or_else(|_| "{}".into()),
+            s.house_fee_cents,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -2153,7 +2179,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_adds_promo_cents_to_old_db() {
+    fn migrate_adds_promo_and_house_fee_cents_to_old_db() {
         // Simulate a pre-promo database: profiles/tournaments without the
         // promo_cents column, then run migrate().
         let conn = Connection::open_in_memory().unwrap();
@@ -2185,8 +2211,12 @@ mod tests {
                 names.iter().any(|n| n == "promo_cents"),
                 "{table} should gain promo_cents"
             );
+            assert!(
+                names.iter().any(|n| n == "house_fee_cents"),
+                "{table} should gain house_fee_cents"
+            );
         }
-        // Existing rows default to no promo deduction; migrate is idempotent.
+        // Existing rows default to no promo/house-fee deduction; migrate is idempotent.
         let promo: i64 = conn
             .query_row(
                 "SELECT promo_cents FROM profiles WHERE name='old profile'",
@@ -2195,6 +2225,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(promo, 0);
+        let house: i64 = conn
+            .query_row(
+                "SELECT house_fee_cents FROM profiles WHERE name='old profile'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(house, 0);
         migrate(
             &conn,
             crate::modules::Modules {

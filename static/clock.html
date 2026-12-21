@@ -186,6 +186,15 @@
     font-size: clamp(0.95rem, 1.6vw, 1.4rem); margin-top: 0.6rem; color: var(--muted);
     font-variant-numeric: tabular-nums;
   }
+  #seat-qr {
+    display: flex; align-items: center; gap: 1rem; margin-top: 1.2vh;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 0.7rem 1rem; text-align: left;
+  }
+  #seat-qr img { width: clamp(72px, 11vh, 128px); height: clamp(72px, 11vh, 128px);
+    background: #fff; border-radius: 10px; padding: 6px; }
+  #seat-qr b { display: block; font-size: clamp(1.05rem, 2vw, 1.5rem); }
+  #seat-qr span { color: var(--muted); font-size: clamp(0.9rem, 1.6vw, 1.2rem); }
   #chip-info { color: var(--warn); }
 
   /* ---------- side panel / rail ---------- */
@@ -325,6 +334,11 @@
       <div class="statusline" id="statusline"></div>
       <div id="milestones"></div>
       <div id="chip-info"></div>
+      <div id="seat-qr" style="display:none">
+        <img id="seat-qr-img" alt="QR code linking to seat lookup">
+        <div><b>Find your seat</b>
+          <span>Scan, type your name, get your table and seat.</span></div>
+      </div>
     </div>
     <aside class="side" id="side">
       <div class="panel-dots" id="panel-dots" style="display:none"></div>
@@ -516,6 +530,7 @@ function render() {
     `Average stack <b>${chips(t.average_stack)}</b>`,
     ...(t.bounty_cents > 0 ? [`Bounty pool <b>${money(t.bounty_pool_cents)}</b>`] : []),
     ...(t.promo_cents > 0 ? [`Promo jackpot <b>${money(t.promo_pool_cents)}</b>`] : []),
+    ...(t.house_fee_cents > 0 ? [`House fees <b>${money(t.house_fee_pool_cents)}</b>`] : []),
   ];
   const tickerHtml = tickerBits.join('<span class="sep">♠</span>') + '<span class="sep">♠</span>';
   const track = document.getElementById("ticker-track");
@@ -576,9 +591,23 @@ function render() {
     ["Prize pool", money(t.prize_pool_cents)],
     ...(t.bounty_cents > 0 ? [["Bounty pool", money(t.bounty_pool_cents)]] : []),
     ...(t.promo_cents > 0 ? [["Promo jackpot", money(t.promo_pool_cents)]] : []),
+    ...(t.house_fee_cents > 0 ? [["House fees", money(t.house_fee_pool_cents)]] : []),
   ];
   document.getElementById("info-rows").innerHTML = infoRows.map(([k, v]) =>
     `<div class="info-row"><span>${k}</span><b>${v}</b></div>`).join("");
+
+  // Seat-lookup QR: only while seating is on, the clock option
+  // allows it, and the event is still live/scheduled.
+  const seatQr = document.getElementById("seat-qr");
+  const showSeatQr = !!t.options.seats_per_table &&
+    t.options.seat_qr_enabled !== false &&
+    !["finished", "cancelled"].includes(t.status);
+  seatQr.style.display = showSeatQr ? "" : "none";
+  if (showSeatQr) {
+    const img = document.getElementById("seat-qr-img");
+    const src = qrSvgUrl("/seat/" + t.id, location.protocol);
+    if (img.dataset.src !== src) { img.dataset.src = src; img.src = src; }
+  }
 
   updatePanels(t);
   tickCountdown();

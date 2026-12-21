@@ -20,6 +20,7 @@ and your own custom clips. Setting the tournament up is covered in
 - [Multiple screens](#multiple-screens)
 - [Casting to a Chromecast or Google TV](#casting-to-a-chromecast-or-google-tv)
 - [The /tv kiosk picker](#the-tv-kiosk-picker)
+- [Seat-lookup QR code](#seat-lookup-qr-code)
 - [Colour semantics](#colour-semantics)
 
 ## The clock screen
@@ -314,6 +315,31 @@ second screen can open the same picker by scanning. The picker
 works whether or not casting is enabled (it only needs the
 tournaments module), and it is also a cast target: Admin home can
 cast the picker itself and let whoever holds the remote choose.
+
+## Seat-lookup QR code
+
+While automatic seating is on and the event is scheduled or live,
+the clock shows a **Find your seat** QR code (the dashboard's live
+card shows one too). It links to the public
+`/seat/<tournament-id>` page on this host: a player scans it,
+types their name or nickname, and sees their table and seat — no
+PIN, nothing to install, and the page refreshes itself as tables
+balance after busts and re-entries. Only entered players are
+listed; check-ins who have not bought in yet do not appear, and
+busted players show as out with their finish position.
+
+The code is on by default. Switch it off per profile/tournament
+with **Seat-lookup QR code** under **Tables, chip colours and
+clock appearance**, or live with the **Seat-lookup QR** toggle in
+the control room. Switching it off hides the code on the clock and
+dashboard; the `/seat/<tournament-id>` page itself stays reachable
+for anyone you share the link with. With seating off there is no
+code, since there are no seats to look up. The QR image itself is
+`GET /api/qr.svg?path=/seat/<tournament-id>` — the same local-path
+QR endpoint the [/tv picker](#the-tv-kiosk-picker) uses — and the
+page reads `GET /api/tournaments/<tournament-id>/seats`, which
+serves names, nicknames and table/seat only. Both gate with the
+tournaments module.
 
 ## Colour semantics
 

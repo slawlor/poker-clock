@@ -499,14 +499,16 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
     };
     let play_level = current_play_level(&levels, effective_level);
 
-    let (prize_pool, bounty_pool, promo_pool) = money::pools(
+    let pools = money::pools(
         agg.total_amount_cents,
         agg.entries(),
         t.settings.bounty_cents,
         t.settings.promo_cents,
+        t.settings.house_fee_cents,
         agg.surrendered_bounty_cents,
         t.settings.options.surrender_bounty,
     );
+    let (prize_pool, bounty_pool, promo_pool) = (pools.prize, pools.bounty, pools.promo);
     let percents = money::payout_percents(
         &t.settings.payout_structure,
         agg.entries(),
@@ -585,6 +587,8 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         "bounty_cents": t.settings.bounty_cents,
         "promo_pool_cents": promo_pool,
         "promo_cents": t.settings.promo_cents,
+        "house_fee_pool_cents": pools.house,
+        "house_fee_cents": t.settings.house_fee_cents,
         "buyin_cents": t.settings.buyin_cents,
         "starting_stack": t.settings.starting_stack,
         "total_chips": agg.total_chips,

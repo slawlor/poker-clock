@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **House fee + seat-lookup QR.** Profiles and tournaments gain a
+  **house fee portion of buy-in** alongside bounty and promo: every
+  buy-in and re-entry funds it, rebuys/add-ons do not, and the
+  three carved-out slices must fit inside the buy-in (a re-entry
+  must cost at least bounty + promo + house fee). The running
+  house-fee total shows on the clock, dashboard, control room and
+  structure sheet; finalize discards the slice like promo, so
+  payouts plus bounties conserve collected minus promo and house
+  fees, and settle-up names both slices in its residual. Existing
+  databases and older exports default the fee to $0 and reconcile
+  exactly as before. With automatic seating on, the clock and
+  dashboard also show a **Find your seat** QR code to the new
+  public `/seat/<id>` page: entered players type their name or
+  nickname and get their table and seat, no PIN, read-only,
+  self-refreshing as tables balance (check-ins who have not bought
+  in are not listed; busted players show as out). The code is on
+  by default and toggles in clock options (**Seat-lookup QR**);
+  turning it off hides the code, not the page.
+
 - **Cash extras.** Cash sessions now carry a live elapsed timer
   (wall clock, freezing at close), per-player seated time summed
   over stints (waitlist time excluded, still-seated players cap at

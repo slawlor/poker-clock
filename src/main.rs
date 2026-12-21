@@ -1222,6 +1222,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/tv", get(pages::tv))
         .route("/api/qr.svg", get(api::cast::qr_svg))
         .route("/clock/{id}", get(pages::clock))
+        .route("/seat/{id}", get(pages::seat))
         .route("/tournaments/{id}/structure", get(pages::structure_sheet))
         .route("/profiles/{id}/structure", get(pages::structure_sheet))
         .route("/players/{id}", get(pages::player))
@@ -1274,6 +1275,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/api/tournaments", get(api::list_tournaments))
         .route("/api/tournaments/{id}", get(api::get_tournament))
         .route("/api/tournaments/{id}/state", get(api::get_state))
+        .route("/api/tournaments/{id}/seats", get(api::get_seats))
         .route(
             "/api/tournaments/{id}/results.csv",
             get(api::tournament_results_csv),

@@ -332,8 +332,11 @@ unless the container is stopped first.
 
 Databases from older versions are upgraded **in place on startup**:
 new columns are added with defaults, and existing
-profiles/tournaments keep working (for example, a `$0` promo
-portion until edited). There is no separate migration step to run.
+profiles/tournaments keep working (for example, a `$0` promo and
+house-fee portion until edited). Exports written by older versions
+import the same way: a missing house fee reads as `$0`, so old
+files reconcile exactly as they did when written. There is no
+separate migration step to run.
 
 1. Back up before upgrading (`poker-clock backup` — safe while
    serving).

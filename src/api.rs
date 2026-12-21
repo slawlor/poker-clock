@@ -164,18 +164,20 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
                     )
                     .ok();
                 let agg = state::aggregates(&conn, t.id).map_err(internal)?;
-                let (prize_pool, _, _) = money::pools(
+                let pools = money::pools(
                     agg.total_amount_cents,
                     agg.entries(),
                     t.settings.bounty_cents,
                     t.settings.promo_cents,
+                    t.settings.house_fee_cents,
                     agg.surrendered_bounty_cents,
                     t.settings.options.surrender_bounty,
                 );
                 recent.push(json!({
                     "id": t.id, "name": t.name, "game": t.settings.game,
                     "scheduled_at": t.scheduled_at, "winner": winner,
-                    "entries": agg.entries(), "prize_pool_cents": prize_pool,
+                    "entries": agg.entries(), "prize_pool_cents": pools.prize,
+                    "house_fee_pool_cents": pools.house,
                 }));
             }
             _ => {}
@@ -243,6 +245,7 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
             "buyin_cents": p.settings.buyin_cents,
             "bounty_cents": p.settings.bounty_cents,
             "promo_cents": p.settings.promo_cents,
+            "house_fee_cents": p.settings.house_fee_cents,
             "starting_stack": p.settings.starting_stack,
             "level_mins": level_mins,
             "reentry_enabled": p.settings.reentry_enabled,
@@ -604,8 +607,8 @@ fn tournament_structure(
         }
     }
     // A partial options overlay inherits the surrender disposition
-    // from the defaults (profile / existing tournament) instead of
-    // silently resetting a legacy tournament to the new default.
+    // and the seat-QR toggle from the defaults (profile / existing
+    // tournament) instead of silently resetting them to defaults.
     // Sound assignments and modes inherit the same way, per event:
     // an omitted event keeps the default, an explicit assignment
     // null clears just that assignment.
@@ -615,6 +618,12 @@ fn tournament_structure(
                 target.insert(
                     "surrender_bounty".into(),
                     json!(defaults.options.surrender_bounty),
+                );
+            }
+            if !options.contains_key("seat_qr_enabled") {
+                target.insert(
+                    "seat_qr_enabled".into(),
+                    json!(defaults.options.seat_qr_enabled),
                 );
             }
             let supplied_sounds = match options.get("sounds") {
@@ -707,6 +716,7 @@ fn tournament_structure(
     let amounts = [
         s.buyin_cents,
         s.promo_cents,
+        s.house_fee_cents,
         s.bounty_cents,
         s.reentry_cost_cents,
         s.rebuy_cost_cents,
@@ -730,10 +740,11 @@ fn tournament_structure(
         || !(0..=limits::MAX_LEVELS as i64).contains(&s.rebuy_until_level)
         || s.bounty_cents > s.buyin_cents
         || s.promo_cents > s.buyin_cents - s.bounty_cents
+        || s.house_fee_cents > s.buyin_cents - s.bounty_cents - s.promo_cents
     {
         return Err(bad(format!(
             "Check amounts, stacks and limits (amounts up to {} cents, stacks up to {} chips). \
-             Bounty and promo must fit within the buy-in.",
+             Bounty, promo and house fee must fit within the buy-in.",
             limits::MAX_AMOUNT_CENTS,
             limits::MAX_CHIPS
         )));
@@ -808,16 +819,17 @@ fn tournament_structure(
     if (options.progressive || options.mystery) && s.bounty_cents == 0 {
         return Err(bad("Knockouts need a funded bounty on each entry"));
     }
-    // Every funded entry carves out bounty + promo, so a re-entry (and
-    // surrender, same price) must at least cover that carve-out for
-    // every bounty type — a discounted/free re-entry would otherwise
-    // drain the prize pool or invent bounty/promo money. Rebuys and
-    // add-ons need no floor: they contribute in full to the prize pool.
-    let carve_out = s.bounty_cents + s.promo_cents;
+    // Every funded entry carves out bounty + promo + house fee, so a
+    // re-entry (and surrender, same price) must at least cover that
+    // carve-out for every bounty type — a discounted/free re-entry
+    // would otherwise drain the prize pool or invent
+    // bounty/promo/house money. Rebuys and add-ons need no floor:
+    // they contribute in full to the prize pool.
+    let carve_out = s.bounty_cents + s.promo_cents + s.house_fee_cents;
     if s.reentry_enabled && carve_out > 0 && s.reentry_cost_cents < carve_out {
         return Err(bad(format!(
-            "Re-entry must cost at least the bounty + promo it funds ({carve_out} cents); \
-             a cheaper re-entry would create bounty/promo money"
+            "Re-entry must cost at least the bounty + promo + house fee it funds \
+             ({carve_out} cents); a cheaper re-entry would create bounty/promo/house money"
         )));
     }
     if !matches!(options.seats_per_table, 0 | 2..=12) {
@@ -894,7 +906,7 @@ fn save_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
                      bounty_cents=?6, promo_cents=?7, rebuy_enabled=?8, rebuy_cost_cents=?9, rebuy_chips=?10, rebuy_max=?11, \
                      rebuy_until_level=?12, reentry_enabled=?13, reentry_cost_cents=?14, reentry_chips=?15, \
                      reentry_max=?16, reentry_until_level=?17, addon_enabled=?18, addon_cost_cents=?19, \
-                     addon_chips=?20, payout_structure=?21, points_formula=?22, registration_until_level=?23, options=?24 WHERE id=?25",
+                     addon_chips=?20, payout_structure=?21, points_formula=?22, registration_until_level=?23, options=?24, house_fee_cents=?25 WHERE id=?26",
                     params![
                         name, notes, s.game, s.buyin_cents, s.starting_stack, s.bounty_cents,
                         s.promo_cents, s.rebuy_enabled as i64, s.rebuy_cost_cents, s.rebuy_chips,
@@ -902,7 +914,7 @@ fn save_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
                         s.reentry_cost_cents, s.reentry_chips, s.reentry_max,
                         s.reentry_until_level, s.addon_enabled as i64, s.addon_cost_cents,
                         s.addon_chips, s.payout_structure.to_string(),
-                        s.points_formula.to_string(), s.registration_until_level, json!(s.options).to_string(), pid
+                        s.points_formula.to_string(), s.registration_until_level, json!(s.options).to_string(), s.house_fee_cents, pid
                     ],
                 )
                 .map_err(|e| internal(e.into()))?;
@@ -921,8 +933,8 @@ fn save_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
                 "INSERT INTO profiles (name, notes, game, buyin_cents, starting_stack, bounty_cents, \
                  promo_cents, rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
                  reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
-                 addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+                 addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options, house_fee_cents) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
                 params![
                     name, notes, s.game, s.buyin_cents, s.starting_stack, s.bounty_cents,
                     s.promo_cents, s.rebuy_enabled as i64, s.rebuy_cost_cents, s.rebuy_chips,
@@ -930,7 +942,7 @@ fn save_profile(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64,
                     s.reentry_cost_cents, s.reentry_chips, s.reentry_max,
                     s.reentry_until_level, s.addon_enabled as i64, s.addon_cost_cents,
                     s.addon_chips, s.payout_structure.to_string(),
-                    s.points_formula.to_string(), s.registration_until_level, json!(s.options).to_string()
+                    s.points_formula.to_string(), s.registration_until_level, json!(s.options).to_string(), s.house_fee_cents
                 ],
             )
             .map_err(|e| internal(e.into()))?;
@@ -1494,6 +1506,7 @@ pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
                 "buyin_cents": t.settings.buyin_cents,
                 "bounty_cents": t.settings.bounty_cents,
                 "promo_cents": t.settings.promo_cents,
+                "house_fee_cents": t.settings.house_fee_cents,
                 "entries": entries,
                 "players_remaining": players_remaining,
             })
@@ -1636,15 +1649,15 @@ fn insert_tournament(
          buyin_cents, starting_stack, bounty_cents, promo_cents, rebuy_enabled, rebuy_cost_cents, \
          rebuy_chips, rebuy_max, rebuy_until_level, reentry_enabled, reentry_cost_cents, \
          reentry_chips, reentry_max, reentry_until_level, addon_enabled, addon_cost_cents, \
-         addon_chips, payout_structure, points_formula, current_level, created_at, registration_until_level, options) \
-         VALUES (?1,?2,?3,?4,'scheduled',?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,1,?25,?26,?27)",
+         addon_chips, payout_structure, points_formula, current_level, created_at, registration_until_level, options, house_fee_cents) \
+         VALUES (?1,?2,?3,?4,'scheduled',?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,1,?25,?26,?27,?28)",
         params![
             profile_id, season_id, name, scheduled_at, s.game, s.buyin_cents, s.starting_stack,
             s.bounty_cents, s.promo_cents, s.rebuy_enabled as i64, s.rebuy_cost_cents,
             s.rebuy_chips, s.rebuy_max, s.rebuy_until_level, s.reentry_enabled as i64,
             s.reentry_cost_cents, s.reentry_chips, s.reentry_max, s.reentry_until_level,
             s.addon_enabled as i64, s.addon_cost_cents, s.addon_chips,
-            s.payout_structure.to_string(), s.points_formula.to_string(), created_at, s.registration_until_level, json!(s.options).to_string()
+            s.payout_structure.to_string(), s.points_formula.to_string(), created_at, s.registration_until_level, json!(s.options).to_string(), s.house_fee_cents
         ],
     )
     .map_err(|e| internal(e.into()))?;
@@ -1678,6 +1691,59 @@ pub async fn get_state(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
         Some(s) => Ok(Json(s)),
         None => Err(not_found("tournament not found")),
     }
+}
+
+/// Public seat lookup for the `/seat/{id}` page (the QR target):
+/// entered players only (a result row exists — checked-in/waitlisted
+/// arrivals who have not bought in are not listed), read-only, no
+/// PIN. Names/nicknames and table/seat only; money, email and
+/// payment handles never leave through here.
+pub async fn get_seats(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = state.lock_db();
+    let t = db::get_tournament(&conn, id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("tournament not found"))?;
+    let size = t.settings.options.seats_per_table as i64;
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.name, p.nickname, r.alive, r.seat, r.finish_position \
+             FROM results r JOIN players p ON p.id = r.player_id \
+             WHERE r.tournament_id = ?1 ORDER BY p.name",
+        )
+        .map_err(|e| internal(e.into()))?;
+    let players = stmt
+        .query_map(params![id], |r| {
+            let alive: i64 = r.get(2)?;
+            let seat: i64 = r.get(3)?;
+            // A table/seat pair only exists while the player is in
+            // and seating is on; busts clear the seat (seat = 0).
+            let (table, seat_no) = if alive != 0 && seat > 0 && size > 0 {
+                (Some((seat - 1) / size + 1), Some((seat - 1) % size + 1))
+            } else {
+                (None, None)
+            };
+            Ok(json!({
+                "name": r.get::<_, String>(0)?,
+                "nickname": r.get::<_, String>(1)?,
+                "alive": alive != 0,
+                "table": table,
+                "seat": seat_no,
+                "finish_position": r.get::<_, Option<i64>>(4)?,
+            }))
+        })
+        .map_err(|e| internal(e.into()))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| internal(e.into()))?;
+    Ok(Json(json!({
+        "tournament": {
+            "id": t.id,
+            "name": t.name,
+            "game": t.settings.game,
+            "status": t.status,
+            "seats_per_table": size,
+        },
+        "players": players,
+    })))
 }
 
 pub async fn delete_tournament(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
@@ -2799,18 +2865,23 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
         )));
     }
 
-    let (prize_pool, bounty_pool, _promo_pool) = money::pools(
+    // The promo and house-fee slices leave the pool here, exactly
+    // as displayed: payouts + bounties conserve collected minus
+    // those two slices (and any removed surrendered heads).
+    let pools = money::pools(
         agg.total_amount_cents,
         agg.entries(),
         t.settings.bounty_cents,
         t.settings.promo_cents,
+        t.settings.house_fee_cents,
         agg.surrendered_bounty_cents,
         t.settings.options.surrender_bounty,
     );
+    let (prize_pool, bounty_pool) = (pools.prize, pools.bounty);
     if prize_pool < 0 {
         return Err(conflict(
-            "prize pool is negative: bounty + promo carve-outs exceed the money \
-             collected (check the re-entry cost); refusing to invent money",
+            "prize pool is negative: bounty + promo + house fee carve-outs exceed \
+             the money collected (check the re-entry cost); refusing to invent money",
         ));
     }
     let percents = money::payout_percents(
@@ -3044,17 +3115,20 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
         .map(|p| p["chip_count"].as_i64().unwrap_or(0))
         .collect();
     let agg = state::aggregates(conn, t.id).map_err(internal)?;
-    let (prize_pool, _, _) = money::pools(
+    let prize_pool = money::pools(
         agg.total_amount_cents,
         agg.entries(),
         t.settings.bounty_cents,
         t.settings.promo_cents,
+        t.settings.house_fee_cents,
         agg.surrendered_bounty_cents,
         t.settings.options.surrender_bounty,
-    );
+    )
+    .prize;
     if prize_pool < 0 {
         return Err(conflict(
-            "prize pool is negative: bounty + promo carve-outs exceed the money collected",
+            "prize pool is negative: bounty + promo + house fee carve-outs exceed \
+             the money collected",
         ));
     }
     let percents = money::payout_percents(
@@ -4601,6 +4675,7 @@ mod tests {
         assert!(profiles[0]["buyin_cents"].as_i64().unwrap() > 0);
         assert!(profiles[0].get("bounty_cents").is_some());
         assert!(profiles[0].get("promo_cents").is_some());
+        assert_eq!(profiles[0]["house_fee_cents"], 0);
     }
     #[test]
     fn settings_caps_reject_overflow_values() {
@@ -4876,9 +4951,10 @@ mod tests {
     }
 
     /// B3: a re-entry (or surrender, same price) must fund the bounty +
-    /// promo carve-out for every bounty type, not just progressive/mystery.
+    /// promo + house-fee carve-out for every bounty type, not just
+    /// progressive/mystery.
     #[tokio::test]
-    async fn reentry_cost_must_fund_bounty_and_promo() {
+    async fn reentry_cost_must_fund_bounty_promo_and_house_fee() {
         let app = app();
         for body in [
             // Fixed bounty, free re-entry.
@@ -4890,6 +4966,14 @@ mod tests {
             // Promo only, discounted re-entry.
             json!({"profile_id":1,"bounty_cents":0,"promo_cents":500,
                    "reentry_enabled":true,"reentry_cost_cents":100}),
+            // House fee only, discounted re-entry.
+            json!({"profile_id":1,"bounty_cents":0,"promo_cents":0,
+                   "house_fee_cents":1000,
+                   "reentry_enabled":true,"reentry_cost_cents":999}),
+            // All three slices: one cent under bounty+promo+house.
+            json!({"profile_id":1,"bounty_cents":2500,"promo_cents":500,
+                   "house_fee_cents":1000,
+                   "reentry_enabled":true,"reentry_cost_cents":3999}),
         ] {
             assert!(
                 create_tournament(State(app.clone()), Json(body))
@@ -4905,6 +4989,51 @@ mod tests {
                    "reentry_enabled":true,"reentry_cost_cents":3000}),
         )
         .await;
+        // Exactly bounty + promo + house fee is fine too.
+        let _ = create(
+            &app,
+            json!({"profile_id":1,"bounty_cents":2500,"promo_cents":500,
+                   "house_fee_cents":1000,
+                   "reentry_enabled":true,"reentry_cost_cents":4000}),
+        )
+        .await;
+    }
+
+    /// House fee must fit inside the buy-in after bounty and promo,
+    /// and round-trips through profile save + tournament snapshot.
+    #[tokio::test]
+    async fn house_fee_must_fit_within_buyin() {
+        let app = app();
+        for body in [
+            // Fee alone exceeds the $100 buy-in.
+            json!({"profile_id":1,"bounty_cents":0,"promo_cents":0,
+                   "house_fee_cents":10001}),
+            // Bounty + promo + fee exceeds the buy-in by a cent.
+            json!({"profile_id":1,"bounty_cents":2500,"promo_cents":500,
+                   "house_fee_cents":7001}),
+            // Negative fee.
+            json!({"profile_id":1,"house_fee_cents":-1}),
+        ] {
+            assert!(
+                create_tournament(State(app.clone()), Json(body))
+                    .await
+                    .is_err(),
+                "house fee outside the buy-in must be rejected"
+            );
+        }
+        // Exactly the remainder is fine (prize contribution zero),
+        // and the snapshot carries the fee into state.
+        let id = create(
+            &app,
+            json!({"profile_id":1,"bounty_cents":2500,"promo_cents":500,
+                   "house_fee_cents":7000}),
+        )
+        .await;
+        let _ = register(&app, id, "A").await.unwrap();
+        let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(state["house_fee_cents"], 7000);
+        assert_eq!(state["house_fee_pool_cents"], 7000);
+        assert_eq!(state["prize_pool_cents"], 0);
     }
     /// B4: finish positions must be exactly 1..=unique at finalize, and
     /// set_finish is bounded by the field.
@@ -5192,9 +5321,9 @@ mod tests {
     }
 
     /// Property: random legal-ish operation sequences in fixed-bounty,
-    /// promo and plain games always conserve money at finalize —
-    /// payouts = prize pool, bounties = bounty pool, and
-    /// prize + bounty + promo = collected.
+    /// promo, house-fee and plain games always conserve money at
+    /// finalize — payouts = prize pool, bounties = bounty pool, and
+    /// prize + bounty + promo + house = collected.
     #[tokio::test]
     async fn property_random_sequences_conserve_money() {
         // xorshift64*, deterministic.
@@ -5209,11 +5338,13 @@ mod tests {
             let app = app();
             let bounty = [0, 2500, 1000][(rng() % 3) as usize];
             let promo = [0, 500][(rng() % 2) as usize];
+            let house = [0, 1000][(rng() % 2) as usize];
             let mode = ["prize_pool", "winner", "removed"][case % 3];
             let id = create(
                 &app,
                 json!({"profile_id":1,"buyin_cents":10000,"bounty_cents":bounty,
-                       "promo_cents":promo,"reentry_enabled":true,
+                       "promo_cents":promo,"house_fee_cents":house,
+                       "reentry_enabled":true,
                        "options":{"surrender_bounty":mode},
                        "reentry_cost_cents":10000,"reentry_chips":25000,
                        "rebuy_enabled":true,"rebuy_cost_cents":5000,
@@ -5322,6 +5453,7 @@ mod tests {
                 before["prize_pool_cents"].as_i64().unwrap()
                     + before["bounty_pool_cents"].as_i64().unwrap()
                     + before["promo_pool_cents"].as_i64().unwrap()
+                    + before["house_fee_pool_cents"].as_i64().unwrap()
                     + removed,
                 collected,
                 "case {case}: pools = collected"

@@ -259,6 +259,40 @@ function seatText(t, player) {
   return "T" + (Math.floor((player.seat - 1) / size) + 1) + " · S" + ((player.seat - 1) % size + 1);
 }
 
+// Seat-lookup page (/seat/{id}): match a typed fragment against an
+// entered player's name or nickname, case-insensitively. An empty
+// query matches everyone (the page lists the whole field).
+function seatMatches(player, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return true;
+  return String(player.name || "").toLowerCase().includes(q) ||
+    String(player.nickname || "").toLowerCase().includes(q);
+}
+
+// One-line seat answer for the lookup page. `player` is a row from
+// GET /api/tournaments/{id}/seats (table/seat already split, null
+// when there is no seat to show).
+function seatLookupText(player, seatsPerTable) {
+  if (!player.alive) {
+    return player.finish_position
+      ? "Out · finished " + player.finish_position
+      : "Out";
+  }
+  if (player.table && player.seat) {
+    return "Table " + player.table + " · Seat " + player.seat;
+  }
+  return seatsPerTable
+    ? "Entered · seat not drawn yet — see the host"
+    : "Entered · seating is off for this tournament";
+}
+
+// QR image URL for a local path, on the listener this screen used
+// (same scheme rule as the /tv picker QR).
+function qrSvgUrl(path, protocol) {
+  const scheme = protocol === "https:" ? "https" : "http";
+  return "/api/qr.svg?path=" + encodeURIComponent(path) + "&scheme=" + scheme;
+}
+
 // Keep the wall clock and estimated finish in the same region. The timer
 // sends frequent updates, so reuse the formatters until a setting changes.
 let regionalTime;
@@ -588,7 +622,7 @@ function settlePanelHTML(prefix) {
     <input type="checkbox" id="${prefix}-settle-absorb"
       onchange="settleControlsChanged('${prefix}')">
     <label for="${prefix}-settle-absorb">Host absorbs the residual
-      (promo slice, adjustments, chips left on the table)</label>
+      (promo/house-fee slices, adjustments, chips left on the table)</label>
   </div>
   <p id="${prefix}-settle-warnings" class="muted"></p>
   <div id="${prefix}-settle-nets" class="muted" style="overflow:auto">Loading…</div>

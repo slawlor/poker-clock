@@ -17,6 +17,7 @@ macro_rules! page {
 page!(index, "index.html");
 page!(tv, "tv.html");
 page!(clock, "clock.html");
+page!(seat, "seat.html");
 page!(structure_sheet, "structure_sheet.html");
 page!(player, "player.html");
 page!(season, "season.html");
