@@ -22,7 +22,9 @@
 # Notes:
 # - The database (plus PIN secret and TLS material) lives on the
 #   poker-clock-data volume at /data; back that volume up.
-# - CREDIT_ENABLED=1 turns on the optional host credit ledger.
+# - Modules: everything on by default except the host credit
+#   ledger (CREDIT_ENABLED=1 turns it on; e.g. TOURNAMENTS_ENABLED=0
+#   gives a cash-only deployment).
 # - Optional TOML config: uncomment the volume mount below and
 #   POKER_CLOCK_CONFIG; environment variables still win over the
 #   config file. Use the PORT environment variable (not a --port

@@ -101,6 +101,19 @@ reference, chapter by chapter. The same manual is built into the app at `/help` 
   tournament's surrender disposition (above), and finalize conserves
   money exactly in every mode. Finalize refuses to run unless finish
   positions are exactly 1st..last and payouts add up to the pool.
+- **Feature modules**: major features switch per deployment —
+  `tournaments` (clock, profiles, seating), `cash` (cash-game
+  sessions), `credit` (host credit ledger), `seasons` (points,
+  standings) and `casting` (clock to a TV). Everything is on by
+  default except credit. A disabled module's pages and API routes
+  return 404, its nav links and admin cards are hidden, exports
+  omit its data and imports skip its sections with a note;
+  existing data is kept, so re-enabling restores it. Seasons and
+  casting need tournaments (switching either on without it warns
+  at startup and serves it as off); cash and credit stand alone,
+  so `--no-tournaments` gives a cash-only deployment. Configure
+  via flags, `*_ENABLED` env vars or `[modules]` in the config
+  file; `GET /api/features` reports the switches.
 - **Host credit** (optional module, **off by default**; enable per
   deployment with `--credit` or `CREDIT_ENABLED=1`): a player bank for
   hosts who run credit. With the module off, credit routes return 404,
@@ -309,7 +322,11 @@ the flag/env-only behaviour.
 | `--http-admin` / `--no-http-admin` | `HTTP_ADMIN` | Off | Allow admin over the plain-HTTP port (cleartext PIN/session) |
 | `--mdns-name` | `MDNS_NAME` | `pokerclock` | mDNS/Bonjour name to advertise (`<name>.local`) |
 | `--mdns` / `--no-mdns` | `MDNS_ENABLED` / `NO_MDNS` | On | Advertise an mDNS/Bonjour name |
+| `--tournaments` / `--no-tournaments` | `TOURNAMENTS_ENABLED` | On | Tournaments module (clock, profiles, seating) |
+| `--cash` / `--no-cash` | `CASH_ENABLED` | On | Cash-game module (cash sessions) |
 | `--credit` / `--no-credit` | `CREDIT_ENABLED` | Off | Enable the optional host credit ledger module |
+| `--seasons` / `--no-seasons` | `SEASONS_ENABLED` | On | Seasons module (points, standings; needs tournaments) |
+| `--casting` / `--no-casting` | `CASTING_ENABLED` | On | Casting module (clock to a TV; needs tournaments) |
 | `--log-level` | `LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
 | `--log-filter` | `RUST_LOG` | Unset | `RUST_LOG`-style filter directives; overrides log level |
 | `--log-format` | `LOG_FORMAT` | `text` | `text` or `json` log lines |
@@ -317,7 +334,7 @@ the flag/env-only behaviour.
 | `--update-check` / `--no-update-check` | `UPDATE_CHECK` | On | Daily GitHub Releases check for the Admin update banner |
 
 Boolean env vars accept the usual spellings (`1/true/yes/on`,
-`0/false/no/off`). The `--no-*` flags (`--no-credit`, `--no-tls`,
+`0/false/no/off`). The `--no-*` flags (module flags, `--no-tls`,
 `--no-mdns`, `--no-http-admin`, `--no-update-check`) override both
 the config file and the corresponding env var, so they work as an
 escape hatch in service units/compose files that set the env var;
@@ -935,7 +952,7 @@ GET    /api/sounds                     sound library list (admin)
 POST   /api/sounds?name=Air%20horn     upload sound (raw audio body, admin)
 GET    /api/sounds/:id                 sound audio (ETag/range, public for clocks)
 DELETE /api/sounds/:id                 delete + unassign everywhere (admin)
-GET    /api/features                   optional-module switches {credit}
+GET    /api/features                   module switches {tournaments,cash,credit,seasons,casting}
 GET    /api/credit                     admin credit overview + policy (404 unless --credit)
 PUT    /api/credit/settings            admin credit policy
 GET    /api/credit/players/:id         admin account + history

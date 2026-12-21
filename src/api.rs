@@ -76,15 +76,48 @@ fn check_len(value: &str, max: usize, what: &str) -> Result<(), ApiError> {
 
 // ---------------------------------------------------------------------------
 
-/// GET /api/features — optional-module switches for the frontend
-/// (same pattern as /api/tls). Public booleans only, no data.
+/// GET /api/features — module switches for the frontend (same
+/// pattern as /api/tls). Public booleans only, no data. Seasons
+/// and casting report their effective state (off when tournaments
+/// are off), matching what the guard serves.
 pub async fn features(State(state): State<AppState>) -> ApiResult {
-    Ok(Json(json!({ "credit": state.credit_enabled })))
+    let m = state.modules;
+    Ok(Json(json!({
+        "tournaments": m.tournaments,
+        "cash": m.cash,
+        "credit": m.credit,
+        "seasons": m.seasons_effective(),
+        "casting": m.casting_effective(),
+    })))
+}
+
+/// Module guard, layered outside auth/CSRF in main on every
+/// router: a disabled module's pages and API routes return a
+/// plain 404 (indistinguishable from a route that does not
+/// exist), signed in or not, and no handler ever runs. Core paths
+/// and enabled modules pass through untouched. The route-to-module
+/// map lives in modules.rs.
+pub async fn require_modules_enabled(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.modules.path_enabled(request.uri().path()) {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
+    }
+    next.run(request).await
 }
 
 pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
     let conn = state.lock_db();
-    let tournaments = db::list_tournaments(&conn).map_err(internal)?;
+    // The dashboard itself is core, but its contents belong to the
+    // tournaments/seasons modules: a cash-only deployment gets an
+    // empty tournament picture, not links into 404s.
+    let tournaments = if state.modules.tournaments {
+        db::list_tournaments(&conn).map_err(internal)?
+    } else {
+        Vec::new()
+    };
     let mut live = Vec::new();
     let mut upcoming = Vec::new();
     let mut recent = Vec::new();
@@ -127,7 +160,11 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
     }
 
     // Current season = most recent by start date.
-    let seasons = db::list_seasons(&conn).map_err(internal)?;
+    let seasons = if state.modules.seasons_effective() {
+        db::list_seasons(&conn).map_err(internal)?
+    } else {
+        Vec::new()
+    };
     let (season_json, mut standings) = match seasons.first() {
         Some(s) => (
             json!({"id": s.id, "name": s.name}),
@@ -165,29 +202,32 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
 
     // Quick-start cards: enough of each profile to show the price split
     // and format at a glance. Full settings stay on /api/profiles.
-    let profiles: Vec<Value> = db::list_profiles(&conn)
-        .map_err(internal)?
-        .iter()
-        .map(|p| {
-            let level_mins = p
-                .levels
-                .iter()
-                .find(|l| !l.is_break)
-                .map(|l| l.duration_secs / 60)
-                .unwrap_or(0);
-            json!({
-                "id": p.id, "name": p.name, "game": p.settings.game,
-                "buyin_cents": p.settings.buyin_cents,
-                "bounty_cents": p.settings.bounty_cents,
-                "promo_cents": p.settings.promo_cents,
-                "starting_stack": p.settings.starting_stack,
-                "level_mins": level_mins,
-                "reentry_enabled": p.settings.reentry_enabled,
-                "progressive": p.settings.options.progressive,
-                "mystery": p.settings.options.mystery,
-            })
+    let profiles: Vec<Value> = if state.modules.tournaments {
+        db::list_profiles(&conn).map_err(internal)?
+    } else {
+        Vec::new()
+    }
+    .iter()
+    .map(|p| {
+        let level_mins = p
+            .levels
+            .iter()
+            .find(|l| !l.is_break)
+            .map(|l| l.duration_secs / 60)
+            .unwrap_or(0);
+        json!({
+            "id": p.id, "name": p.name, "game": p.settings.game,
+            "buyin_cents": p.settings.buyin_cents,
+            "bounty_cents": p.settings.bounty_cents,
+            "promo_cents": p.settings.promo_cents,
+            "starting_stack": p.settings.starting_stack,
+            "level_mins": level_mins,
+            "reentry_enabled": p.settings.reentry_enabled,
+            "progressive": p.settings.options.progressive,
+            "mystery": p.settings.options.mystery,
         })
-        .collect();
+    })
+    .collect();
 
     Ok(Json(json!({
         "live": live,

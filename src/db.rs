@@ -32,19 +32,27 @@ pub fn tighten_permissions(path: &str) {
     let _ = path;
 }
 
-/// Open with the credit module's tables created (test helper;
-/// production goes through `open_with_credit`).
+/// Open with every optional module's tables created (test helper;
+/// production goes through `open_with_modules`).
 #[cfg(test)]
 pub fn open(path: &str) -> Result<Connection> {
-    open_with_credit(path, true)
+    open_with_modules(
+        path,
+        crate::modules::Modules {
+            credit: true,
+            ..Default::default()
+        },
+    )
 }
 
-/// Open the database. The optional credit module's tables are only
-/// created when `credit_enabled`; a fresh database with the module
-/// off never grows them. Tables from an earlier enabled run are
-/// left exactly as they are (never dropped), so toggling the
-/// module off and back on preserves the ledger intact.
-pub fn open_with_credit(path: &str, credit_enabled: bool) -> Result<Connection> {
+/// Open the database. Add-on modules' tables (credit, cash) are
+/// only created while the module is enabled; a fresh database
+/// with a module off never grows them. Tables from an earlier
+/// enabled run are left exactly as they are (never dropped), so
+/// toggling a module off and back on preserves its data intact.
+/// Tournament/season tables are the original core schema and are
+/// always created (see modules.rs).
+pub fn open_with_modules(path: &str, modules: crate::modules::Modules) -> Result<Connection> {
     if path != ":memory:" {
         // Create a new database owner-only from the start rather
         // than chmod-ing after SQLite has written to it, and tighten
@@ -71,7 +79,7 @@ pub fn open_with_credit(path: &str, credit_enabled: bool) -> Result<Connection> 
          -- rate of a home game makes FULL essentially free.
          PRAGMA synchronous = FULL;",
     )?;
-    migrate(&conn, credit_enabled)?;
+    migrate(&conn, modules)?;
     let tx = conn.unchecked_transaction()?;
     seed(&tx)?;
     // Normalize legacy template names before matching their blind schedules.
@@ -106,7 +114,7 @@ pub fn open_with_credit(path: &str, credit_enabled: bool) -> Result<Connection> 
     Ok(conn)
 }
 
-fn migrate(conn: &Connection, credit_enabled: bool) -> Result<()> {
+fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS players (
@@ -325,7 +333,7 @@ fn migrate(conn: &Connection, credit_enabled: bool) -> Result<()> {
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=NEW.tournament_id; END;
         CREATE TRIGGER IF NOT EXISTS arrival_delete AFTER DELETE ON arrivals BEGIN
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=OLD.tournament_id; END;")?;
-    if credit_enabled {
+    if modules.credit {
         // Optional host credit ledger (admin-only; --credit).
         // One account per player; the balance is always the sum of
         // credit_transactions (positive = host holds the player's
@@ -1737,18 +1745,39 @@ mod tests {
         };
         // Fresh DB, module off: no credit tables at all.
         let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn, false).unwrap();
+        migrate(
+            &conn,
+            crate::modules::Modules {
+                credit: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(tables(&conn).is_empty());
         // Enabling later creates them; data then survives a
         // disabled run (tables are never dropped).
-        migrate(&conn, true).unwrap();
+        migrate(
+            &conn,
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(tables(&conn).len(), 3);
         conn.execute(
             "INSERT INTO credit_settings(id, settings) VALUES (1, '{}')",
             [],
         )
         .unwrap();
-        migrate(&conn, false).unwrap();
+        migrate(
+            &conn,
+            crate::modules::Modules {
+                credit: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(tables(&conn).len(), 3);
         let kept: i64 = conn
             .query_row("SELECT COUNT(*) FROM credit_settings", [], |r| r.get(0))
@@ -1759,7 +1788,14 @@ mod tests {
     #[test]
     fn legacy_template_labels_preserve_custom_notes_and_levels() {
         let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn, true).unwrap();
+        migrate(
+            &conn,
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let levels = standard_structure();
         let settings = Settings::default();
         let stock = insert_profile(
@@ -1791,7 +1827,14 @@ mod tests {
     #[test]
     fn upgrade_converts_only_original_schedules_once() {
         let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn, true).unwrap();
+        migrate(
+            &conn,
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let settings = Settings::builder().game("PLO").build();
         let mut levels = standard_structure();
         let stock = insert_profile(&conn, "PLO $100 Re-Entry", "", &settings, &levels).unwrap();
@@ -1885,7 +1928,14 @@ mod tests {
              INSERT INTO profiles (name) VALUES ('old profile');",
         )
         .unwrap();
-        migrate(&conn, true).unwrap();
+        migrate(
+            &conn,
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         for table in ["profiles", "tournaments"] {
             let mut stmt = conn
                 .prepare(&format!("PRAGMA table_info({table})"))
@@ -1910,6 +1960,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(promo, 0);
-        migrate(&conn, true).unwrap();
+        migrate(
+            &conn,
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     }
 }

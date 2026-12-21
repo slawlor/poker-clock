@@ -193,11 +193,11 @@ pub struct AppState {
     pub auth: Arc<crate::auth::AdminAuth>,
     /// Public TLS details when HTTPS is enabled (never key material).
     pub tls: Option<crate::tls::TlsInfo>,
-    /// Optional host credit ledger module (--credit /
-    /// CREDIT_ENABLED). Off by default: credit routes 404, the UI
-    /// hides every credit surface, and exports omit credit data.
+    /// Optional feature modules (see modules.rs). A disabled
+    /// module's routes 404, the UI hides its surfaces, and
+    /// exports omit its data.
     #[builder(default)]
-    pub credit_enabled: bool,
+    pub modules: crate::modules::Modules,
     /// Daily update check for the Admin banner ([updates] check).
     #[builder(default = true)]
     pub update_check: bool,

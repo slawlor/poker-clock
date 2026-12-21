@@ -103,9 +103,11 @@ function pathId() {
   return parts[parts.length - 1];
 }
 
-// Optional modules (server switches, like /api/tls): fetched once,
-// cached on window. The credit link/card only appear when the
-// deployment enabled the module (--credit); default is hidden.
+// Feature modules (server switches, like /api/tls): fetched once,
+// cached on window. A disabled module's nav links and admin cards
+// are hidden; the server also 404s its routes. Defaults are
+// everything on except credit, which is what the first render
+// assumes until the switch is known.
 function loadFeatures() {
   if (!window.__featuresPromise) {
     window.__featuresPromise = api("/api/features")
@@ -115,35 +117,52 @@ function loadFeatures() {
   return window.__featuresPromise;
 }
 
+// [href, label, module] — module null = core, always shown.
+const NAV_LINKS = [
+  ["/", "Dashboard", null],
+  ["/admin/tournaments", "Tournaments", "tournaments"],
+  ["/admin/players", "Players", null],
+  ["/admin/profiles", "Profiles", "tournaments"],
+  ["/admin/seasons", "Seasons", "seasons"],
+  ["/admin/sounds", "Sounds", "tournaments"],
+  ["/admin/credit", "Credit", "credit"],
+  ["/admin/data", "Data", null],
+  ["/admin", "Admin", null],
+  ["/help", "Help", null],
+];
+
 function nav(active) {
-  const links = [
-    ["/", "Dashboard"],
-    ["/admin/tournaments", "Tournaments"],
-    ["/admin/players", "Players"],
-    ["/admin/profiles", "Profiles"],
-    ["/admin/seasons", "Seasons"],
-    ["/admin/sounds", "Sounds"],
-    ["/admin/data", "Data"],
-    ["/admin", "Admin"],
-    ["/help", "Help"],
-  ];
-  if (window.__features?.credit) {
-    links.splice(6, 0, ["/admin/credit", "Credit"]);
-  } else if (!window.__features) {
-    // First render before the switch is known: add the link in
-    // place if the module turns out to be enabled.
+  const features = window.__features;
+  // Before the switch is known, render the defaults (everything
+  // on except credit) and fix up in place when it arrives: drop
+  // links for disabled modules, splice in credit if enabled.
+  const visible = ([, , module]) =>
+    !module || (features ? !!features[module] : module !== "credit");
+  if (!features) {
     loadFeatures().then(d => {
-      if (!d.credit) return;
       const navEl = document.querySelector("header.top nav");
-      if (!navEl || navEl.querySelector('a[href="/admin/credit"]')) return;
-      const a = document.createElement("a");
-      a.href = "/admin/credit";
-      a.textContent = "Credit";
-      if (active === "Credit") a.style.cssText = "color:var(--text);font-weight:700";
-      const dataLink = navEl.querySelector('a[href="/admin/data"]');
-      navEl.insertBefore(a, dataLink);
+      if (!navEl) return;
+      for (const [href, label, module] of NAV_LINKS) {
+        if (!module) continue;
+        const existing = navEl.querySelector(`a[href="${href}"]`);
+        if (d[module] && !existing) {
+          const a = document.createElement("a");
+          a.href = href;
+          a.textContent = label;
+          if (label === active) a.style.cssText = "color:var(--text);font-weight:700";
+          // Insert in NAV_LINKS order: before the next link that
+          // is already present.
+          const after = NAV_LINKS.slice(NAV_LINKS.findIndex(l => l[0] === href) + 1)
+            .map(([h]) => navEl.querySelector(`a[href="${h}"]`))
+            .find(Boolean);
+          navEl.insertBefore(a, after || null);
+        } else if (!d[module] && existing) {
+          existing.remove();
+        }
+      }
     });
   }
+  const links = NAV_LINKS.filter(visible);
   return `<header class="top">
     <a class="brand" href="/">${logoImg()}<span class="logo-fallback" aria-hidden="true">♠</span> Poker Clock</a>
     <nav>${links.map(([href, label]) =>

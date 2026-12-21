@@ -26,7 +26,7 @@
       <code>[updates] check = false</code> in the config file.</p>
   </section>
   <div class="grid">
-    <section class="card">
+    <section class="card" id="tournaments-card">
       <h2 style="margin-top:0"><a href="/admin/tournaments">Tournaments</a></h2>
       <p class="muted">Create tournaments from profiles, run the clock, register players, record busts and re-entries, finalize results.</p>
     </section>
@@ -34,15 +34,15 @@
       <h2 style="margin-top:0"><a href="/admin/players">Players</a></h2>
       <p class="muted">The roster: names, nicknames, contact info. Player pages show career stats.</p>
     </section>
-    <section class="card">
+    <section class="card" id="profiles-card">
       <h2 style="margin-top:0"><a href="/admin/profiles">Profiles</a></h2>
       <p class="muted">Tournament templates: game, buy-in, stack, blind structure, bounty / promo / rebuy / re-entry / add-on rules, payouts, points.</p>
     </section>
-    <section class="card">
+    <section class="card" id="seasons-card">
       <h2 style="margin-top:0"><a href="/admin/seasons">Seasons</a></h2>
       <p class="muted">Series of tournaments with points standings across the season.</p>
     </section>
-    <section class="card">
+    <section class="card" id="sounds-card">
       <h2 style="margin-top:0"><a href="/admin/sounds">Custom sounds</a></h2>
       <p class="muted">Upload audio clips and assign them to clock events — level changes, breaks, the bubble, the winner — in profiles and tournament setup.</p>
     </section>
@@ -152,6 +152,12 @@ api("/api/update").then(d => {
 
 loadFeatures().then(d => {
   if (d.credit) document.getElementById("credit-card").style.display = "";
+  if (!d.tournaments) {
+    for (const id of ["tournaments-card", "profiles-card", "sounds-card"]) {
+      document.getElementById(id).style.display = "none";
+    }
+  }
+  if (!d.seasons) document.getElementById("seasons-card").style.display = "none";
 });
 
 api("/api/tls").then(d => {

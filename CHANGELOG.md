@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- **Feature modules.** Major features now switch per deployment:
+  `tournaments` (clock, profiles, seating), `cash` (cash-game
+  sessions), `credit` (host credit ledger), `seasons` (points,
+  standings) and `casting` (clock to a TV), via
+  `--<module>`/`--no-<module>` flags, `<MODULE>_ENABLED`
+  environment variables or `[modules]` in the config file.
+  Everything is enabled by default except credit, so existing
+  installs see no change beyond the new switches. A disabled
+  module's pages and API routes return 404, its navigation links
+  and admin cards are hidden, exports omit its data and imports
+  skip its sections with a note in the report; existing data is
+  kept, so re-enabling restores it. Seasons and casting need
+  tournaments — enabling either without it warns at startup and
+  serves it as off. `--no-tournaments` gives a cash-only
+  deployment. `GET /api/features` now reports every module.
+
 ## v0.7.0 — 2026-12-20
 
 - **Mobile controls.** The bust-out dialog stays above the clock controls

@@ -54,11 +54,13 @@ poker-clock serve --tls=false
 ```
 
 This applies to `--tls`, `--http-admin`, `--mdns`, `--no-mdns`,
-`--credit` and `--update-check`. Boolean environment variables accept
+the module flags (`--tournaments`, `--cash`, `--credit`,
+`--seasons`, `--casting`) and `--update-check`. Boolean environment variables accept
 `1/true/yes/on` and `0/false/no/off`.
 
 **`--no-*` overrides.** `--no-tls`, `--no-http-admin`, `--no-mdns`,
-`--no-credit` and `--no-update-check` override both the config file
+the module `--no-*` flags and `--no-update-check` override both
+the config file
 and the corresponding environment variable, so they work as an escape
 hatch in service units and compose files that set the variable. If
 both spellings are given, the `--no-*` form wins.
@@ -97,8 +99,16 @@ config file, environment variable or flag.
 | `--mdns-name <name>` | `MDNS_NAME` | `pokerclock` | mDNS/Bonjour host name to advertise, so devices can use e.g. `https://pokerclock.local:3000`. A single label; `.local` is added for you. Best effort: if multicast is blocked, startup continues and the IP URLs still work. |
 | `--mdns [<bool>]` | `MDNS_ENABLED` | on | Advertise an mDNS/Bonjour name; overrides config. |
 | `--no-mdns [<bool>]` | `NO_MDNS` | — | Do not advertise an mDNS/Bonjour name; overrides config/env. Setting the `NO_MDNS` env var also disables it. |
+| `--tournaments [<bool>]` | `TOURNAMENTS_ENABLED` | on | Tournaments module: clock, profiles/templates, structure planner, seating, custom-sounds admin. When off, its pages/routes return 404, the UI hides them, exports omit tournament data, and seasons/casting turn off with it; existing data is kept. |
+| `--no-tournaments` | — | — | Disable the tournaments module; overrides config/env. |
+| `--cash [<bool>]` | `CASH_ENABLED` | on | Cash-game module: cash sessions with seats, waitlist, buy-ins, top-ups, cash-outs. When off, cash routes return 404, the UI hides cash, and exports omit cash data; existing data is kept. |
+| `--no-cash` | — | — | Disable the cash-game module; overrides config/env. |
 | `--credit [<bool>]` | `CREDIT_ENABLED` | off | Enable the optional host credit ledger module. When off, credit routes return 404, the admin UI hides credit entirely, and exports omit credit data; existing credit data is left untouched. See [Credit ledger](08-credit-ledger.md). |
 | `--no-credit` | — | — | Disable the credit ledger module; overrides config/env. |
+| `--seasons [<bool>]` | `SEASONS_ENABLED` | on | Seasons module: points formulas and standings. Needs tournaments; with tournaments off, seasons are off too (startup warns). |
+| `--no-seasons` | — | — | Disable the seasons module; overrides config/env. |
+| `--casting [<bool>]` | `CASTING_ENABLED` | on | Casting module: send the clock to a TV. Needs tournaments; with tournaments off, casting is off too (startup warns). |
+| `--no-casting` | — | — | Disable the casting module; overrides config/env. |
 | `--log-level <level>` | `LOG_LEVEL` | `info` | Log level: `error`, `warn`, `info`, `debug` or `trace`. Logs go to stderr (plus the log file, if set). |
 | `--log-filter <directives>` | `RUST_LOG` | unset | `RUST_LOG`-style filter directives, e.g. `poker_clock=debug,mdns_sd=warn`. Overrides `--log-level` and the config's `[logging] level`/`filter`. |
 | `--log-format <format>` | `LOG_FORMAT` | `text` | Log format: `text` or `json`. |

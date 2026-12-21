@@ -27,7 +27,14 @@ enabled = true
 name = "pokerclock"   # advertised as pokerclock.local
 
 [modules]
+# Everything on by default except credit. Seasons/casting need
+# tournaments; a disabled module's routes 404 and its data is
+# omitted from exports (existing data is kept).
+tournaments = true
+cash = true
 credit = false        # optional host credit ledger
+seasons = true
+casting = true
 
 [logging]
 level = "info"        # error|warn|info|debug|trace; stderr -> journald
