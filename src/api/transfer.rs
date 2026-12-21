@@ -47,8 +47,9 @@ struct CreditExport {
 struct CreditAccountExport {
     player_id: i64,
     credit_limit_cents: Option<i64>,
-    #[serde(default)]
-    cash_buyins_paid: i64,
+    // Read legacy exports, but never apply or re-export buy-in counts.
+    #[serde(rename = "cash_buyins_paid", default, skip_serializing)]
+    _legacy_cash_count: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -312,11 +313,11 @@ fn archive_snapshot(
             let account = super::credit::load_account(conn, player.id)?;
             // Only export an account row when it carries settings;
             // a default account is recreated implicitly on import.
-            if account.credit_limit_cents.is_some() || account.cash_buyins_paid != 0 {
+            if account.credit_limit_cents.is_some() {
                 accounts.push(CreditAccountExport {
                     player_id: player.id,
                     credit_limit_cents: account.credit_limit_cents,
-                    cash_buyins_paid: account.cash_buyins_paid,
+                    _legacy_cash_count: None,
                 });
             }
             for txn in super::credit::load_txns(conn, player.id)? {
@@ -792,7 +793,6 @@ fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, A
                     || account
                         .credit_limit_cents
                         .is_some_and(|l| !(0..=limits::MAX_AMOUNT_CENTS).contains(&l))
-                    || !(0..=100_000).contains(&account.cash_buyins_paid)
                 {
                     return Err(bad("Invalid credit account in file"));
                 }
@@ -1743,31 +1743,17 @@ fn merge_credit_settings(
     for account in &credit.accounts {
         let player_id = mapped(players, account.player_id)?;
         let current = super::credit::load_account(tx, player_id)?;
-        for (field, before, after) in [
-            (
-                "credit_limit_cents",
-                current.credit_limit_cents,
-                account.credit_limit_cents,
-            ),
-            (
-                "cash_buyins_paid",
-                Some(current.cash_buyins_paid),
-                Some(account.cash_buyins_paid),
-            ),
-        ] {
-            if before != after {
-                report.credit_changes.push(json!({"player":names[&account.player_id],"field":field,"before":before,"after":after}));
-            }
+        if current.credit_limit_cents != account.credit_limit_cents {
+            report.credit_changes.push(json!({
+                "player": names[&account.player_id],
+                "field": "credit_limit_cents",
+                "before": current.credit_limit_cents,
+                "after": account.credit_limit_cents,
+            }));
         }
-        if !replace {
-            continue;
+        if replace {
+            super::credit::save_account(tx, player_id, account.credit_limit_cents)?;
         }
-        super::credit::save_account(
-            tx,
-            player_id,
-            account.credit_limit_cents,
-            account.cash_buyins_paid,
-        )?;
     }
     Ok(())
 }

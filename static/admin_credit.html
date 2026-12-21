@@ -13,6 +13,7 @@
 <title>Credit — Poker Clock</title>
 <link rel="stylesheet" href="/static/app.css">
 <style>
+[hidden] { display: none !important; }
 @media (max-width: 860px) {
   .credit-table th:nth-child(4), .credit-table td:nth-child(4),
   .credit-table th:nth-child(5), .credit-table td:nth-child(5) { display: none; }
@@ -67,11 +68,11 @@
       <button onclick="copyStatement()">Copy statement</button>
       <a class="btn" id="statement-mail" hidden>Email statement</a>
     </div>
+    <p id="statement-status" role="status" class="muted"></p>
+    <textarea id="statement-text" aria-label="Statement to copy" readonly hidden rows="10" style="width:100%"></textarea>
     <div class="form-grid" style="margin-top:1rem">
       <div class="field"><label for="acct-limit">Credit limit (blank = host default)</label>
         <input id="acct-limit" type="number" step="0.01" min="0"></div>
-      <div class="field"><label for="acct-cash">Cash buy-ins paid</label>
-        <input id="acct-cash" type="number" step="1" min="0"></div>
     </div>
     <button onclick="saveAccount()">Save account settings</button>
     <h2>Import an existing statement</h2>
@@ -99,8 +100,6 @@
         <input id="set-grace" type="number" min="0"></div>
       <div class="field"><label for="set-rate">Interest (% per year, 0 = off)</label>
         <input id="set-rate" type="number" step="0.01" min="0"></div>
-      <div class="field"><label for="set-cash">Cash buy-ins before credit</label>
-        <input id="set-cash" type="number" min="0"></div>
       <div class="field"><label for="set-default-limit">Default credit limit (blank = none)</label>
         <input id="set-default-limit" type="number" step="0.01" min="0"></div>
       <div class="field"><label for="set-limit-mode">Over-limit borrows</label>
@@ -172,7 +171,6 @@ function fillSettings() {
   el("set-recent").value = settings.statement_recent_count;
   el("set-grace").value = settings.grace_days;
   el("set-rate").value = settings.interest_rate_bps / 100;
-  el("set-cash").value = settings.cash_buyins_required;
   el("set-default-limit").value = settings.default_credit_limit_cents == null
     ? "" : centsToDollars(settings.default_credit_limit_cents);
   el("set-limit-mode").value = settings.credit_limit_mode;
@@ -190,7 +188,6 @@ async function saveSettings() {
       statement_recent_count: parseInt(el("set-recent").value) || 17,
       grace_days: parseInt(el("set-grace").value) || 0,
       interest_rate_bps: Math.round((parseFloat(el("set-rate").value) || 0) * 100),
-      cash_buyins_required: parseInt(el("set-cash").value) || 0,
       same_night_reminder: el("set-same-night").checked,
       default_credit_limit_cents: limit === "" ? null : dollarsToCents(limit),
       credit_limit_mode: el("set-limit-mode").value,
@@ -202,7 +199,10 @@ async function saveSettings() {
 
 async function selectPlayer(playerId, keepScroll) {
   selected = playerId;
-  const d = await api("/api/credit/players/" + playerId);
+  el("detail-card").hidden = true;
+  const offset = tz();
+  const d = await api(`/api/credit/players/${playerId}?tz_offset_minutes=${offset}`).catch(fail);
+  if (!d || selected !== playerId) return;
   settings = d.settings;
   el("detail-card").hidden = false;
   el("detail-title").textContent = d.name;
@@ -214,19 +214,20 @@ async function selectPlayer(playerId, keepScroll) {
       ? ` · accrued interest ${fmt(d.accrued_interest_cents)}` : "");
   el("post-interest").hidden = !(d.accrued_interest_cents > 0);
   el("statement-download").href =
-    `/api/credit/players/${playerId}/statement.txt?tz_offset_minutes=${tz()}`;
+    `/api/credit/players/${playerId}/statement.txt?tz_offset_minutes=${offset}`;
+  el("statement-status").textContent = "";
+  el("statement-text").hidden = true;
+  el("statement-text").value = d.statement;
   const mail = el("statement-mail");
   mail.hidden = !d.email;
-  if (d.email) mail.onclick = async (ev) => {
-    ev.preventDefault();
-    const text = await statementText();
-    location.href = "mailto:" + encodeURIComponent(d.email) +
-      "?subject=" + encodeURIComponent("Credit statement") +
-      "&body=" + encodeURIComponent(text);
-  };
+  mail.removeAttribute("href");
+  if (d.email) {
+    const recipient = encodeURIComponent(d.email.trim()).replace("%40", "@");
+    mail.href = "mailto:" + recipient + "?subject=Credit%20statement&body=" +
+      encodeURIComponent(d.statement.replace(/\r?\n/g, "\r\n"));
+  }
   el("acct-limit").value = d.credit_limit_cents == null
     ? "" : centsToDollars(d.credit_limit_cents);
-  el("acct-cash").value = d.cash_buyins_paid;
   const voided = new Set(d.transactions.map(t => t.reverses_id));
   el("history").innerHTML = d.transactions.length === 0
     ? "No transactions yet."
@@ -297,25 +298,35 @@ async function saveAccount() {
     const limit = el("acct-limit").value.trim();
     await put(`/api/credit/players/${selected}/account`, {
       credit_limit_cents: limit === "" ? null : dollarsToCents(limit),
-      cash_buyins_paid: parseInt(el("acct-cash").value) || 0,
     });
     await load();
   } catch (e) { fail(e); }
 }
 
-async function statementText() {
-  const res = await fetch(
-    `/api/credit/players/${selected}/statement.txt?tz_offset_minutes=${tz()}`);
-  if (!res.ok) throw new Error("Could not load statement");
-  return res.text();
-}
-
 async function copyStatement() {
-  try {
-    await navigator.clipboard.writeText(await statementText());
-    el("error").textContent = "";
-    alert("Statement copied.");
-  } catch (e) { fail(e); }
+  const field = el("statement-text");
+  const status = el("statement-status");
+  const text = field.value;
+  const player = selected;
+  let copied = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch { /* Browser permission denied. Try selection below. */ }
+  }
+  if (selected !== player || field.value !== text) return;
+  if (!copied) {
+    // LAN HTTP has no Clipboard API. Keep the selection for manual copy
+    // if the browser also blocks the legacy copy command.
+    field.hidden = false;
+    field.focus();
+    field.select();
+    try { copied = document.execCommand("copy"); } catch { /* manual copy */ }
+  }
+  field.hidden = copied;
+  status.textContent = copied ? "Statement copied." :
+    "Automatic copy is unavailable. Use Copy on the selected text below.";
 }
 
 async function importStatement() {

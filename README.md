@@ -112,7 +112,7 @@ reference, chapter by chapter. The same manual is built into the app at `/help` 
   by an immutable transaction ledger (deposited / withdrew / borrowed /
   paid back / interest / adjustment; corrections are offsetting entries,
   never deletions). Configurable policy: host name and currency symbol
-  for statements, cash buy-ins required before credit (warning),
+  for statements,
   same-night repayment reminder, grace period (default 21 days) after
   which debts flag overdue, optional annual interest rate (off by
   default; simple interest on unpaid principal past the grace period,
@@ -941,7 +941,7 @@ GET    /api/features                   optional-module switches {credit}
 GET    /api/credit                     admin credit overview + policy (404 unless --credit)
 PUT    /api/credit/settings            admin credit policy
 GET    /api/credit/players/:id         admin account + history
-PUT    /api/credit/players/:id/account admin limit / cash buy-ins
+PUT    /api/credit/players/:id/account admin credit limit
 POST   /api/credit/players/:id/transactions  {kind, amount_cents, note?,
                                         created_at?, tournament_id?, confirm?}
 POST   /api/credit/players/:id/transactions/:txn/void  offsetting entry

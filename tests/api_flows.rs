@@ -1153,14 +1153,8 @@ fn credit_ledger_end_to_end() {
     let (status, _) = txn(ann, json!({"kind": "withdrawal", "amount_cents": 40001}));
     assert_eq!(status, 400, "withdrawal beyond deposit refused");
 
-    // Cash-buy-ins-first policy warns, then confirms.
+    // A first borrow needs no buy-in history or confirmation.
     let (status, v) = txn(ben, json!({"kind": "borrow", "amount_cents": 20000}));
-    assert_eq!(status, 409, "{v}");
-    assert_eq!(v["requires_confirmation"], true);
-    let (status, v) = txn(
-        ben,
-        json!({"kind": "borrow", "amount_cents": 20000, "confirm": true}),
-    );
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["balance_cents"], -20000);
     assert_eq!(v["status"], "owes_host");
@@ -1170,7 +1164,7 @@ fn credit_ledger_end_to_end() {
     let (status, _) = server.json(
         "PUT",
         &format!("/api/credit/players/{ben}/account"),
-        Some(json!({"credit_limit_cents": 25000, "cash_buyins_paid": 1})),
+        Some(json!({"credit_limit_cents": 25000})),
     );
     assert_eq!(status, 200);
     let (status, v) = txn(ben, json!({"kind": "borrow", "amount_cents": 10000}));
@@ -1244,6 +1238,8 @@ fn credit_ledger_end_to_end() {
         "{headers:?}"
     );
     let text = String::from_utf8(body).unwrap();
+    let detail = server.get(&format!("/api/credit/players/{dan}?tz_offset_minutes=0"));
+    assert_eq!(detail["statement"], text);
     assert!(text.contains("owed to Host"), "{text}");
     assert!(text.contains("Borrowed"), "{text}");
     assert!(text.contains("Please arrange payment"), "{text}");
@@ -2683,7 +2679,7 @@ fn credit_hostile_inputs_and_policy_edges() {
     let (status, _) = server.json(
         "PUT",
         &format!("/api/credit/players/{ben}/account"),
-        Some(json!({"credit_limit_cents": 10000, "cash_buyins_paid": 1})),
+        Some(json!({"credit_limit_cents": 10000})),
     );
     assert_eq!(status, 200);
     let (status, _) = server.json(
@@ -2877,7 +2873,7 @@ fn credit_backdating_and_reversal_guards() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let policy = json!({"credit_limit_mode":"block","default_credit_limit_cents":0,"cash_buyins_required":0,"interest_rate_bps":3650,"grace_days":0});
+    let policy = json!({"credit_limit_mode":"block","default_credit_limit_cents":0,"interest_rate_bps":3650,"grace_days":0});
     assert_eq!(s.json("PUT", "/api/credit/settings", Some(policy)).0, 200);
     let tx = "/api/credit/players/1/transactions";
     s.post(
@@ -2943,12 +2939,15 @@ fn roster_then_full_import_repairs_links_and_requires_policy_consent() {
         from.json(
             "PUT",
             "/api/credit/players/1/account",
-            Some(json!({"cash_buyins_paid":3}))
+            Some(json!({"credit_limit_cents":5000}))
         )
         .0,
         200
     );
-    let players = from.get("/api/data/export?scope=players");
+    let mut players = from.get("/api/data/export?scope=players");
+    assert!(!players.to_string().contains("cash_buyins"));
+    players["credit"]["accounts"][0]["cash_buyins_paid"] = json!(3);
+    players["credit"]["settings"]["cash_buyins_required"] = json!(1);
     let all = from.get("/api/data/export?scope=all");
     let dest = Server::start_credit(None);
     let account = "/api/credit/players/1";
@@ -2967,7 +2966,7 @@ fn roster_then_full_import_repairs_links_and_requires_policy_consent() {
     dest.post(apply, players.clone());
     let d = dest.get(account);
     assert_eq!(d["settings"]["credit_limit_mode"], "block");
-    assert_eq!(d["cash_buyins_paid"], 0);
+    assert!(d["credit_limit_cents"].is_null());
     assert!(d["transactions"][0]["tournament_id"].is_null());
     assert_eq!(dest.post(apply, all.clone())["credit_links"], 1);
     assert_eq!(dest.post(apply, all)["credit_links"], 0);
@@ -2978,7 +2977,7 @@ fn roster_then_full_import_repairs_links_and_requires_policy_consent() {
     let d = dest.get(account);
     assert_eq!(d["balance_cents"], 1234);
     assert_eq!(d["transactions"][0]["tournament_id"], 1);
-    assert_eq!(d["cash_buyins_paid"], 3);
+    assert_eq!(d["credit_limit_cents"], 5000);
     assert_eq!(d["settings"]["credit_limit_mode"], "warn");
 }
 

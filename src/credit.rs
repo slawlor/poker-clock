@@ -55,8 +55,9 @@ pub struct CreditSettings {
     pub grace_days: i64,
     /// Annual interest rate in basis points (100 = 1%/year). 0 = off.
     pub interest_rate_bps: i64,
-    /// Cash buy-ins a player should pay before borrowing (warning only).
-    pub cash_buyins_required: i64,
+    // Accept old databases and exports without carrying this policy forward.
+    #[serde(rename = "cash_buyins_required", skip_serializing)]
+    _legacy_cash_count: Option<i64>,
     /// Remind borrowers to repay the same night at cash-out.
     pub same_night_reminder: bool,
     /// Host-wide default credit limit (maximum debt) in cents;
@@ -77,7 +78,7 @@ impl Default for CreditSettings {
             statement_recent_count: 17,
             grace_days: 21,
             interest_rate_bps: 0,
-            cash_buyins_required: 1,
+            _legacy_cash_count: None,
             same_night_reminder: true,
             default_credit_limit_cents: None,
             credit_limit_mode: "warn".into(),
@@ -126,9 +127,6 @@ impl CreditSettings {
         }
         if !(0..=100_000).contains(&self.interest_rate_bps) {
             return Err("Interest rate must be between 0% and 1000% per year".into());
-        }
-        if !(0..=1000).contains(&self.cash_buyins_required) {
-            return Err("Cash buy-ins required must be between 0 and 1000".into());
         }
         if let Some(limit) = self.default_credit_limit_cents {
             if !(0..=limits::MAX_AMOUNT_CENTS).contains(&limit) {
