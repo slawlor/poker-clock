@@ -689,8 +689,10 @@ jobs:
           vouched = {}
           for frag in pathlib.Path("fragments").rglob("SHA256SUMS-*.txt"):
               for line in frag.read_text().splitlines():
-                  digest, _, name = line.partition("  ")
-                  name = name.strip().lstrip("*")
+                  # Windows sha256sum uses a binary marker (" *file").
+                  # Unix tools normally use a space instead ("  file").
+                  digest, name = line.split(maxsplit=1)
+                  name = name.removeprefix("*")
                   if name in vouched:
                       sys.exit(f"{name} vouched for by two fragments")
                   vouched[name] = digest.strip()
