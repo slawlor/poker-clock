@@ -135,7 +135,7 @@ data**, pick **What to include**, then **Download JSON**:
 
 | Choice | Scope | Contents |
 | --- | --- | --- |
-| All data | `all` | Everything for the enabled modules: players, seasons, templates, tournaments with full history, club logo, custom sound library, and — with the credit module enabled — credit settings, accounts and transactions. A disabled module's data is omitted |
+| All data | `all` | Everything for the enabled modules: players, seasons, templates, tournaments with full history, club logo, custom sound library, cash-game sessions (seats and ledger entries), and — with the credit module enabled — credit settings, accounts and transactions. A disabled module's data is omitted |
 | Players, including inactive players | `players` | The roster (plus credit data when the module is enabled). Tournament history travels with tournament records, not here |
 | Tournament templates | `profiles` | All templates, or pick one |
 | Season settings | `seasons` | All seasons' settings, or pick one. Settings only — for standings, export a season with its tournaments |
@@ -200,7 +200,7 @@ How records are matched:
   Resume from the control room when you are ready. See
   [Running the clock](06-running-the-clock.md).
 - **Disabled modules' data is skipped.** Importing a file that
-  carries a disabled module's data (tournaments, seasons, credit)
+  carries a disabled module's data (tournaments, seasons, cash, credit)
   skips those sections — the import report names them — and
   imports everything else. Re-enable the module and import again
   to pick them up. Exports likewise omit disabled modules' data,

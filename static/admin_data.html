@@ -81,7 +81,7 @@
 const el = id => document.getElementById(id);
 el("nav").innerHTML = nav("Data");
 const descriptions = {
-  all:"All players and every enabled module's data: seasons, templates and tournaments (entries, payouts, points, knockouts, seats, check-ins, waitlists), the club logo, the custom sound library and, when enabled, the host credit ledger and policy. Disabled modules' data is omitted.",
+  all:"All players and every enabled module's data: seasons, templates and tournaments (entries, payouts, points, knockouts, seats, check-ins, waitlists), the club logo, the custom sound library, cash-game sessions and, when enabled, the host credit ledger and policy. Disabled modules' data is omitted.",
   players:"Roster details and, when enabled, the host credit ledger and policy. Tournament history travels with tournament records.",
   profiles:"Reusable templates with blind schedules, breaks, buy-ins, payouts, chip colours, display settings and any custom sounds they assign.",
   seasons:"Season dates, scoring rules and best-result limits. For standings, export a season with tournament records.",
@@ -150,7 +150,7 @@ function resetPreview() {
 }
 el("file").onchange = resetPreview;
 function showReport(report, {apply, copy, replace}) {
-  const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds",credit_transactions:"Credit transactions"};
+  const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds",credit_transactions:"Credit transactions",cash_sessions:"Cash sessions",cash_entries:"Cash entries"};
   const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
   const importable = added || report.branding || report.credit_links;
   el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>

@@ -13,7 +13,8 @@ test("import preview distinguishes policy consent from historical payout confirm
   const counts = {added:0, matched:0};
   const report = {
     players:counts, profiles:counts, seasons:counts, tournaments:counts,
-    sounds:counts, credit_transactions:counts, skipped:[], conflicts:[],
+    sounds:counts, credit_transactions:counts, cash_sessions:counts,
+    cash_entries:counts, skipped:[], conflicts:[],
     credit_links:0, credit_warnings:[], legacy_bounties:[],
     credit_changes:[{field:"credit_limit_mode", before:"block", after:"warn"}]
   };

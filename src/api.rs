@@ -3,6 +3,7 @@
 //! (see auth.rs); handlers here assume the caller is authorized.
 
 pub mod branding;
+pub mod cash;
 pub mod credit;
 mod desk;
 pub mod sounds;
@@ -64,6 +65,22 @@ fn internal(e: anyhow::Error) -> ApiError {
     }
     tracing::error!("internal error: {e:#}");
     ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+}
+
+/// 409 body for a mutation that needs the host's explicit
+/// confirmation (credit-limit warnings, cash buy-in range and
+/// unbalanced close). The UI shows the warnings and retries with
+/// `confirm: true`.
+pub(crate) fn warning_response(warnings: Vec<String>) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": warnings.join(" "),
+            "warnings": warnings,
+            "requires_confirmation": true,
+        })),
+    )
+        .into_response()
 }
 
 fn check_len(value: &str, max: usize, what: &str) -> Result<(), ApiError> {

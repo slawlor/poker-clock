@@ -32,6 +32,89 @@ struct Archive {
     /// Absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credit: Option<CreditExport>,
+    /// Cash-game sessions with their seats and ledger entries.
+    /// Included in "all" exports only when the cash module is
+    /// enabled (--cash, on by default); omitted entirely
+    /// otherwise, and skipped on import while disabled. Absent in
+    /// older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cash: Option<CashExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CashExport {
+    sessions: Vec<CashSessionExport>,
+    seats: Vec<CashSeatExport>,
+    entries: Vec<CashEntryExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CashSessionExport {
+    id: i64,
+    name: String,
+    #[serde(default)]
+    stakes_label: String,
+    #[serde(default)]
+    small_blind_cents: i64,
+    #[serde(default)]
+    big_blind_cents: i64,
+    #[serde(default)]
+    min_buyin_cents: i64,
+    #[serde(default)]
+    max_buyin_cents: i64,
+    #[serde(default = "default_cash_seats")]
+    seats: i64,
+    status: String,
+    #[serde(default)]
+    tournament_id: Option<i64>,
+    opened_at: i64,
+    #[serde(default)]
+    closed_at: Option<i64>,
+    #[serde(default)]
+    counted_chips_cents: Option<i64>,
+    #[serde(default)]
+    close_discrepancy_cents: Option<i64>,
+    #[serde(default)]
+    notes: String,
+}
+
+fn default_cash_seats() -> i64 {
+    9
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CashSeatExport {
+    id: i64,
+    session_id: i64,
+    player_id: i64,
+    #[serde(default)]
+    seat_no: Option<i64>,
+    #[serde(default)]
+    waitlist_pos: Option<i64>,
+    status: String,
+    joined_at: i64,
+    #[serde(default)]
+    left_at: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CashEntryExport {
+    id: i64,
+    session_id: i64,
+    player_id: i64,
+    kind: String,
+    amount_cents: i64,
+    #[serde(default)]
+    chips: Option<i64>,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    voided_at: Option<i64>,
+    created_at: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,6 +284,7 @@ fn archive_snapshot(
         branding: None,
         sounds: vec![],
         credit: None,
+        cash: None,
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -363,6 +447,62 @@ fn archive_snapshot(
             settings: super::credit::load_settings(conn)?,
             accounts,
             transactions,
+        });
+    }
+    if modules.cash && scope == "all" {
+        let exported_tournaments: HashSet<i64> =
+            data.tournaments.iter().map(|e| e.tournament.id).collect();
+        data.cash = Some(CashExport {
+            sessions: super::cash::load_sessions(conn)?
+                .into_iter()
+                .map(|s| CashSessionExport {
+                    id: s.id,
+                    name: s.name,
+                    stakes_label: s.stakes_label,
+                    small_blind_cents: s.small_blind_cents,
+                    big_blind_cents: s.big_blind_cents,
+                    min_buyin_cents: s.min_buyin_cents,
+                    max_buyin_cents: s.max_buyin_cents,
+                    seats: s.seats,
+                    status: s.status,
+                    // Only reference tournaments that travel in the file.
+                    tournament_id: s
+                        .tournament_id
+                        .filter(|id| exported_tournaments.contains(id)),
+                    opened_at: s.opened_at,
+                    closed_at: s.closed_at,
+                    counted_chips_cents: s.counted_chips_cents,
+                    close_discrepancy_cents: s.close_discrepancy_cents,
+                    notes: s.notes,
+                })
+                .collect(),
+            seats: super::cash::load_all_seats(conn)?
+                .into_iter()
+                .map(|s| CashSeatExport {
+                    id: s.id,
+                    session_id: s.session_id,
+                    player_id: s.player_id,
+                    seat_no: s.seat_no,
+                    waitlist_pos: s.waitlist_pos,
+                    status: s.status,
+                    joined_at: s.joined_at,
+                    left_at: s.left_at,
+                })
+                .collect(),
+            entries: super::cash::load_all_entries(conn)?
+                .into_iter()
+                .map(|e| CashEntryExport {
+                    id: e.id,
+                    session_id: e.session_id,
+                    player_id: e.player_id,
+                    kind: e.kind,
+                    amount_cents: e.amount_cents,
+                    chips: e.chips,
+                    note: e.note,
+                    voided_at: e.voided_at,
+                    created_at: e.created_at,
+                })
+                .collect(),
         });
     }
     Ok(Snapshot { data, logo, sounds })
@@ -669,6 +809,9 @@ struct Report {
     tournaments: Counts,
     sounds: Counts,
     credit_transactions: Counts,
+    cash_sessions: Counts,
+    cash_seats: Counts,
+    cash_entries: Counts,
     credit_changes: Vec<Value>,
     credit_links: usize,
     credit_warnings: Vec<String>,
@@ -735,6 +878,7 @@ fn validate_archive(
         && data.branding.is_none()
         && data.sounds.is_empty()
         && data.credit.is_none()
+        && data.cash.is_none()
     {
         return Err(bad("The file contains no records"));
     }
@@ -890,6 +1034,120 @@ fn validate_archive(
                     return Err(bad("Invalid credit transaction in file"));
                 }
                 check_len(&txn.note, limits::MAX_NOTES_CHARS, "Credit note")?;
+            }
+        }
+    }
+    // Cash data is validated (and later applied) only while the
+    // cash module is enabled; while disabled it is skipped
+    // wholesale, like credit. Imported rows must satisfy the same
+    // invariants the live API maintains: sign agrees with kind,
+    // references resolve inside the file, one active seat row per
+    // player per session, no two seated players in one seat.
+    if modules.cash {
+        if let Some(cash) = &data.cash {
+            if cash.sessions.len() > limits::MAX_CASH_SESSIONS
+                || cash.seats.len() > limits::MAX_CASH_SEAT_ROWS
+                || cash.entries.len() > limits::MAX_CASH_ENTRIES
+            {
+                return Err(bad("The file contains too many cash records"));
+            }
+            let mut session_ids = HashSet::new();
+            let mut session_seats = std::collections::HashMap::new();
+            for session in &cash.sessions {
+                let amounts_ok = [
+                    session.small_blind_cents,
+                    session.big_blind_cents,
+                    session.min_buyin_cents,
+                    session.max_buyin_cents,
+                ]
+                .iter()
+                .all(|v| (0..=limits::MAX_AMOUNT_CENTS).contains(v));
+                if session.id <= 0
+                    || !session_ids.insert(session.id)
+                    || session.name.trim().is_empty()
+                    || !amounts_ok
+                    || (session.min_buyin_cents > 0
+                        && session.max_buyin_cents > 0
+                        && session.min_buyin_cents > session.max_buyin_cents)
+                    || !(2..=limits::MAX_CASH_SEATS).contains(&session.seats)
+                    || !matches!(session.status.as_str(), "open" | "closed")
+                    || !limits::timestamp_ok(session.opened_at)
+                    || session.closed_at.is_some_and(|t| !limits::timestamp_ok(t))
+                    || session
+                        .counted_chips_cents
+                        .is_some_and(|v| !(0..=limits::MAX_AMOUNT_CENTS).contains(&v))
+                    || session.close_discrepancy_cents.is_some_and(|v| {
+                        !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS).contains(&v)
+                    })
+                    || session
+                        .tournament_id
+                        .is_some_and(|id| !tournament_ids.contains(&id))
+                {
+                    return Err(bad("Invalid cash session in file"));
+                }
+                check_len(&session.name, limits::MAX_NAME_CHARS, "Cash session name")?;
+                check_len(
+                    &session.stakes_label,
+                    limits::MAX_GAME_CHARS,
+                    "Stakes label",
+                )?;
+                check_len(
+                    &session.notes,
+                    limits::MAX_NOTES_CHARS,
+                    "Cash session notes",
+                )?;
+                session_seats.insert(session.id, session.seats);
+            }
+            let mut seat_ids = HashSet::new();
+            let mut active_players = HashSet::new();
+            let mut taken_seats = HashSet::new();
+            for seat in &cash.seats {
+                let table_seats = session_seats.get(&seat.session_id).copied();
+                if seat.id <= 0
+                    || !seat_ids.insert(seat.id)
+                    || table_seats.is_none()
+                    || !player_ids.contains(&seat.player_id)
+                    || !matches!(seat.status.as_str(), "seated" | "waitlist" | "left")
+                    || !limits::timestamp_ok(seat.joined_at)
+                    || seat.left_at.is_some_and(|t| !limits::timestamp_ok(t))
+                    || seat
+                        .seat_no
+                        .is_some_and(|n| !(1..=table_seats.unwrap_or(0)).contains(&n))
+                    || seat
+                        .waitlist_pos
+                        .is_some_and(|n| !(1..=limits::MAX_CASH_SEAT_ROWS as i64).contains(&n))
+                    || (seat.status == "seated" && seat.seat_no.is_none())
+                    || (seat.status == "waitlist" && seat.waitlist_pos.is_none())
+                {
+                    return Err(bad("Invalid cash seat in file"));
+                }
+                if seat.status != "left"
+                    && !active_players.insert((seat.session_id, seat.player_id))
+                {
+                    return Err(bad("Duplicate active cash seat in file"));
+                }
+                if seat.status == "seated" && !taken_seats.insert((seat.session_id, seat.seat_no)) {
+                    return Err(bad("Duplicate cash seat number in file"));
+                }
+            }
+            let mut entry_ids = HashSet::new();
+            for entry in &cash.entries {
+                if entry.id <= 0
+                    || !entry_ids.insert(entry.id)
+                    || !session_ids.contains(&entry.session_id)
+                    || !player_ids.contains(&entry.player_id)
+                    || !crate::cash::sign_ok(&entry.kind, entry.amount_cents)
+                    || !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS)
+                        .contains(&entry.amount_cents)
+                    || entry
+                        .chips
+                        .is_some_and(|c| !(0..=limits::MAX_CHIPS).contains(&c))
+                    || !limits::timestamp_ok(entry.created_at)
+                    || entry.voided_at.is_some_and(|t| !limits::timestamp_ok(t))
+                {
+                    return Err(bad("Invalid cash entry in file"));
+                }
+                check_len(&entry.note, limits::MAX_NOTES_CHARS, "Cash entry note")?;
             }
         }
     }
@@ -1912,6 +2170,265 @@ fn merge_transactions(
     Ok(())
 }
 
+/// Merge cash sessions/seats/entries by content, consuming each
+/// local match once, so re-importing the same file never doubles
+/// the ledger. A seat row whose player is already active in the
+/// (matched) session, or whose seat is taken, is counted matched
+/// rather than inserted — the live invariants (one active row per
+/// player, one player per seat) win over file contents.
+#[allow(clippy::too_many_arguments)]
+fn session_key(
+    name: &str,
+    opened_at: i64,
+    stakes_label: &str,
+    small_blind_cents: i64,
+    big_blind_cents: i64,
+    min_buyin_cents: i64,
+    max_buyin_cents: i64,
+    seats: i64,
+    status: &str,
+    closed_at: Option<i64>,
+    counted_chips_cents: Option<i64>,
+    close_discrepancy_cents: Option<i64>,
+    notes: &str,
+) -> String {
+    // JSON array string: unambiguous for arbitrary names/notes,
+    // unlike a delimited join (and a 13-tuple has no Hash impl).
+    json!([
+        name,
+        opened_at,
+        stakes_label,
+        small_blind_cents,
+        big_blind_cents,
+        min_buyin_cents,
+        max_buyin_cents,
+        seats,
+        status,
+        closed_at,
+        counted_chips_cents,
+        close_discrepancy_cents,
+        notes
+    ])
+    .to_string()
+}
+
+fn merge_cash(
+    tx: &Connection,
+    cash: &CashExport,
+    players: &IdMap,
+    tournaments: &IdMap,
+    report: &mut Report,
+) -> Result<(), ApiError> {
+    use std::collections::VecDeque;
+    // Sessions: match on identity + settings content.
+    let mut local_sessions: std::collections::HashMap<_, VecDeque<i64>> =
+        std::collections::HashMap::new();
+    for local in super::cash::load_sessions(tx)? {
+        local_sessions
+            .entry(session_key(
+                &local.name,
+                local.opened_at,
+                &local.stakes_label,
+                local.small_blind_cents,
+                local.big_blind_cents,
+                local.min_buyin_cents,
+                local.max_buyin_cents,
+                local.seats,
+                &local.status,
+                local.closed_at,
+                local.counted_chips_cents,
+                local.close_discrepancy_cents,
+                &local.notes,
+            ))
+            .or_default()
+            .push_back(local.id);
+    }
+    let mut session_ids: IdMap = HashMap::new();
+    for session in &cash.sessions {
+        let key = session_key(
+            &session.name,
+            session.opened_at,
+            &session.stakes_label,
+            session.small_blind_cents,
+            session.big_blind_cents,
+            session.min_buyin_cents,
+            session.max_buyin_cents,
+            session.seats,
+            &session.status,
+            session.closed_at,
+            session.counted_chips_cents,
+            session.close_discrepancy_cents,
+            &session.notes,
+        );
+        if let Some(local_id) = local_sessions.get_mut(&key).and_then(VecDeque::pop_front) {
+            session_ids.insert(session.id, local_id);
+            report.cash_sessions.matched += 1;
+            continue;
+        }
+        let row = super::cash::CashSessionRow {
+            id: 0,
+            name: session.name.clone(),
+            stakes_label: session.stakes_label.clone(),
+            small_blind_cents: session.small_blind_cents,
+            big_blind_cents: session.big_blind_cents,
+            min_buyin_cents: session.min_buyin_cents,
+            max_buyin_cents: session.max_buyin_cents,
+            seats: session.seats,
+            status: session.status.clone(),
+            tournament_id: None,
+            opened_at: session.opened_at,
+            closed_at: session.closed_at,
+            counted_chips_cents: session.counted_chips_cents,
+            close_discrepancy_cents: session.close_discrepancy_cents,
+            notes: session.notes.clone(),
+        };
+        // An unresolved/conflicting tournament stays unlinked.
+        let tournament_id = session
+            .tournament_id
+            .and_then(|id| tournaments.get(&id).copied());
+        let id = super::cash::insert_session_row(tx, &row, tournament_id)?;
+        session_ids.insert(session.id, id);
+        report.cash_sessions.added += 1;
+    }
+
+    // Seats.
+    let local_seats = super::cash::load_all_seats(tx)?;
+    let mut seat_keys: std::collections::HashMap<_, VecDeque<i64>> =
+        std::collections::HashMap::new();
+    let mut active: HashSet<(i64, i64)> = HashSet::new();
+    let mut taken: HashSet<(i64, i64)> = HashSet::new();
+    for local in &local_seats {
+        seat_keys
+            .entry((
+                local.session_id,
+                local.player_id,
+                local.seat_no,
+                local.waitlist_pos,
+                local.status.clone(),
+                local.joined_at,
+                local.left_at,
+            ))
+            .or_default()
+            .push_back(local.id);
+        if local.status != "left" {
+            active.insert((local.session_id, local.player_id));
+        }
+        if local.status == "seated" {
+            if let Some(seat_no) = local.seat_no {
+                taken.insert((local.session_id, seat_no));
+            }
+        }
+    }
+    for seat in &cash.seats {
+        let session_id = mapped(&session_ids, seat.session_id)?;
+        let player_id = mapped(players, seat.player_id)?;
+        let key = (
+            session_id,
+            player_id,
+            seat.seat_no,
+            seat.waitlist_pos,
+            seat.status.clone(),
+            seat.joined_at,
+            seat.left_at,
+        );
+        if seat_keys
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front)
+            .is_some()
+        {
+            report.cash_seats.matched += 1;
+            continue;
+        }
+        if seat.status != "left" && active.contains(&(session_id, player_id)) {
+            report.cash_seats.matched += 1;
+            continue;
+        }
+        if seat.status == "seated"
+            && seat
+                .seat_no
+                .is_some_and(|n| taken.contains(&(session_id, n)))
+        {
+            report.cash_seats.matched += 1;
+            continue;
+        }
+        let row = super::cash::CashSeatRow {
+            id: 0,
+            session_id,
+            player_id,
+            seat_no: seat.seat_no,
+            waitlist_pos: seat.waitlist_pos,
+            status: seat.status.clone(),
+            joined_at: seat.joined_at,
+            left_at: seat.left_at,
+        };
+        super::cash::insert_seat_row(tx, &row, session_id, player_id)?;
+        if seat.status != "left" {
+            active.insert((session_id, player_id));
+        }
+        if seat.status == "seated" {
+            if let Some(seat_no) = seat.seat_no {
+                taken.insert((session_id, seat_no));
+            }
+        }
+        report.cash_seats.added += 1;
+    }
+
+    // Entries.
+    let mut entry_keys: std::collections::HashMap<_, VecDeque<i64>> =
+        std::collections::HashMap::new();
+    for local in super::cash::load_all_entries(tx)? {
+        entry_keys
+            .entry((
+                local.session_id,
+                local.player_id,
+                local.kind.clone(),
+                local.amount_cents,
+                local.chips,
+                local.note.clone(),
+                local.voided_at,
+                local.created_at,
+            ))
+            .or_default()
+            .push_back(local.id);
+    }
+    for entry in &cash.entries {
+        let session_id = mapped(&session_ids, entry.session_id)?;
+        let player_id = mapped(players, entry.player_id)?;
+        let key = (
+            session_id,
+            player_id,
+            entry.kind.clone(),
+            entry.amount_cents,
+            entry.chips,
+            entry.note.clone(),
+            entry.voided_at,
+            entry.created_at,
+        );
+        if entry_keys
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front)
+            .is_some()
+        {
+            report.cash_entries.matched += 1;
+            continue;
+        }
+        let row = super::cash::CashEntryRow {
+            id: 0,
+            session_id,
+            player_id,
+            kind: entry.kind.clone(),
+            amount_cents: entry.amount_cents,
+            chips: entry.chips,
+            note: entry.note.clone(),
+            voided_at: entry.voided_at,
+            created_at: entry.created_at,
+        };
+        super::cash::insert_entry_row(tx, &row, session_id, player_id)?;
+        report.cash_entries.added += 1;
+    }
+    Ok(())
+}
+
 /// Merge/insert an already-validated archive in one transaction
 /// (preview runs the same merge against a scratch copy; see
 /// `preview_scratch`).
@@ -2058,6 +2575,13 @@ fn import_validated(
             )?;
         } else {
             report.skipped.push("Host credit ledger (credit module disabled; restart with --credit or CREDIT_ENABLED=1 and import again to include it)".into());
+        }
+    }
+    if let Some(cash) = &data.cash {
+        if modules.cash {
+            merge_cash(&tx, cash, &players, &tournaments, &mut report)?;
+        } else {
+            report.skipped.push("Cash-game sessions (cash module disabled; restart with --cash or CASH_ENABLED=1 and import again to include them)".into());
         }
     }
     if let Some((bytes, content_type)) = &branding {
@@ -2842,6 +3366,7 @@ mod tests {
             tournaments: vec![],
             branding: None,
             sounds: vec![],
+            cash: None,
             credit: Some(CreditExport {
                 settings: crate::credit::CreditSettings::default(),
                 accounts: vec![],

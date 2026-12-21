@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Cash games — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+[hidden] { display: none !important; }
+tr.voided td { text-decoration: line-through; color: var(--muted); }
+</style>
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Cash games</h1>
+  <p class="muted">Open cash sessions: seats and a waitlist, buy-ins,
+    top-ups and cash-outs on one ledger, with a balancing chip count
+    before you close. Entries can be edited or voided (never deleted),
+    and every total recomputes from the ledger. Admin-only — nothing
+    here shows on the clock or public pages.</p>
+  <p class="error" id="error"></p>
+
+  <section class="card">
+    <h2 style="margin-top:0">Sessions</h2>
+    <div id="sessions" class="muted" style="overflow:auto">Loading…</div>
+    <h2>New session</h2>
+    <div class="form-grid">
+      <div class="field"><label for="new-name">Name</label>
+        <input id="new-name" maxlength="200" placeholder="Friday cash game"></div>
+      <div class="field"><label for="new-stakes">Stakes label</label>
+        <input id="new-stakes" maxlength="50" placeholder="1/2 NLHE"></div>
+      <div class="field"><label for="new-sb">Small blind ($)</label>
+        <input id="new-sb" type="number" step="0.01" min="0" placeholder="1.00"></div>
+      <div class="field"><label for="new-bb">Big blind ($)</label>
+        <input id="new-bb" type="number" step="0.01" min="0" placeholder="2.00"></div>
+      <div class="field"><label for="new-min">Min buy-in ($, blank = none)</label>
+        <input id="new-min" type="number" step="0.01" min="0" placeholder="50"></div>
+      <div class="field"><label for="new-max">Max buy-in ($, blank = none)</label>
+        <input id="new-max" type="number" step="0.01" min="0" placeholder="300"></div>
+      <div class="field"><label for="new-seats">Seats</label>
+        <input id="new-seats" type="number" min="2" max="20" value="9"></div>
+      <div class="field"><label for="new-notes">Notes (optional)</label>
+        <input id="new-notes" maxlength="500"></div>
+    </div>
+    <button class="primary" onclick="createSession()">Open session</button>
+  </section>
+
+  <section class="card" id="detail-card" hidden>
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0" id="detail-title">Session</h2>
+      <span class="row">
+        <button id="close-btn" onclick="closeSession()">Close session</button>
+        <button id="reopen-btn" onclick="reopenSession()" hidden>Reopen</button>
+        <button id="delete-btn" class="danger" onclick="deleteSession()">Delete</button>
+      </span>
+    </div>
+    <p id="detail-meta" class="muted"></p>
+    <div class="chips" id="detail-totals"></div>
+
+    <h2>Balancing</h2>
+    <p class="muted" id="balancing-text"></p>
+    <div class="form-grid">
+      <div class="field"><label for="counted">Chips still on table, counted value ($)</label>
+        <input id="counted" type="number" step="0.01" min="0" placeholder="0.00"></div>
+    </div>
+    <button onclick="checkBalancing()">Check count</button>
+
+    <div id="open-tools">
+      <h2>Seats</h2>
+      <div id="seats" class="muted" style="overflow:auto">—</div>
+      <h2>Waitlist</h2>
+      <div id="waitlist" class="muted" style="overflow:auto">—</div>
+      <div class="form-grid" style="margin-top:1rem">
+        <div class="field"><label for="add-player">Add player</label>
+          <select id="add-player"></select></div>
+        <div class="field"><label for="add-seat">Seat (blank = next free / waitlist)</label>
+          <input id="add-seat" type="number" min="1" max="20"></div>
+      </div>
+      <div class="check">
+        <input type="checkbox" id="add-waitlist">
+        <label for="add-waitlist">Waitlist even if a seat is free</label>
+      </div>
+      <button class="primary" onclick="addSeat()">Add</button>
+
+      <h2 id="entry-title">Record entry</h2>
+      <div class="form-grid">
+        <div class="field"><label for="entry-player">Player</label>
+          <select id="entry-player"></select></div>
+        <div class="field"><label for="entry-kind">Kind</label>
+          <select id="entry-kind">
+            <option value="buyin">Buy-in</option>
+            <option value="topup">Top-up</option>
+            <option value="cashout">Cash out (counted value)</option>
+            <option value="adjustment">Adjustment (signed, corrects net)</option>
+          </select></div>
+        <div class="field"><label for="entry-amount">Amount ($)</label>
+          <input id="entry-amount" type="number" step="0.01" placeholder="100.00"></div>
+        <div class="field"><label for="entry-chips">Chip count (optional, for cash-outs)</label>
+          <input id="entry-chips" type="number" min="0" step="1"></div>
+        <div class="field"><label for="entry-note">Note (optional)</label>
+          <input id="entry-note" maxlength="500"></div>
+      </div>
+      <div class="row">
+        <button class="primary" id="entry-save" onclick="saveEntry()">Record</button>
+        <button id="entry-cancel" onclick="cancelEdit()" hidden>Cancel edit</button>
+      </div>
+    </div>
+
+    <h2>Players</h2>
+    <div id="players" class="muted" style="overflow:auto">—</div>
+    <h2>Ledger</h2>
+    <div id="entries" class="muted" style="overflow:auto">—</div>
+
+    <h2>Session settings</h2>
+    <div class="form-grid">
+      <div class="field"><label for="edit-name">Name</label>
+        <input id="edit-name" maxlength="200"></div>
+      <div class="field"><label for="edit-stakes">Stakes label</label>
+        <input id="edit-stakes" maxlength="50"></div>
+      <div class="field"><label for="edit-sb">Small blind ($)</label>
+        <input id="edit-sb" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="edit-bb">Big blind ($)</label>
+        <input id="edit-bb" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="edit-min">Min buy-in ($, 0 = none)</label>
+        <input id="edit-min" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="edit-max">Max buy-in ($, 0 = none)</label>
+        <input id="edit-max" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="edit-seats">Seats</label>
+        <input id="edit-seats" type="number" min="2" max="20"></div>
+      <div class="field"><label for="edit-notes">Notes</label>
+        <input id="edit-notes" maxlength="500"></div>
+    </div>
+    <button onclick="saveSession()">Save settings</button>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+<script>
+document.getElementById("nav").innerHTML = nav("Cash");
+const el = id => document.getElementById(id);
+let selected = null;
+let detail = null;
+let editingEntry = null;
+let roster = [];
+
+function fail(e) { showError(el("error"), e); }
+function netClass(cents) { return cents > 0 ? "pos" : cents < 0 ? "neg" : ""; }
+function kindLabel(kind) {
+  return { buyin: "Buy-in", topup: "Top-up", cashout: "Cash out",
+           adjustment: "Adjustment" }[kind] || kind;
+}
+function whenText(secs) {
+  return secs ? new Date(secs * 1000).toLocaleString() : "—";
+}
+
+async function load() {
+  const [sessions, players] = await Promise.all([
+    api("/api/cash/sessions"), api("/api/players"),
+  ]);
+  roster = players.players;
+  el("sessions").innerHTML = sessions.sessions.length === 0
+    ? "No cash sessions yet. Open one below."
+    : `<table><tr><th>Session</th><th>Status</th><th class="num">Seated</th>
+       <th class="num">In</th><th class="num">Out</th>
+       <th class="num">On table</th><th>Opened</th><th></th></tr>` +
+      sessions.sessions.map(s => `<tr>
+        <td><b>${esc(s.name)}</b>${s.stakes_label ? ` <span class="muted">${esc(s.stakes_label)}</span>` : ""}</td>
+        <td>${esc(s.status)}</td>
+        <td class="num">${s.seated_count}/${s.seats}${s.waitlist_count ? ` (+${s.waitlist_count} waiting)` : ""}</td>
+        <td class="num">${money(s.totals.in_cents)}</td>
+        <td class="num">${money(s.totals.out_cents)}</td>
+        <td class="num">${money(s.totals.money_on_table_cents)}</td>
+        <td>${whenText(s.opened_at)}</td>
+        <td><button class="small" onclick="selectSession(${s.id})">Open</button></td>
+      </tr>`).join("") + "</table>";
+  if (selected) await selectSession(selected, true);
+}
+
+function sessionBody(prefix) {
+  const dollars = id => {
+    const v = el(prefix + id).value.trim();
+    return v === "" ? 0 : dollarsToCents(v);
+  };
+  return {
+    name: el(prefix + "name").value.trim(),
+    stakes_label: el(prefix + "stakes").value.trim(),
+    small_blind_cents: dollars("sb"),
+    big_blind_cents: dollars("bb"),
+    min_buyin_cents: dollars("min"),
+    max_buyin_cents: dollars("max"),
+    seats: parseInt(el(prefix + "seats").value) || 9,
+    notes: el(prefix + "notes").value.trim(),
+  };
+}
+
+async function createSession() {
+  el("error").textContent = "";
+  try {
+    const d = await post("/api/cash/sessions", sessionBody("new-"));
+    selected = d.id;
+    el("new-name").value = "";
+    await load();
+    el("detail-card").scrollIntoView({ behavior: "smooth" });
+  } catch (e) { fail(e); }
+}
+
+async function selectSession(id, keepScroll) {
+  selected = id;
+  const d = await api(`/api/cash/sessions/${id}`).catch(fail);
+  if (!d || selected !== id) return;
+  renderDetail(d);
+  if (!keepScroll) el("detail-card").scrollIntoView({ behavior: "smooth" });
+}
+
+function renderDetail(d) {
+  detail = d;
+  el("detail-card").hidden = false;
+  el("detail-title").textContent = d.name;
+  const blinds = d.small_blind_cents || d.big_blind_cents
+    ? `Blinds ${money(d.small_blind_cents)}/${money(d.big_blind_cents)} · ` : "";
+  const range = d.min_buyin_cents || d.max_buyin_cents
+    ? `Buy-in ${d.min_buyin_cents ? money(d.min_buyin_cents) : "—"}–${d.max_buyin_cents ? money(d.max_buyin_cents) : "—"} · ` : "";
+  el("detail-meta").textContent =
+    `${d.stakes_label ? d.stakes_label + " · " : ""}${blinds}${range}` +
+    `${d.seats} seats · ${d.status} · opened ${whenText(d.opened_at)}` +
+    (d.closed_at ? ` · closed ${whenText(d.closed_at)}` : "") +
+    (d.notes ? ` · ${d.notes}` : "");
+  el("detail-totals").innerHTML =
+    `<span class="chip">Bought in <b>${money(d.totals.in_cents)}</b></span>` +
+    `<span class="chip">Cashed out <b>${money(d.totals.out_cents)}</b></span>` +
+    `<span class="chip">Money on table <b>${money(d.totals.money_on_table_cents)}</b></span>` +
+    (d.totals.adjustment_cents
+      ? `<span class="chip">Adjustments <b>${money(d.totals.adjustment_cents)}</b></span>` : "");
+  renderBalancing(d.balancing);
+  const open = d.status === "open";
+  el("open-tools").hidden = !open;
+  el("close-btn").hidden = !open;
+  el("reopen-btn").hidden = open;
+  el("delete-btn").hidden = d.entries.length > 0;
+
+  const rollup = new Map(d.players.map(p => [p.player_id, p]));
+  el("seats").innerHTML = d.seats_list.length === 0
+    ? "Nobody seated yet."
+    : `<table><tr><th>Seat</th><th>Player</th><th class="num">In</th>
+       <th class="num">Out</th><th class="num">Net</th><th></th></tr>` +
+      d.seats_list.map(s => {
+        const p = rollup.get(s.player_id) || {};
+        return `<tr><td>${s.seat_no}</td><td><b>${esc(s.name)}</b></td>
+          <td class="num">${money(p.in_cents || 0)}</td>
+          <td class="num">${money(p.out_cents || 0)}</td>
+          <td class="num ${netClass(p.net_cents || 0)}">${money(p.net_cents || 0)}</td>
+          <td>
+            <button class="small" onclick="quickEntry(${s.player_id},'topup')">Top-up</button>
+            <button class="small" onclick="quickEntry(${s.player_id},'cashout')">Cash out</button>
+            <button class="small" onclick="removeSeat(${s.id})">Remove</button>
+          </td></tr>`;
+      }).join("") + "</table>";
+  el("waitlist").innerHTML = d.waitlist.length === 0
+    ? "Waitlist is empty."
+    : `<table><tr><th>#</th><th>Player</th><th>Waiting since</th><th></th></tr>` +
+      d.waitlist.map(s => `<tr><td>${s.waitlist_pos}</td>
+        <td><b>${esc(s.name)}</b></td><td>${whenText(s.joined_at)}</td>
+        <td><button class="small" onclick="admitSeat(${s.id})">Admit</button>
+            <button class="small" onclick="removeSeat(${s.id})">Remove</button></td>
+        </tr>`).join("") + "</table>";
+
+  const inSession = new Set(d.players
+    .filter(p => p.seat_status === "seated" || p.seat_status === "waitlist")
+    .map(p => p.player_id));
+  el("add-player").innerHTML = roster
+    .filter(p => !inSession.has(p.id))
+    .map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+  el("entry-player").innerHTML = d.players
+    .map(p => `<option value="${p.player_id}">${esc(p.name)}</option>`).join("");
+
+  el("players").innerHTML = d.players.length === 0
+    ? "No players yet."
+    : `<table><tr><th>Player</th><th>Where</th><th class="num">In</th>
+       <th class="num">Out</th><th class="num">Adj.</th>
+       <th class="num">Net</th></tr>` +
+      d.players.map(p => `<tr>
+        <td><b>${esc(p.name)}</b>${p.active ? "" : ' <span class="muted">(inactive)</span>'}</td>
+        <td>${p.seat_status === "seated" ? "Seat " + p.seat_no
+          : p.seat_status === "waitlist" ? "Waitlist #" + p.waitlist_pos
+          : p.seat_status === "left" ? "Left" : "—"}</td>
+        <td class="num">${money(p.in_cents)}</td>
+        <td class="num">${money(p.out_cents)}</td>
+        <td class="num">${money(p.adjustment_cents)}</td>
+        <td class="num ${netClass(p.net_cents)}"><b>${money(p.net_cents)}</b></td>
+      </tr>`).join("") + "</table>";
+
+  el("entries").innerHTML = d.entries.length === 0
+    ? "No entries yet."
+    : `<table><tr><th>When</th><th>Player</th><th>Kind</th>
+       <th class="num">Amount</th><th class="num">Chips</th><th>Note</th><th></th></tr>` +
+      [...d.entries].reverse().map(e => `<tr class="${e.voided_at ? "voided" : ""}">
+        <td>${whenText(e.created_at)}</td>
+        <td>${esc(e.name)}</td>
+        <td>${kindLabel(e.kind)}${e.voided_at ? " (voided)" : ""}</td>
+        <td class="num">${money(e.amount_cents)}</td>
+        <td class="num">${e.chips == null ? "—" : chips(e.chips)}</td>
+        <td>${esc(e.note)}</td>
+        <td>${open && !e.voided_at
+          ? `<button class="small" onclick="editEntry(${e.id})">Edit</button>
+             <button class="small" onclick="voidEntry(${e.id})">Void</button>` : ""}</td>
+      </tr>`).join("") + "</table>";
+
+  el("edit-name").value = d.name;
+  el("edit-stakes").value = d.stakes_label;
+  el("edit-sb").value = centsToDollars(d.small_blind_cents);
+  el("edit-bb").value = centsToDollars(d.big_blind_cents);
+  el("edit-min").value = centsToDollars(d.min_buyin_cents);
+  el("edit-max").value = centsToDollars(d.max_buyin_cents);
+  el("edit-seats").value = d.seats;
+  el("edit-notes").value = d.notes;
+}
+
+function renderBalancing(b) {
+  const expected = `Chips on the table should be worth ${money(b.expected_chips_cents)}.`;
+  if (b.discrepancy_cents == null) {
+    el("balancing-text").textContent =
+      expected + " Count the chips and check, or close once everyone has cashed out.";
+  } else if (b.balanced) {
+    el("balancing-text").innerHTML =
+      `${expected} Counted ${money(b.counted_chips_cents ?? 0)} — <b class="pos">balances</b>.`;
+  } else {
+    el("balancing-text").innerHTML =
+      `${expected} Counted ${money(b.counted_chips_cents ?? 0)} — ` +
+      `<b class="neg">${money(Math.abs(b.discrepancy_cents))} ${b.discrepancy_cents < 0 ? "short" : "over"}</b>.`;
+  }
+}
+
+async function refresh() {
+  await load();
+}
+
+async function addSeat() {
+  el("error").textContent = "";
+  try {
+    const seat = el("add-seat").value.trim();
+    await post(`/api/cash/sessions/${selected}/seats`, {
+      player_id: parseInt(el("add-player").value),
+      seat_no: seat === "" ? null : parseInt(seat),
+      waitlist: el("add-waitlist").checked,
+    });
+    el("add-seat").value = "";
+    el("add-waitlist").checked = false;
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+async function admitSeat(seatId) {
+  el("error").textContent = "";
+  try {
+    await post(`/api/cash/sessions/${selected}/seats/${seatId}/admit`, {});
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+async function removeSeat(seatId) {
+  if (!confirm("Remove this player from the session? Their ledger entries stay.")) return;
+  el("error").textContent = "";
+  try {
+    await del(`/api/cash/sessions/${selected}/seats/${seatId}`);
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+function quickEntry(playerId, kind) {
+  cancelEdit();
+  el("entry-player").value = playerId;
+  el("entry-kind").value = kind;
+  el("entry-amount").focus();
+}
+
+function editEntry(entryId) {
+  const entry = detail.entries.find(e => e.id === entryId);
+  if (!entry) return;
+  editingEntry = entryId;
+  el("entry-title").textContent = `Edit ${kindLabel(entry.kind).toLowerCase()} — ${entry.name}`;
+  el("entry-player").value = entry.player_id;
+  el("entry-player").disabled = true;
+  el("entry-kind").value = entry.kind;
+  el("entry-kind").disabled = true;
+  el("entry-amount").value = centsToDollars(entry.amount_cents);
+  el("entry-chips").value = entry.chips ?? "";
+  el("entry-note").value = entry.note;
+  el("entry-save").textContent = "Save edit";
+  el("entry-cancel").hidden = false;
+  el("entry-amount").focus();
+}
+
+function cancelEdit() {
+  editingEntry = null;
+  el("entry-title").textContent = "Record entry";
+  el("entry-player").disabled = false;
+  el("entry-kind").disabled = false;
+  el("entry-save").textContent = "Record";
+  el("entry-cancel").hidden = true;
+}
+
+async function saveEntry(confirmWarnings) {
+  el("error").textContent = "";
+  const chipsValue = el("entry-chips").value.trim();
+  const body = {
+    player_id: parseInt(el("entry-player").value),
+    kind: el("entry-kind").value,
+    amount_cents: dollarsToCents(el("entry-amount").value),
+    chips: chipsValue === "" ? null : parseInt(chipsValue),
+    note: el("entry-note").value.trim(),
+    confirm: !!confirmWarnings,
+  };
+  try {
+    if (editingEntry) {
+      await api(`/api/cash/sessions/${selected}/entries/${editingEntry}`, {
+        method: "PATCH", body: JSON.stringify(body),
+      });
+      cancelEdit();
+    } else {
+      const res = await fetch(`/api/cash/sessions/${selected}/entries`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 && data.requires_confirmation) {
+        if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
+          return saveEntry(true);
+        }
+        return;
+      }
+      if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    }
+    el("entry-amount").value = "";
+    el("entry-chips").value = "";
+    el("entry-note").value = "";
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+async function voidEntry(entryId) {
+  if (!confirm("Void this entry? It stops counting everywhere; the row stays in the ledger.")) return;
+  el("error").textContent = "";
+  try {
+    await post(`/api/cash/sessions/${selected}/entries/${entryId}/void`, {});
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+async function checkBalancing() {
+  el("error").textContent = "";
+  try {
+    const counted = dollarsToCents(el("counted").value);
+    const d = await api(`/api/cash/sessions/${selected}?counted_chips_cents=${counted}`);
+    renderBalancing(d.balancing);
+  } catch (e) { fail(e); }
+}
+
+async function closeSession(confirmWarnings) {
+  el("error").textContent = "";
+  const countedText = el("counted").value.trim();
+  const body = {
+    counted_chips_cents: countedText === "" ? null : dollarsToCents(countedText),
+    confirm: !!confirmWarnings,
+  };
+  try {
+    const res = await fetch(`/api/cash/sessions/${selected}/close`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.requires_confirmation) {
+      if (confirm(data.warnings.join("\n") + "\n\nClose anyway?")) {
+        return closeSession(true);
+      }
+      return;
+    }
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+async function reopenSession() {
+  el("error").textContent = "";
+  try {
+    await post(`/api/cash/sessions/${selected}/reopen`, {});
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+async function deleteSession() {
+  if (!confirm("Delete this session? Only possible before any money is recorded.")) return;
+  el("error").textContent = "";
+  try {
+    await del(`/api/cash/sessions/${selected}`);
+    selected = null;
+    detail = null;
+    el("detail-card").hidden = true;
+    await load();
+  } catch (e) { fail(e); }
+}
+
+async function saveSession() {
+  el("error").textContent = "";
+  try {
+    await api(`/api/cash/sessions/${selected}`, {
+      method: "PATCH", body: JSON.stringify(sessionBody("edit-")),
+    });
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+load().catch(fail);
+</script>
+</body>
+</html>
