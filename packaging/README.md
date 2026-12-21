@@ -1,12 +1,20 @@
 # Package-manager manifests
 
-The v0.6.0 manifests use the five published archives. The Windows
-manifests both use the portable zip. No MSI was published for that
-version. The external channels require separate publication by the owner.
+CI renders the `.in` templates with the SHA-256 digests from the same
+build. Download the `distribution-manifests` artifact from the successful
+**release tag** run. PR and branch runs have their own builds and hashes.
+Only use the tag run for publication.
 
-For each release, download the archives and verify them against
-`SHA256SUMS`. Verify the signature too when a Sigstore bundle is
-available. Update the URLs, versions and hashes together.
+To reproduce the manifests from a release, check out its tag, verify the
+Sigstore signature on `SHA256SUMS` as described in the README, then run
+
+```sh
+python3 .github/check-supply-chain.py --checksums SHA256SUMS
+```
+
+The output is under `target/distribution/`. Verify the published archives
+against the signed checksums before submitting to external channels.
+These submissions remain separate from the GitHub release.
 
 ## Homebrew (macOS/Linux)
 
@@ -20,27 +28,19 @@ brew tap slawlor/poker-clock
 brew install poker-clock
 ```
 
-Per release: bump `version` and the four `sha256` values in the
-tap copy (and keep this copy in step).
+Per release, replace the tap copy with the generated formula.
 
 ## winget (Windows)
 
 `winget/manifests/s/SeanLawlor/PokerClock/<version>/` — the exact
 directory layout `microsoft/winget-pkgs` expects, using the Windows archive.
 
-Per release (including the first): copy the directory to the new
-version, bump `PackageVersion` in all three files, update
-`InstallerUrl`, fill `InstallerSha256` from `SHA256SUMS`, then
-open a PR against `microsoft/winget-pkgs` adding that directory
-(or use `wingetcreate submit`). Users then:
+Validate the generated directory with WinGet and submit it to
+`microsoft/winget-pkgs` or use `wingetcreate submit`. Users then run
 
 ```powershell
 winget install SeanLawlor.PokerClock
 ```
-
-For a future native installer, use the published MSI URL and digest,
-switch from zip to WiX and remove the nested portable installer fields.
-Validate the resulting manifest with winget before submission.
 
 ## Scoop (Windows)
 

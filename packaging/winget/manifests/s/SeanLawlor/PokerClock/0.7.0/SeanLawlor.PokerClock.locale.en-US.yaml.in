@@ -1,0 +1,21 @@
+PackageIdentifier: SeanLawlor.PokerClock
+PackageVersion: 0.7.0
+PackageLocale: en-US
+Publisher: Sean Lawlor
+PublisherUrl: https://github.com/slawlor
+PackageName: Poker Clock
+PackageUrl: https://github.com/slawlor/poker-clock
+License: MIT
+LicenseUrl: https://github.com/slawlor/poker-clock/blob/main/LICENSE
+ShortDescription: Poker tournament clock with players, seasons, points, bounties, rebuys and re-entries — single Rust binary, SQLite, web UI
+Description: >-
+  A self-hosted poker tournament clock that runs on your LAN: one
+  binary, embedded web UI for concurrent clock displays and phone
+  control, players, seasons, points, bounties, rebuys and re-entries.
+Tags:
+  - poker
+  - tournament
+  - clock
+  - self-hosted
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

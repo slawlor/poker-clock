@@ -1,8 +1,8 @@
 {
     "architecture": {
         "64bit": {
-            "hash": "53113bae0b9648b8abb6b56c233be64030c636f3d73c7db24e60329ec7525bdc",
-            "url": "https://github.com/slawlor/poker-clock/releases/download/v0.6.0/poker-clock-windows-x86_64.zip"
+            "hash": "@SHA256@",
+            "url": "https://github.com/slawlor/poker-clock/releases/download/v0.7.0/poker-clock-windows-x86_64.zip"
         }
     },
     "autoupdate": {
@@ -25,5 +25,5 @@
     "notes": [
         "Run poker-clock --help for startup options."
     ],
-    "version": "0.6.0"
+    "version": "0.7.0"
 }

@@ -1,0 +1,38 @@
+# Generated from the release archives. See packaging/README.md.
+class PokerClock < Formula
+  desc "Poker tournament clock: players, seasons, points, bounties, web UI"
+  homepage "https://github.com/slawlor/poker-clock"
+  version "0.7.0"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/slawlor/poker-clock/releases/download/v#{version}/poker-clock-macos-arm64.tar.gz"
+      sha256 "@SHA256@"
+    end
+    on_intel do
+      url "https://github.com/slawlor/poker-clock/releases/download/v#{version}/poker-clock-macos-x86_64.tar.gz"
+      sha256 "@SHA256@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/slawlor/poker-clock/releases/download/v#{version}/poker-clock-linux-arm64.tar.gz"
+      sha256 "@SHA256@"
+    end
+    on_intel do
+      url "https://github.com/slawlor/poker-clock/releases/download/v#{version}/poker-clock-linux-x86_64.tar.gz"
+      sha256 "@SHA256@"
+    end
+  end
+
+  def install
+    bin.install "poker-clock"
+    doc.install "README.md"
+  end
+
+  test do
+    assert_match "poker-clock #{version}", shell_output("#{bin}/poker-clock --version")
+  end
+end

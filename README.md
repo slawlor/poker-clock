@@ -171,11 +171,10 @@ reference, chapter by chapter. The same manual is built into the app at `/help` 
 
 ### Docker
 
-For v0.6.0, build locally with `docker build -t poker-clock .`.
-For releases that publish multi-architecture images to GHCR, use
+Build locally with `docker build -t poker-clock .` or pull the published image.
 
 ```sh
-docker pull ghcr.io/slawlor/poker-clock:latest   # or :<version>
+docker pull ghcr.io/slawlor/poker-clock:0.7.0
 ```
 
 Or use the [compose example](docker-compose.yml) in this repo —
@@ -241,9 +240,8 @@ Release downloads include a separate `SHA256SUMS` file for verification.
 
 ### Installers
 
-The v0.6.0 release contains portable archives only. These native
-installers are part of the next release workflow. Each installer is built and
-install-tested in CI on each pull request.
+The v0.7.0 release workflow packages these native installers. CI builds
+and tests each installer on every pull request.
 
 | Platform | File | Installs |
 | --- | --- | --- |
@@ -993,8 +991,8 @@ check = false
 
 (or `--no-update-check` / `UPDATE_CHECK=false`.)
 
-**Verifying downloads.** v0.6.0 includes `SHA256SUMS` only. The next
-release workflow also provides `SHA256SUMS.sigstore.json`, a keyless
+**Verifying downloads.** The v0.7.0 release workflow provides
+`SHA256SUMS` and `SHA256SUMS.sigstore.json`, a keyless
 [Sigstore](https://www.sigstore.dev/) signature proving the
 checksums were produced by this repo's GitHub Actions release
 workflow (no signing keys exist to steal). With
