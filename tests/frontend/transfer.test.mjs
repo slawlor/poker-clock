@@ -1,0 +1,61 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const read = name => readFileSync(new URL("../../static/" + name, import.meta.url), "utf8");
+
+test("import preview distinguishes policy consent from historical payout confirmation", async () => {
+  const elements = {};
+  const el = id => elements[id] ??= {replaceChildren() {}};
+  el("scope").value = "players";
+  el("file").files = [{name:"archive.json", text:async () => "{}"}];
+  const counts = {added:0, matched:0};
+  const report = {
+    players:counts, profiles:counts, seasons:counts, tournaments:counts,
+    sounds:counts, credit_transactions:counts, skipped:[], conflicts:[],
+    credit_links:0, credit_warnings:[], legacy_bounties:[],
+    credit_changes:[{field:"credit_limit_mode", before:"block", after:"warn"}]
+  };
+  let query;
+  const context = {
+    document:{getElementById:el}, URLSearchParams, nav:()=>"", esc:String, money:String,
+    api:async url => {query = new URL(url,"http://localhost").searchParams; return report;},
+    showError:(_,error)=>{throw error;}
+  };
+  vm.runInNewContext(read("admin_data.html").split("<script>")[1].split("</script>")[0], context);
+  await el("inspect").onclick();
+  assert.match(el("preview").innerHTML,/block.*warn/);
+  assert.equal(el("apply").hidden, true);
+  el("replace-credit").checked = true;
+  el("replace-credit").onchange();
+  assert.equal(el("apply").hidden, false);
+  await el("apply").onclick();
+  assert.equal(query.get("replace_credit_settings"),"true");
+
+  report.credit_transactions = {added:1,matched:0};
+  report.legacy_bounties = [{name:"Old game",unawarded_cents:2500}];
+  await el("inspect").onclick();
+  assert.equal(el("replace-credit").checked,false);
+  assert.equal(el("apply").hidden,true);
+  assert.doesNotMatch(el("preview").innerHTML,/Nothing new/);
+  el("preserve-legacy").checked=true;
+  el("preserve-legacy").onchange();
+  assert.equal(el("apply").hidden,false);
+  await el("apply").onclick();
+  assert.equal(query.get("preserve_legacy_bounties"),"true");
+  assert.equal(query.get("replace_credit_settings"),"false");
+});
+
+test("service worker only removes outdated Poker Clock caches", async () => {
+  const removed = [];
+  let activate, done;
+  vm.runInNewContext(read("sw.js"), {
+    self:{addEventListener(name,fn){if(name==="activate") activate=fn;},clients:{claim(){}}},
+    caches:{keys:async()=>["another-app","poker-clock-shell-v1","poker-clock-shell-v2"],
+            delete:name=>removed.push(name)}
+  });
+  activate({waitUntil(promise){done=promise;}});
+  await done;
+  assert.deepEqual(removed,["poker-clock-shell-v1"]);
+});

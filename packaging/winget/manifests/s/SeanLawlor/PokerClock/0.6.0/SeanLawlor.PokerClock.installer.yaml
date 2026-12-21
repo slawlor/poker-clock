@@ -1,20 +1,14 @@
-# winget installer manifest. The MSI is unsigned (free-only
-# distribution): winget itself installs it without a SmartScreen
-# prompt because the download is hash-verified against
-# InstallerSha256 below. Replace the placeholder hash with the
-# poker-clock-<version>-windows-x86_64.msi line from the release's
-# SHA256SUMS before submitting.
+# v0.6.0 shipped the Windows archive only.
 PackageIdentifier: SeanLawlor.PokerClock
 PackageVersion: 0.6.0
-InstallerType: wix
-Scope: machine
-InstallModes:
-  - silent
-  - silentWithProgress
-UpgradeBehavior: install
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: poker-clock.exe
+    PortableCommandAlias: poker-clock
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/slawlor/poker-clock/releases/download/v0.6.0/poker-clock-0.6.0-windows-x86_64.msi
-    InstallerSha256: REPLACE_WITH_SHA256_OF_THE_MSI_FROM_SHA256SUMS
+    InstallerUrl: https://github.com/slawlor/poker-clock/releases/download/v0.6.0/poker-clock-windows-x86_64.zip
+    InstallerSha256: 53113BAE0B9648B8ABB6B56C233BE64030C636F3D73C7DB24E60329EC7525BDC
 ManifestType: installer
 ManifestVersion: 1.6.0

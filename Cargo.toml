@@ -3,7 +3,7 @@ name = "poker-clock"
 version = "0.6.0"
 edition = "2021"
 # Pinned toolchain: CI builds with exactly this version (see ci.yml).
-rust-version = "1.99.1"
+rust-version = "1.100.0"
 description = "Poker tournament clock with players, seasons, points, bounties, rebuys and re-entries — single Rust binary, SQLite, web UI"
 license = "MIT"
 
@@ -69,3 +69,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # maintained crate. Windows-only: other platforms never build it.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
+
+# Register the host's own .local lookup with the macOS Bonjour daemon.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+if-addrs = "0.15"

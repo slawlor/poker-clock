@@ -682,6 +682,13 @@ pub fn advance_clock(conn: &Connection, t: &Tournament, now: i64) -> Result<bool
         return Ok(false);
     }
     let levels = db::tournament_levels(conn, t.id)?;
+    // A trailing break has no next blinds. End the schedule without
+    // restarting the break or settling an unfinished tournament.
+    if terminal_break(&levels, t.current_level) {
+        conn.execute("UPDATE tournaments SET status='paused', paused_remaining_secs=0,
+            level_ends_at=NULL, clock_notice='Final break ended. Select a play level to continue or finalize the tournament.' WHERE id=?1",[t.id])?;
+        return Ok(true);
+    }
     let (new_level, new_ends) = advance_math(&levels, t.current_level, ends_at, now);
     // Behind by more than the level we just advanced into means the
     // snap path was taken (or the final level re-armed after a long
@@ -718,6 +725,12 @@ pub fn advance_clock(conn: &Connection, t: &Tournament, now: i64) -> Result<bool
     Ok(true)
 }
 
+fn terminal_break(levels: &[Level], level: i64) -> bool {
+    levels
+        .last()
+        .is_some_and(|row| row.level_no == level && row.is_break)
+}
+
 /// Given the level structure and an expired level end, compute where the
 /// clock should be now. Carries the schedule forward level by level (no
 /// drift), but if we're more than one level behind (server was down), snap
@@ -730,6 +743,9 @@ pub fn advance_math(levels: &[Level], current_level: i64, ends_at: i64, now: i64
         .map(|l| l.level_no)
         .max()
         .unwrap_or(current_level);
+    if terminal_break(levels, current_level) {
+        return (current_level, ends_at);
+    }
     let duration_of = |lvl: i64| -> i64 {
         levels
             .iter()
@@ -927,6 +943,26 @@ mod tests {
         hub.publish(7, "x".into());
         assert_eq!(hub.channel_count(), 0);
         assert!(!hub.has_subscribers(7));
+    }
+
+    #[test]
+    fn final_break_pauses_once_at_zero() {
+        let conn = db::open(":memory:").unwrap();
+        conn.execute_batch(
+            "INSERT INTO tournaments (name,status,current_level,level_ends_at,created_at)
+            VALUES ('T','running',2,1200,0);
+            INSERT INTO tournament_levels(tournament_id,level_no,big_blind,duration_secs,is_break)
+            VALUES (1,1,100,600,0),(1,2,0,600,1);",
+        )
+        .unwrap();
+        let read = || db::get_tournament(&conn, 1).unwrap().unwrap();
+        assert!(advance_clock(&conn, &read(), 1200).unwrap());
+        let paused = read();
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.paused_remaining_secs, Some(0));
+        assert!(paused.level_ends_at.is_none());
+        assert!(paused.clock_notice.contains("Final break"));
+        assert!(!advance_clock(&conn, &paused, 1800).unwrap());
     }
 
     #[test]

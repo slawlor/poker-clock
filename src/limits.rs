@@ -22,6 +22,8 @@ pub const MAX_LEVELS: usize = 200;
 pub const MAX_PLAYERS_PER_TOURNAMENT: usize = 10_000;
 /// Most entries (buy-ins + rebuys + …) in one tournament.
 pub const MAX_ENTRIES_PER_TOURNAMENT: usize = 100_000;
+/// An individual payout can include contributions from the whole field.
+pub const MAX_POOL_CENTS: i64 = MAX_AMOUNT_CENTS * MAX_ENTRIES_PER_TOURNAMENT as i64;
 /// Most bounty events / arrivals in one tournament.
 pub const MAX_EVENTS_PER_TOURNAMENT: usize = 100_000;
 /// Per-player rebuy/re-entry cap setting ceiling (0 still = unlimited,

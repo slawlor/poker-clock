@@ -22,6 +22,12 @@ and your own custom clips. Setting the tournament up is covered in
 
 ## The clock screen
 
+A final play level repeats at the same blinds. If the structure ends
+on a break, the clock pauses at zero when the break ends. Select a
+play level to continue or finalize the tournament. A quick Undo applies
+only to the knockout it names. Use **Undo last bust** to reverse the
+most recent eligible knockout.
+
 Open `/clock/<tournament-id>` on the TV or any screen (the control
 room's **Open clock display ↗** link gets you there). The display
 shows:

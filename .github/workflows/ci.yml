@@ -38,7 +38,7 @@ concurrency:
 #   (ubuntu-24.04 / macos-15 pinned; windows-latest floats because
 #   the .msi build needs the WiX v3 preinstalled on that image).
 env:
-  RUST_TOOLCHAIN: '1.99.1'
+  RUST_TOOLCHAIN: '1.100.0'
   NFPM_VERSION: '2.49.2'
   CARGO_WIX_VERSION: '0.3.9'
   # cosign v3.1.5 linux-amd64 release asset, verified after install

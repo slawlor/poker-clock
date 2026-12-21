@@ -619,34 +619,36 @@ fn http_json(port: u16, method: &str, path: &str, body: Option<&str>) -> serde_j
 fn clock_resumes_after_restart_and_second_instance_is_refused() {
     let dir = temp_dir("resume");
     let db = dir.join("game.db");
-    let port = free_port();
-    let port_s = port.to_string();
+    // Let each instance bind its own port. A probe that releases the
+    // port before spawn can race another test or a client connection.
     let args = [
         "--no-config",
         "--no-mdns",
         "--bind",
         "127.0.0.1",
         "--port",
-        &port_s,
+        "0",
         "--database-path",
         db.to_str().unwrap(),
     ];
-    let mut child = spawn_server(&args, &dir);
-    wait_healthy(port);
+    let start = || {
+        use std::io::{BufRead, BufReader};
+        let mut child = spawn_server(&args, &dir);
+        let mut banner = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut banner)
+            .unwrap();
+        let port = banner
+            .strip_prefix("poker-clock listening on http://127.0.0.1:")
+            .and_then(|tail| tail.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("missing listening port in {banner:?}"));
+        wait_healthy(port);
+        (child, port)
+    };
+    let (mut child, port) = start();
 
-    // A second instance on the same database is refused clearly.
-    let out = command()
-        .args([
-            "--no-config",
-            "--no-mdns",
-            "--port",
-            &free_port().to_string(),
-            "--database-path",
-            db.to_str().unwrap(),
-        ])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
+    let out = command().args(args).current_dir(&dir).output().unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("already using"), "{stderr}");
@@ -705,8 +707,7 @@ fn clock_resumes_after_restart_and_second_instance_is_refused() {
     #[cfg(unix)]
     assert!(_status.success(), "graceful SIGTERM exit: {_status}");
 
-    let mut child = spawn_server(&args, &dir);
-    wait_healthy(port);
+    let (mut child, port) = start();
     let after = http_json(port, "GET", &format!("/api/tournaments/{tid}/state"), None);
     assert_eq!(after["status"], "running", "{after}");
     assert_eq!(after["level_ends_at"].as_i64().unwrap(), ends_at, "{after}");

@@ -290,6 +290,7 @@ fn migrate(conn: &Connection, credit_enabled: bool) -> Result<()> {
             value TEXT NOT NULL
         );
 
+        CREATE INDEX IF NOT EXISTS idx_bounties_tournament ON bounty_events(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_entries_tournament ON entries(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);
@@ -307,6 +308,7 @@ fn migrate(conn: &Connection, credit_enabled: bool) -> Result<()> {
         "head_cents",
         "bust_order",
         "chip_count",
+        "bust_token",
         "deal_payout_cents",
     ] {
         add_column_if_missing(conn, "results", col)?;
@@ -355,6 +357,8 @@ fn migrate(conn: &Connection, credit_enabled: bool) -> Result<()> {
             created_at INTEGER NOT NULL,
             recorded_at INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_credit_reversals ON credit_transactions(reverses_id)
+            WHERE reverses_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_credit_txns_player
             ON credit_transactions(player_id, created_at, id);
         "#,

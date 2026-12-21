@@ -47,8 +47,9 @@ struct CreditExport {
 struct CreditAccountExport {
     player_id: i64,
     credit_limit_cents: Option<i64>,
-    #[serde(default)]
-    cash_buyins_paid: i64,
+    // Read legacy exports, but never apply or re-export buy-in counts.
+    #[serde(rename = "cash_buyins_paid", default, skip_serializing)]
+    _legacy_cash_count: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -304,7 +305,6 @@ fn archive_snapshot(
         Vec::new()
     };
     if credit_enabled && matches!(scope, "all" | "players") {
-        let exported_players: HashSet<i64> = data.players.iter().map(|p| p.id).collect();
         let exported_tournaments: HashSet<i64> =
             data.tournaments.iter().map(|e| e.tournament.id).collect();
         let mut accounts = Vec::new();
@@ -313,11 +313,11 @@ fn archive_snapshot(
             let account = super::credit::load_account(conn, player.id)?;
             // Only export an account row when it carries settings;
             // a default account is recreated implicitly on import.
-            if account.credit_limit_cents.is_some() || account.cash_buyins_paid != 0 {
+            if account.credit_limit_cents.is_some() {
                 accounts.push(CreditAccountExport {
                     player_id: player.id,
                     credit_limit_cents: account.credit_limit_cents,
-                    cash_buyins_paid: account.cash_buyins_paid,
+                    _legacy_cash_count: None,
                 });
             }
             for txn in super::credit::load_txns(conn, player.id)? {
@@ -338,7 +338,6 @@ fn archive_snapshot(
                 });
             }
         }
-        let _ = exported_players;
         data.credit = Some(CreditExport {
             settings: super::credit::load_settings(conn)?,
             accounts,
@@ -649,6 +648,10 @@ struct Report {
     tournaments: Counts,
     sounds: Counts,
     credit_transactions: Counts,
+    credit_changes: Vec<Value>,
+    credit_links: usize,
+    credit_warnings: Vec<String>,
+    legacy_bounties: Vec<Value>,
     paused: usize,
     entries: usize,
     results: usize,
@@ -673,6 +676,7 @@ struct Report {
 
 /// Decoded, sniffed archive payloads that travel as base64.
 struct Validated {
+    legacy_bounties: Vec<Value>,
     branding: Option<(Vec<u8>, &'static str)>,
     sounds: Vec<DecodedSound>,
 }
@@ -760,8 +764,12 @@ fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, A
         }
     }
     let mut tournament_ids = HashSet::new();
+    let mut legacy_bounties = Vec::new();
     for event in &data.tournaments {
-        validate_event(event, &player_ids, &profile_ids, &season_ids)?;
+        let unpaid = validate_event(event, &player_ids, &profile_ids, &season_ids)?;
+        if unpaid > 0 {
+            legacy_bounties.push(json!({"name":event.tournament.name,"unawarded_cents":unpaid}));
+        }
         if event.tournament.id <= 0 || !tournament_ids.insert(event.tournament.id) {
             return Err(bad("Duplicate or invalid tournament ID"));
         }
@@ -785,7 +793,6 @@ fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, A
                     || account
                         .credit_limit_cents
                         .is_some_and(|l| !(0..=limits::MAX_AMOUNT_CENTS).contains(&l))
-                    || !(0..=100_000).contains(&account.cash_buyins_paid)
                 {
                     return Err(bad("Invalid credit account in file"));
                 }
@@ -809,6 +816,8 @@ fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, A
                         return Err(bad("Invalid credit transaction in file"));
                     };
                     if target_id == txn.id
+                        || target.reverses_id.is_some()
+                        || txn.kind != "adjustment"
                         || target.player_id != txn.player_id
                         || !reversal_targets.insert(target_id)
                         || txn.amount_cents.checked_neg() != Some(target.amount_cents)
@@ -929,7 +938,11 @@ fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, A
                  that is not included in the file"));
         }
     }
-    Ok(Validated { branding, sounds })
+    Ok(Validated {
+        branding,
+        sounds,
+        legacy_bounties,
+    })
 }
 
 fn validate_event(
@@ -937,7 +950,7 @@ fn validate_event(
     player_ids: &HashSet<i64>,
     profile_ids: &HashSet<i64>,
     season_ids: &HashSet<i64>,
-) -> Result<(), ApiError> {
+) -> Result<i64, ApiError> {
     let t = &event.tournament;
     if event.levels.len() > limits::MAX_LEVELS
         || event.results.len() > limits::MAX_PLAYERS_PER_TOURNAMENT
@@ -1019,12 +1032,12 @@ fn validate_event(
                 p < 1 || p > limits::MAX_PLAYERS_PER_TOURNAMENT as i64 || !places.insert(p)
             })
             || (r.alive && r.finish_position.is_some())
-            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&r.payout_cents)
-            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&r.bounty_cents)
-            || !(0..=limits::MAX_AMOUNT_CENTS).contains(&r.head_cents)
+            || !(0..=limits::MAX_POOL_CENTS).contains(&r.payout_cents)
+            || !(0..=limits::MAX_POOL_CENTS).contains(&r.bounty_cents)
+            || !(0..=limits::MAX_POOL_CENTS).contains(&r.head_cents)
             || !(0..=limits::MAX_CHIPS).contains(&r.chip_count)
             || !(r.deal_payout_cents == -1
-                || (0..=limits::MAX_AMOUNT_CENTS).contains(&r.deal_payout_cents))
+                || (0..=limits::MAX_POOL_CENTS).contains(&r.deal_payout_cents))
             || !r.points.is_finite()
             || !(0.0..=limits::MAX_POINTS).contains(&r.points)
             || !(0..=limits::MAX_PLAYERS_PER_TOURNAMENT as i64).contains(&r.seat)
@@ -1131,7 +1144,7 @@ fn validate_event(
 /// less any removed surrendered heads) instead of per-pool
 /// equality. Money still cannot be invented; only the split
 /// between the two pools is taken on trust for those old files.
-fn reconcile_event(event: &Event, settings: &Settings) -> Result<(), ApiError> {
+fn reconcile_event(event: &Event, settings: &Settings) -> Result<i64, ApiError> {
     let t = &event.tournament;
     let bad_money = |what: &str| {
         bad(format!(
@@ -1246,7 +1259,7 @@ fn reconcile_event(event: &Event, settings: &Settings) -> Result<(), ApiError> {
                 ));
             }
         }
-        return Ok(());
+        return Ok(0);
     }
 
     // Finished: exact positions, nobody alive.
@@ -1276,6 +1289,7 @@ fn reconcile_event(event: &Event, settings: &Settings) -> Result<(), ApiError> {
     }
     let payout_sum: i128 = event.results.iter().map(|r| r.payout_cents as i128).sum();
     let bounty_sum: i128 = event.results.iter().map(|r| r.bounty_cents as i128).sum();
+    let mut unpaid = 0;
     if legacy_surrender {
         // Total conservation only (see the legacy note above).
         let distributable = total_amount - promo_pool as i128;
@@ -1293,7 +1307,20 @@ fn reconcile_event(event: &Event, settings: &Settings) -> Result<(), ApiError> {
             return Err(bad_money("payouts do not add up to the prize pool"));
         }
         if bounty_sum != bounty_pool as i128 {
-            return Err(bad_money("bounties do not add up to the bounty pool"));
+            // Early fixed-bounty releases paid only attributed knockouts.
+            // Retain those exact historical amounts after explicit confirmation.
+            if settings.options.progressive
+                || settings.options.mystery
+                || event.entries.iter().any(|e| e.kind == "surrender")
+                || bounty_sum != events_total
+                || event
+                    .bounty_events
+                    .iter()
+                    .any(|b| b.amount_cents != settings.bounty_cents)
+            {
+                return Err(bad_money("bounties do not add up to the bounty pool"));
+            }
+            unpaid = bounty_pool - bounty_sum as i64;
         }
         // Per-place payouts: the table, or a recorded deal covering
         // the top places contiguously (as finalize requires).
@@ -1342,10 +1369,9 @@ fn reconcile_event(event: &Event, settings: &Settings) -> Result<(), ApiError> {
             }
         }
     }
-    Ok(())
+    Ok(unpaid)
 }
 
-#[cfg(test)]
 #[cfg(test)]
 fn import_data(conn: &Connection, data: Archive, apply: bool) -> Result<Report, ApiError> {
     import_data_with_credit(conn, data, apply, false)
@@ -1373,10 +1399,13 @@ fn import_data_options(
     import_validated(
         conn,
         data,
-        apply,
+        &ImportMode {
+            apply,
+            changed_as_copy,
+            ..Default::default()
+        },
         validated,
         credit_enabled,
-        changed_as_copy,
         &std::sync::atomic::AtomicBool::new(false),
     )
 }
@@ -1626,21 +1655,253 @@ fn preview_scratch(
     Ok((conn, scratch))
 }
 
+// Consume identical matches before resolving conflicts so archive order
+// cannot steal a local match from a later tournament.
+fn merge_tournaments(
+    tx: &Connection,
+    data: &mut Archive,
+    mode: &ImportMode,
+    players: &IdMap,
+    profiles: &IdMap,
+    seasons: &IdMap,
+    report: &mut Report,
+) -> Result<IdMap, ApiError> {
+    let identity = |t: &db::Tournament| (t.name.clone(), t.scheduled_at.clone(), t.created_at);
+    let mut existing: HashMap<_, Vec<i64>> = HashMap::new();
+    for t in db::list_tournaments(tx).map_err(internal)? {
+        existing.entry(identity(&t)).or_default().push(t.id);
+    }
+    let mut tournament_ids = IdMap::new();
+    let mut local_canonical = HashMap::new();
+    for event in &data.tournaments {
+        let t = &event.tournament;
+        let Some(candidates) = existing.get_mut(&identity(t)) else {
+            continue;
+        };
+        let incoming = canonical_event(event, players, profiles, seasons, data.exported_at)?;
+        for (index, &candidate) in candidates.iter().enumerate() {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                local_canonical.entry(candidate)
+            {
+                slot.insert(canonical_local_event(tx, candidate, data.exported_at)?);
+            }
+            if local_canonical[&candidate] == incoming {
+                tournament_ids.insert(t.id, candidate);
+                candidates.remove(index);
+                report.tournaments.matched += 1;
+                report.skipped.push(t.name.clone());
+                break;
+            }
+        }
+    }
+    for event in &mut data.tournaments {
+        let t = &event.tournament;
+        if tournament_ids.contains_key(&t.id) {
+            continue;
+        }
+        if existing.get_mut(&identity(t)).and_then(Vec::pop).is_some() {
+            report.conflicts.push(t.name.clone());
+            // An unresolved conflict gets no ID, so credit stays unlinked.
+            if !mode.changed_as_copy {
+                continue;
+            }
+        }
+        report.tournaments.added += 1;
+        report.paused += usize::from(t.status == "running");
+        report.entries += event.entries.len();
+        report.results += event.results.len();
+        report.bounties += event.bounty_events.len();
+        report.arrivals += event.arrivals.len();
+        let tid = event.restore(tx, data.exported_at, players, profiles, seasons)?;
+        tournament_ids.insert(event.tournament.id, tid);
+        report.added_tournament_ids.push(tid);
+    }
+    Ok(tournament_ids)
+}
+
+fn merge_credit_settings(
+    tx: &Connection,
+    credit: &CreditExport,
+    roster: &[db::Player],
+    players: &IdMap,
+    replace: bool,
+    report: &mut Report,
+) -> Result<(), ApiError> {
+    let local = json!(super::credit::load_settings(tx)?);
+    let incoming = json!(credit.settings);
+    for (field, value) in incoming.as_object().expect("credit settings object") {
+        if value != &local[field] {
+            report
+                .credit_changes
+                .push(json!({"field":field,"before":local[field],"after":value}));
+        }
+    }
+    if replace {
+        super::credit::save_settings(tx, &credit.settings)?;
+    }
+    let names: HashMap<_, _> = roster.iter().map(|p| (p.id, &p.name)).collect();
+    for account in &credit.accounts {
+        let player_id = mapped(players, account.player_id)?;
+        let current = super::credit::load_account(tx, player_id)?;
+        if current.credit_limit_cents != account.credit_limit_cents {
+            report.credit_changes.push(json!({
+                "player": names[&account.player_id],
+                "field": "credit_limit_cents",
+                "before": current.credit_limit_cents,
+                "after": account.credit_limit_cents,
+            }));
+        }
+        if replace {
+            super::credit::save_account(tx, player_id, account.credit_limit_cents)?;
+        }
+    }
+    Ok(())
+}
+
+fn merge_transactions(
+    tx: &Connection,
+    transactions: &[CreditTxnExport],
+    players: &IdMap,
+    tournament_ids: &IdMap,
+    report: &mut Report,
+) -> Result<(), ApiError> {
+    // Dedupe by content, consuming each local match once, so
+    // re-importing the same file never doubles the ledger.
+    let local = super::credit::load_all_txns(tx)?;
+    // Borrow text from the two ledgers. Never build or parse a delimited key.
+    let mut local_keys = HashMap::new();
+    for (&pid, rows) in &local {
+        for row in rows {
+            let key = (pid, &row.kind, row.amount_cents, row.created_at, &row.note);
+            local_keys
+                .entry(key)
+                .or_insert_with(std::collections::VecDeque::new)
+                .push_back(row);
+        }
+    }
+    // A link is safe to repair only for a single row on each side.
+    let mut key_counts = HashMap::new();
+    let mut ordered = Vec::with_capacity(transactions.len());
+    for txn in transactions {
+        let pid = mapped(players, txn.player_id)?;
+        let key = (pid, &txn.kind, txn.amount_cents, txn.created_at, &txn.note);
+        *key_counts
+            .entry(key)
+            .or_insert_with(|| local_keys.get(&key).map_or(0, |rows| rows.len())) += 1;
+        ordered.push((key, txn));
+    }
+    let mut txn_ids: IdMap = HashMap::new();
+    ordered.sort_by_key(|(_, t)| t.id);
+    // Pass 1: insert/match every transaction with no
+    // reversal link. A void may precede its target in ID
+    // order; resolving links inline silently dropped those,
+    // and the target could then be voided a second time.
+    for &(key, txn) in &ordered {
+        let player_id = key.0;
+        let tournament_id = txn
+            .tournament_id
+            .and_then(|id| tournament_ids.get(&id).copied());
+        if let Some(local) = local_keys.get_mut(&key).and_then(|rows| rows.pop_front()) {
+            let local_id = local.id;
+            if local.interest_through_at != txn.interest_through_at
+                || (txn.recorded_at != 0 && local.recorded_at != txn.recorded_at)
+            {
+                report.credit_warnings.push(format!("Transaction {local_id} has different recording or interest dates. Kept local dates and tournament link."));
+            } else if let Some(link) = tournament_id {
+                if local.tournament_id.is_none() && key_counts[&key] == 2 {
+                    tx.execute(
+                        "UPDATE credit_transactions SET tournament_id=?1 WHERE id=?2",
+                        params![link, local_id],
+                    )?;
+                    report.credit_links += 1;
+                } else if local.tournament_id != Some(link) {
+                    report.credit_warnings.push(format!("Transaction {local_id} has an ambiguous or conflicting tournament. Kept its existing link."));
+                }
+            }
+            txn_ids.insert(txn.id, local_id);
+            report.credit_transactions.matched += 1;
+            continue;
+        }
+        let id = super::credit::insert_txn(
+            tx,
+            player_id,
+            &crate::credit::CreditTxn {
+                id: 0,
+                kind: txn.kind.clone(),
+                amount_cents: txn.amount_cents,
+                note: txn.note.clone(),
+                tournament_id,
+                // Reversal links are patched in pass 2
+                // below, once every target has a local ID.
+                reverses_id: None,
+                interest_through_at: txn.interest_through_at,
+                created_at: txn.created_at,
+                recorded_at: txn.recorded_at,
+            },
+        )?;
+        txn_ids.insert(txn.id, id);
+        report.credit_transactions.added += 1;
+    }
+
+    // Resolve voids only after every target has a local ID.
+    for (_, txn) in ordered {
+        let Some(target) = txn.reverses_id else {
+            continue;
+        };
+        let id = mapped(&txn_ids, txn.id)?;
+        let target = mapped(&txn_ids, target)?;
+        let current: Option<i64> = tx.query_row(
+            "SELECT reverses_id FROM credit_transactions WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if current == Some(target) {
+            continue;
+        }
+        let invalid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM credit_transactions
+              WHERE reverses_id IN (?1,?2) OR (id=?2 AND reverses_id IS NOT NULL))",
+            params![id, target],
+            |r| r.get(0),
+        )?;
+        if current.is_some() || invalid {
+            return Err(bad(
+                "Conflicting credit reversal. Check the original transaction and existing voids.",
+            ));
+        }
+        tx.execute(
+            "UPDATE credit_transactions SET reverses_id=?1 WHERE id=?2",
+            params![target, id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Merge/insert an already-validated archive in one transaction
 /// (preview runs the same merge against a scratch copy; see
 /// `preview_scratch`).
 fn import_validated(
     conn: &Connection,
     mut data: Archive,
-    apply: bool,
+    mode: &ImportMode,
     validated: Validated,
     credit_enabled: bool,
-    changed_as_copy: bool,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Report, ApiError> {
-    let Validated { branding, sounds } = validated;
+    let Validated {
+        branding,
+        sounds,
+        legacy_bounties,
+    } = validated;
+    let apply = mode.apply;
+    if apply && !legacy_bounties.is_empty() && !mode.preserve_legacy_bounties {
+        return Err(conflict(
+            "Preview and confirm the historical unawarded fixed bounties before importing",
+        ));
+    }
     let tx = conn.unchecked_transaction()?;
     let mut report = Report {
+        legacy_bounties,
         branding: branding.is_some(),
         ..Report::default()
     };
@@ -1683,253 +1944,34 @@ fn import_validated(
         &mut report.seasons,
         |s| write_season(&tx, None, &json!(s)),
     )?;
-    // Tournament identity is (name, scheduled_at, created_at), but
-    // identity alone no longer decides the merge (M5): a tournament
-    // that matches by identity *and* content is skipped as already
-    // imported, while same identity with different content is a
-    // conflict — reported by name and only imported as a separate
-    // copy when the caller explicitly asks (`changed_as_copy`).
-    // Previously the changed version was silently dropped and any
-    // credit transactions in the file attached to the local
-    // tournament. Each local candidate is consumed once, so
-    // duplicate tournaments in one file round-trip; identical
-    // matches are resolved for the whole file before conflicts, so
-    // archive order cannot steal a candidate from an identical
-    // tournament later in the file.
-    let identity = |t: &db::Tournament| (t.name.clone(), t.scheduled_at.clone(), t.created_at);
-    let mut existing: HashMap<_, Vec<i64>> = HashMap::new();
-    for t in db::list_tournaments(&tx).map_err(internal)? {
-        existing.entry(identity(&t)).or_default().push(t.id);
-    }
-    #[derive(Clone, Copy)]
-    enum Decision {
-        Matched(i64),
-        Conflict,
-        Add,
-    }
-    let mut decisions: Vec<Option<Decision>> = vec![None; data.tournaments.len()];
-    let mut seen = HashSet::new();
-    for event in &data.tournaments {
-        if event.tournament.id <= 0 || !seen.insert(event.tournament.id) {
-            return Err(bad("Duplicate or invalid tournament ID"));
-        }
-    }
-    let mut local_canonical: HashMap<i64, String> = HashMap::new();
-    for (index, event) in data.tournaments.iter().enumerate() {
-        let candidates = existing
-            .get(&identity(&event.tournament))
-            .cloned()
-            .unwrap_or_default();
-        if candidates.is_empty() {
-            continue;
-        }
-        let incoming = canonical_event(event, &players, &profiles, &seasons, data.exported_at)?;
-        for candidate in candidates {
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                local_canonical.entry(candidate)
-            {
-                slot.insert(canonical_local_event(&tx, candidate, data.exported_at)?);
-            }
-            if local_canonical[&candidate] == incoming {
-                decisions[index] = Some(Decision::Matched(candidate));
-                if let Some(remaining) = existing.get_mut(&identity(&event.tournament)) {
-                    remaining.retain(|id| *id != candidate);
-                }
-                break;
-            }
-        }
-    }
-    for (index, event) in data.tournaments.iter().enumerate() {
-        if decisions[index].is_none() {
-            let remaining = existing.entry(identity(&event.tournament)).or_default();
-            decisions[index] = Some(if remaining.is_empty() {
-                Decision::Add
-            } else {
-                {
-                    remaining.remove(0);
-                    Decision::Conflict
-                }
-            });
-        }
-    }
-    let mut tournament_ids: IdMap = HashMap::new();
-    for (event, decision) in data.tournaments.iter_mut().zip(decisions) {
-        let t = &event.tournament;
-        match decision.expect("every tournament decided above") {
-            Decision::Matched(local_id) => {
-                tournament_ids.insert(t.id, local_id);
-                report.tournaments.matched += 1;
-                report.skipped.push(t.name.clone());
-            }
-            Decision::Conflict if !changed_as_copy => {
-                // Not imported, and deliberately absent from
-                // tournament_ids so credit transactions referencing
-                // it are not attached to the different local
-                // tournament (they import unlinked instead).
-                report.conflicts.push(t.name.clone());
-            }
-            Decision::Conflict | Decision::Add => {
-                if matches!(decision, Some(Decision::Conflict)) {
-                    report.conflicts.push(t.name.clone());
-                }
-                report.tournaments.added += 1;
-                report.paused += usize::from(t.status == "running");
-                report.entries += event.entries.len();
-                report.results += event.results.len();
-                report.bounties += event.bounty_events.len();
-                report.arrivals += event.arrivals.len();
-                let tid = event.restore(&tx, data.exported_at, &players, &profiles, &seasons)?;
-                tournament_ids.insert(event.tournament.id, tid);
-                report.added_tournament_ids.push(tid);
-            }
-        }
-    }
-    if data.credit.is_some() && !credit_enabled {
-        // Optional module off: skip the ledger wholesale (nothing
-        // partially applied) and say so in the report. Re-import
-        // the same file with --credit to bring it in.
-        report.skipped.push(
-            "Host credit ledger (credit module disabled; restart with --credit              or CREDIT_ENABLED=1 and import again to include it)"
-                .to_owned(),
-        );
-    }
-    if credit_enabled {
-        if let Some(credit) = &data.credit {
-            super::credit::save_settings(&tx, &credit.settings)?;
-            for account in &credit.accounts {
-                let player_id = mapped(&players, account.player_id)?;
-                tx.execute(
-                    "INSERT INTO credit_accounts(player_id, credit_limit_cents, cash_buyins_paid)
-                 VALUES (?1,?2,?3)
-                 ON CONFLICT(player_id) DO UPDATE SET
-                   credit_limit_cents=excluded.credit_limit_cents,
-                   cash_buyins_paid=excluded.cash_buyins_paid",
-                    params![
-                        player_id,
-                        account.credit_limit_cents,
-                        account.cash_buyins_paid
-                    ],
-                )?;
-            }
-            // Dedupe by content, consuming each local match once, so
-            // re-importing the same file never doubles the ledger.
-            let mut local_keys: HashMap<String, Vec<i64>> = HashMap::new();
-            {
-                let mut stmt = tx.prepare(
-                    "SELECT id, player_id, kind, amount_cents, note, created_at
-                 FROM credit_transactions ORDER BY id",
-                )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (id, pid, kind, amount, note, created) = row?;
-                    local_keys
-                        .entry(format!("{pid}|{kind}|{amount}|{created}|{note}"))
-                        .or_default()
-                        .push(id);
-                }
-            }
-            let mut txn_ids: IdMap = HashMap::new();
-            let mut ordered: Vec<&CreditTxnExport> = credit.transactions.iter().collect();
-            ordered.sort_by_key(|t| t.id);
-            // Pass 1: insert/match every transaction with no
-            // reversal link. A void may precede its target in ID
-            // order; resolving links inline silently dropped those,
-            // and the target could then be voided a second time.
-            for txn in &ordered {
-                let player_id = mapped(&players, txn.player_id)?;
-                let key = format!(
-                    "{}|{}|{}|{}|{}",
-                    player_id, txn.kind, txn.amount_cents, txn.created_at, txn.note
-                );
-                if let Some(local_id) = local_keys
-                    .get_mut(&key)
-                    .filter(|ids| !ids.is_empty())
-                    .map(|ids| ids.remove(0))
-                {
-                    txn_ids.insert(txn.id, local_id);
-                    report.credit_transactions.matched += 1;
-                    continue;
-                }
-                let id = super::credit::insert_txn(
-                    &tx,
-                    player_id,
-                    &crate::credit::CreditTxn {
-                        id: 0,
-                        kind: txn.kind.clone(),
-                        amount_cents: txn.amount_cents,
-                        note: txn.note.clone(),
-                        // A conflicted tournament that was not
-                        // imported as a copy has no local ID: the
-                        // transaction imports unlinked rather than
-                        // attaching to the different local tournament
-                        // that shares its identity (M5).
-                        tournament_id: txn
-                            .tournament_id
-                            .and_then(|id| tournament_ids.get(&id).copied()),
-                        // Reversal links are patched in pass 2
-                        // below, once every target has a local ID.
-                        reverses_id: None,
-                        interest_through_at: txn.interest_through_at,
-                        created_at: txn.created_at,
-                        recorded_at: txn.recorded_at,
-                    },
-                )?;
-                txn_ids.insert(txn.id, id);
-                report.credit_transactions.added += 1;
-            }
-            // Pass 2: patch reversal links now that every target
-            // has a local ID. Refuse (rolling the whole import
-            // back) if the link would double-void: the row already
-            // reverses something else, or another local row already
-            // reverses the target.
-            for txn in &ordered {
-                let Some(target_file_id) = txn.reverses_id else {
-                    continue;
-                };
-                let local_id = mapped(&txn_ids, txn.id)?;
-                let target_local_id = mapped(&txn_ids, target_file_id)?;
-                let existing: Option<Option<i64>> = match tx.query_row(
-                    "SELECT reverses_id FROM credit_transactions WHERE id=?1",
-                    params![local_id],
-                    |r| r.get(0),
-                ) {
-                    Ok(value) => Some(value),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(err) => return Err(err.into()),
-                };
-                match existing {
-                    Some(Some(current)) if current == target_local_id => continue,
-                    Some(Some(_)) => {
-                        return Err(bad("Credit transaction in file reverses a different \
-                             transaction than the matching local entry"));
-                    }
-                    Some(None) => {}
-                    None => return Err(bad("Invalid credit transaction in file")),
-                }
-                let other_reversals: i64 = tx.query_row(
-                    "SELECT count(*) FROM credit_transactions \
-                     WHERE reverses_id=?1 AND id<>?2",
-                    params![target_local_id, local_id],
-                    |r| r.get(0),
-                )?;
-                if other_reversals > 0 {
-                    return Err(bad("Credit transaction in file would void an entry \
-                         that is already voided"));
-                }
-                tx.execute(
-                    "UPDATE credit_transactions SET reverses_id=?1 WHERE id=?2",
-                    params![target_local_id, local_id],
-                )?;
-            }
+    let tournaments = merge_tournaments(
+        &tx,
+        &mut data,
+        mode,
+        &players,
+        &profiles,
+        &seasons,
+        &mut report,
+    )?;
+    if let Some(credit) = &data.credit {
+        if credit_enabled {
+            merge_credit_settings(
+                &tx,
+                credit,
+                &data.players,
+                &players,
+                mode.replace_credit_settings,
+                &mut report,
+            )?;
+            merge_transactions(
+                &tx,
+                &credit.transactions,
+                &players,
+                &tournaments,
+                &mut report,
+            )?;
+        } else {
+            report.skipped.push("Host credit ledger (credit module disabled; restart with --credit or CREDIT_ENABLED=1 and import again to include it)".into());
         }
     }
     if let Some((bytes, content_type)) = &branding {
@@ -1953,14 +1995,15 @@ fn import_validated(
     Ok(report)
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub struct ImportMode {
-    #[serde(default)]
+    replace_credit_settings: bool,
+    preserve_legacy_bounties: bool,
     apply: bool,
     /// Import tournaments whose identity matches a local tournament
     /// but whose content differs as separate copies, instead of
     /// skipping them as conflicts (see Report::conflicts).
-    #[serde(default)]
     changed_as_copy: bool,
 }
 
@@ -2011,7 +2054,7 @@ pub async fn import(
     };
     let job_state = state.clone();
     let apply = mode.apply;
-    let changed_as_copy = mode.changed_as_copy;
+
     let credit_enabled = state.credit_enabled;
     let report = tokio::task::spawn_blocking(move || -> Result<Report, ApiError> {
         let data: Archive = serde_json::from_slice(&body)
@@ -2022,73 +2065,25 @@ pub async fn import(
                 "import was cancelled before it was applied; nothing was imported",
             ));
         }
-        match (&job_state.db_path, apply) {
-            (Some(path), true) => {
-                let conn = second_connection(path)?;
-                import_validated(
-                    &conn,
-                    data,
-                    apply,
-                    validated,
-                    credit_enabled,
-                    changed_as_copy,
-                    &cancelled,
-                )
-            }
-            (Some(path), false) => {
-                let source = second_connection(path)?;
+        let merge = |conn: &Connection| {
+            import_validated(conn, data, &mode, validated, credit_enabled, &cancelled)
+        };
+        if apply {
+            return match &job_state.db_path {
+                Some(path) => merge(&second_connection(path)?),
+                None => merge(&job_state.lock_db()),
+            };
+        }
+        let (conn, _scratch) = match &job_state.db_path {
+            Some(path) => {
                 let dir = std::path::Path::new(path)
                     .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(|parent| parent.to_path_buf())
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let (conn, _scratch) = preview_scratch(&source, &dir)?;
-                drop(source);
-                import_validated(
-                    &conn,
-                    data,
-                    apply,
-                    validated,
-                    credit_enabled,
-                    changed_as_copy,
-                    &cancelled,
-                )
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                preview_scratch(&second_connection(path)?, dir)?
             }
-            (None, _) => {
-                // Ephemeral/in-memory: snapshot under the mutex,
-                // merge on the scratch copy without it. Apply also
-                // goes through the scratch copy first as a dry run
-                // would change semantics (the real merge must land
-                // in the in-memory database), so apply merges under
-                // the mutex as before — there is no second
-                // connection to an in-memory database.
-                if apply {
-                    import_validated(
-                        &job_state.lock_db(),
-                        data,
-                        apply,
-                        validated,
-                        credit_enabled,
-                        changed_as_copy,
-                        &cancelled,
-                    )
-                } else {
-                    let (conn, _scratch) = {
-                        let source = job_state.lock_db();
-                        preview_scratch(&source, &std::env::temp_dir())?
-                    };
-                    import_validated(
-                        &conn,
-                        data,
-                        apply,
-                        validated,
-                        credit_enabled,
-                        changed_as_copy,
-                        &cancelled,
-                    )
-                }
-            }
-        }
+            None => preview_scratch(&job_state.lock_db(), &std::env::temp_dir())?,
+        };
+        merge(&conn)
     })
     .await
     .map_err(|e| internal(e.into()))??;
@@ -2653,7 +2648,7 @@ mod tests {
                 headers,
                 Query(ImportMode {
                     apply: false,
-                    changed_as_copy: false,
+                    ..Default::default()
                 }),
                 body,
             )
@@ -2837,6 +2832,11 @@ mod tests {
         let mut wrong_kind = credit_txn(1, "borrow", -100);
         wrong_kind.interest_through_at = Some(wrong_kind.created_at);
         cases.push(vec![wrong_kind]);
+        let mut void = credit_txn(2, "adjustment", 5000);
+        void.reverses_id = Some(1);
+        let mut second_void = credit_txn(3, "adjustment", -5000);
+        second_void.reverses_id = Some(2);
+        cases.push(vec![credit_txn(1, "borrow", -5000), void, second_void]);
         // Self-reversal, duplicate reversal, inexact reversal.
         let mut self_rev = credit_txn(1, "adjustment", 5_000);
         self_rev.reverses_id = Some(1);

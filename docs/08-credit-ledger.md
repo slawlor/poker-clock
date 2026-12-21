@@ -107,7 +107,6 @@ need and click **Save policy**.
 | Transactions on a statement | `17` | How many recent transactions a statement lists (1–200). Older activity collapses into the statement's Prior Balance row. |
 | Grace period (days) | `21` | How long a debt may sit unpaid before it flags **overdue** and interest starts to accrue. `0` means debts are overdue (and interest-bearing) immediately. |
 | Interest (% per year, 0 = off) | `0` (off) | Annual rate for [interest](#interest). Leave at `0` to never charge interest. |
-| Cash buy-ins before credit | `1` | How many cash buy-ins a player should pay before borrowing. Borrowing before reaching this count asks you to confirm; it never blocks. `0` disables the warning. The count itself is per player — see below. |
 | Remind borrowers to repay the same night at cash-out | On | Shows you a reminder after you record a borrow, and adds a same-night repayment line to statements where money is owed. |
 | Default credit limit (blank = none) | *(blank — no limit)* | Host-wide maximum debt per player. A per-player limit overrides it. |
 | Over-limit borrows | Warn, allow with confirmation | `Warn` asks you to confirm before recording an entry that takes a debt over its limit. `Block` refuses it outright. Applies to borrows **and** to negative adjustments. |
@@ -134,9 +133,6 @@ Open a player to set, under their transaction form:
   for this player only. Blank means "use the host default"; if there is
   no host default either, the player has no limit. The Accounts table
   shows the effective limit and the headroom left under it.
-- **Cash buy-ins paid** — how many cash buy-ins this player has paid,
-  counted against **Cash buy-ins before credit**. Update it yourself as
-  the player pays cash buy-ins; it is not incremented automatically.
 
 Click **Save account settings** to apply.
 
@@ -154,7 +150,7 @@ Click **Save account settings** to apply.
 | --- | --- | --- |
 | Deposit (player gives host cash) | Deposited | Increases it — you now hold more of their money. |
 | Withdraw from deposit | Withdrew | Decreases it. Cannot exceed the deposit held **as of the entry's date**; record any excess as a borrow instead. |
-| Borrow (player owes host) | Borrowed | Decreases it, creating or growing a debt once any deposit is used up. Subject to the cash buy-ins warning, the credit limit, and the same-night reminder. |
+| Borrow (player owes host) | Borrowed | Decreases it, creating or growing a debt once any deposit is used up. Subject to the credit limit and the same-night reminder. |
 | Paid back | Paid Back | Increases it — a repayment, or cash handed over to settle up. |
 | Adjustment (signed) | Adjustment | Increases or decreases it by the signed amount you enter (use a negative amount to reduce the balance). For corrections and opening balances. A negative adjustment creates debt just like a borrow, so the credit limit applies to it. |
 | Interest | Interest | Decreases it. You cannot enter this by hand; it is created only by [posting accrued interest](#interest). |
@@ -173,6 +169,8 @@ Voiding records an offsetting adjustment entry (marked "(void)" in the
 history, noted "Void of transaction #…") dated now; the original stays
 visible, so the full story is preserved and the balance returns to what
 it would have been. A transaction can be voided only once.
+A void cannot itself be voided. To restore a charge, record a fresh
+transaction or use **Post accrued interest** for a voided interest charge.
 
 > **Warning:** because voids and corrections are new entries dated when
 > you make them, a statement you already sent will not match the
@@ -185,6 +183,8 @@ it would have been. A transaction can be voided only once.
   rejected (a few minutes of clock skew is allowed). A future deposit
   must not "pay" today's debt.
 - **Backdating is allowed**, for example to record last week's game.
+  A backdated withdrawal must leave enough funds for later withdrawals
+  and cannot leave an outstanding debt.
   Debt ageing and interest are computed from the entry's date, so a
   backdated borrow ages from that date.
 - **Backdating to before the last interest posting** asks for
@@ -258,11 +258,13 @@ Open a player and use the buttons above their account settings:
 - **Statement .txt** — download a plain-text statement named
   `<Player Name>.txt`.
 - **Copy statement** — copy the same text to the clipboard, ready to
-  paste into a message.
+  paste into a message. If the browser blocks automatic copying, use
+  **Copy** on the selected text that appears below the buttons.
 - **Email statement** — shown only when the player has an email
   address on file. It opens your mail program with a prefilled message
   (subject "Credit statement", statement as the body) for you to review
-  and send; nothing is sent automatically.
+  and send. If no mail app opens or the draft is truncated, copy the
+  statement into a new message in your mail app.
 - **Download all statements (.txt)** — on the Accounts card, downloads
   every player's statement in one combined `credit-statements.txt`,
   each headed by the filename it would have on its own. Players with no
@@ -343,8 +345,7 @@ actions on each row:
 - **Borrow**, **Paid back**, **Withdraw** — prompt for an amount and
   record the entry, linked to this tournament.
 
-The same policy applies as on the Credit page: cash buy-ins and
-over-limit warnings ask for confirmation, `block` mode refuses, and a
+As on the Credit page, over-limit warnings ask for confirmation, `block` mode refuses, and a
 borrow shows the same-night reminder when enabled. Balances are
 admin-only and never part of the public clock feed. As everywhere,
 these entries never change the prize or bounty pools. See
@@ -353,11 +354,12 @@ control room.
 
 ## Exports, imports and backups
 
-- With the module **enabled**, credit settings, accounts (limits and
-  cash buy-in counts) and transactions travel in **all-data** and
+- With the module **enabled**, credit settings, account limits and transactions travel in **all-data** and
   **players** JSON exports from **Admin → Import & export**. Re-importing
   dedupes them, so importing the same file twice does not double the
-  ledger.
+  ledger. The preview lists policy and account changes. Select **Replace
+  local credit policy** to apply those changes. Otherwise local settings
+  remain in effect and transactions still import.
 - Importing a file that carries credit data while the module is **off**
   skips the ledger — the import report says so — and imports everything
   else. Enable the module and import again if you want the credit data.

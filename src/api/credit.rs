@@ -38,7 +38,7 @@ pub fn load_settings(conn: &Connection) -> Result<CreditSettings, ApiError> {
         .query_row("SELECT settings FROM credit_settings WHERE id=1", [], |r| {
             r.get(0)
         })
-        .ok();
+        .optional()?;
     match raw {
         Some(raw) => serde_json::from_str(&raw).map_err(|e| internal(e.into())),
         None => Ok(CreditSettings::default()),
@@ -58,22 +58,20 @@ pub fn save_settings(conn: &Connection, settings: &CreditSettings) -> Result<(),
 #[derive(Debug, Clone, Default)]
 pub struct Account {
     pub credit_limit_cents: Option<i64>,
-    pub cash_buyins_paid: i64,
 }
 
 pub fn load_account(conn: &Connection, player_id: i64) -> Result<Account, ApiError> {
     let row = conn
         .query_row(
-            "SELECT credit_limit_cents, cash_buyins_paid FROM credit_accounts WHERE player_id=?1",
+            "SELECT credit_limit_cents FROM credit_accounts WHERE player_id=?1",
             params![player_id],
             |r| {
                 Ok(Account {
                     credit_limit_cents: r.get(0)?,
-                    cash_buyins_paid: r.get(1)?,
                 })
             },
         )
-        .ok();
+        .optional()?;
     Ok(row.unwrap_or_default())
 }
 
@@ -137,14 +135,12 @@ pub fn load_all_txns(
 fn load_all_accounts(
     conn: &Connection,
 ) -> Result<std::collections::HashMap<i64, Account>, ApiError> {
-    let mut stmt = conn
-        .prepare("SELECT player_id, credit_limit_cents, cash_buyins_paid FROM credit_accounts")?;
+    let mut stmt = conn.prepare("SELECT player_id, credit_limit_cents FROM credit_accounts")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             Account {
                 credit_limit_cents: r.get(1)?,
-                cash_buyins_paid: r.get(2)?,
             },
         ))
     })?;
@@ -154,6 +150,17 @@ fn load_all_accounts(
         accounts.insert(player_id, account);
     }
     Ok(accounts)
+}
+
+pub fn save_account(conn: &Connection, player_id: i64, limit: Option<i64>) -> Result<(), ApiError> {
+    conn.execute(
+        "INSERT INTO credit_accounts(player_id, credit_limit_cents)
+         VALUES (?1,?2)
+         ON CONFLICT(player_id) DO UPDATE SET
+           credit_limit_cents=excluded.credit_limit_cents",
+        params![player_id, limit],
+    )?;
+    Ok(())
 }
 
 pub fn insert_txn(conn: &Connection, player_id: i64, txn: &CreditTxn) -> Result<i64, ApiError> {
@@ -225,7 +232,6 @@ fn account_view_from(
         "credit_limit_cents": account.credit_limit_cents,
         "effective_limit_cents": limit,
         "headroom_cents": limit.map(|l| l.saturating_sub(debt)),
-        "cash_buyins_paid": account.cash_buyins_paid,
         "oldest_debt_at": ageing.oldest_debt_at,
         "days_owing": days,
         "overdue": days.is_some_and(|d| d > settings.grace_days),
@@ -278,13 +284,25 @@ pub async fn update_settings(State(state): State<AppState>, Json(body): Json<Val
     Ok(Json(json!({"settings": settings})))
 }
 
-pub async fn player_detail(State(state): State<AppState>, Path(player_id): Path<i64>) -> ApiResult {
+pub async fn player_detail(
+    State(state): State<AppState>,
+    Path(player_id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult {
     let conn = state.lock_db();
     let player = ensure_player(&conn, player_id)?;
     let settings = load_settings(&conn)?;
     let now = db::now_secs();
     let mut view = account_view(&conn, &player, &settings, now)?;
     let mut txns = load_txns(&conn, player_id)?;
+    if query.contains_key("tz_offset_minutes") {
+        view["statement"] = json!(credit::statement(
+            &player.name,
+            &txns,
+            &settings,
+            tz_offset(&query)
+        ));
+    }
     // Running balance per transaction, newest first for display.
     let mut running = 0i64;
     let mut rows: Vec<Value> = Vec::new();
@@ -321,21 +339,7 @@ pub async fn update_account(
             Some(limit)
         }
     };
-    let cash_buyins = match body.get("cash_buyins_paid") {
-        None => current.cash_buyins_paid,
-        Some(v) => v
-            .as_i64()
-            .filter(|n| (0..=100_000).contains(n))
-            .ok_or_else(|| bad("Cash buy-ins paid must be between 0 and 100000"))?,
-    };
-    conn.execute(
-        "INSERT INTO credit_accounts(player_id, credit_limit_cents, cash_buyins_paid)
-         VALUES (?1,?2,?3)
-         ON CONFLICT(player_id) DO UPDATE SET
-           credit_limit_cents=excluded.credit_limit_cents,
-           cash_buyins_paid=excluded.cash_buyins_paid",
-        params![player_id, limit, cash_buyins],
-    )?;
+    save_account(&conn, player_id, limit)?;
     let player = ensure_player(&conn, player_id)?;
     let settings = load_settings(&conn)?;
     Ok(Json(account_view(
@@ -360,8 +364,7 @@ fn warning_response(warnings: Vec<String>) -> Response {
 
 /// Record a deposit / withdrawal / borrow / repayment / adjustment.
 /// Amount is a positive magnitude, except adjustments which are
-/// signed. Borrows that break policy (cash buy-ins first, credit
-/// limit) return 409 with warnings unless confirmed; in "block"
+/// signed. Borrows over the credit limit return 409 with warnings unless confirmed; in "block"
 /// mode an over-limit borrow is refused outright.
 pub async fn create_transaction(
     State(state): State<AppState>,
@@ -436,7 +439,16 @@ pub async fn create_transaction(
             .iter()
             .filter(|t| t.created_at <= created_at)
             .fold(0i64, |sum, t| sum.saturating_add(t.amount_cents));
-        if amount > balance_then.max(0) {
+        // A newly inserted row sorts after all existing rows at the same time.
+        // Later withdrawals must remain fully funded after the insertion.
+        let mut projected = balance_then.saturating_sub(amount);
+        for row in txns.iter().filter(|row| row.created_at > created_at) {
+            projected = projected.saturating_add(row.amount_cents);
+            if row.kind == "withdrawal" && projected < 0 {
+                return Err(bad("This would leave a later withdrawal unfunded"));
+            }
+        }
+        if amount > balance_then.max(0) || projected < 0 {
             return Err(bad(
                 "Withdrawal exceeds the player's deposit; record the rest as a borrow",
             ));
@@ -448,12 +460,6 @@ pub async fn create_transaction(
     let mut warnings = Vec::new();
     if kind == "borrow" || (kind == "adjustment" && delta < 0) {
         let account = load_account(&conn, player_id)?;
-        if kind == "borrow" && account.cash_buyins_paid < settings.cash_buyins_required {
-            warnings.push(format!(
-                "Policy: the first {} buy-in(s) should be cash before credit ({} recorded).",
-                settings.cash_buyins_required, account.cash_buyins_paid
-            ));
-        }
         let limit = account
             .credit_limit_cents
             .or(settings.default_credit_limit_cents);
@@ -538,6 +544,11 @@ pub async fn void_transaction(
         .iter()
         .find(|t| t.id == txn_id)
         .ok_or_else(|| not_found("Transaction not found"))?;
+    if original.reverses_id.is_some() {
+        return Err(conflict(
+            "A void cannot be voided. Record a new transaction instead.",
+        ));
+    }
     if txns.iter().any(|t| t.reverses_id == Some(txn_id)) {
         return Err(conflict("That transaction has already been voided"));
     }

@@ -16,7 +16,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 pub use desk::{arrivals, desk_action};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -2284,6 +2284,8 @@ pub async fn bust_player(
         .get("player_id")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| bad("player_id is required"))?;
+    // Local only. A re-bust of the same player must invalidate the old Undo strip.
+    let token = rand::random_range(1..=i64::MAX);
     let hunter = body.get("eliminated_by_player_id").and_then(|v| v.as_i64());
 
     {
@@ -2298,7 +2300,7 @@ pub async fn bust_player(
                 params![id, player_id],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()?;
         match alive {
             None => return Err(bad("player is not registered in this tournament")),
             Some(0) => return Err(conflict("player is already busted")),
@@ -2317,7 +2319,7 @@ pub async fn bust_player(
                     params![id, h],
                     |r| r.get(0),
                 )
-                .ok();
+                .optional()?;
             if hunter_alive != Some(1) {
                 return Err(bad(
                     "the player who busted them must be alive in the tournament",
@@ -2341,9 +2343,11 @@ pub async fn bust_player(
 
         clear_deal(&conn, id)?;
         conn.execute(
-            "UPDATE results SET alive=0, seat=0, chip_count=0, finish_position=?1, eliminated_by_player_id=?2, busted_at=?3, bust_order=(SELECT COALESCE(MAX(bust_order),0)+1 FROM results WHERE tournament_id=?4) \
+            "UPDATE results SET alive=0, seat=0, chip_count=0, finish_position=?1,
+                eliminated_by_player_id=?2, busted_at=?3, bust_token=?6,
+                bust_order=(SELECT COALESCE(MAX(bust_order),0)+1 FROM results WHERE tournament_id=?4)
              WHERE tournament_id=?4 AND player_id=?5",
-            params![alive_count, hunter, db::now_secs(), id, player_id],
+            params![alive_count, hunter, db::now_secs(), id, player_id, token],
         )
         .map_err(|e| internal(e.into()))?;
         // The hunter's stack just grew by the victim's chips; any
@@ -2406,10 +2410,23 @@ pub async fn bust_player(
         conn.commit()?;
     }
     state.broadcast(id);
-    get_state(State(state), Path(id)).await
+    let Json(mut response) = get_state(State(state), Path(id)).await?;
+    response["undo_token"] = json!(token.to_string());
+    Ok(Json(response))
 }
 
 pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    undo_latest(state, id, None).await
+}
+
+pub async fn undo_specific_bust(
+    State(state): State<AppState>,
+    Path((id, token)): Path<(i64, i64)>,
+) -> ApiResult {
+    undo_latest(state, id, Some(token)).await
+}
+
+async fn undo_latest(state: AppState, id: i64, expected: Option<i64>) -> ApiResult {
     {
         let mut db = state.lock_db();
         let conn = db.transaction()?;
@@ -2417,16 +2434,21 @@ pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
         ensure_playable(&t)?;
 
         // Most recent bust that hasn't been undone / re-entered.
-        let victim: Option<i64> = conn
+        let victim: Option<(i64, i64, Option<i64>)> = conn
             .query_row(
-                "SELECT player_id FROM results \
+                "SELECT player_id,bust_token,eliminated_by_player_id FROM results \
                  WHERE tournament_id = ?1 AND alive = 0 AND busted_at IS NOT NULL \
                  ORDER BY bust_order DESC, busted_at DESC, id DESC LIMIT 1",
                 params![id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .ok();
-        let victim = victim.ok_or_else(|| conflict("no bust to undo"))?;
+            .optional()?;
+        let (victim, token, hunter) = victim.ok_or_else(|| conflict("no bust to undo"))?;
+        if expected.is_some_and(|key| key <= 0 || key != token) {
+            return Err(conflict(
+                "The latest knockout changed. Check the player list before undoing.",
+            ));
+        }
         clear_deal(&conn, id)?;
 
         // Validate the progressive unwind before writing anything. The
@@ -2446,7 +2468,7 @@ pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
-                .ok();
+                .optional()?;
             let (last, hunter, carry) =
                 event.ok_or_else(|| conflict("Cannot undo: no bounty event to unwind"))?;
             if last != victim {
@@ -2470,15 +2492,6 @@ pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
         }
         // The hunter's recorded chip count (if any) is stale once the
         // victim's chips move back; the victim's count stays 0.
-        let hunter: Option<i64> = conn
-            .query_row(
-                "SELECT eliminated_by_player_id FROM results \
-                 WHERE tournament_id=?1 AND player_id=?2",
-                params![id, victim],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
         if let Some(h) = hunter {
             conn.execute(
                 "UPDATE results SET chip_count=0 WHERE tournament_id=?1 AND player_id=?2",
@@ -2500,14 +2513,15 @@ pub async fn undo_bust(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
                 params![carry, id, hunter],
             )?;
         }
-        // Remove the bounty event from that bust, if any.
-        conn.execute(
-            "DELETE FROM bounty_events WHERE id = ( \
+        // A no-hunter bust created no event. Older lives retain their awards.
+        if let Some(h) = hunter.filter(|_| t.settings.bounty_cents > 0) {
+            conn.execute(
+                "DELETE FROM bounty_events WHERE id = ( \
                 SELECT id FROM bounty_events WHERE tournament_id=?1 AND victim_player_id=?2 \
-                ORDER BY created_at DESC, id DESC LIMIT 1)",
-            params![id, victim],
-        )
-        .map_err(|e| internal(e.into()))?;
+                AND hunter_player_id=?3 ORDER BY id DESC LIMIT 1)",
+                params![id, victim, h],
+            )?;
+        }
         desk::balance(&conn, id, t.settings.options.seats_per_table, false)?;
         conn.commit()?;
     }

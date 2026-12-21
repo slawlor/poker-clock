@@ -6,4 +6,6 @@
 !static/
 !static/**
 !docs/
-!docs/**
+!docs/*.md
+!docs/screenshots/
+!docs/screenshots/*.png

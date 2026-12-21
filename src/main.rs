@@ -1274,6 +1274,10 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         )
         .route("/api/tournaments/{id}/bust", post(api::bust_player))
         .route("/api/tournaments/{id}/undo_bust", post(api::undo_bust))
+        .route(
+            "/api/tournaments/{id}/undo_bust/{token}",
+            post(api::undo_specific_bust),
+        )
         .route("/api/tournaments/{id}/set_finish", post(api::set_finish))
         .route("/api/tournaments/{id}/finalize", post(api::finalize))
         .route(

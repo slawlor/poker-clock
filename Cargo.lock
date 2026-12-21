@@ -1065,6 +1065,8 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "if-addrs",
+ "libc",
  "mdns-sd",
  "pulldown-cmark",
  "qrcode",

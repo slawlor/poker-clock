@@ -72,15 +72,16 @@ pub async fn desk_action(
                             .to_owned();
                     }
                 }
-                if let Some(value) = body.get("hide_finish") {
-                    options.hide_finish = value
-                        .as_bool()
-                        .ok_or_else(|| bad("Expected a boolean for hide_finish"))?;
-                }
-                if let Some(value) = body.get("voice_announcements") {
-                    options.voice_announcements = value
-                        .as_bool()
-                        .ok_or_else(|| bad("Expected a boolean for voice_announcements"))?;
+                for (key, field) in [
+                    ("hide_finish", &mut options.hide_finish),
+                    ("voice_announcements", &mut options.voice_announcements),
+                    ("panels_enabled", &mut options.panels_enabled),
+                ] {
+                    if let Some(value) = body.get(key) {
+                        *field = value
+                            .as_bool()
+                            .ok_or_else(|| bad(format!("Expected a boolean for {key}")))?;
+                    }
                 }
                 if let Some(value) = body.get("voice_rate") {
                     let rate = value
@@ -88,11 +89,6 @@ pub async fn desk_action(
                         .filter(|r| (0.5..=2.0).contains(r))
                         .ok_or_else(|| bad("Voice rate must be between 0.5 and 2.0"))?;
                     options.voice_rate = rate;
-                }
-                if let Some(value) = body.get("panels_enabled") {
-                    options.panels_enabled = value
-                        .as_bool()
-                        .ok_or_else(|| bad("Expected a boolean for panels_enabled"))?;
                 }
                 if let Some(value) = body.get("panel_interval_secs") {
                     let secs = value
