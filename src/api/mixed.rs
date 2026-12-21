@@ -80,6 +80,11 @@ pub async fn open_linked_session(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
+    // The body may carry a season_id: apply the same module
+    // gate the cash create/patch handlers use, so opening a
+    // linked session cannot mint a season link while seasons
+    // are off.
+    super::cash::check_link_allowed(&state, &body)?;
     let conn = state.lock_db();
     let tournament = ensure_tournament(&conn, id)?;
     let default_name = format!("{} — cash", tournament.name);

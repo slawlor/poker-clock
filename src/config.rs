@@ -1,8 +1,10 @@
 //! TOML config file: discovery, parsing, precedence merge, validation.
 //!
 //! Precedence: CLI flag > environment variable > config file > default.
-//! (clap folds flag-vs-env into the override layer; this module merges
-//! overrides over the file over the built-in defaults.)
+//! (the CLI layer folds flag-vs-env into the override layer —
+//! module env vars are read manually there so --no-* can rescue
+//! an empty/invalid value; this module merges overrides over
+//! the file over the built-in defaults.)
 //!
 //! No config file present means behaviour identical to the flag/env-only
 //! era, including the `./poker-clock.db` default.

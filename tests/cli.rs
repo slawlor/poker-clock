@@ -8,6 +8,10 @@ fn command() -> Command {
         "BIND_ADDRESS",
         "DATABASE_PATH",
         "CREDIT_ENABLED",
+        "TOURNAMENTS_ENABLED",
+        "CASH_ENABLED",
+        "SEASONS_ENABLED",
+        "CASTING_ENABLED",
         "TLS",
         "HTTP_ADMIN",
         "HTTP_PORT",
@@ -73,13 +77,21 @@ fn invalid_configuration_exits_before_opening_the_database() {
         let result = command().args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(2), "{args:?}");
     }
-    // CREDIT_ENABLED takes the usual boolean spellings, and only those.
+    // CREDIT_ENABLED takes the usual boolean spellings, and only
+    // those: an unparsable value with no flag to override it is a
+    // loud startup error naming the variable (manual env reading
+    // moved this from clap's exit 2 to the config-error exit 1).
     let result = command()
         .env("CREDIT_ENABLED", "banana")
         .arg("--ephemeral")
         .output()
         .unwrap();
-    assert_eq!(result.status.code(), Some(2));
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("CREDIT_ENABLED"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 // ---- Phase 1: config file + subcommands -----------------------------------
@@ -913,6 +925,63 @@ fn no_flags_override_env_and_empty_pin_is_an_error() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // Regression (Dec 21 audit M12): an empty or unparsable
+    // module env var must not defeat the --no-* escape hatch
+    // (templated units commonly set CASH_ENABLED=), and empty
+    // alone means unset. Checked via config check for every
+    // module; the resolved switch must read off.
+    for (env_key, flag, label) in [
+        ("TOURNAMENTS_ENABLED", "--no-tournaments", "tournaments"),
+        ("CASH_ENABLED", "--no-cash", "cash"),
+        ("CREDIT_ENABLED", "--no-credit", "credit"),
+        ("SEASONS_ENABLED", "--no-seasons", "seasons"),
+        ("CASTING_ENABLED", "--no-casting", "casting"),
+    ] {
+        for env_value in ["", "banana"] {
+            let out = command()
+                .env(env_key, env_value)
+                .args(["config", "check", "--no-config", flag])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{env_key}={env_value:?} with {flag}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(&format!("{label}=off")),
+                "{env_key}={env_value:?} with {flag}: {stdout}"
+            );
+        }
+        // Empty env with no flag: unset, so the default applies
+        // (config check succeeds either way).
+        let out = command()
+            .env(env_key, "")
+            .args(["config", "check", "--no-config"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{env_key}= (empty) alone: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // The exact audit repro: empty CASH_ENABLED + --no-cash.
+    let out = command()
+        .env("CASH_ENABLED", "")
+        .args(["config", "check", "--no-config", "--no-cash"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     // --no-mdns beats MDNS_ENABLED; invalid NO_MDNS is a clean error.
     let out = command()
         .env("NO_MDNS", "banana")

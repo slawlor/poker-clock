@@ -359,7 +359,9 @@ struct ServeArgs {
     /// cash-only deployment: tournament pages and routes return
     /// 404, the UI hides them, exports omit tournament data, and
     /// seasons/casting turn off with it. Existing data is kept.
-    #[arg(long, env = "TOURNAMENTS_ENABLED", num_args = 0..=1,
+    /// Env: TOURNAMENTS_ENABLED (empty means unset; a flag
+    /// overrides it without parsing it).
+    #[arg(long, num_args = 0..=1,
           default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     tournaments: Option<bool>,
@@ -373,7 +375,9 @@ struct ServeArgs {
     /// When off, cash routes return 404, the admin UI hides cash
     /// entirely, and exports omit cash data (existing cash tables
     /// and data are left untouched, so re-enabling restores them).
-    #[arg(long, env = "CASH_ENABLED", num_args = 0..=1,
+    /// Env: CASH_ENABLED (empty means unset; a flag overrides
+    /// it without parsing it).
+    #[arg(long, num_args = 0..=1,
           default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     cash: Option<bool>,
@@ -388,7 +392,9 @@ struct ServeArgs {
     /// routes return 404, the admin UI hides credit entirely, and
     /// exports omit credit data (existing credit tables and data
     /// are left untouched, so re-enabling restores them).
-    #[arg(long, env = "CREDIT_ENABLED", num_args = 0..=1,
+    /// Env: CREDIT_ENABLED (empty means unset; a flag overrides
+    /// it without parsing it).
+    #[arg(long, num_args = 0..=1,
           default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     credit: Option<bool>,
@@ -401,7 +407,9 @@ struct ServeArgs {
     /// (the default). Needs the tournaments module; with
     /// tournaments off, seasons are off too. When off, season
     /// pages and routes return 404 and exports omit seasons.
-    #[arg(long, env = "SEASONS_ENABLED", num_args = 0..=1,
+    /// Env: SEASONS_ENABLED (empty means unset; a flag overrides
+    /// it without parsing it).
+    #[arg(long, num_args = 0..=1,
           default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     seasons: Option<bool>,
@@ -412,8 +420,9 @@ struct ServeArgs {
 
     /// Enable the casting module: send the clock to a TV (the
     /// default). Needs the tournaments module; with tournaments
-    /// off, casting is off too.
-    #[arg(long, env = "CASTING_ENABLED", num_args = 0..=1,
+    /// off, casting is off too. Env: CASTING_ENABLED (empty
+    /// means unset; a flag overrides it without parsing it).
+    #[arg(long, num_args = 0..=1,
           default_missing_value = "true",
           value_parser = clap::builder::BoolishValueParser::new())]
     casting: Option<bool>,
@@ -462,8 +471,8 @@ struct ServeArgs {
 }
 
 impl ServeArgs {
-    fn overrides(&self) -> Overrides {
-        Overrides {
+    fn overrides(&self) -> anyhow::Result<Overrides> {
+        Ok(Overrides {
             bind: self.bind,
             port: self.port,
             database_path: self.database_path.clone(),
@@ -492,28 +501,50 @@ impl ServeArgs {
                     .map(|no_mdns| !no_mdns)
             },
             mdns_name: self.mdns_name.clone(),
+            // Module env vars are read manually here, not folded
+            // by clap: clap parses the env value before the
+            // --no-* escape hatch can override it, so an empty or
+            // typo'd CASH_ENABLED in a templated unit defeated
+            // --no-cash. Now a flag (either spelling) wins without
+            // the env value being parsed at all, an empty value
+            // means unset, and an unparsable value with no flag
+            // is a loud startup error (see module_override).
             modules: modules::ModuleOverrides {
-                tournaments: if self.no_tournaments {
-                    Some(false)
-                } else {
-                    self.tournaments
-                },
-                cash: if self.no_cash { Some(false) } else { self.cash },
-                credit: if self.no_credit {
-                    Some(false)
-                } else {
-                    self.credit
-                },
-                seasons: if self.no_seasons {
-                    Some(false)
-                } else {
-                    self.seasons
-                },
-                casting: if self.no_casting {
-                    Some(false)
-                } else {
-                    self.casting
-                },
+                tournaments: module_override(
+                    self.tournaments,
+                    self.no_tournaments,
+                    "TOURNAMENTS_ENABLED",
+                    "--tournaments",
+                    "--no-tournaments",
+                )?,
+                cash: module_override(
+                    self.cash,
+                    self.no_cash,
+                    "CASH_ENABLED",
+                    "--cash",
+                    "--no-cash",
+                )?,
+                credit: module_override(
+                    self.credit,
+                    self.no_credit,
+                    "CREDIT_ENABLED",
+                    "--credit",
+                    "--no-credit",
+                )?,
+                seasons: module_override(
+                    self.seasons,
+                    self.no_seasons,
+                    "SEASONS_ENABLED",
+                    "--seasons",
+                    "--no-seasons",
+                )?,
+                casting: module_override(
+                    self.casting,
+                    self.no_casting,
+                    "CASTING_ENABLED",
+                    "--casting",
+                    "--no-casting",
+                )?,
             },
             log_level: self.log_level,
             log_file: self.log_file.clone(),
@@ -529,7 +560,7 @@ impl ServeArgs {
             } else {
                 self.update_check
             },
-        }
+        })
     }
 
     fn load(&self) -> anyhow::Result<Loaded> {
@@ -542,12 +573,64 @@ impl ServeArgs {
                 }
             }
         }
-        load_settings(self.config.clone(), self.no_config, &self.overrides())
+        load_settings(self.config.clone(), self.no_config, &self.overrides()?)
+    }
+}
+
+/// Resolve one module switch from flag / --no-* flag / env.
+/// Precedence: --no-* wins over the positive flag (documented),
+/// either flag wins over the environment *without parsing it*
+/// (the escape hatch must rescue an empty or typo'd env value),
+/// an empty/whitespace env value means unset (templated service
+/// units), and an unparsable env value with no flag to override
+/// it is an error naming the variable and both flags.
+fn module_override(
+    flag: Option<bool>,
+    no_flag: bool,
+    env_key: &str,
+    flag_name: &str,
+    no_flag_name: &str,
+) -> anyhow::Result<Option<bool>> {
+    resolve_module_override(
+        flag,
+        no_flag,
+        std::env::var(env_key).ok().as_deref(),
+        env_key,
+        flag_name,
+        no_flag_name,
+    )
+}
+
+/// Pure core of `module_override` (env value injected for tests).
+fn resolve_module_override(
+    flag: Option<bool>,
+    no_flag: bool,
+    env_value: Option<&str>,
+    env_key: &str,
+    flag_name: &str,
+    no_flag_name: &str,
+) -> anyhow::Result<Option<bool>> {
+    if no_flag {
+        return Ok(Some(false));
+    }
+    if flag.is_some() {
+        return Ok(flag);
+    }
+    match env_value {
+        None => Ok(None),
+        Some(value) if value.trim().is_empty() => Ok(None),
+        Some(value) => parse_boolish(value).map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}={:?} is not a boolean (use true/false, yes/no, on/off or 1/0); fix or unset it, or pass {} / {} to override it",
+                env_key, value, flag_name, no_flag_name
+            )
+        }),
     }
 }
 
 /// Boolean spellings accepted for env vars clap does not fold
-/// (currently NO_MDNS), matching clap's BoolishValueParser.
+/// (NO_MDNS and the module switches), matching clap's
+/// BoolishValueParser.
 fn on_off(enabled: bool) -> &'static str {
     if enabled {
         "on"
@@ -1298,7 +1381,10 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     let auth_routes = Router::new()
         .route("/admin/login", get(pages::login).post(auth::login))
         .route("/admin/logout", post(auth::logout))
-        .route_layer(axum::middleware::from_fn(auth::csrf_guard));
+        .route_layer(axum::middleware::from_fn(auth::csrf_guard))
+        // Login/logout are admin surface: blocked on the
+        // public-only HTTP listener by construction (see auth.rs).
+        .route_layer(axum::middleware::from_fn(auth::block_on_http_public_only));
 
     // Admin pages: redirect to /admin/login without a session.
     let admin_pages = Router::new()
@@ -1318,12 +1404,15 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             app_state.clone(),
             auth::require_admin_page,
         ))
-        // Module guard runs first: a disabled module's admin page
-        // is a plain 404, signed in or not.
+        // Module guard runs before auth: a disabled module's
+        // admin page is a plain 404, signed in or not.
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             api::require_modules_enabled,
-        ));
+        ))
+        // Outermost: on the public-only HTTP listener every
+        // admin page is the HTTPS-only 403, module state aside.
+        .route_layer(axum::middleware::from_fn(auth::block_on_http_public_only));
 
     // Protected API: mutations, check-in desk, data transfer.
     // 401 JSON without a session.
@@ -1586,12 +1675,17 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         // CSRF: cross-origin mutations are refused before auth, so a
         // hostile page cannot ride the admin's cookie (see auth.rs).
         .route_layer(axum::middleware::from_fn(auth::csrf_guard))
-        // Module guard runs first: a disabled module's API routes
-        // are plain 404s, signed in or not.
+        // Module guard runs before auth/CSRF: a disabled
+        // module's API routes are plain 404s, signed in or not.
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             api::require_modules_enabled,
-        ));
+        ))
+        // Outermost: on the public-only HTTP listener every
+        // admin API route — GETs included, present and future —
+        // is the HTTPS-only 403 by construction, not by a path
+        // denylist (see auth::block_on_http_public_only).
+        .route_layer(axum::middleware::from_fn(auth::block_on_http_public_only));
 
     let app = public
         .merge(auth_routes)
@@ -1869,5 +1963,46 @@ mod tests {
         assert!(parse(&["run", "--port", "31997", "--no-qr"]).is_ok());
         assert!(parse(&["version"]).is_ok());
         assert!(parse(&[]).is_ok());
+    }
+
+    #[test]
+    fn module_env_empty_is_unset_and_flags_rescue_invalid_env() {
+        // Regression (Dec 21 audit M12): clap folded the module
+        // env vars, so `CASH_ENABLED= poker-clock --no-cash`
+        // failed parsing '' before the escape hatch could win.
+        let resolve = |flag, no_flag, env| {
+            resolve_module_override(flag, no_flag, env, "CASH_ENABLED", "--cash", "--no-cash")
+        };
+        // Empty/whitespace env means unset, flag or not.
+        assert_eq!(resolve(None, false, Some("")).unwrap(), None);
+        assert_eq!(resolve(None, false, Some("  ")).unwrap(), None);
+        assert_eq!(resolve(None, true, Some("")).unwrap(), Some(false));
+        // --no-* wins over an unparsable env value...
+        assert_eq!(resolve(None, true, Some("banana")).unwrap(), Some(false));
+        // ...and so does an explicit positive flag, either way.
+        assert_eq!(
+            resolve(Some(true), false, Some("banana")).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            resolve(Some(false), false, Some("banana")).unwrap(),
+            Some(false)
+        );
+        // Both spellings: --no-* wins, env never consulted.
+        assert_eq!(
+            resolve(Some(true), true, Some("banana")).unwrap(),
+            Some(false)
+        );
+        // No flag: valid env parses, invalid env is a loud error
+        // naming the variable and the overriding flags.
+        assert_eq!(resolve(None, false, Some("yes")).unwrap(), Some(true));
+        assert_eq!(resolve(None, false, Some("0")).unwrap(), Some(false));
+        assert_eq!(resolve(None, false, None).unwrap(), None);
+        let err = resolve(None, false, Some("banana")).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("CASH_ENABLED") && text.contains("--no-cash"),
+            "{text}"
+        );
     }
 }

@@ -441,7 +441,18 @@ pub async fn player_stats(
         .map_err(internal)?
         .ok_or_else(|| not_found("player not found"))?;
 
-    let mut stmt = conn
+    // Module gating: the roster is core, but tournament history
+    // belongs to the tournaments module and points/season links
+    // to seasons. With tournaments off (a cash-only deployment
+    // with retained data) this endpoint must not publish the
+    // retained tournament money history; with seasons off the
+    // history stays but points read as zero and season links are
+    // not served. The data itself is untouched either way.
+    let seasons_on = state.modules.seasons_effective();
+    let history: Vec<Value> = if !state.modules.tournaments {
+        Vec::new()
+    } else {
+        let mut stmt = conn
         .prepare(
             "SELECT t.id, t.name, t.game, t.scheduled_at, t.status, t.season_id, \
                     r.finish_position, r.payout_cents, r.bounty_cents, r.points, \
@@ -453,26 +464,28 @@ pub async fn player_stats(
              WHERE r.player_id = ?1 ORDER BY t.scheduled_at DESC, t.id DESC",
         )
         .map_err(|e| internal(e.into()))?;
-    let history = stmt
-        .query_map(params![id], |r| {
-            Ok(json!({
-                "tournament_id": r.get::<_, i64>(0)?,
-                "name": r.get::<_, String>(1)?,
-                "game": r.get::<_, String>(2)?,
-                "scheduled_at": r.get::<_, String>(3)?,
-                "status": r.get::<_, String>(4)?,
-                "season_id": r.get::<_, Option<i64>>(5)?,
-                "finish_position": r.get::<_, Option<i64>>(6)?,
-                "payout_cents": r.get::<_, i64>(7)?,
-                "bounty_cents": r.get::<_, i64>(8)?,
-                "points": r.get::<_, f64>(9)?,
-                "spent_cents": r.get::<_, i64>(10)?,
-                "entries": r.get::<_, i64>(11)?,
-            }))
-        })
-        .map_err(|e| internal(e.into()))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| internal(e.into()))?;
+        let rows = stmt
+            .query_map(params![id], |r| {
+                Ok(json!({
+                    "tournament_id": r.get::<_, i64>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "game": r.get::<_, String>(2)?,
+                    "scheduled_at": r.get::<_, String>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                    "season_id": if seasons_on { r.get::<_, Option<i64>>(5)? } else { None },
+                    "finish_position": r.get::<_, Option<i64>>(6)?,
+                    "payout_cents": r.get::<_, i64>(7)?,
+                    "bounty_cents": r.get::<_, i64>(8)?,
+                    "points": if seasons_on { r.get::<_, f64>(9)? } else { 0.0 },
+                    "spent_cents": r.get::<_, i64>(10)?,
+                    "entries": r.get::<_, i64>(11)?,
+                }))
+            })
+            .map_err(|e| internal(e.into()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| internal(e.into()))?;
+        rows
+    };
 
     let finished: Vec<&Value> = history
         .iter()
@@ -502,13 +515,16 @@ pub async fn player_stats(
                 .saturating_add(h["bounty_cents"].as_i64().unwrap_or(0)),
         )
     });
-    let bounties: i64 = conn
-        .query_row(
+    let bounties: i64 = if state.modules.tournaments {
+        conn.query_row(
             "SELECT COUNT(*) FROM bounty_events WHERE hunter_player_id = ?1",
             params![id],
             |r| r.get(0),
         )
-        .map_err(|e| internal(e.into()))?;
+        .map_err(|e| internal(e.into()))?
+    } else {
+        0
+    };
 
     // Cash history is admin-only data (cash sessions never show
     // on public pages): served only to an admin caller while the
@@ -1523,6 +1539,16 @@ pub async fn create_tournament(
         .get("profile_id")
         .and_then(|v| v.as_i64())
         .ok_or_else(|| bad("profile_id is required"))?;
+    // Season links belong to the seasons module: setting one
+    // while seasons are not effectively enabled is a plain 404,
+    // the same rule the cash endpoints apply (check_link_allowed
+    // in api::cash), so no path can create data for a disabled
+    // module that resurfaces on re-enable.
+    if !state.modules.seasons_effective()
+        && matches!(body.get("season_id"), Some(v) if !v.is_null())
+    {
+        return Err(not_found("not found"));
+    }
     let season_id = body.get("season_id").and_then(|v| v.as_i64());
     let scheduled_at = body
         .get("scheduled_at")
@@ -1599,13 +1625,21 @@ pub async fn duplicate_tournament(State(state): State<AppState>, Path(id): Path<
     sounds::validate_assignments(&guard, &settings.options)?;
     // Keep profile/season links when they still exist; a dangling
     // legacy link becomes no link rather than failing the copy,
-    // since the settings snapshot is self-contained.
+    // since the settings snapshot is self-contained. The season
+    // link is also dropped while the seasons module is off:
+    // duplicating must not mint a new season link for a disabled
+    // module (the copy itself still works).
     let profile_id = match source.profile_id {
         Some(pid) if db::get_profile(&guard, pid).map_err(internal)?.is_some() => Some(pid),
         _ => None,
     };
     let season_id = match source.season_id {
-        Some(sid) if db::get_season(&guard, sid).map_err(internal)?.is_some() => Some(sid),
+        Some(sid)
+            if state.modules.seasons_effective()
+                && db::get_season(&guard, sid).map_err(internal)?.is_some() =>
+        {
+            Some(sid)
+        }
         _ => None,
     };
     let name = copy_name(&source.name);
@@ -3957,6 +3991,100 @@ mod tests {
         );
         assert!(results_csv(&conn, 9999).unwrap().is_none());
         assert!(standings_csv(&conn, 9999).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn player_stats_and_season_links_respect_module_switches() {
+        // Regressions (Dec 21 audit M5/M6): retained tournament
+        // history leaked through player stats with tournaments
+        // off (points with seasons off), and season links could
+        // still be minted with seasons off via create/duplicate.
+        let app = app();
+        let Json(season) = create_season(State(app.clone()), Json(json!({"name":"Winter"})))
+            .await
+            .unwrap();
+        let season_id = season["season"]["id"].as_i64().unwrap();
+        let id = create(
+            &app,
+            json!({"profile_id":1, "season_id":season_id, "name":"Friday"}),
+        )
+        .await;
+        for name in ["Ann", "Bob"] {
+            let _ = register(&app, id, name).await.unwrap();
+        }
+        bust(&app, id, 2, 1).await;
+        control(&app, id, "finish").await;
+
+        let stats = |state: AppState| async move {
+            player_stats(
+                State(state),
+                tower_sessions::Session::new(
+                    None,
+                    std::sync::Arc::new(tower_sessions::MemoryStore::default()),
+                    None,
+                ),
+                Path(1),
+            )
+            .await
+            .unwrap()
+            .0
+        };
+
+        // Baseline: history, points and the season link served.
+        let full = stats(app.clone()).await;
+        assert_eq!(full["summary"]["events"], 1);
+        assert!(full["summary"]["points"].as_f64().unwrap() > 0.0);
+        assert_eq!(full["history"][0]["season_id"], season_id);
+
+        // Seasons off: history/money stay, points zero out and
+        // the season link is not served.
+        let mut no_seasons = app.clone();
+        no_seasons.modules.seasons = false;
+        let gated = stats(no_seasons.clone()).await;
+        assert_eq!(gated["summary"]["events"], 1);
+        assert_eq!(gated["summary"]["points"], 0.0);
+        assert!(gated["summary"]["won_cents"].as_i64().unwrap() > 0);
+        assert_eq!(gated["history"][0]["points"], 0.0);
+        assert!(gated["history"][0]["season_id"].is_null());
+
+        // Tournaments off: no tournament history or summary at
+        // all (the roster record itself is core and stays).
+        let mut no_tournaments = app.clone();
+        no_tournaments.modules.tournaments = false;
+        let gated = stats(no_tournaments).await;
+        assert_eq!(gated["player"]["name"], "Ann");
+        assert!(gated["history"].as_array().unwrap().is_empty());
+        for key in [
+            "events",
+            "wins",
+            "cashes",
+            "spent_cents",
+            "won_cents",
+            "net_cents",
+            "bounties_won",
+        ] {
+            assert_eq!(gated["summary"][key], 0, "{key} with tournaments off");
+        }
+        assert_eq!(gated["summary"]["points"], 0.0);
+
+        // Season-link side doors with seasons off: create is a
+        // plain 404, duplicate still works but drops the link.
+        let err = create_tournament(
+            State(no_seasons.clone()),
+            Json(json!({"profile_id":1, "season_id":season_id})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+        let Json(copy) = duplicate_tournament(State(no_seasons.clone()), Path(id))
+            .await
+            .unwrap();
+        assert!(
+            copy["tournament"]["season_id"].is_null(),
+            "duplicate must not mint a season link with seasons off: {copy}"
+        );
+        // Clearing/omitting the link still creates fine.
+        let _ = create(&no_seasons, json!({"profile_id":1, "season_id":null})).await;
     }
 
     #[tokio::test]

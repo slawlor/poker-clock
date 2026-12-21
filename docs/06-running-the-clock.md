@@ -338,8 +338,10 @@ code, since there are no seats to look up. The QR image itself is
 `GET /api/qr.svg?path=/seat/<tournament-id>` — the same local-path
 QR endpoint the [/tv picker](#the-tv-kiosk-picker) uses — and the
 page reads `GET /api/tournaments/<tournament-id>/seats`, which
-serves names, nicknames and table/seat only. Both gate with the
-tournaments module.
+serves names, nicknames and table/seat only. The seats page
+and API gate with the tournaments module; the QR endpoint
+itself is core (it only ever encodes a local path on this
+host) and stays up with every module off.
 
 ## Colour semantics
 

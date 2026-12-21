@@ -132,9 +132,12 @@ With `--tls`, both ports serve at once, split by who is connecting:
   warnings with a remote, so they never see one.
 
 The HTTP side is **public/read-only**: clock, dashboard and
-standings only. Admin pages, login and mutations are refused there
-(403) and cookies are ignored, so the PIN and session cookie never
-cross the LAN in cleartext. That matters because a session is valid
+standings only. Admin pages, login, mutations and admin-only
+reads (cash sessions, settle-up checklists and recaps, credit
+statements, exports, cast discovery, …) are refused there
+(403) and cookies are ignored, so the PIN, the session cookie
+and admin data never cross the LAN in cleartext — including
+in no-PIN mode, where everyone is admin on the HTTPS side. That matters because a session is valid
 on both listeners — logging in over HTTP would put the PIN and a
 30-day session cookie on the wire for any passive sniffer to replay
 over HTTPS.

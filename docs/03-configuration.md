@@ -57,7 +57,12 @@ case-insensitively: `1`, `true`, `yes`, `on` (also `y`, `t`) for
 true, and `0`, `false`, `no`, `off` (also `n`, `f`) for false.
 Anything else is a startup error naming the variable — a typo
 like `CREDIT_ENABLED=treu` fails loudly instead of silently
-meaning "off".
+meaning "off". For the module switches (`*_ENABLED`) two
+refinements apply: an empty value (`CASH_ENABLED=`, common in
+templated service units) means unset, and a module flag —
+`--no-cash` above all — overrides the environment without the
+value being parsed at all, so the escape hatch rescues even a
+typo'd value.
 
 Boolean **flags** work bare or with an explicit value:
 `--tls` means true, `--tls=false` means false. The `--no-*`
@@ -317,8 +322,9 @@ Rules the validator enforces:
 > ⚠️ **`http_admin = true` puts your PIN and session cookie on
 > the LAN in cleartext**, and a sniffed session is valid on the
 > HTTPS side too. That is why the HTTP listener is
-> public/read-only by default. Only enable it on a network you
-> fully trust; startup warns when you do. With TLS off,
+> public/read-only by default — every admin page and admin API
+> route, reads included, is refused there. Only enable it on a
+> network you fully trust; startup warns when you do. With TLS off,
 > `http_admin` does nothing (there is only the HTTP listener,
 > and admin works there as before) and `config check` says so.
 
@@ -374,6 +380,18 @@ turning a module back on restores it. The add-on modules
 (credit, cash) also create their database tables only while
 enabled, so a fresh database with credit off has no credit
 tables at all.
+
+Retained data stays hidden, not just unrouted: with
+tournaments off, player pages show no tournament history or
+summary (and the dashboard shows a cash-games card instead),
+season points read as zero with seasons off, and no path can
+create a new season link while seasons are off (setting one
+is a 404; duplicating a tournament drops its link). The clock
+engine also stops with the tournaments module: a clock that
+was running when you switch to cash-only is not advanced
+behind the 404s, and re-enabling tournaments resumes from
+the stored level/end time, with the usual behind-schedule
+notice if it is stale.
 
 Dependencies: `seasons` and `casting` need `tournaments`
 (standings derive from tournament results; casting sends the

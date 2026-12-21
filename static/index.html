@@ -76,6 +76,15 @@
     </div>
   </section>
 
+  <section class="card" id="cash-card" hidden>
+    <h2 style="margin-top:0">Cash games</h2>
+    <div id="cash-summary" class="muted">Loading…</div>
+    <div class="hero-actions">
+      <a class="btn primary" href="/admin/cash">Cash sessions</a>
+      <a class="btn" href="/admin/players">Players</a>
+    </div>
+  </section>
+
   <section class="card" id="quick-card">
     <h2 style="margin-top:0">Quick start</h2>
     <div id="quick" class="muted">Loading…</div>
@@ -121,10 +130,40 @@
 document.getElementById("nav").innerHTML = nav("Dashboard");
 // Module-gated cards: a cash-only deployment gets no tournament
 // furniture (the dashboard API already returns empty sections).
-loadFeatures().then(d => {
+loadFeatures().then(async d => {
   if (!d.tournaments) {
     for (const id of ["live", "quick-card", "upcoming-card", "recent-card"]) {
       document.getElementById(id).style.display = "none";
+    }
+    // Cash-only deployment: the dashboard is the cash card, not
+    // an empty page. Session detail is admin-only, so a public
+    // caller (PIN set, not signed in) gets the link and a note;
+    // an admin caller gets the open sessions at a glance.
+    if (d.cash) {
+      document.getElementById("cash-card").hidden = false;
+      const summary = document.getElementById("cash-summary");
+      try {
+        const sessions = (await api("/api/cash/sessions")).sessions;
+        const open = sessions.filter(x => x.status === "open");
+        summary.innerHTML = open.length === 0
+          ? (sessions.length === 0
+              ? "No cash sessions yet. Open one to seat players and track buy-ins."
+              : "No session is open right now.")
+          : `<table>
+              <tr><th>Open session</th><th class="num">Seated</th>
+                  <th class="num">Waitlist</th><th class="num">On table</th></tr>
+              ${open.map(x => `<tr>
+                <td><a href="/admin/cash?session=${x.id}">${esc(x.name)}</a>
+                    <span class="muted">${esc(x.stakes_label || "")}</span></td>
+                <td class="num">${x.seated_count}</td>
+                <td class="num">${x.waitlist_count}</td>
+                <td class="num">${money(x.totals.money_on_table_cents)}</td>
+              </tr>`).join("")}
+            </table>`;
+      } catch (_) {
+        summary.textContent =
+          "Cash sessions are admin-only; sign in to see and run them.";
+      }
     }
   }
   if (!d.seasons) document.getElementById("standings-card").style.display = "none";

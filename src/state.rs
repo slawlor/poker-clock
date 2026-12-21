@@ -781,7 +781,21 @@ pub fn advance_math(levels: &[Level], current_level: i64, ends_at: i64, now: i64
 }
 
 /// Background task: tick the clock, broadcast to watching screens.
+///
+/// With the tournaments module off the engine does not run at
+/// all: a clock that was running when the deployment switched
+/// to cash-only stays exactly where it was (level, end time,
+/// status) instead of advancing unseen behind 404s, and
+/// re-enabling tournaments resumes from that stored state —
+/// the usual behind-schedule snap/notice then applies, exactly
+/// as after server downtime.
 pub async fn run_engine(state: AppState) {
+    if !state.modules.tournaments {
+        tracing::info!(
+            "tournaments module off: clock engine idle, running clocks are not advanced"
+        );
+        return;
+    }
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
     // After a host suspend, do not replay every missed 250 ms tick
     // (tokio's default Burst) into a DB-lock/CPU storm on wake.
@@ -951,6 +965,38 @@ mod tests {
         hub.publish(7, "x".into());
         assert_eq!(hub.channel_count(), 0);
         assert!(!hub.has_subscribers(7));
+    }
+
+    #[tokio::test]
+    async fn engine_does_not_advance_clocks_with_tournaments_off() {
+        // Regression (Dec 21 audit M13): restarting cash-only
+        // while a tournament was running kept advancing its
+        // levels behind the module's 404s.
+        let state = AppState::builder()
+            .db(db::open(":memory:").unwrap())
+            .modules(crate::modules::Modules {
+                tournaments: false,
+                ..crate::modules::Modules::default()
+            })
+            .build();
+        {
+            let conn = state.lock_db();
+            conn.execute_batch(
+                "INSERT INTO tournaments (name,status,current_level,level_ends_at,created_at)
+                VALUES ('T','running',1,1200,0);
+                INSERT INTO tournament_levels(tournament_id,level_no,big_blind,duration_secs,is_break)
+                VALUES (1,1,100,600,0),(1,2,200,600,0);",
+            )
+            .unwrap();
+        }
+        // The engine returns immediately instead of ticking.
+        tokio::time::timeout(std::time::Duration::from_secs(2), run_engine(state.clone()))
+            .await
+            .expect("engine idles with tournaments off");
+        let t = db::get_tournament(&state.lock_db(), 1).unwrap().unwrap();
+        assert_eq!(t.status, "running");
+        assert_eq!(t.current_level, 1);
+        assert_eq!(t.level_ends_at, Some(1200));
     }
 
     #[test]

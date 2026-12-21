@@ -18,7 +18,13 @@ the same LAN.
 - [ ] Precedence: flag beats env beats config file beats default, for one
       module each way.
 - [ ] `--no-tournaments`: cash-only deployment works; seasons and casting
-      warn at startup and serve as off; mixed-night UI hidden.
+      warn at startup and serve as off; mixed-night UI hidden. Dashboard
+      shows the cash-games card; player pages show no tournament history;
+      a clock that was running is not advanced while the module is off.
+- [ ] `--no-seasons`: New Tournament form still creates (no season
+      picker); player points are hidden/zero.
+- [ ] Empty/typo'd module env (`CASH_ENABLED=`, `CASH_ENABLED=banana`)
+      with `--no-cash` starts fine; typo'd env with no flag fails loudly.
 - [ ] Disable then re-enable a module: existing data is still there.
 
 ## Cash games
@@ -86,7 +92,8 @@ the same LAN.
       full-screen and stays live (timer, level changes).
 - [ ] Re-cast to the same device (e.g. after a level break): page refreshes
       rather than showing the stale clock. Stop casting returns TV to idle.
-- [ ] Cast the `/tv` kiosk; scan its QR with a phone and land on the clock.
+- [ ] Cast the `/tv` kiosk; scan its QR with a phone and land on the `/tv`
+      picker itself, then pick a tournament and land on its clock.
 - [ ] Clock sounds/announcements audible on the TV if expected; if not,
       note it as a known limitation.
 

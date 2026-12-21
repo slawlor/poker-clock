@@ -135,9 +135,12 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
   existing data is kept, so re-enabling restores it. Seasons and
   casting need tournaments (switching either on without it warns
   at startup and serves it as off); cash and credit stand alone,
-  so `--no-tournaments` gives a cash-only deployment. Configure
-  via flags, `*_ENABLED` env vars or `[modules]` in the config
-  file; `GET /api/features` reports the switches.
+  so `--no-tournaments` gives a cash-only deployment (player
+  pages then show no retained tournament history, the dashboard
+  shows a cash-games card, and running clocks are not advanced
+  while the module is off). Configure via flags, `*_ENABLED`
+  env vars or `[modules]` in the config file;
+  `GET /api/features` reports the switches.
 - **Host credit** (optional module, **off by default**; enable per
   deployment with `--credit` or `CREDIT_ENABLED=1`): a player bank for
   hosts who run credit. With the module off, credit routes return 404,
@@ -362,7 +365,10 @@ Boolean env vars accept the usual spellings (`1/true/yes/on`,
 `--no-mdns`, `--no-http-admin`, `--no-update-check`) override both
 the config file and the corresponding env var, so they work as an
 escape hatch in service units/compose files that set the env var;
-if both spellings are given, the `--no-*` form wins. Use either a
+if both spellings are given, the `--no-*` form wins. For module
+switches an empty env value (`CASH_ENABLED=`) means unset, and a
+module flag overrides even an unparsable env value without parsing
+it; an unparsable value with no flag is a startup error. Use either a
 database path or `--ephemeral` (`database_path = ":memory:"` in a
 config file is an error — it would silently lose data on restart.
 `port = 0` lets the OS assign a free port, which `config check`
@@ -577,9 +583,10 @@ re-trust).
 
 **Dual publish — phones HTTPS, TVs HTTP.** With `--tls`, both ports
 serve at once, but the HTTP side is public/read-only (clock,
-dashboard, standings): admin pages, login and mutations are
-HTTPS-only there, so the PIN and session cookie never cross the LAN
-in cleartext. `--http-admin` opts back into full admin over HTTP at
+dashboard, standings): admin pages, login, mutations and
+admin-only reads (cash, settle-up, credit, exports, …) are
+HTTPS-only there, so the PIN, session cookie and admin data never
+cross the LAN in cleartext — no-PIN mode included. `--http-admin` opts back into full admin over HTTP at
 your own risk (see the security note below).
 
 - **Phones/tablets (installable app):** `https://<host>:3000` —
@@ -983,8 +990,8 @@ GET    /api/sounds                     sound library list (admin)
 POST   /api/sounds?name=Air%20horn     upload sound (raw audio body, admin)
 GET    /api/sounds/:id                 sound audio (ETag/range, public for clocks)
 DELETE /api/sounds/:id                 delete + unassign everywhere (admin)
-GET    /api/features                   module switches {tournaments,cash,credit,seasons,casting}
-GET    /api/cast/devices               admin Cast device discovery (404 unless casting module)
+GET    /api/features                   module switches {tournaments,cash,credit,seasons,casting,mixed}
+GET    /api/cast/devices               admin Cast device discovery (404 unless casting + tournaments)
 POST   /api/cast/start                 {device, tournament_id|tv} launch DashCast on a device (admin)
 POST   /api/cast/stop                  {device?} stop DashCast (admin)
 GET    /api/qr.svg?path=/tv            QR code (SVG) for a local path on this host
@@ -1014,6 +1021,9 @@ PATCH  /api/cash/sessions/:id/entries/:entry
 POST   /api/cash/sessions/:id/entries/:entry/void
 POST   /api/cash/sessions/:id/close    {counted_chips_cents?, confirm?}
 POST   /api/cash/sessions/:id/reopen
+GET    /api/cash/players/stats         admin per-player cash history summaries
+GET    /api/cash/sessions/:id/entries.csv  admin ledger CSV download
+GET    /api/cash/sessions/:id/summary.csv  admin per-player summary CSV
 GET    /api/cash/sessions/:id/settle   admin settle-up preview
                                         (?mode=host_bank&host_player_id=&absorb_residual=1)
 POST   /api/cash/sessions/:id/settle/generate  {mode?, host_player_id?, absorb_residual?, confirm?}
@@ -1025,6 +1035,11 @@ POST   /api/tournaments/:id/settle/generate
 POST   /api/tournaments/:id/settle/transfers/:tid/paid  {paid}
 POST   /api/tournaments/:id/settle/transfers/:tid/record-credit  {confirm?}
 GET    /api/tournaments/:id/settle.txt admin text recap
+GET    /api/mixed/tournaments/:id      admin mixed-night overview (linked + linkable sessions)
+POST   /api/mixed/tournaments/:id/cash-sessions  open a cash session linked to the tournament
+POST   /api/mixed/tournaments/:id/link    {cash_session_id} link an existing session
+POST   /api/mixed/tournaments/:id/unlink  {cash_session_id} unlink (session/ledger kept)
+POST   /api/mixed/tournaments/:id/cash-sessions/:sid/seat-busted  seat a busted player in cash
 GET    /api/mixed/cash-sessions/:id/combined  admin combined nets (tournament + all linked sessions)
 GET    /api/mixed/cash-sessions/:id/settle    admin combined settle-up preview
 POST   /api/mixed/cash-sessions/:id/settle/generate  {mode?, host_player_id?, absorb_residual?, confirm?}

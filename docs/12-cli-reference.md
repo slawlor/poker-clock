@@ -63,7 +63,11 @@ the module `--no-*` flags and `--no-update-check` override both
 the config file
 and the corresponding environment variable, so they work as an escape
 hatch in service units and compose files that set the variable. If
-both spellings are given, the `--no-*` form wins.
+both spellings are given, the `--no-*` form wins. For module
+switches an empty env value (`CASH_ENABLED=`) means unset, and a
+module flag overrides even an unparsable env value without parsing
+it; an unparsable value with no flag is a startup error naming the
+variable.
 
 **Exit codes.** Commands exit `0` on success and non-zero on error,
 with the error on stderr, except `service status`, which is scriptable
@@ -93,7 +97,7 @@ config file, environment variable or flag.
 | `--tls-key <path>` | `TLS_KEY` | unset | Your own TLS private key PEM file. Implies `--tls`; requires `--tls-cert`. |
 | `--tls-dir <path>` | `TLS_DIR` | `tls/` next to the database | Directory holding the generated self-signed `cert.pem`/`key.pem`. |
 | `--tls-regenerate` | — | off | Regenerate the self-signed certificate. Devices must re-trust it. |
-| `--http-port <port>` | `HTTP_PORT` | `3001` | With `--tls`, also serve plain HTTP on this port for TV displays, which cannot click through self-signed warnings. Public/read-only unless `--http-admin` is given. `0` disables the HTTP listener. Must differ from `--port`. |
+| `--http-port <port>` | `HTTP_PORT` | `3001` | With `--tls`, also serve plain HTTP on this port for TV displays, which cannot click through self-signed warnings. Public/read-only (admin pages, login, mutations and admin-only reads refused) unless `--http-admin` is given. `0` disables the HTTP listener. Must differ from `--port`. |
 | `--http-admin [<bool>]` | `HTTP_ADMIN` | off | Also allow admin pages, login and mutations on the plain-HTTP listener. The PIN and session cookie would cross the LAN in cleartext, and a sniffed session is valid on the HTTPS side too — only enable on a network you fully trust. Without `--tls`, HTTP is the only listener and admin works there as before. |
 | `--no-http-admin` | — | — | Do not allow admin on the plain-HTTP listener; overrides config. |
 | `--mdns-name <name>` | `MDNS_NAME` | `pokerclock` | mDNS/Bonjour host name to advertise, so devices can use e.g. `https://pokerclock.local:3000`. A single label; `.local` is added for you. Best effort: if multicast is blocked, startup continues and the IP URLs still work. |

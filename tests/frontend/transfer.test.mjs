@@ -9,6 +9,7 @@ test("import preview distinguishes policy consent from historical payout confirm
   const elements = {};
   const el = id => elements[id] ??= {replaceChildren() {}};
   el("scope").value = "players";
+  el("scope").options = [];
   el("file").files = [{name:"archive.json", text:async () => "{}"}];
   const counts = {added:0, matched:0};
   const report = {
@@ -22,7 +23,8 @@ test("import preview distinguishes policy consent from historical payout confirm
   const context = {
     document:{getElementById:el}, URLSearchParams, nav:()=>"", esc:String, money:String,
     api:async url => {query = new URL(url,"http://localhost").searchParams; return report;},
-    showError:(_,error)=>{throw error;}
+    showError:(_,error)=>{throw error;},
+    loadFeatures:async () => ({tournaments:true, seasons:true})
   };
   vm.runInNewContext(read("admin_data.html").split("<script>")[1].split("</script>")[0], context);
   await el("inspect").onclick();

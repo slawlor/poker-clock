@@ -162,7 +162,7 @@ fn is_casting_path(path: &str) -> bool {
     // The cast picker API. The /tv kiosk page itself gates with
     // tournaments (below): it is a clock picker, useful on any TV
     // browser even with casting switched off.
-    path == "/admin/cast" || path == "/api/cast" || path.starts_with("/api/cast/")
+    path == "/api/cast" || path.starts_with("/api/cast/")
 }
 
 fn is_tournaments_path(path: &str) -> bool {
