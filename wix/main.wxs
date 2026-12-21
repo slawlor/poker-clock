@@ -44,7 +44,7 @@
 
         <Package Id='*'
             Keywords='Installer'
-            Description='Poker tournament clock for home games'
+            Description='Poker Clock - home game manager: tournament clock, cash games, settle-up, seasons and TV casting'
             Manufacturer='Sean Lawlor'
             InstallerVersion='450'
             Languages='1033'

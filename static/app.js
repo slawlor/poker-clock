@@ -165,7 +165,7 @@ function nav(active) {
   }
   const links = NAV_LINKS.filter(visible);
   return `<header class="top">
-    <a class="brand" href="/">${logoImg()}<span class="logo-fallback" aria-hidden="true">♠</span> Poker Clock</a>
+    <a class="brand" href="/">${logoImg()}<span class="logo-fallback" aria-hidden="true">♠</span> Poker Clock <span class="brand-tagline">— home game manager</span></a>
     <nav>${links.map(([href, label]) =>
       `<a href="${href}"${label === active ? ' style="color:var(--text);font-weight:700"' : ""}>${label}</a>`
     ).join("")}</nav>

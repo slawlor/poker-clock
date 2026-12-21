@@ -1,20 +1,23 @@
-# ♠️ Poker Clock
+# ♠️ Poker Clock — home game manager
 
 [![CI](https://github.com/slawlor/poker-clock/actions/workflows/ci.yml/badge.svg)](https://github.com/slawlor/poker-clock/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/slawlor/poker-clock)](https://github.com/slawlor/poker-clock/releases/latest)
 
-A poker tournament clock for home games, written in Rust as a single
-self-contained binary. It runs the clock, tracks buy-ins / rebuys /
-re-entries / add-ons / bounties, computes payouts, and keeps season-long
-points standings — all in one SQLite file, served as a web UI you can put
-on the TV and drive from your phone.
+Poker Clock is a home game manager for poker night, written in Rust as
+a single self-contained binary. It runs the tournament clock (buy-ins /
+rebuys / re-entries / add-ons / bounties and payouts), cash games with
+seats and a waitlist, settle-up (who pays whom, with a paid checklist),
+season-long points standings, and casting the clock to a TV — plus an
+optional host credit ledger, off by default. Everything lives in one
+SQLite file, served as a web UI you can put on the TV and drive from
+your phone. No account, no cloud, no rake.
 
 ![Live tournament clock showing blinds, registration and break countdowns, payouts and player bounties](docs/screenshots/clock.png)
 
 📖 **[Read the manual](docs/README.md)** — installation, quick
-start, configuration, running as a service, tournaments, the
-credit ledger, mobile/PWA, backups, troubleshooting and the CLI
-reference, chapter by chapter. The same manual is built into the app at `/help` (Help in the navigation) with full-text search, offline and without the admin PIN.
+start, configuration, running as a service, tournaments, cash games
+and settle-up, casting, the optional credit ledger, mobile/PWA,
+backups, troubleshooting and the CLI reference, chapter by chapter. The same manual is built into the app at `/help` (Help in the navigation) with full-text search, offline and without the admin PIN.
 
 [Get started](#running) · [Tournament setup](#tournament-setup-and-late-registration) · [Import and export](#portable-imports-and-exports)
 

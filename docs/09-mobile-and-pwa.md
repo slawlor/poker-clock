@@ -55,8 +55,9 @@ the admin PIN if you set one (see
 ## Install as an app
 
 Poker Clock is an installable web app (a PWA): phones and tablets
-can add it to the home screen and open it full-screen with its own
-icon, like a native app. The server still runs on your LAN host —
+can add it to the home screen — as **Poker Clock**, short for
+Poker Clock — home game manager — and open it full-screen with its
+own icon, like a native app. The server still runs on your LAN host —
 the installed app is just a client, and the device still needs to
 be on the same Wi-Fi as the server. If the server is unreachable,
 the app says so instead of showing a browser error.
