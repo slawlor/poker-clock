@@ -116,6 +116,9 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
 
     <h2>Players</h2>
     <div id="players" class="muted" style="overflow:auto">—</div>
+
+    <h2>Settle up</h2>
+    <div id="cash-settle"></div>
     <h2>Ledger</h2>
     <div id="entries" class="muted" style="overflow:auto">—</div>
 
@@ -312,6 +315,7 @@ function renderDetail(d) {
              <button class="small" onclick="voidEntry(${e.id})">Void</button>` : ""}</td>
       </tr>`).join("") + "</table>";
 
+  initSettlePanel("cash", `/api/cash/sessions/${d.id}`);
   el("edit-name").value = d.name;
   el("edit-stakes").value = d.stakes_label;
   el("edit-sb").value = centsToDollars(d.small_blind_cents);
@@ -504,6 +508,7 @@ async function deleteSession() {
     selected = null;
     detail = null;
     el("detail-card").hidden = true;
+    delete settlePanels.cash;
     await load();
   } catch (e) { fail(e); }
 }

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Settle-up.** Cash sessions and finished tournaments now end
+  with a who-pays-whom panel: fewest-transfers minimisation or
+  host-is-bank mode, a persisted paid checklist (regenerating a
+  changed checklist confirms before clearing paid marks), and a
+  plain-text recap to copy, email or download. Money that left
+  the pool (promo slice, removed surrendered bounties, cash
+  adjustments, chips still on the table) shows as an explicit
+  residual the host can absorb. Roster payment handles
+  (admin-only, like email) produce PayPal.Me amount links and
+  Interac e-Transfer instructions; with the credit module on, a
+  transfer can optionally be recorded in the credit ledger
+  (payer repayment + recipient withdrawal, never automatic,
+  never twice). Settle-up gates per source module — cash
+  settle-up with cash, tournament settle-up with tournaments —
+  and checklists plus handles travel in exports and merge by
+  content on import.
 - **Feature modules.** Major features now switch per deployment:
   `tournaments` (clock, profiles, seating), `cash` (cash-game
   sessions), `credit` (host credit ledger), `seasons` (points,

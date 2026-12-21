@@ -227,6 +227,12 @@ mod tests {
             "/api/structure/plan",
             "/admin/cash",
             "/api/cash/sessions",
+            // Settle-up gates per source: cash settle with cash,
+            // tournament settle with tournaments.
+            "/api/cash/sessions/3/settle",
+            "/api/cash/sessions/3/settle.txt",
+            "/api/tournaments/3/settle",
+            "/api/tournaments/3/settle/generate",
             "/admin/credit",
             "/api/credit",
             "/api/credit/players/1",
@@ -260,6 +266,22 @@ mod tests {
         // Credit inside a tournament path belongs to credit, not
         // tournaments: credit on + tournaments off still serves it
         // (the handler 404s on its own if the tournament is gone).
+        // Cash-only deployment: cash settle-up serves, tournament
+        // settle-up 404s, and vice versa.
+        let cash_only = Modules {
+            tournaments: false,
+            cash: true,
+            ..off
+        };
+        assert!(cash_only.path_enabled("/api/cash/sessions/3/settle"));
+        assert!(!cash_only.path_enabled("/api/tournaments/3/settle"));
+        let tournaments_only = Modules {
+            tournaments: true,
+            cash: false,
+            ..off
+        };
+        assert!(tournaments_only.path_enabled("/api/tournaments/3/settle"));
+        assert!(!tournaments_only.path_enabled("/api/cash/sessions/3/settle"));
         let credit_only = Modules {
             tournaments: false,
             credit: true,

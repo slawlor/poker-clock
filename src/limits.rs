@@ -59,6 +59,9 @@ pub const MAX_IMPORT_TOURNAMENTS: usize = 5_000;
 pub const MAX_CREDIT_TRANSACTIONS: usize = 100_000;
 pub const MAX_CREDIT_IMPORT_ROWS: usize = 100_000;
 
+/// Settle-up ceilings: persisted settlement rows in one import.
+pub const MAX_SETTLEMENTS: usize = 100_000;
+
 /// Cash-game ceilings: seats at one table, and import archive rows
 /// (sessions, seats and entries across the whole file).
 pub const MAX_CASH_SEATS: i64 = 20;
@@ -76,6 +79,8 @@ pub const MAX_SOUND_NAME_CHARS: usize = 100;
 // String ceilings, in characters.
 pub const MAX_NAME_CHARS: usize = 200;
 pub const MAX_EMAIL_CHARS: usize = 320;
+/// Payment handle (PayPal.Me name, Interac email/phone, free text).
+pub const MAX_PAYMENT_HANDLE_CHARS: usize = 320;
 pub const MAX_NOTES_CHARS: usize = 5_000;
 pub const MAX_SCHEDULED_CHARS: usize = 64;
 pub const MAX_GAME_CHARS: usize = 50;

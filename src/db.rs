@@ -123,6 +123,10 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             nickname TEXT NOT NULL DEFAULT '',
             email TEXT NOT NULL DEFAULT '',
             notes TEXT NOT NULL DEFAULT '',
+            -- Admin-only payment handle for settle-up (like email):
+            -- method is '', 'paypal', 'interac' or 'other'.
+            payment_method TEXT NOT NULL DEFAULT '',
+            payment_handle TEXT NOT NULL DEFAULT '',
             active INTEGER NOT NULL DEFAULT 1,
             created_at INTEGER NOT NULL
         );
@@ -333,6 +337,42 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=NEW.tournament_id; END;
         CREATE TRIGGER IF NOT EXISTS arrival_delete AFTER DELETE ON arrivals BEGIN
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=OLD.tournament_id; END;")?;
+    add_column_if_missing(conn, "players", "payment_method")?;
+    add_column_if_missing(conn, "players", "payment_handle")?;
+    if modules.cash || modules.tournaments {
+        // Settle-up checklists (admin-only): the persisted
+        // who-pays-whom transfers for one cash session or one
+        // finished tournament, with paid marks. Settle-up is not
+        // its own module — it serves whichever source modules are
+        // enabled, and each source's routes gate with that module
+        // (see modules.rs) — so the table exists while either is
+        // on and is never dropped when both go off.
+        conn.execute_batch(
+            r#"
+        CREATE TABLE IF NOT EXISTS settlements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_kind TEXT NOT NULL,
+            source_id INTEGER NOT NULL,
+            -- 'minimised' (fewest peer transfers) or 'host_bank'
+            -- (everyone settles with the host). One checklist per
+            -- (source, mode, host, absorb) combination.
+            mode TEXT NOT NULL DEFAULT 'minimised',
+            host_player_id INTEGER REFERENCES players(id),
+            absorb_residual INTEGER NOT NULL DEFAULT 0,
+            from_player_id INTEGER NOT NULL REFERENCES players(id),
+            to_player_id INTEGER NOT NULL REFERENCES players(id),
+            amount_cents INTEGER NOT NULL,
+            paid_at INTEGER,
+            -- Set when the transfer was also recorded in the host
+            -- credit ledger, so it cannot be recorded twice.
+            credit_recorded_at INTEGER,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_settlements_source
+            ON settlements(source_kind, source_id, mode, host_player_id, absorb_residual);
+        "#,
+        )?;
+    }
     if modules.credit {
         // Optional host credit ledger (admin-only; --credit).
         // One account per player; the balance is always the sum of
@@ -452,7 +492,10 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
     if !names.iter().any(|n| n == column) {
         let definition = if column == "options" {
             "TEXT NOT NULL DEFAULT '{}'"
-        } else if column == "clock_notice" {
+        } else if column == "clock_notice"
+            || column == "payment_method"
+            || column == "payment_handle"
+        {
             "TEXT NOT NULL DEFAULT ''"
         } else if column == "deal_payout_cents" {
             // -1 = no deal override; finalize uses the payout table.
@@ -478,6 +521,12 @@ pub struct Player {
     pub nickname: String,
     pub email: String,
     pub notes: String,
+    /// Admin-only settle-up payment handle (see settle.rs);
+    /// absent in exports from before settle-up existed.
+    #[serde(default)]
+    pub payment_method: String,
+    #[serde(default)]
+    pub payment_handle: String,
     pub active: bool,
     pub created_at: i64,
 }
@@ -1041,7 +1090,7 @@ fn settings_from_row(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<Set
 
 pub fn get_player(conn: &Connection, id: i64) -> Result<Option<Player>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, nickname, email, notes, active, created_at FROM players WHERE id = ?1",
+        "SELECT id, name, nickname, email, notes, payment_method, payment_handle, active, created_at FROM players WHERE id = ?1",
     )?;
     let mut rows = stmt.query(params![id])?;
     match rows.next()? {
@@ -1051,8 +1100,10 @@ pub fn get_player(conn: &Connection, id: i64) -> Result<Option<Player>> {
             nickname: r.get(2)?,
             email: r.get(3)?,
             notes: r.get(4)?,
-            active: r.get::<_, i64>(5)? != 0,
-            created_at: r.get(6)?,
+            payment_method: r.get(5)?,
+            payment_handle: r.get(6)?,
+            active: r.get::<_, i64>(7)? != 0,
+            created_at: r.get(8)?,
         })),
         None => Ok(None),
     }
@@ -1060,9 +1111,9 @@ pub fn get_player(conn: &Connection, id: i64) -> Result<Option<Player>> {
 
 pub fn list_players(conn: &Connection, include_inactive: bool) -> Result<Vec<Player>> {
     let sql = if include_inactive {
-        "SELECT id, name, nickname, email, notes, active, created_at FROM players ORDER BY name"
+        "SELECT id, name, nickname, email, notes, payment_method, payment_handle, active, created_at FROM players ORDER BY name"
     } else {
-        "SELECT id, name, nickname, email, notes, active, created_at FROM players WHERE active = 1 ORDER BY name"
+        "SELECT id, name, nickname, email, notes, payment_method, payment_handle, active, created_at FROM players WHERE active = 1 ORDER BY name"
     };
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
@@ -1072,8 +1123,10 @@ pub fn list_players(conn: &Connection, include_inactive: bool) -> Result<Vec<Pla
             nickname: r.get(2)?,
             email: r.get(3)?,
             notes: r.get(4)?,
-            active: r.get::<_, i64>(5)? != 0,
-            created_at: r.get(6)?,
+            payment_method: r.get(5)?,
+            payment_handle: r.get(6)?,
+            active: r.get::<_, i64>(7)? != 0,
+            created_at: r.get(8)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1852,6 +1905,58 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM credit_settings", [], |r| r.get(0))
             .unwrap();
         assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn settlements_table_follows_source_modules_and_payment_columns_migrate() {
+        let has_settlements = |conn: &Connection| -> bool {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='settlements'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                == 1
+        };
+        // Neither source module: no settlements table. Either one
+        // alone (cash-only or tournaments-only) creates it, and
+        // turning both off afterwards never drops it.
+        let conn = Connection::open_in_memory().unwrap();
+        let off = crate::modules::Modules {
+            tournaments: false,
+            cash: false,
+            ..Default::default()
+        };
+        migrate(&conn, off).unwrap();
+        assert!(!has_settlements(&conn));
+        migrate(
+            &conn,
+            crate::modules::Modules {
+                tournaments: false,
+                cash: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(has_settlements(&conn), "cash alone needs settle-up");
+        migrate(&conn, off).unwrap();
+        assert!(has_settlements(&conn), "never dropped on disable");
+
+        // A pre-settle-up players table gains the payment columns
+        // with empty defaults, existing rows intact.
+        let old = Connection::open_in_memory().unwrap();
+        old.execute_batch(
+            "CREATE TABLE players (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             name TEXT NOT NULL, nickname TEXT NOT NULL DEFAULT '', \
+             email TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', \
+             active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL); \
+             INSERT INTO players(name, created_at) VALUES ('Ann', 1);",
+        )
+        .unwrap();
+        migrate(&old, crate::modules::Modules::default()).unwrap();
+        let ann = get_player(&old, 1).unwrap().unwrap();
+        assert_eq!(ann.payment_method, "");
+        assert_eq!(ann.payment_handle, "");
     }
 
     #[test]

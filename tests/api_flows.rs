@@ -3509,3 +3509,380 @@ fn full_pool_payout_and_historical_fixed_bounties_round_trip() {
     file["tournaments"][0]["results"][0]["bounty_cents"] = json!(4999);
     assert_eq!(dest.json("POST", confirm, Some(file)).0, 400);
 }
+
+#[test]
+fn settle_up_cash_checklist_paid_marks_and_regenerate_confirm() {
+    // Credit on, to exercise the record-in-credit-ledger action.
+    let server = Server::start_credit(None);
+    let ann = server.post(
+        "/api/players",
+        json!({"name": "Ann", "payment_method": "paypal",
+               "payment_handle": "annpoker"}),
+    )["player"]["id"]
+        .as_i64()
+        .unwrap();
+    let ben = server.post(
+        "/api/players",
+        json!({"name": "Ben", "payment_method": "interac",
+               "payment_handle": "ben@example.com"}),
+    )["player"]["id"]
+        .as_i64()
+        .unwrap();
+    let cat = server.add_players(&["Cat"])[0];
+    // Invalid payment method is refused at the boundary.
+    let (status, _) = server.json(
+        "POST",
+        "/api/players",
+        Some(json!({"name": "Dan", "payment_method": "venmo",
+                    "payment_handle": "@dan"})),
+    );
+    assert_eq!(status, 400);
+
+    let session = server.post(
+        "/api/cash/sessions",
+        json!({"name": "Friday cash", "seats": 9}),
+    );
+    let sid = session["id"].as_i64().unwrap();
+    for player_id in [ann, ben, cat] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "buyin", "amount_cents": 10000}),
+        );
+    }
+    // Ann +80, Ben -30, Cat -50.
+    for (player_id, out) in [(ann, 18000), (ben, 7000), (cat, 5000)] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "cashout", "amount_cents": out}),
+        );
+    }
+
+    // Preview: minimised, largest debtor first, PayPal deeplink
+    // for Ann, nothing persisted yet.
+    let view = server.get(&format!("/api/cash/sessions/{sid}/settle"));
+    assert_eq!(view["residual_cents"], 0);
+    assert_eq!(view["generated"], false);
+    assert_eq!(view["credit_enabled"], true);
+    let transfers = view["transfers"].as_array().unwrap();
+    assert_eq!(transfers.len(), 2);
+    assert_eq!(transfers[0]["from_player_id"], cat);
+    assert_eq!(transfers[0]["to_player_id"], ann);
+    assert_eq!(transfers[0]["amount_cents"], 5000);
+    assert_eq!(
+        transfers[0]["payment"]["paypal_url"],
+        "https://paypal.me/annpoker/50.00"
+    );
+    assert_eq!(transfers[1]["from_player_id"], ben);
+    assert_eq!(transfers[1]["amount_cents"], 3000);
+    assert!(transfers[0]["id"].is_null(), "preview persists nothing");
+
+    // Generate + mark Cat paid; the mark survives reloads and an
+    // unchanged regeneration.
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    assert_eq!(view["generated"], true);
+    let cat_transfer = view["transfers"][0]["id"].as_i64().unwrap();
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{cat_transfer}/paid"),
+        json!({"paid": true}),
+    );
+    assert_eq!(view["paid_count"], 1);
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    assert_eq!(view["paid_count"], 1, "unchanged regenerate keeps marks");
+    assert!(view["transfers"][0]["paid_at"].is_number());
+
+    // Edit the ledger so the transfers change: the checklist goes
+    // stale and regeneration needs explicit confirmation before
+    // it clears the paid mark.
+    let detail = server.get(&format!("/api/cash/sessions/{sid}"));
+    let cat_cashout = detail["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["player_id"] == cat && e["kind"] == "cashout")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let ann_cashout = detail["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["player_id"] == ann && e["kind"] == "cashout")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    for (entry, amount) in [(cat_cashout, 4000), (ann_cashout, 19000)] {
+        let (status, _) = server.json(
+            "PATCH",
+            &format!("/api/cash/sessions/{sid}/entries/{entry}"),
+            Some(json!({"amount_cents": amount})),
+        );
+        assert_eq!(status, 200);
+    }
+    // Now Ann +90, Ben -30, Cat -60.
+    let view = server.get(&format!("/api/cash/sessions/{sid}/settle"));
+    assert_eq!(view["stale"], true);
+    assert_eq!(view["transfers"][0]["amount_cents"], 6000);
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["requires_confirmation"], true);
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({"confirm": true}),
+    );
+    assert_eq!(view["stale"], false);
+    assert_eq!(view["paid_count"], 0, "confirmed regenerate clears marks");
+
+    // Record Ben -> Ann in the credit ledger: Ben's host debt
+    // falls (repayment +30), Ann's host deposit falls
+    // (withdrawal -30); a second recording is refused.
+    let ben_transfer = view["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["from_player_id"] == ben)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_transfer}/record-credit"),
+        json!({}),
+    );
+    let recorded = view["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == ben_transfer)
+        .unwrap();
+    assert!(recorded["credit_recorded_at"].is_number());
+    assert!(recorded["paid_at"].is_number(), "recording implies paid");
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_transfer}/record-credit"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "never recorded twice");
+    let overview = server.get("/api/credit");
+    let balance = |player_id: i64| {
+        overview["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["player_id"] == player_id)
+            .unwrap()["balance_cents"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(balance(ben), 3000);
+    assert_eq!(balance(ann), -3000);
+
+    // Host-is-bank is a separate checklist: everyone settles
+    // with Ann.
+    let view = server.get(&format!(
+        "/api/cash/sessions/{sid}/settle?mode=host_bank&host_player_id={ann}"
+    ));
+    let transfers = view["transfers"].as_array().unwrap();
+    assert_eq!(transfers.len(), 2);
+    assert!(transfers.iter().all(|t| t["to_player_id"] == ann));
+    assert_eq!(
+        view["generated"], false,
+        "separate from minimised checklist"
+    );
+
+    // Text recap carries nets, transfers and payment instructions.
+    let (status, _, body) = server.raw(
+        "GET",
+        &format!("/api/cash/sessions/{sid}/settle.txt"),
+        None,
+        "text/plain",
+    );
+    assert_eq!(status, 200);
+    let recap = String::from_utf8(body).unwrap();
+    assert!(recap.contains("Cat pays Ann $60.00"), "{recap}");
+    assert!(
+        recap.contains("https://paypal.me/annpoker/60.00"),
+        "{recap}"
+    );
+    assert!(recap.contains("(paid)"), "Ben's paid mark shows: {recap}");
+
+    // Export carries handles + checklists; import restores them
+    // (paid marks included) and re-import dedupes.
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(archive["players"][0]["payment_handle"], "annpoker");
+    assert_eq!(archive["settlements"].as_array().unwrap().len(), 2);
+    let dest = Server::start_credit(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive.clone()));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["settlements"]["added"], 2);
+    let imported_sid = dest.get("/api/cash/sessions")["sessions"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let view = dest.get(&format!("/api/cash/sessions/{imported_sid}/settle"));
+    assert_eq!(view["generated"], true);
+    assert_eq!(view["paid_count"], 1, "paid mark travelled");
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["settlements"]["added"], 0, "re-import dedupes");
+    assert_eq!(report["settlements"]["matched"], 2);
+}
+
+#[test]
+fn settle_up_tournament_residual_and_absorb() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let (ann, ben, cat) = (players[0], players[1], players[2]);
+    // $100 buy-in with a $10 promo slice leaving the pool.
+    let created = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "Settle test", "promo_cents": 1000, "bounty_cents": 0}),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in &players {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    // No settle-up before final payouts exist.
+    let (status, _) = server.json("GET", &format!("/api/tournaments/{tid}/settle"), None);
+    assert_eq!(status, 409);
+    server.clock(tid, json!({"action": "start"}));
+    server.bust(tid, cat, ann);
+    server.bust(tid, ben, ann);
+    server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+
+    // Prize pool $270 split 65/35 (rounded payouts $175/$95):
+    // Ann +75, Ben -5, Cat -100; the $30 promo is the residual.
+    let view = server.get(&format!("/api/tournaments/{tid}/settle"));
+    assert_eq!(view["residual_cents"], -3000);
+    assert_eq!(view["credit_enabled"], false);
+    let nets = view["nets"].as_array().unwrap();
+    assert_eq!(nets[0]["player_id"], ann);
+    assert_eq!(nets[0]["net_cents"], 7500);
+    assert_eq!(nets[0]["spent_cents"], 10000);
+    assert_eq!(nets[0]["payout_cents"], 17500);
+    let transfers = view["transfers"].as_array().unwrap();
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0]["from_player_id"], cat);
+    assert_eq!(transfers[0]["amount_cents"], 7500);
+    assert!(
+        view["warnings"][0].as_str().unwrap().contains("promo"),
+        "{view}"
+    );
+
+    // Host absorbs the residual: Ann's net rises by $30 and
+    // everyone settles exactly.
+    let view = server.get(&format!(
+        "/api/tournaments/{tid}/settle?host_player_id={ann}&absorb_residual=1"
+    ));
+    assert_eq!(view["residual_cents"], 0);
+    let transfers = view["transfers"].as_array().unwrap();
+    assert_eq!(transfers.len(), 2);
+    assert_eq!(transfers[0]["amount_cents"], 10000);
+    assert_eq!(transfers[1]["from_player_id"], ben);
+    assert_eq!(transfers[1]["amount_cents"], 500);
+
+    // Checklist + paid mark persist.
+    let view = server.post(
+        &format!("/api/tournaments/{tid}/settle/generate"),
+        json!({"host_player_id": ann, "absorb_residual": true}),
+    );
+    let first = view["transfers"][0]["id"].as_i64().unwrap();
+    server.post(
+        &format!("/api/tournaments/{tid}/settle/transfers/{first}/paid"),
+        json!({"paid": true}),
+    );
+    let view = server.get(&format!(
+        "/api/tournaments/{tid}/settle?host_player_id={ann}&absorb_residual=1"
+    ));
+    assert_eq!(view["paid_count"], 1);
+
+    // Recap names the residual in plain mode.
+    let (status, _, body) = server.raw(
+        "GET",
+        &format!("/api/tournaments/{tid}/settle.txt"),
+        None,
+        "text/plain",
+    );
+    assert_eq!(status, 200);
+    let recap = String::from_utf8(body).unwrap();
+    assert!(recap.contains("Cat pays Ann $75.00"), "{recap}");
+    assert!(recap.contains("Residual: -$30.00"), "{recap}");
+
+    // Credit recording is a plain 404 while credit is disabled.
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/tournaments/{tid}/settle/transfers/{first}/record-credit"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn settle_up_gates_per_source_module() {
+    // Cash off: cash settle 404s, tournament settle still routes
+    // (404 only because the tournament does not exist).
+    let server = Server::start_args(None, &["--no-cash"]);
+    for path in [
+        "/api/cash/sessions/1/settle",
+        "/api/cash/sessions/1/settle.txt",
+    ] {
+        let (status, _) = server.json("GET", path, None);
+        assert_eq!(status, 404, "GET {path} with cash disabled");
+    }
+    let (status, v) = server.json("GET", "/api/tournaments/999/settle", None);
+    assert_eq!(status, 404);
+    assert!(
+        v["error"].as_str().unwrap().contains("Tournament"),
+        "tournament settle routed, not module-gated: {v}"
+    );
+
+    // Tournaments off (cash-only): the mirror image, and cash
+    // settle-up works end to end.
+    let server = Server::start_args(None, &["--no-tournaments"]);
+    let (status, v) = server.json("GET", "/api/tournaments/1/settle", None);
+    assert_eq!(status, 404);
+    assert_eq!(v["error"], "not found", "module guard 404: {v}");
+    let players = server.add_players(&["Ann", "Ben"]);
+    let sid = server.post("/api/cash/sessions", json!({"name": "Cash only"}))["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in &players {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "buyin", "amount_cents": 5000}),
+        );
+    }
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": players[0], "kind": "cashout", "amount_cents": 10000}),
+    );
+    let view = server.get(&format!("/api/cash/sessions/{sid}/settle"));
+    assert_eq!(view["transfers"][0]["amount_cents"], 5000);
+    assert_eq!(view["transfers"][0]["from_player_id"], players[1]);
+}

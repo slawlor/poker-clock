@@ -76,13 +76,60 @@ A closed session refuses seat and entry changes; **Reopen** unlocks
 it (the last close count is kept until the next close). A closed
 session's name, notes and tournament link can still be edited.
 
+## Settle up
+
+The **Settle up** panel on a session turns the ledger into
+who-pays-whom transfers from each player's net
+(`out + adjustments − in`):
+
+- **Fewest transfers** pairs the biggest losers with the biggest
+  winners until everyone is square — the shortest list that
+  settles the night.
+- **Host is the bank** settles every player with the host alone:
+  winners are paid by the host, losers pay the host. Pick the
+  host from the roster; they need not have played.
+- **Save paid checklist** persists the transfers so you can tick
+  them off as money moves; the marks survive reloads. If the
+  ledger changes afterwards the panel flags the checklist as
+  stale, and regenerating asks for confirmation before it clears
+  any paid marks — they are never wiped silently.
+- If the nets do not sum to zero (chips still on the table, a
+  net-changing adjustment), the unmatched remainder shows as the
+  **residual** instead of being invented or hidden. Tick **Host
+  absorbs the residual** to fold it into the host's net, or use
+  host-is-bank, where the host absorbs it by construction.
+
+Payment handles recorded on the roster (Admin → Players,
+admin-only like email) ride along: a PayPal.Me handle becomes an
+amount link (`paypal.me/name/25.50`), an Interac handle becomes a
+"send $X by Interac e-Transfer to …" instruction (Interac has no
+prefilled deeplink), and any other handle is shown verbatim.
+**Copy recap** / **Email recap** / **Recap .txt** produce a
+plain-text summary of nets and transfers for the group chat.
+
+When the [credit ledger](08-credit-ledger.md) module is enabled,
+each saved transfer also offers **Record in credit ledger**:
+the payer's debt to the host falls by the amount (a repayment)
+and the recipient's deposit with the host falls by the amount (a
+withdrawal) — a peer payment settling both host positions at
+once. It is never automatic and cannot be recorded twice.
+
+Settle-up follows its source module: cash settle-up exists
+exactly while the cash module is enabled, tournament settle-up
+(see [Tournaments](05-tournaments.md#settle-up)) while
+tournaments are. There is no separate switch.
+
 ## Data files
 
 Cash sessions, seats and entries travel in **All data** exports
 while the module is enabled, and merge by content on import —
 re-importing the same file never doubles the ledger. While the
 module is disabled, exports omit cash data and imports skip it with
-a note in the report. See
+a note in the report. Settle-up checklists (paid marks included)
+travel with their session or tournament whenever the source and
+its players are in the file, and merge by content the same way;
+payment handles travel with the roster. Both are private,
+admin-only data — treat export files accordingly. See
 [Data, backups and restore](10-data-and-backups.md).
 
 ## Turning it off

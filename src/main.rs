@@ -18,6 +18,7 @@ mod money;
 mod ops;
 mod pages;
 mod service;
+mod settle;
 mod state;
 mod structure;
 mod tls;
@@ -1465,6 +1466,50 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route(
             "/api/cash/sessions/{id}/reopen",
             post(api::cash::reopen_session),
+        )
+        // Settle-up: each source's endpoints live under its own
+        // module prefix, so the module guard gates them per
+        // source (cash settle needs cash, tournament settle needs
+        // tournaments). Admin-only like the rest of this router.
+        .route(
+            "/api/cash/sessions/{id}/settle",
+            get(api::settle::get_cash_settle),
+        )
+        .route(
+            "/api/cash/sessions/{id}/settle/generate",
+            post(api::settle::generate_cash_settle),
+        )
+        .route(
+            "/api/cash/sessions/{id}/settle/transfers/{settlement}/paid",
+            post(api::settle::mark_cash_paid),
+        )
+        .route(
+            "/api/cash/sessions/{id}/settle/transfers/{settlement}/record-credit",
+            post(api::settle::record_cash_credit),
+        )
+        .route(
+            "/api/cash/sessions/{id}/settle.txt",
+            get(api::settle::cash_recap),
+        )
+        .route(
+            "/api/tournaments/{id}/settle",
+            get(api::settle::get_tournament_settle),
+        )
+        .route(
+            "/api/tournaments/{id}/settle/generate",
+            post(api::settle::generate_tournament_settle),
+        )
+        .route(
+            "/api/tournaments/{id}/settle/transfers/{settlement}/paid",
+            post(api::settle::mark_tournament_paid),
+        )
+        .route(
+            "/api/tournaments/{id}/settle/transfers/{settlement}/record-credit",
+            post(api::settle::record_tournament_credit),
+        )
+        .route(
+            "/api/tournaments/{id}/settle.txt",
+            get(api::settle::tournament_recap),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
