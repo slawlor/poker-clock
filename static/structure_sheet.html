@@ -78,13 +78,14 @@ function pointsText(f) {
 }
 
 function renderSheet(title, s, levels, payouts, notes) {
-  const prize = s.buyin_cents - s.bounty_cents - s.promo_cents;
+  const prize = s.buyin_cents - s.bounty_cents - s.promo_cents - (s.house_fee_cents || 0);
   const bountyMode = s.options?.mystery ? "mystery" : s.options?.progressive ? "progressive" : "fixed";
   const stats = [
     [money(s.buyin_cents), "Buy-in"],
     [money(prize), "To prize pool"],
     ...(s.bounty_cents > 0 ? [[money(s.bounty_cents), bountyMode + " bounty"]] : []),
     ...(s.promo_cents > 0 ? [[money(s.promo_cents), "Promotions"]] : []),
+    ...(s.house_fee_cents > 0 ? [[money(s.house_fee_cents), "House fee"]] : []),
     [chips(s.starting_stack), "Starting stack"],
   ];
   let playNo = 0;

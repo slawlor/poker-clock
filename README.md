@@ -89,9 +89,11 @@ reference, chapter by chapter. The same manual is built into the app at `/help` 
   linear — set per profile or overridden per season, plus participation
   points and optional "best N results count". Tie-breakers: wins, top-3
   finishes, total won.
-- **Money math**: prize pool carves the bounty and promo portions out of
-  buy-ins and re-entries (rebuys/add-ons count in full), so a re-entry
-  must cost at least the bounty + promo it funds; auto payout table
+- **Money math**: prize pool carves the bounty, promo and house-fee
+  portions out of buy-ins and re-entries (rebuys/add-ons count in
+  full), so a re-entry must cost at least the bounty + promo +
+  house fee it funds; the promo and house-fee slices leave the pool
+  and are discarded at finalize exactly as displayed; auto payout table
   (~top 15% paid) or custom percentages, with paid places capped at the
   number of unique players so re-entries can't create places nobody can
   finish in; payouts rounded to whole dollars with the remainder to 1st
@@ -111,7 +113,7 @@ reference, chapter by chapter. The same manual is built into the app at `/help` 
   who-pays-whom panel — fewest-transfers minimisation or
   host-is-bank, a saved paid checklist (regeneration confirms
   before clearing paid marks), an explicit residual for money
-  that left the pool (promo, adjustments) that the host can
+  that left the pool (promo/house-fee slices, adjustments) that the host can
   absorb, PayPal.Me amount links and Interac e-Transfer
   instructions from admin-only roster payment handles, a
   copy/email/download text recap, and an optional
@@ -753,14 +755,15 @@ resolved to the real file, so the instance lock, secret and WAL
 sidecars always sit next to the actual database. Databases from
 older versions are upgraded in place on startup (new columns are added
 with defaults; existing profiles/tournaments keep working, with a $0
-promo portion until edited).
+promo and house-fee portion until edited; older exports import
+with a $0 house fee).
 
 ## Tournament setup and late registration
 
 In **Admin → Tournaments**, choose a profile first. Expand **Blind structure**
 to edit small and big blinds, antes and minutes, move rows, or add breaks.
 **Apply to all except breaks** sets the play duration in one step. The
-buy-in, stack, bounty, promo and extra entry settings are also editable.
+buy-in, stack, bounty, promo, house fee and extra entry settings are also editable.
 Choosing another profile resets these edits. Creating the event saves a
 separate copy. For recurring changes, use **Admin → Profiles**.
 
@@ -795,6 +798,10 @@ Re-entry and rebuy windows are independent.
   in the control room. A draw randomizes the field. Subsequent buy-ins,
   eliminations, re-entries and undos balance tables automatically. Table
   sizes differ by at most one player. T2 · S3 means table 2, seat 3.
+  With seating on, the clock and dashboard show a **Find your seat**
+  QR code to the public `/seat/:id` page, where entered players type
+  their name to get their table and seat (no PIN, read-only,
+  self-refreshing; toggle it in clock options).
 - Under **Blind structure** in the control room, use **Edit** on a future
   row to change its duration, blinds or ante. Breaks have duration only.
   Current and elapsed rows are protected.
@@ -975,6 +982,7 @@ GET    /api/cast/devices               admin Cast device discovery (404 unless c
 POST   /api/cast/start                 {device, tournament_id|tv} launch DashCast on a device (admin)
 POST   /api/cast/stop                  {device?} stop DashCast (admin)
 GET    /api/qr.svg?path=/tv            QR code (SVG) for a local path on this host
+GET    /api/tournaments/:id/seats      public seat lookup (entered players, table/seat)
 GET    /api/credit                     admin credit overview + policy (404 unless --credit)
 PUT    /api/credit/settings            admin credit policy
 GET    /api/credit/players/:id         admin account + history

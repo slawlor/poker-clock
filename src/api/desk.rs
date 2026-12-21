@@ -76,6 +76,7 @@ pub async fn desk_action(
                     ("hide_finish", &mut options.hide_finish),
                     ("voice_announcements", &mut options.voice_announcements),
                     ("panels_enabled", &mut options.panels_enabled),
+                    ("seat_qr_enabled", &mut options.seat_qr_enabled),
                 ] {
                     if let Some(value) = body.get(key) {
                         *field = value

@@ -29,7 +29,7 @@ roster and season points see
 ## Profiles (templates)
 
 A profile is a reusable tournament template: game, buy-in, starting
-stack, bounty and promo portions, rebuy / re-entry / add-on rules,
+stack, bounty, promo and house-fee portions, rebuy / re-entry / add-on rules,
 blind structure with breaks, payout structure, points formula, and
 clock appearance. Manage them under **Admin → Profiles**.
 
@@ -49,7 +49,7 @@ A fresh database is seeded with these profiles. All of them allow
 re-entry through level 7 at the full buy-in for a fresh starting
 stack, with no rebuys or add-ons, unless noted.
 
-| Profile | Buy-in split (prize / bounty / promo) | Stack |
+| Profile | Buy-in split (prize / bounty / promo / house fee) | Stack |
 | --- | --- | --- |
 | NLHE $100 Re-Entry | $95 / $0 / $5 | 25,000 |
 | NLHE $120 Re-Entry | $115 / $0 / $5 | 30,000 |
@@ -74,7 +74,7 @@ point — copy it and edit the copy rather than fighting the defaults.
 2. Pick a **Profile** first. Everything below fills in from it.
 3. Optionally pick a **Season**, set the **Date**, and give the event
    a **Name** (blank uses the profile name).
-4. Adjust any per-event overrides: buy-in, stack, bounty, promo,
+4. Adjust any per-event overrides: buy-in, stack, bounty, promo, house fee,
    extra-entry rules, late registration, tables, chip colours, and
    clock appearance.
 5. Expand **Blind structure** to review or edit the levels (below).
@@ -154,24 +154,34 @@ approaches and arrives.
 
 ## The buy-in split
 
-Every buy-in (and every re-entry) is split three ways:
+Every buy-in (and every re-entry) is split four ways:
 
-- **Prize pool** — what remains after the other two portions.
+- **Prize pool** — what remains after the other three portions.
 - **Bounty portion** — funds the bounty pool (0 = no bounties).
 - **Promo portion** — carved out for promotions; it does not go to
   the prize pool.
+- **House fee portion** — kept by the house (for example to cover
+  food, cards or the room); like the promo slice it leaves the
+  pool and is never paid back out to players.
 
 Set the portions under **Buy-in, bounties, starting stack and extra
 entries** (**Bounty portion of buy-in**, **Promo portion of
-buy-in**). Example: a $100 buy-in with a $25 bounty and $5 promo
-puts $70 in the prize pool per entry.
+buy-in**, **House fee portion of buy-in**). The three carved-out
+portions must fit inside the buy-in. Example: a $100 buy-in with a
+$25 bounty, $5 promo and $10 house fee puts $60 in the prize pool
+per entry. The clock, dashboard, control room and structure sheet
+show the running promo and house-fee totals alongside the prize
+and bounty pools, so the split is never a surprise at payout time.
 
 > **Warning — money:** rebuys and add-ons count in full toward the
-> prize pool; only buy-ins and re-entries fund bounties and promos.
-> Because a re-entry funds a fresh bounty and promo slice, a
-> re-entry must cost at least the bounty + promo it funds. The app
-> rejects a cheaper re-entry rather than letting the pools go
-> negative.
+> prize pool; only buy-ins and re-entries fund bounties, promos
+> and house fees. Because a re-entry funds fresh bounty, promo and
+> house-fee slices, a re-entry must cost at least the
+> bounty + promo + house fee it funds. The app rejects a cheaper
+> re-entry rather than letting the pools go negative. At finalize
+> the promo and house-fee slices are discarded from the payout
+> math exactly as displayed — payouts plus bounties conserve the
+> money collected minus those two slices.
 
 ## Rebuys, re-entries, and add-ons
 
@@ -308,6 +318,20 @@ For seating:
 
 Seats display as **T2 · S3** — table 2, seat 3.
 
+**Seat lookup.** With automatic seating on, players can find their
+own seat: the clock and the dashboard show a **Find your seat** QR
+code linking to the public `/seat/<tournament-id>` page, where
+typing a name (or nickname) shows that player's table and seat.
+The page is read-only, needs no PIN, lists entered players only
+(check-ins who have not bought in yet are not listed), and
+refreshes itself as tables balance; busted players show as out
+with their finish position. Turn the QR code off with **Seat-lookup
+QR code** under **Tables, chip colours and clock appearance** in
+the profile/tournament setup, or the **Seat-lookup QR** toggle in
+the control room — that hides the code, not the page, so a link you
+share yourself keeps working. See also
+[Running the clock](06-running-the-clock.md#seat-lookup-qr-code).
+
 ## Hand-for-hand, the bubble, and in the money
 
 Near the money, press **🤚 Hand for hand** in the control room. The
@@ -394,7 +418,8 @@ Finalize is strict, on purpose:
   duplicates.
 - Payouts must add up to the prize pool, and bounties to the bounty
   pool. Money is conserved exactly in every mode (except surrendered
-  heads set to **Removed**, which leave play by design).
+  heads set to **Removed**, which leave play by design, and the
+  promo/house-fee slices, which leave the pool by design).
 
 If finalize refuses, fix the positions or the missing knockout
 attribution it names, then try again. Do not work around it by
@@ -412,9 +437,9 @@ the host alone. **Save paid checklist** persists the transfers
 to tick off as money moves, and regenerating a changed
 checklist asks before clearing paid marks.
 
-The promo slice (and surrendered bounties set to **Removed**)
-leaves the pool by design, so tournament nets usually sum below
-zero. That remainder is shown as the **residual** — money that
+The promo and house-fee slices (and surrendered bounties set to
+**Removed**) leave the pool by design, so tournament nets usually
+sum below zero. That remainder is shown as the **residual** — money that
 is not owed between players — unless you tick **Host absorbs
 the residual** or use host-is-bank, where the host absorbs it by
 construction.

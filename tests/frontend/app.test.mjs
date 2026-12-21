@@ -31,7 +31,8 @@ vm.runInContext(readFileSync(appJs, "utf8"), sandbox, { filename: "app.js" });
 const {
   esc, money, chips, mmss, hms, blindsText, dollarsToCents, centsToDollars,
   durationText, cashDurationText, hoursText, hourlyText,
-  seatText, registrationText, pathId, playerCSV, parseCSV,
+  seatText, seatMatches, seatLookupText, qrSvgUrl,
+  registrationText, pathId, playerCSV, parseCSV,
   eventSoundMode, eventSoundPlan, castDeviceLabel, castCurrentText,
 } = sandbox;
 
@@ -106,6 +107,39 @@ test("seat and registration text", () => {
   assert.equal(
     registrationText({ registration_open: true, registration_until_level: 4 }),
     "Registration open through level 4",
+  );
+});
+
+test("seat lookup search and labels", () => {
+  const ann = { name: "Ann Example", nickname: "Ace" };
+  assert.equal(seatMatches(ann, ""), true);
+  assert.equal(seatMatches(ann, "  ann "), true);
+  assert.equal(seatMatches(ann, "ACE"), true);
+  assert.equal(seatMatches(ann, "ben"), false);
+  assert.equal(
+    seatLookupText({ alive: true, table: 2, seat: 3 }, 9),
+    "Table 2 · Seat 3",
+  );
+  assert.equal(
+    seatLookupText({ alive: true, table: null, seat: null }, 9),
+    "Entered · seat not drawn yet — see the host",
+  );
+  assert.equal(
+    seatLookupText({ alive: true, table: null, seat: null }, 0),
+    "Entered · seating is off for this tournament",
+  );
+  assert.equal(
+    seatLookupText({ alive: false, finish_position: 4 }, 9),
+    "Out · finished 4",
+  );
+  assert.equal(seatLookupText({ alive: false, finish_position: null }, 9), "Out");
+  assert.equal(
+    qrSvgUrl("/seat/7", "https:"),
+    "/api/qr.svg?path=%2Fseat%2F7&scheme=https",
+  );
+  assert.equal(
+    qrSvgUrl("/seat/7", "http:"),
+    "/api/qr.svg?path=%2Fseat%2F7&scheme=http",
   );
 });
 

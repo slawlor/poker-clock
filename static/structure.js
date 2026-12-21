@@ -14,6 +14,7 @@ document.getElementById("structure-editor").innerHTML = `
         <div class="field"><label>Starting stack</label><input id="f-stack" type="number" step="1" min="0"></div>
         <div class="field"><label>Bounty portion of buy-in ($, 0 = none)</label><input id="f-bounty" type="number" step="0.01" min="0"></div>
         <div class="field"><label>Promo portion of buy-in ($, 0 = none)</label><input id="f-promo" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>House fee portion of buy-in ($, 0 = none)</label><input id="f-house" type="number" step="0.01" min="0"></div>
       </div>
       <div class="field">
         <label for="bounty-mode">Bounty format</label>
@@ -84,6 +85,7 @@ document.getElementById("structure-editor").innerHTML = `
         <input id="panel-interval" type="number" min="3" max="120" step="1"></div>
     </div>
     <label class="check"><input type="checkbox" id="panels-enabled"> Rotating clock info panels (payouts / players / bounty leaders / info)</label>
+    <label class="check"><input type="checkbox" id="seat-qr-enabled"> Seat-lookup QR code on the clock and dashboard (needs automatic seating; players scan it to find their table and seat)</label>
     <p class="muted">Schedule colour-ups after a play level. Zero keeps the chip in play.</p>
     <div id="chip-rows"></div>
     <button class="small" type="button" onclick="addChip()">+ Denomination</button>
@@ -571,6 +573,7 @@ function loadStructure(p) {
   rate.value = String(options.voice_rate || 1);
   if (rate.value === "") rate.value = "1";
   check("panels-enabled", options.panels_enabled !== false);
+  check("seat-qr-enabled", options.seat_qr_enabled !== false);
   set("panel-interval", options.panel_interval_secs || 10);
   pendingSoundAssignments = { ...(options.sounds || {}) };
   pendingSoundModes = { ...(options.sound_modes || {}) };
@@ -583,6 +586,7 @@ function loadStructure(p) {
   set("f-stack", p.starting_stack);
   set("f-bounty", centsToDollars(p.bounty_cents));
   set("f-promo", centsToDollars(p.promo_cents || 0));
+  set("f-house", centsToDollars(p.house_fee_cents || 0));
   check("f-reentry-on", p.reentry_enabled);
   set("f-reentry-cost", centsToDollars(p.reentry_cost_cents));
   set("f-reentry-chips", p.reentry_chips);
@@ -625,6 +629,7 @@ function structureValues() {
       sound_modes: Object.fromEntries(SOUND_EVENTS.map(([event]) =>
         [event, soundMode(event)])),
       panels_enabled: on("panels-enabled"),
+      seat_qr_enabled: on("seat-qr-enabled"),
       panel_interval_secs: Math.min(120, Math.max(3, num("panel-interval") || 10)),
       chips: Array.from(document.getElementById("chip-rows").children, row => {
         const [value, color, after] = row.querySelectorAll("input");
@@ -636,6 +641,7 @@ function structureValues() {
     starting_stack: num("f-stack"),
     bounty_cents: dollarsToCents(val("f-bounty")),
     promo_cents: dollarsToCents(val("f-promo")),
+    house_fee_cents: dollarsToCents(val("f-house")),
     reentry_enabled: on("f-reentry-on"),
     reentry_cost_cents: dollarsToCents(val("f-reentry-cost")),
     reentry_chips: num("f-reentry-chips"),

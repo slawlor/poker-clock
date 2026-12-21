@@ -238,7 +238,7 @@ saved paid checklist, payment handles, recap, optional credit
 recording — fed with the combined nets, so one set of transfers
 squares the whole night. The combined checklist is separate
 from the cash-only and tournament-only checklists: generating
-one never touches the others, and the residual (promo slice,
+one never touches the others, and the residual (promo/house-fee slices,
 cash adjustments, chips still on the table) is shown and can be
 host-absorbed exactly as in the single-source panels.
 
