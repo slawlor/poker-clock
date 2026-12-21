@@ -16,7 +16,9 @@
   .transfer { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr)); gap:1rem; align-items:start; }
   .transfer section { min-width:0; }
   .transfer h2 { margin-top:0; }
-  #preview { overflow-wrap:anywhere; }
+  #preview { overflow-wrap:anywhere; overflow-x:auto; }
+  [hidden] { display:none; }
+  input[type="checkbox"] { width:auto; }
   #preview table { margin:1rem 0; }
   #download { display:inline-block; }
 </style>
@@ -63,6 +65,8 @@
       <div class="field" id="changed-copy-field" hidden>
         <label><input type="checkbox" id="changed-copy"> Import changed tournaments as separate copies</label>
       </div>
+      <label id="credit-choice" hidden><input type="checkbox" id="replace-credit"> Replace local credit policy, player limits and cash counts with the changes above</label>
+      <label id="legacy-choice" hidden><input type="checkbox" id="preserve-legacy"> Preserve these historical payouts and leave the listed bounties unawarded</label>
       <button class="primary" id="apply" hidden>Import records</button>
       <details>
         <summary>Player CSV format</summary>
@@ -77,8 +81,8 @@
 const el = id => document.getElementById(id);
 el("nav").innerHTML = nav("Data");
 const descriptions = {
-  all:"All players, seasons, templates and tournaments, including entries, payouts, points, knockouts, seats, check-ins, waitlists, the club logo and the custom sound library.",
-  players:"Roster details only. Tournament history travels with tournament records.",
+  all:"All players, seasons, templates and tournaments, including entries, payouts, points, knockouts, seats, check-ins, waitlists, the club logo, the custom sound library and, when enabled, the host credit ledger and policy.",
+  players:"Roster details and, when enabled, the host credit ledger and policy. Tournament history travels with tournament records.",
   profiles:"Reusable templates with blind schedules, breaks, buy-ins, payouts, chip colours, display settings and any custom sounds they assign.",
   seasons:"Season dates, scoring rules and best-result limits. For standings, export a season with tournament records.",
   season:"The selected season, all its tournaments and their linked templates and players. Standings rebuild from finalized results.",
@@ -140,9 +144,44 @@ function resetPreview() {
   el("apply").hidden = true;
   el("changed-copy-field").hidden = true;
   el("changed-copy").checked = false;
+  el("credit-choice").hidden = el("legacy-choice").hidden = true;
+  el("replace-credit").checked = el("preserve-legacy").checked = false;
   el("inspect").disabled = !el("file").files.length;
 }
 el("file").onchange = resetPreview;
+function showReport(report, {apply, copy, replace}) {
+  const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds",credit_transactions:"Credit transactions"};
+  const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
+  const importable = added || report.branding || report.credit_links;
+  el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>
+    <table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th></tr>
+    ${Object.entries(categories).map(([key,title])=>`<tr><td>${title}</td><td class="num">${report[key].added}</td><td class="num">${report[key].matched}</td></tr>`).join("")}</table>
+    <p>${report.entries} entries · ${report.results} results · ${report.bounties} knockouts · ${report.arrivals} arrivals</p>
+    ${report.paused ? `<p>${report.paused} running clock${report.paused === 1 ? "" : "s"} ${apply ? "imported" : "will import"} paused.</p>` : ""}
+    ${report.branding ? `<p>Club logo ${apply ? "replaced" : "will be replaced"}.</p>` : ""}
+    ${report.credit_links ? `<p>${report.credit_links} credit transactions ${apply ? "linked" : "to link"} to tournaments.</p>` : ""}
+    ${report.credit_warnings.map(text => `<p>${esc(text)}</p>`).join("")}
+    ${report.credit_changes.length ? `<h3>Credit settings · ${replace ? "replaced" : "keep local by default"}</h3>
+      <table><tr><th>Setting</th><th>Local</th><th>File</th></tr>
+      ${report.credit_changes.map(c => `<tr><td>${esc(c.player || "Host")} · ${esc(c.field.replaceAll("_"," "))}</td><td>${esc(c.before ?? "Default")}</td><td>${esc(c.after ?? "Default")}</td></tr>`).join("")}</table>` : ""}
+    ${report.legacy_bounties.map(row => `<p>Historical fixed bounties · ${esc(row.name)} · ${money(row.unawarded_cents)} unawarded</p>`).join("")}
+    <p class="muted">Identical roster details, templates and seasons are reused. Changed details create separate records.</p>
+    ${report.skipped.length ? `<p>Skipped: ${report.skipped.map(esc).join(", ")}</p>` : ""}
+    ${report.conflicts.length ? `<p><b>Changed tournaments:</b> ${report.conflicts.map(esc).join(", ")} — a tournament with the same name, date and creation time already exists here, but its contents differ. ${apply ? (copy ? "Imported as separate copies; the existing tournaments were left untouched." : "Not imported; the existing tournaments were left untouched.") : "Tick the box below to import them as separate copies, or leave it unticked to keep only the existing versions."}</p>` : ""}
+    ${!apply && !importable && !report.conflicts.length && !report.credit_changes.length ? "<p>Nothing new to import.</p>" : ""}`;
+  el("changed-copy-field").hidden = apply || !report.conflicts.length;
+  el("credit-choice").hidden = apply || !report.credit_changes.length;
+  el("legacy-choice").hidden = apply || !report.legacy_bounties.length;
+  const updateApply = () => {
+    const selected = importable ||
+      (report.credit_changes.length && el("replace-credit").checked) ||
+      (report.conflicts.length && el("changed-copy").checked);
+    el("apply").hidden = apply || !selected || (report.legacy_bounties.length > 0 && !el("preserve-legacy").checked);
+  };
+  for (const id of ["changed-copy","replace-credit","preserve-legacy"]) el(id).onchange = updateApply;
+  updateApply();
+}
+
 async function transfer(apply) {
   const file = el("file").files[0];
   if (!file || (apply && !pending)) return;
@@ -156,23 +195,11 @@ async function transfer(apply) {
       pending = /\.csv$/i.test(file.name) ? JSON.stringify(parseCSV(text)) : text;
     }
     const copy = apply && el("changed-copy").checked;
-    const report = await api("/api/data/import?apply="+apply+(copy ? "&changed_as_copy=true" : ""),{method:"POST",body:pending});
-    const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds"};
-    const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
-    el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>
-      <table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th></tr>
-      ${Object.entries(categories).map(([key,title])=>`<tr><td>${title}</td><td class="num">${report[key].added}</td><td class="num">${report[key].matched}</td></tr>`).join("")}</table>
-      <p>${report.entries} entries · ${report.results} results · ${report.bounties} knockouts · ${report.arrivals} arrivals</p>
-      ${report.paused ? `<p>${report.paused} running clock${report.paused === 1 ? "" : "s"} ${apply ? "imported" : "will import"} paused.</p>` : ""}
-      <p class="muted">Identical roster details, templates and seasons are reused. Changed details create separate records.</p>
-      ${report.skipped.length ? `<p>Already imported with identical content, skipped: ${report.skipped.map(esc).join(", ")}</p>` : ""}
-      ${report.conflicts.length ? `<p><b>Changed tournaments:</b> ${report.conflicts.map(esc).join(", ")} — a tournament with the same name, date and creation time already exists here, but its contents differ. ${apply ? (copy ? "Imported as separate copies; the existing tournaments were left untouched." : "Not imported; the existing tournaments were left untouched.") : "Tick the box below to import them as separate copies, or leave it unticked to keep only the existing versions."}</p>` : ""}
-      ${!apply && !added && !report.conflicts.length ? "<p>Nothing new to import.</p>" : ""}`;
-    el("changed-copy-field").hidden = apply || !report.conflicts.length;
-    const importable = added + (report.branding ? 1 : 0) + report.credit_transactions.added;
-    const updateApply = () => { el("apply").hidden = apply || !(importable || (report.conflicts.length && el("changed-copy").checked)); };
-    el("changed-copy").onchange = updateApply;
-    updateApply();
+    const replace = apply && el("replace-credit").checked;
+    const params = new URLSearchParams({apply, changed_as_copy:copy,
+      replace_credit_settings:replace, preserve_legacy_bounties:apply && el("preserve-legacy").checked});
+    const report = await api("/api/data/import?" + params,{method:"POST",body:pending});
+    showReport(report, {apply, copy, replace});
     if (apply) { pending = null; el("file").value = ""; await selectScope(); }
   } catch(e) {
     resetPreview();

@@ -171,8 +171,8 @@ reference, chapter by chapter. The same manual is built into the app at `/help` 
 
 ### Docker
 
-Published multi-arch images (linux/amd64 + linux/arm64) are on
-GHCR with every release:
+For v0.6.0, build locally with `docker build -t poker-clock .`.
+For releases that publish multi-architecture images to GHCR, use
 
 ```sh
 docker pull ghcr.io/slawlor/poker-clock:latest   # or :<version>
@@ -241,8 +241,8 @@ Release downloads include a separate `SHA256SUMS` file for verification.
 
 ### Installers
 
-Releases also ship native installers (all unsigned — see the
-click-through notes below). Every installer is built and
+The v0.6.0 release contains portable archives only. These native
+installers are part of the next release workflow. Each installer is built and
 install-tested in CI on each pull request.
 
 | Platform | File | Installs |
@@ -993,8 +993,8 @@ check = false
 
 (or `--no-update-check` / `UPDATE_CHECK=false`.)
 
-**Verifying downloads.** Every release ships `SHA256SUMS` covering
-all artifacts, plus `SHA256SUMS.sigstore.json`: a keyless
+**Verifying downloads.** v0.6.0 includes `SHA256SUMS` only. The next
+release workflow also provides `SHA256SUMS.sigstore.json`, a keyless
 [Sigstore](https://www.sigstore.dev/) signature proving the
 checksums were produced by this repo's GitHub Actions release
 workflow (no signing keys exist to steal). With
@@ -1027,7 +1027,7 @@ run — *More info → Run anyway* on Windows, right-click → *Open*
 (or System Settings → Privacy & Security) on macOS. The checksum
 + signature check above is the stronger guarantee anyway.
 
-**Package managers.** Ready-to-publish Homebrew, winget and Scoop
+**Package managers.** Homebrew, winget and Scoop
 manifests live in [`packaging/`](packaging/README.md), with the
 one-time tap/bucket/submission steps for the repo owner.
 

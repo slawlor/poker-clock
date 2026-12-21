@@ -138,7 +138,15 @@ impl Server {
         body: Option<&[u8]>,
         content_type: &str,
     ) -> Option<(u16, HashMap<String, String>, Vec<u8>)> {
-        self.try_raw_headers(method, path, body, content_type, &[])
+        Self::try_raw_headers(
+            self.port,
+            self.cookie.as_deref(),
+            method,
+            path,
+            body,
+            content_type,
+            &[],
+        )
     }
 
     /// Raw HTTP request with extra headers (a `Host` entry overrides
@@ -151,19 +159,28 @@ impl Server {
         content_type: &str,
         extra: &[(&str, &str)],
     ) -> (u16, HashMap<String, String>, Vec<u8>) {
-        self.try_raw_headers(method, path, body, content_type, extra)
-            .unwrap_or_else(|| panic!("{method} {path} on port {} failed", self.port))
+        Self::try_raw_headers(
+            self.port,
+            self.cookie.as_deref(),
+            method,
+            path,
+            body,
+            content_type,
+            extra,
+        )
+        .unwrap_or_else(|| panic!("{method} {path} on port {} failed", self.port))
     }
 
     fn try_raw_headers(
-        &self,
+        port: u16,
+        cookie: Option<&str>,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
         content_type: &str,
         extra: &[(&str, &str)],
     ) -> Option<(u16, HashMap<String, String>, Vec<u8>)> {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .ok()?;
@@ -179,7 +196,7 @@ impl Server {
                 request.push_str(&format!("{name}: {value}\r\n"));
             }
         }
-        if let Some(cookie) = &self.cookie {
+        if let Some(cookie) = cookie {
             request.push_str(&format!("Cookie: {cookie}\r\n"));
         }
         if let Some(body) = body {
@@ -189,10 +206,11 @@ impl Server {
             ));
         }
         request.push_str("\r\n");
-        stream.write_all(request.as_bytes()).ok()?;
-        if let Some(body) = body {
-            stream.write_all(body).ok()?;
-        }
+        // Send headers and body together. An early response can otherwise
+        // close the connection between writes on endpoints that need no body.
+        let mut bytes = request.into_bytes();
+        bytes.extend_from_slice(body.unwrap_or_default());
+        stream.write_all(&bytes).ok()?;
         let mut response = Vec::new();
         stream.read_to_end(&mut response).ok()?;
         let split = response.windows(4).position(|w| w == b"\r\n\r\n")?;
@@ -1843,43 +1861,9 @@ fn try_http_request(
     body: Option<&[u8]>,
     cookie: Option<&str>,
 ) -> Option<(u16, HashMap<String, String>, String)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .ok()?;
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
-    if let Some(cookie) = cookie {
-        request.push_str(&format!("Cookie: {cookie}\r\n"));
-    }
-    if let Some(body) = body {
-        request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            body.len()
-        ));
-    }
-    request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).ok()?;
-    if let Some(body) = body {
-        stream.write_all(body).ok()?;
-    }
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    let status: u16 = response
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())?;
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .map(|(h, b)| (h.to_string(), b.to_string()))
-        .unwrap_or_default();
-    let mut headers = HashMap::new();
-    for line in head.lines().skip(1) {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_lowercase(), value.trim().to_string());
-        }
-    }
-    Some((status, headers, body))
+    let (status, headers, bytes) =
+        Server::try_raw_headers(port, cookie, method, path, body, "application/json", &[])?;
+    Some((status, headers, String::from_utf8(bytes).ok()?))
 }
 
 /// Probe-bind-release a port. Racy by construction — only used via
@@ -2845,4 +2829,190 @@ fn built_in_help_serves_manual_and_search_without_pin() {
     assert!(String::from_utf8(body)
         .unwrap()
         .contains("/help/tournaments"));
+}
+
+#[test]
+fn undo_is_scoped_to_one_life_and_preserves_an_earlier_award() {
+    let s = Server::start(None);
+    s.post(
+        "/api/tournaments",
+        json!({"profile_id":1,"bounty_cents":2500}),
+    );
+    for name in ["A", "B", "C"] {
+        s.post("/api/tournaments/1/register", json!({"name":name}));
+    }
+    let first = s.post(
+        "/api/tournaments/1/bust",
+        json!({"player_id":3,"eliminated_by_player_id":2}),
+    );
+    s.post(
+        "/api/tournaments/1/entries",
+        json!({"kind":"reentry","player_id":3}),
+    );
+    let second = s.post("/api/tournaments/1/bust", json!({"player_id":3}));
+    let undo = |v: &Value| {
+        format!(
+            "/api/tournaments/1/undo_bust/{}",
+            v["undo_token"].as_str().unwrap()
+        )
+    };
+    assert_eq!(s.json("POST", &undo(&first), Some(json!({}))).0, 409);
+    s.bust(1, 2, 1);
+    assert_eq!(s.json("POST", &undo(&second), Some(json!({}))).0, 409);
+    s.post("/api/tournaments/1/undo_bust", json!({}));
+    let restored = s.post(&undo(&second), json!({}));
+    assert_eq!(restored["players"][1]["bounty_cents"], 2500);
+    s.bust(1, 3, 1);
+    s.bust(1, 2, 1);
+    let end = s.post("/api/tournaments/1/finalize", json!({}));
+    assert_eq!(end["players"][0]["bounty_cents"], 7500);
+    assert_eq!(end["players"][1]["bounty_cents"], 2500);
+}
+
+#[test]
+fn credit_backdating_and_reversal_guards() {
+    let s = Server::start_credit(None);
+    s.add_players(&["A", "B"]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let policy = json!({"credit_limit_mode":"block","default_credit_limit_cents":0,"cash_buyins_required":0,"interest_rate_bps":3650,"grace_days":0});
+    assert_eq!(s.json("PUT", "/api/credit/settings", Some(policy)).0, 200);
+    let tx = "/api/credit/players/1/transactions";
+    s.post(
+        tx,
+        json!({"kind":"deposit","amount_cents":10000,"created_at":now-5*86400}),
+    );
+    s.post(
+        tx,
+        json!({"kind":"withdrawal","amount_cents":10000,"created_at":now-2*86400}),
+    );
+    for balance in [0, 15000] {
+        if balance > 0 {
+            s.post(tx, json!({"kind":"deposit","amount_cents":balance}));
+        }
+        assert_eq!(
+            s.json(
+                "POST",
+                tx,
+                Some(json!({"kind":"withdrawal","amount_cents":10000,"created_at":now-4*86400}))
+            )
+            .0,
+            400
+        );
+        assert_eq!(s.get("/api/credit/players/1")["balance_cents"], balance);
+    }
+    assert_eq!(
+        s.json(
+            "PUT",
+            "/api/credit/players/2/account",
+            Some(json!({"credit_limit_cents":20000}))
+        )
+        .0,
+        200
+    );
+    s.post(
+        "/api/credit/players/2/transactions",
+        json!({"kind":"borrow","amount_cents":10000,"created_at":now-10*86400}),
+    );
+    let interest = s.post("/api/credit/players/2/post-interest", json!({}));
+    let void = |row: &Value| {
+        format!(
+            "/api/credit/players/2/transactions/{}/void",
+            row["transaction_id"]
+        )
+    };
+    let reversal = s.post(&void(&interest), json!({}));
+    assert_eq!(s.json("POST", &void(&reversal), Some(json!({}))).0, 409);
+    let detail = s.get("/api/credit/players/2");
+    assert_eq!(detail["principal_owed_cents"], 10000);
+    assert_eq!(detail["accrued_interest_cents"], 100);
+}
+
+#[test]
+fn roster_then_full_import_repairs_links_and_requires_policy_consent() {
+    let from = Server::start_credit(None);
+    from.add_players(&["A"]);
+    from.post("/api/tournaments", json!({"profile_id":1}));
+    from.post(
+        "/api/credit/players/1/transactions",
+        json!({"kind":"deposit","amount_cents":1234,"tournament_id":1}),
+    );
+    assert_eq!(
+        from.json(
+            "PUT",
+            "/api/credit/players/1/account",
+            Some(json!({"cash_buyins_paid":3}))
+        )
+        .0,
+        200
+    );
+    let players = from.get("/api/data/export?scope=players");
+    let all = from.get("/api/data/export?scope=all");
+    let dest = Server::start_credit(None);
+    let account = "/api/credit/players/1";
+    assert_eq!(
+        dest.json(
+            "PUT",
+            "/api/credit/settings",
+            Some(json!({"credit_limit_mode":"block"}))
+        )
+        .0,
+        200
+    );
+    let apply = "/api/data/import?apply=true";
+    let preview = dest.post("/api/data/import?apply=false", players.clone());
+    assert_eq!(preview["credit_changes"].as_array().unwrap().len(), 2);
+    dest.post(apply, players.clone());
+    let d = dest.get(account);
+    assert_eq!(d["settings"]["credit_limit_mode"], "block");
+    assert_eq!(d["cash_buyins_paid"], 0);
+    assert!(d["transactions"][0]["tournament_id"].is_null());
+    assert_eq!(dest.post(apply, all.clone())["credit_links"], 1);
+    assert_eq!(dest.post(apply, all)["credit_links"], 0);
+    dest.post(
+        "/api/data/import?apply=true&replace_credit_settings=true",
+        players,
+    );
+    let d = dest.get(account);
+    assert_eq!(d["balance_cents"], 1234);
+    assert_eq!(d["transactions"][0]["tournament_id"], 1);
+    assert_eq!(d["cash_buyins_paid"], 3);
+    assert_eq!(d["settings"]["credit_limit_mode"], "warn");
+}
+
+#[test]
+fn full_pool_payout_and_historical_fixed_bounties_round_trip() {
+    let from = Server::start(None);
+    from.post(
+        "/api/tournaments",
+        json!({"profile_id":1,"buyin_cents":10000000000_i64,"bounty_cents":2500,"promo_cents":0}),
+    );
+    for name in ["A", "B", "C"] {
+        from.post("/api/tournaments/1/register", json!({"name":name}));
+    }
+    from.bust(1, 3, 1);
+    from.bust(1, 2, 1);
+    let end = from.post("/api/tournaments/1/finalize", json!({}));
+    assert!(end["players"][0]["payout_cents"].as_i64().unwrap() > 10_000_000_000);
+    let mut file = from.get("/api/data/export?scope=tournaments&id=1");
+    let apply = "/api/data/import?apply=true";
+    let confirm = "/api/data/import?apply=true&preserve_legacy_bounties=true";
+    let dest = Server::start(None);
+    dest.post("/api/data/import?apply=false", file.clone());
+    let winner = file["tournaments"][0]["results"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["finish_position"] == 1)
+        .unwrap();
+    winner["bounty_cents"] = json!(5000);
+    let preview = dest.post("/api/data/import?apply=false", file.clone());
+    assert_eq!(preview["legacy_bounties"][0]["unawarded_cents"], 2500);
+    assert_eq!(dest.json("POST", apply, Some(file.clone())).0, 409);
+    dest.post(confirm, file.clone());
+    assert_eq!(dest.state(1)["players"][0]["bounty_cents"], 5000);
+    file["tournaments"][0]["results"][0]["bounty_cents"] = json!(4999);
+    assert_eq!(dest.json("POST", confirm, Some(file)).0, 400);
 }

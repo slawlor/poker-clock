@@ -1,7 +1,7 @@
 {
     "architecture": {
         "64bit": {
-            "hash": "REPLACE_WITH_SHA256_OF_poker-clock-windows-x86_64.zip",
+            "hash": "53113bae0b9648b8abb6b56c233be64030c636f3d73c7db24e60329ec7525bdc",
             "url": "https://github.com/slawlor/poker-clock/releases/download/v0.6.0/poker-clock-windows-x86_64.zip"
         }
     },
@@ -23,9 +23,7 @@
     "homepage": "https://github.com/slawlor/poker-clock",
     "license": "MIT",
     "notes": [
-        "Run a one-off game night: poker-clock run",
-        "Or install as a Windows service (from an elevated prompt): poker-clock service install",
-        "Note: the service registers the versioned app directory, so re-run `poker-clock service install` after `scoop update` (or use the MSI, which installs to Program Files)."
+        "Run poker-clock --help for startup options."
     ],
     "version": "0.6.0"
 }

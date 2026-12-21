@@ -11,9 +11,7 @@ ShortDescription: Poker tournament clock with players, seasons, points, bounties
 Description: >-
   A self-hosted poker tournament clock that runs on your LAN: one
   binary, embedded web UI for concurrent clock displays and phone
-  control, players/seasons/points, bounties, rebuys and re-entries,
-  and an optional host credit ledger. Installs as a Windows service
-  or runs one-off for game night.
+  control, players, seasons, points, bounties, rebuys and re-entries.
 Tags:
   - poker
   - tournament

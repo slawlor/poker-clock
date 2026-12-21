@@ -173,6 +173,8 @@ Voiding records an offsetting adjustment entry (marked "(void)" in the
 history, noted "Void of transaction #…") dated now; the original stays
 visible, so the full story is preserved and the balance returns to what
 it would have been. A transaction can be voided only once.
+A void cannot itself be voided. To restore a charge, record a fresh
+transaction or use **Post accrued interest** for a voided interest charge.
 
 > **Warning:** because voids and corrections are new entries dated when
 > you make them, a statement you already sent will not match the
@@ -185,6 +187,8 @@ it would have been. A transaction can be voided only once.
   rejected (a few minutes of clock skew is allowed). A future deposit
   must not "pay" today's debt.
 - **Backdating is allowed**, for example to record last week's game.
+  A backdated withdrawal must leave enough funds for later withdrawals
+  and cannot leave an outstanding debt.
   Debt ageing and interest are computed from the entry's date, so a
   backdated borrow ages from that date.
 - **Backdating to before the last interest posting** asks for
@@ -357,7 +361,9 @@ control room.
   cash buy-in counts) and transactions travel in **all-data** and
   **players** JSON exports from **Admin → Import & export**. Re-importing
   dedupes them, so importing the same file twice does not double the
-  ledger.
+  ledger. The preview lists policy and account changes. Select **Replace
+  local credit policy** to apply those changes. Otherwise local settings
+  remain in effect and transactions still import.
 - Importing a file that carries credit data while the module is **off**
   skips the ledger — the import report says so — and imports everything
   else. Enable the module and import again if you want the credit data.

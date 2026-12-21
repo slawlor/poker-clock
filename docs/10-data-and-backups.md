@@ -203,12 +203,22 @@ How records are matched:
   credit data while the credit module is off skips the ledger (the
   import report says so) and imports everything else. With the
   module on, credit settings, accounts and transactions are
-  deduped on re-import. Older exports import unchanged.
+  compared on re-import. Matching transactions are reused. A full export
+  can restore missing tournament links after importing the roster first.
+  Review any ambiguous matches. Policy and account changes require
+  opting in to **Replace local credit policy**.
+- **Early fixed-bounty exports** may have paid only the named hunters.
+  Review the unawarded amount in the preview and confirm that you want
+  to preserve the actual payments. No extra amount goes to the winner.
+  Other unexplained discrepancies still prevent import.
 
 Scripting it: `POST /api/data/import?apply=false` previews,
 `apply=true` saves, and `changed_as_copy=true` imports changed
 tournaments as copies. Send the JSON download unchanged as the
-request body with `Content-Type: application/json`.
+request body with `Content-Type: application/json`. Add
+`replace_credit_settings=true` to replace policy and account settings, or
+`preserve_legacy_bounties=true` to acknowledge historical unawarded
+fixed bounties, after reviewing the preview.
 
 ## CSV downloads and the structure sheet
 

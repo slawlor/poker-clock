@@ -38,7 +38,7 @@ pub fn load_settings(conn: &Connection) -> Result<CreditSettings, ApiError> {
         .query_row("SELECT settings FROM credit_settings WHERE id=1", [], |r| {
             r.get(0)
         })
-        .ok();
+        .optional()?;
     match raw {
         Some(raw) => serde_json::from_str(&raw).map_err(|e| internal(e.into())),
         None => Ok(CreditSettings::default()),
@@ -73,7 +73,7 @@ pub fn load_account(conn: &Connection, player_id: i64) -> Result<Account, ApiErr
                 })
             },
         )
-        .ok();
+        .optional()?;
     Ok(row.unwrap_or_default())
 }
 
@@ -154,6 +154,23 @@ fn load_all_accounts(
         accounts.insert(player_id, account);
     }
     Ok(accounts)
+}
+
+pub fn save_account(
+    conn: &Connection,
+    player_id: i64,
+    limit: Option<i64>,
+    cash_buyins: i64,
+) -> Result<(), ApiError> {
+    conn.execute(
+        "INSERT INTO credit_accounts(player_id, credit_limit_cents, cash_buyins_paid)
+         VALUES (?1,?2,?3)
+         ON CONFLICT(player_id) DO UPDATE SET
+           credit_limit_cents=excluded.credit_limit_cents,
+           cash_buyins_paid=excluded.cash_buyins_paid",
+        params![player_id, limit, cash_buyins],
+    )?;
+    Ok(())
 }
 
 pub fn insert_txn(conn: &Connection, player_id: i64, txn: &CreditTxn) -> Result<i64, ApiError> {
@@ -328,14 +345,7 @@ pub async fn update_account(
             .filter(|n| (0..=100_000).contains(n))
             .ok_or_else(|| bad("Cash buy-ins paid must be between 0 and 100000"))?,
     };
-    conn.execute(
-        "INSERT INTO credit_accounts(player_id, credit_limit_cents, cash_buyins_paid)
-         VALUES (?1,?2,?3)
-         ON CONFLICT(player_id) DO UPDATE SET
-           credit_limit_cents=excluded.credit_limit_cents,
-           cash_buyins_paid=excluded.cash_buyins_paid",
-        params![player_id, limit, cash_buyins],
-    )?;
+    save_account(&conn, player_id, limit, cash_buyins)?;
     let player = ensure_player(&conn, player_id)?;
     let settings = load_settings(&conn)?;
     Ok(Json(account_view(
@@ -436,7 +446,16 @@ pub async fn create_transaction(
             .iter()
             .filter(|t| t.created_at <= created_at)
             .fold(0i64, |sum, t| sum.saturating_add(t.amount_cents));
-        if amount > balance_then.max(0) {
+        // A newly inserted row sorts after all existing rows at the same time.
+        // Later withdrawals must remain fully funded after the insertion.
+        let mut projected = balance_then.saturating_sub(amount);
+        for row in txns.iter().filter(|row| row.created_at > created_at) {
+            projected = projected.saturating_add(row.amount_cents);
+            if row.kind == "withdrawal" && projected < 0 {
+                return Err(bad("This would leave a later withdrawal unfunded"));
+            }
+        }
+        if amount > balance_then.max(0) || projected < 0 {
             return Err(bad(
                 "Withdrawal exceeds the player's deposit; record the rest as a borrow",
             ));
@@ -538,6 +557,11 @@ pub async fn void_transaction(
         .iter()
         .find(|t| t.id == txn_id)
         .ok_or_else(|| not_found("Transaction not found"))?;
+    if original.reverses_id.is_some() {
+        return Err(conflict(
+            "A void cannot be voided. Record a new transaction instead.",
+        ));
+    }
     if txns.iter().any(|t| t.reverses_id == Some(txn_id)) {
         return Err(conflict("That transaction has already been voided"));
     }

@@ -6,7 +6,7 @@
 #   2. Copy this file to `Formula/poker-clock.rb` in that repo.
 #   3. Users then: brew tap slawlor/poker-clock && brew install poker-clock
 #
-# Per release: bump `version`, and replace each sha256 placeholder
+# Per release: bump `version`, and update each sha256 value
 # with the matching line from that release's SHA256SUMS file.
 # The release archives are unversioned file names under a versioned
 # tag, so only the tag in the URL and the hashes change.
@@ -19,22 +19,22 @@ class PokerClock < Formula
   on_macos do
     on_arm do
       url "https://github.com/slawlor/poker-clock/releases/download/v#{version}/poker-clock-macos-arm64.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_OF_poker-clock-macos-arm64.tar.gz"
+      sha256 "cc4d38346f849e138afd837d72df71c3d563e65414a6737b0b2618f7ac1de977"
     end
     on_intel do
       url "https://github.com/slawlor/poker-clock/releases/download/v#{version}/poker-clock-macos-x86_64.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_OF_poker-clock-macos-x86_64.tar.gz"
+      sha256 "52634382fe58f41039df68ee42fc62980f73d0325332326a8094af31b971c33c"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/slawlor/poker-clock/releases/download/v#{version}/poker-clock-linux-arm64.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_OF_poker-clock-linux-arm64.tar.gz"
+      sha256 "242aae66f1135e007762be46fc7f9e10a94d2fe0ff4dc022627ae906e22b7d14"
     end
     on_intel do
       url "https://github.com/slawlor/poker-clock/releases/download/v#{version}/poker-clock-linux-x86_64.tar.gz"
-      sha256 "REPLACE_WITH_SHA256_OF_poker-clock-linux-x86_64.tar.gz"
+      sha256 "94a0888b4c357b61a6af1515b41c8de6be78aef5c6ceed9f466474d94cdedf10"
     end
   end
 
@@ -43,21 +43,7 @@ class PokerClock < Formula
     doc.install "README.md"
   end
 
-  def caveats
-    <<~EOS
-      Run a one-off game night:
-        poker-clock run
-      Or install it as a background service (starts at login,
-      restarts on crash; config/data/logs in the usual per-user
-      locations, printed by `poker-clock service status`):
-        poker-clock service install
-      The registration points at the stable bin/ symlink, so
-      `brew upgrade` keeps working; re-run `service install`
-      after upgrading to restart onto the new binary.
-    EOS
-  end
-
   test do
-    assert_match "poker-clock #{version}", shell_output("#{bin}/poker-clock version")
+    assert_match "poker-clock #{version}", shell_output("#{bin}/poker-clock --version")
   end
 end

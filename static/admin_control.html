@@ -151,13 +151,13 @@
     <div class="row" style="justify-content:space-between;margin-top:1rem">
       <span id="milestones" style="font-variant-numeric:tabular-nums"></span>
       <label class="check" id="finish-toggle" style="margin:0">
-        <input type="checkbox" id="show-finish" onchange="toggleFinish(this)"> Show estimated finish
+        <input type="checkbox" id="show-finish" data-option="hide_finish" onchange="toggleAppearance(this)"> Show estimated finish
       </label>
       <label class="check" id="voice-toggle" style="margin:0">
-        <input type="checkbox" id="voice-announcements" onchange="toggleVoiceOption(this)"> Voice announcements
+        <input type="checkbox" id="voice-announcements" data-option="voice_announcements" onchange="toggleAppearance(this)"> Voice announcements
       </label>
       <label class="check" id="panels-toggle" style="margin:0">
-        <input type="checkbox" id="panels-enabled" onchange="togglePanelsOption(this)"> Rotating panels
+        <input type="checkbox" id="panels-enabled" data-option="panels_enabled" onchange="toggleAppearance(this)"> Rotating panels
       </label>
     </div>
     <p id="mystery-info" hidden></p>
@@ -320,7 +320,7 @@ async function act(fn) {
   try {
     const s = await fn();
     if (s && s.id) { state = s; render(); }
-    return true;
+    return s;
   } catch (e) { err(e); return false; }
 }
 function clock(action) { return act(() => post(`/api/tournaments/${id}/clock`, { action })); }
@@ -456,11 +456,11 @@ function confirmBust(hunterId) {
   closeBust();
   return act(() => post(`/api/tournaments/${id}/bust`,
     { player_id: victim, eliminated_by_player_id: hunterId }))
-    .then(ok => {
-      if (ok) showUndo(
+    .then(result => {
+      if (result?.undo_token) showUndo(
         victimName + " busted" + (hunterName ? " by " + hunterName : "") +
         (state.bounty_cents > 0 && hunterName ? " · bounty credited" : ""),
-        () => undoBust());
+        () => act(() => post(`/api/tournaments/${id}/undo_bust/${result.undo_token}`)));
     });
 }
 
@@ -627,24 +627,16 @@ const deskPath = `/api/tournaments/${id}/desk`;
 const deskAction = body => post(deskPath, body);
 let lastSize, arrivalKey, editing;
 
-async function toggleFinish(input) {
-  input.disabled = true;
-  await act(() => deskAction({action:"appearance", hide_finish:!input.checked}));
-  input.checked = !state.options.hide_finish;
-  input.disabled = false;
+function syncAppearance(input, options) {
+  const key = input.dataset.option;
+  input.checked = key === "hide_finish" ? !options[key] : Boolean(options[key]);
 }
 
-async function toggleVoiceOption(input) {
+async function toggleAppearance(input) {
+  const key = input.dataset.option;
   input.disabled = true;
-  await act(() => deskAction({action:"appearance", voice_announcements:input.checked}));
-  input.checked = !!state.options.voice_announcements;
-  input.disabled = false;
-}
-
-async function togglePanelsOption(input) {
-  input.disabled = true;
-  await act(() => deskAction({action:"appearance", panels_enabled:input.checked}));
-  input.checked = state.options.panels_enabled !== false;
+  await act(() => deskAction({action:"appearance", [key]:key === "hide_finish" ? !input.checked : input.checked}));
+  syncAppearance(input, state.options);
   input.disabled = false;
 }
 
@@ -789,13 +781,10 @@ function render() {
   }
   const live = t.status !== "finished" && t.status !== "cancelled";
   document.getElementById("appearance-button").hidden = !live;
-  document.getElementById("finish-toggle").style.display = live ? "" : "none";
-  const showFinish = document.getElementById("show-finish");
-  if (!showFinish.disabled) showFinish.checked = !t.options.hide_finish;
-  const voiceBox = document.getElementById("voice-announcements");
-  if (!voiceBox.disabled) voiceBox.checked = !!t.options.voice_announcements;
-  const panelsBox = document.getElementById("panels-enabled");
-  if (!panelsBox.disabled) panelsBox.checked = t.options.panels_enabled !== false;
+  for (const input of document.querySelectorAll("input[data-option]")) {
+    input.parentElement.style.display = live ? "" : "none";
+    if (!input.disabled) syncAppearance(input, t.options);
+  }
   renderDesk(t, live);
   document.getElementById("chip-info").textContent = chipText(t);
   document.getElementById("finish-help").hidden = t.options.progressive || !!t.mystery;
@@ -932,10 +921,10 @@ document.getElementById("register-form").addEventListener("submit", async (ev) =
   const player = name ? { name } : { player_id: parseInt(pid) };
   await act(() => action === "register" ? post(`/api/tournaments/${id}/register`, player) : deskAction({action, ...player}));
   document.getElementById("reg-new").value = "";
-  loadRegisterOptions().catch(() => {});
 });
 
 // Live sync over WebSocket so multiple admins/screens agree.
+let rosterSize, registrationOpen;
 let ws, reconnectMs = 1000;
 function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -953,13 +942,11 @@ function connect() {
       state = data;
       serverSkewMs = data.server_now * 1000 - Date.now();
       render();
-      loadRegisterOptions().catch(() => {});
-      // Credit balances only change with the entered-player set;
-      // the clock heartbeat arrives every second, so guard on it.
-      const creditKey = (data.players || []).map(p => p.player_id).join(",");
-      if (creditKey !== window.__creditKey) {
-        window.__creditKey = creditKey;
-        loadCredit().catch(() => {});
+      // The clock heartbeat is not a roster change.
+      if (data.unique_players !== rosterSize || data.registration_open !== registrationOpen) {
+        rosterSize = data.unique_players;
+        registrationOpen = data.registration_open;
+        refreshDesk();
       }
     } catch (_) {}
   };
@@ -970,13 +957,16 @@ connect();
 
 // Host credit for entered players (admin-only endpoint; balances are
 // never part of the public tournament state or clock feed).
+let creditRequest = 0;
 async function loadCredit() {
+  const request = ++creditRequest;
   const features = await loadFeatures();
   if (!features.credit) return;
   document.getElementById("credit-card").style.display = "";
   const box = document.getElementById("credit-accounts");
   try {
     const d = await api(`/api/tournaments/${id}/credit`);
+    if (request !== creditRequest) return;
     box.innerHTML = d.accounts.length === 0
       ? "No entered players yet."
       : `<table><tr><th>Player</th><th class="num">Balance</th><th>Status</th><th></th></tr>` +
@@ -992,7 +982,7 @@ async function loadCredit() {
             <button class="small" onclick="creditAction(${a.player_id}, 'withdrawal', ${esc(JSON.stringify(a.name))})">Withdraw</button>
           </td></tr>`).join("") + "</table>";
   } catch (e) {
-    box.innerHTML = `<span class="error">${esc(e.message)}</span>`;
+    if (request === creditRequest) box.innerHTML = `<span class="error">${esc(e.message)}</span>`;
   }
 }
 async function creditAction(playerId, kind, name, confirmWarnings, amountCents) {
@@ -1026,7 +1016,14 @@ async function creditAction(playerId, kind, name, confirmWarnings, amountCents) 
     await loadCredit();
   } catch (e) { err(e); }
 }
-loadCredit().catch(() => {});
+function refreshDesk() {
+  if (document.hidden || !state) return;
+  if (state.registration_open) loadRegisterOptions().catch(() => {});
+  loadCredit().catch(() => {});
+}
+window.addEventListener("focus", refreshDesk);
+document.addEventListener("visibilitychange", refreshDesk);
+setInterval(refreshDesk, 30000);
 </script>
 </body>
 </html>

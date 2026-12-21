@@ -227,6 +227,7 @@ async function selectPlayer(playerId, keepScroll) {
   el("acct-limit").value = d.credit_limit_cents == null
     ? "" : centsToDollars(d.credit_limit_cents);
   el("acct-cash").value = d.cash_buyins_paid;
+  const voided = new Set(d.transactions.map(t => t.reverses_id));
   el("history").innerHTML = d.transactions.length === 0
     ? "No transactions yet."
     : `<table><tr><th>When</th><th>What</th><th class="num">Amount</th>
@@ -237,7 +238,7 @@ async function selectPlayer(playerId, keepScroll) {
         <td class="num">${fmt(t.amount_cents)}</td>
         <td class="num">${fmt(t.balance_after_cents)}</td>
         <td>${esc(t.note)}</td>
-        <td><button class="small" onclick="voidTxn(${t.id})">Void</button></td>
+        <td>${t.reverses_id ? "" : voided.has(t.id) ? "Voided" : `<button class="small" onclick="voidTxn(${t.id})">Void</button>`}</td>
       </tr>`).join("") + "</table>";
   if (!keepScroll) el("detail-card").scrollIntoView({ behavior: "smooth" });
 }

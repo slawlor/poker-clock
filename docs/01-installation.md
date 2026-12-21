@@ -15,7 +15,10 @@ first game night. If you want it to start at boot or login, see
 
 Download from
 [GitHub Releases](https://github.com/slawlor/poker-clock/releases).
-You have three choices:
+**Version 0.6.0** ships portable archives and checksums only.
+Use an archive or build from source for that version. The installer,
+GHCR and Sigstore instructions below apply to later releases that
+include those assets.
 
 | Choice | Best for | What you get |
 | --- | --- | --- |
@@ -525,7 +528,7 @@ what users will run once the channels are published.
 ## Build from source
 
 You need a Rust toolchain. `Cargo.toml` declares
-`rust-version = "1.99.1"`, the version CI builds with. From a
+`rust-version = "1.100.0"`, the version CI builds with. From a
 checkout:
 
 ```sh

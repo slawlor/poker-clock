@@ -8,7 +8,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY static ./static
 # docs/ is embedded into the binary for the built-in /help manual.
-COPY docs ./docs
+COPY docs/*.md ./docs/
+COPY docs/screenshots/*.png ./docs/screenshots/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release --locked \

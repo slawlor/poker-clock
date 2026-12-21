@@ -16,8 +16,7 @@ even with no commits) and by the distribution job. Fails when:
 * ci.yml regresses on the pinned-tool rules: unpinned cargo-audit,
   a floating fedora tag, or a checkout that persists credentials.
 
-Placeholder manifest hashes are a warning only: they are expected
-until the first release that ships installers fills them in.
+Package manifests must include complete SHA-256 digests.
 """
 
 import datetime
@@ -116,20 +115,18 @@ else:
         if not match or match.group(1) != cargo_version:
             errors.append(f"{manifest.name}: PackageVersion != {cargo_version}")
 
-placeholders = 0
-for rel in [
-    "packaging/homebrew/poker-clock.rb",
-    "packaging/scoop/poker-clock.json",
-]:
-    placeholders += read(rel).count("REPLACE_WITH_")
-if winget_dir.is_dir():
-    for manifest in winget_dir.glob("*.yaml"):
-        placeholders += manifest.read_text().count("REPLACE_WITH_")
-if placeholders:
-    warnings.append(
-        f"{placeholders} placeholder manifest hashes remain "
-        "(expected until filled from a release's SHA256SUMS)"
-    )
+# Keep all three builds on the same Rust compiler.
+rust = re.search(r'^rust-version = "([^"]+)"', read("Cargo.toml"), re.M).group(1)
+if f"RUST_TOOLCHAIN: '{rust}'" not in ci or f"FROM rust:{rust}-bookworm@sha256:" not in read("Dockerfile"):
+    errors.append("Rust version mismatch across Cargo.toml, CI and Dockerfile")
+
+if len(re.findall(r'sha256 "[0-9a-f]{64}"', homebrew)) != 4:
+    errors.append("Homebrew needs all four archive digests")
+if not re.fullmatch(r"[0-9a-f]{64}", scoop["architecture"]["64bit"]["hash"]):
+    errors.append("Scoop needs a Windows archive digest")
+installer = winget_dir / "SeanLawlor.PokerClock.installer.yaml"
+if not installer.exists() or not re.search(r"InstallerSha256: [0-9a-fA-F]{64}$", installer.read_text(), re.M):
+    errors.append("WinGet needs a Windows package digest")
 
 for warning in warnings:
     print(f"::warning::{warning}")

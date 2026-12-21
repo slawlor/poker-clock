@@ -1,13 +1,12 @@
 # Package-manager manifests
 
-Ready-to-publish manifests for the free distribution channels.
-They live here so they are reviewed with the code; each channel
-needs a one-time manual step by the repo owner, then a small
-version/hash bump per release. All hashes come from the release's
-`SHA256SUMS` file (itself signed — see "Verifying downloads" in
-the top-level README). Replace every `REPLACE_WITH_...`
-placeholder before publishing; CI parse-checks these files but
-cannot fill the hashes in.
+The v0.6.0 manifests use the five published archives. The Windows
+manifests both use the portable zip. No MSI was published for that
+version. The external channels require separate publication by the owner.
+
+For each release, download the archives and verify them against
+`SHA256SUMS`. Verify the signature too when a Sigstore bundle is
+available. Update the URLs, versions and hashes together.
 
 ## Homebrew (macOS/Linux)
 
@@ -27,8 +26,7 @@ tap copy (and keep this copy in step).
 ## winget (Windows)
 
 `winget/manifests/s/SeanLawlor/PokerClock/<version>/` — the exact
-directory layout `microsoft/winget-pkgs` expects, pointing at the
-release MSI (`poker-clock-<version>-windows-x86_64.msi`).
+directory layout `microsoft/winget-pkgs` expects, using the Windows archive.
 
 Per release (including the first): copy the directory to the new
 version, bump `PackageVersion` in all three files, update
@@ -40,9 +38,9 @@ open a PR against `microsoft/winget-pkgs` adding that directory
 winget install SeanLawlor.PokerClock
 ```
 
-The MSI is unsigned; winget installs it without a SmartScreen
-prompt because it verifies the download against the manifest
-hash.
+For a future native installer, use the published MSI URL and digest,
+switch from zip to WiX and remove the nested portable installer fields.
+Validate the resulting manifest with winget before submission.
 
 ## Scoop (Windows)
 
