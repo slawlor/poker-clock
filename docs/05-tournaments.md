@@ -429,6 +429,13 @@ repayment + recipient withdrawal); it is never automatic. The
 same panel serves cash sessions — see
 [Cash games](13-cash-games.md#settle-up).
 
+Running a cash game alongside? The control room's **Mixed
+night — cash game** card (while the cash module is enabled)
+opens or links a cash session, seats busted players into it in
+one tap, and — once the tournament is finalized — settles the
+whole night on combined tournament + cash nets. See
+[Mixed nights](13-cash-games.md#mixed-nights).
+
 ## Copying a tournament
 
 **Copy tournament** (in the control room and on the tournaments

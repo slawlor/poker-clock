@@ -559,6 +559,11 @@ fn archive_snapshot(
                     "tournament" => {
                         modules.tournaments && exported_tournaments.contains(&row.source_id)
                     }
+                    // Mixed checklists are keyed by cash session
+                    // and need both modules, like the routes.
+                    "mixed" => {
+                        modules.mixed_effective() && exported_sessions.contains(&row.source_id)
+                    }
                     _ => false,
                 };
                 source_travels
@@ -1258,18 +1263,19 @@ fn validate_archive(
             let source_enabled = match row.source_kind.as_str() {
                 "cash" => modules.cash,
                 "tournament" => modules.tournaments,
+                "mixed" => modules.mixed_effective(),
                 _ => false,
             };
             if !source_enabled {
                 // Unknown kinds are invalid files, not a disabled
                 // module; known-but-disabled rows skip validation.
-                if !matches!(row.source_kind.as_str(), "cash" | "tournament") {
+                if !matches!(row.source_kind.as_str(), "cash" | "tournament" | "mixed") {
                     return Err(bad("Invalid settlement in file"));
                 }
                 continue;
             }
             let source_resolves = match row.source_kind.as_str() {
-                "cash" => cash_session_ids.contains(&row.source_id),
+                "cash" | "mixed" => cash_session_ids.contains(&row.source_id),
                 _ => tournament_ids.contains(&row.source_id),
             };
             if row.id <= 0
@@ -2367,7 +2373,10 @@ fn merge_cash(
     // Sessions: match on identity + settings content.
     let mut local_sessions: std::collections::HashMap<_, VecDeque<i64>> =
         std::collections::HashMap::new();
+    let mut local_links: std::collections::HashMap<i64, Option<i64>> =
+        std::collections::HashMap::new();
     for local in super::cash::load_sessions(tx)? {
+        local_links.insert(local.id, local.tournament_id);
         local_sessions
             .entry(session_key(
                 &local.name,
@@ -2405,6 +2414,22 @@ fn merge_cash(
             &session.notes,
         );
         if let Some(local_id) = local_sessions.get_mut(&key).and_then(VecDeque::pop_front) {
+            // A matched session that is unlinked locally takes
+            // the file's link (when its tournament landed), so a
+            // mixed night — and its combined checklist below —
+            // survives a round trip. An existing different link
+            // is never overwritten.
+            if local_links.get(&local_id).copied().flatten().is_none() {
+                if let Some(tournament_id) = session
+                    .tournament_id
+                    .and_then(|id| tournaments.get(&id).copied())
+                {
+                    tx.execute(
+                        "UPDATE cash_sessions SET tournament_id=?1 WHERE id=?2",
+                        params![tournament_id, local_id],
+                    )?;
+                }
+            }
             session_ids.insert(session.id, local_id);
             report.cash_sessions.matched += 1;
             continue;
@@ -2616,19 +2641,26 @@ fn merge_settlements(
     }
     let mut skipped_cash = false;
     let mut skipped_tournament = false;
+    let mut skipped_mixed = false;
     for row in settlements {
         let (enabled, source_id) = match row.source_kind.as_str() {
             "cash" => (modules.cash, cash_sessions.get(&row.source_id).copied()),
+            // Mixed rows key on the cash session, like cash rows,
+            // but need both modules enabled.
+            "mixed" => (
+                modules.mixed_effective(),
+                cash_sessions.get(&row.source_id).copied(),
+            ),
             _ => (
                 modules.tournaments,
                 tournaments.get(&row.source_id).copied(),
             ),
         };
         if !enabled {
-            if row.source_kind == "cash" {
-                skipped_cash = true;
-            } else {
-                skipped_tournament = true;
+            match row.source_kind.as_str() {
+                "cash" => skipped_cash = true,
+                "mixed" => skipped_mixed = true,
+                _ => skipped_tournament = true,
             }
             continue;
         }
@@ -2678,6 +2710,12 @@ fn merge_settlements(
     if skipped_tournament {
         report.skipped.push(
             "Tournament settle-up checklists (tournaments module disabled; enable it and import again to include them)"
+                .into(),
+        );
+    }
+    if skipped_mixed {
+        report.skipped.push(
+            "Mixed-night settle-up checklists (mixed nights need both cash and tournaments enabled; enable both and import again to include them)"
                 .into(),
         );
     }

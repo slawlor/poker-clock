@@ -3,6 +3,10 @@
 //! served on public/clock routes. The whole module is optional
 //! (--cash / CASH_ENABLED, off by default): the shared module
 //! guard in api.rs 404s every cash route while it is disabled.
+//! Linking a session to a tournament is a mixed-night action
+//! (api::mixed, needs tournaments too); setting `tournament_id`
+//! here is refused with the same plain 404 while tournaments
+//! are off, so cash alone cannot create a link.
 //!
 //! A session is seats + a ledger. Entries are editable and
 //! voidable but never hard-deleted, so the history always explains
@@ -132,11 +136,11 @@ pub fn load_session(conn: &Connection, id: i64) -> Result<Option<CashSessionRow>
     Ok(row)
 }
 
-fn ensure_session(conn: &Connection, id: i64) -> Result<CashSessionRow, ApiError> {
+pub(crate) fn ensure_session(conn: &Connection, id: i64) -> Result<CashSessionRow, ApiError> {
     load_session(conn, id)?.ok_or_else(|| not_found("Cash session not found"))
 }
 
-fn ensure_open(session: &CashSessionRow) -> Result<(), ApiError> {
+pub(crate) fn ensure_open(session: &CashSessionRow) -> Result<(), ApiError> {
     if session.status == "open" {
         Ok(())
     } else {
@@ -279,7 +283,7 @@ fn totals_view(totals: &Totals) -> Value {
     })
 }
 
-fn session_view(session: &CashSessionRow) -> Value {
+pub(crate) fn session_view(session: &CashSessionRow) -> Value {
     json!({
         "id": session.id,
         "name": session.name,
@@ -303,7 +307,7 @@ fn session_view(session: &CashSessionRow) -> Value {
 /// and the balancing check. `counted_override` is a live chip count
 /// from the query string (not persisted); without one the count
 /// stored at close is used.
-fn detail_view(
+pub(crate) fn detail_view(
     conn: &Connection,
     session: &CashSessionRow,
     counted_override: Option<i64>,
@@ -482,7 +486,7 @@ fn body_str(body: &Value, key: &str, default: &str) -> Result<String, ApiError> 
 
 /// Parse + validate the editable session fields over `base`
 /// (defaults for create, the stored row for patch).
-fn session_fields(
+pub(crate) fn session_fields(
     conn: &Connection,
     body: &Value,
     base: &CashSessionRow,
@@ -536,11 +540,29 @@ fn session_fields(
     Ok(row)
 }
 
-pub async fn create_session(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
-    let conn = state.lock_db();
+/// Refuse to set a tournament link while the tournaments module
+/// is off: linking is a mixed-night action, and mixed routes 404
+/// unless both modules are on — the cash endpoints must not be a
+/// side door. Clearing a link (null) is always allowed cleanup.
+fn check_link_allowed(state: &AppState, body: &Value) -> Result<(), ApiError> {
+    if !state.modules.tournaments && matches!(body.get("tournament_id"), Some(v) if !v.is_null()) {
+        return Err(not_found("not found"));
+    }
+    Ok(())
+}
+
+/// Create a session from validated fields. `default_name` fills
+/// an empty/absent name (the mixed-night "open linked session"
+/// flow); `tournament_id`, when given, overrides the body's link.
+pub(crate) fn create_session_row(
+    conn: &Connection,
+    body: &Value,
+    default_name: &str,
+    tournament_id: Option<i64>,
+) -> Result<CashSessionRow, ApiError> {
     let base = CashSessionRow {
         id: 0,
-        name: String::new(),
+        name: default_name.to_string(),
         stakes_label: String::new(),
         small_blind_cents: 0,
         big_blind_cents: 0,
@@ -555,9 +577,35 @@ pub async fn create_session(State(state): State<AppState>, Json(body): Json<Valu
         close_discrepancy_cents: None,
         notes: String::new(),
     };
-    let row = session_fields(&conn, &body, &base)?;
-    let id = insert_session_row(&conn, &row, row.tournament_id)?;
-    let session = ensure_session(&conn, id)?;
+    // A blank name means "use the default" when there is one
+    // (the mixed-night open-linked flow sends the empty field).
+    let owned_body: Value;
+    let body = if !default_name.is_empty()
+        && body
+            .get("name")
+            .is_some_and(|v| v.as_str().is_some_and(|name| name.trim().is_empty()))
+    {
+        let mut trimmed = body.clone();
+        if let Some(object) = trimmed.as_object_mut() {
+            object.remove("name");
+        }
+        owned_body = trimmed;
+        &owned_body
+    } else {
+        body
+    };
+    let mut row = session_fields(conn, body, &base)?;
+    if tournament_id.is_some() {
+        row.tournament_id = tournament_id;
+    }
+    let id = insert_session_row(conn, &row, row.tournament_id)?;
+    ensure_session(conn, id)
+}
+
+pub async fn create_session(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
+    check_link_allowed(&state, &body)?;
+    let conn = state.lock_db();
+    let session = create_session_row(&conn, &body, "", None)?;
     Ok(Json(detail_view(&conn, &session, None)?))
 }
 
@@ -585,6 +633,7 @@ pub async fn update_session(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
+    check_link_allowed(&state, &body)?;
     let conn = state.lock_db();
     let current = ensure_session(&conn, id)?;
     let row = session_fields(&conn, &body, &current)?;
@@ -678,7 +727,7 @@ fn renumber_waitlist(conn: &Connection, session_id: i64) -> Result<(), ApiError>
     Ok(())
 }
 
-fn free_seat(seats: &[CashSeatRow], table_seats: i64) -> Option<i64> {
+pub(crate) fn free_seat(seats: &[CashSeatRow], table_seats: i64) -> Option<i64> {
     let taken: std::collections::HashSet<i64> = seats
         .iter()
         .filter(|s| s.status == "seated")
@@ -704,7 +753,7 @@ fn check_seat_no(
     Ok(())
 }
 
-fn ensure_player(conn: &Connection, player_id: i64) -> Result<db::Player, ApiError> {
+pub(crate) fn ensure_player(conn: &Connection, player_id: i64) -> Result<db::Player, ApiError> {
     db::get_player(conn, player_id)
         .map_err(internal)?
         .ok_or_else(|| not_found("Player not found"))
@@ -762,7 +811,7 @@ pub async fn add_seat(
     Ok(Json(detail_view(&conn, &session, None)?))
 }
 
-fn next_waitlist_pos(seats: &[CashSeatRow]) -> i64 {
+pub(crate) fn next_waitlist_pos(seats: &[CashSeatRow]) -> i64 {
     seats
         .iter()
         .filter(|s| s.status == "waitlist")

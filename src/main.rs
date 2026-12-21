@@ -1511,6 +1511,50 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             "/api/tournaments/{id}/settle.txt",
             get(api::settle::tournament_recap),
         )
+        // Mixed nights: a cash session linked to a tournament.
+        // Every route lives under /api/mixed/, which the module
+        // guard 404s unless BOTH cash and tournaments are on.
+        .route("/api/mixed/tournaments/{id}", get(api::mixed::get_overview))
+        .route(
+            "/api/mixed/tournaments/{id}/cash-sessions",
+            post(api::mixed::open_linked_session),
+        )
+        .route(
+            "/api/mixed/tournaments/{id}/link",
+            post(api::mixed::link_session),
+        )
+        .route(
+            "/api/mixed/tournaments/{id}/unlink",
+            post(api::mixed::unlink_session),
+        )
+        .route(
+            "/api/mixed/tournaments/{id}/cash-sessions/{session}/seat-busted",
+            post(api::mixed::seat_busted),
+        )
+        .route(
+            "/api/mixed/cash-sessions/{id}/combined",
+            get(api::mixed::get_combined),
+        )
+        .route(
+            "/api/mixed/cash-sessions/{id}/settle",
+            get(api::settle::get_mixed_settle),
+        )
+        .route(
+            "/api/mixed/cash-sessions/{id}/settle/generate",
+            post(api::settle::generate_mixed_settle),
+        )
+        .route(
+            "/api/mixed/cash-sessions/{id}/settle/transfers/{settlement}/paid",
+            post(api::settle::mark_mixed_paid),
+        )
+        .route(
+            "/api/mixed/cash-sessions/{id}/settle/transfers/{settlement}/record-credit",
+            post(api::settle::record_mixed_credit),
+        )
+        .route(
+            "/api/mixed/cash-sessions/{id}/settle.txt",
+            get(api::settle::mixed_recap),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             auth::require_admin,

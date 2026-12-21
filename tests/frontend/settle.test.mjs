@@ -27,7 +27,7 @@ sandbox.window = {
 vm.createContext(sandbox);
 vm.runInContext(readFileSync(appJs, "utf8"), sandbox, { filename: "app.js" });
 
-const { settleParams, settlePanelHTML } = sandbox;
+const { settleParams, settlePanelHTML, combinedNetsHTML } = sandbox;
 
 test("settleParams omits defaults and carries host/absorb", () => {
   assert.equal(settleParams("minimised", null, false), "");
@@ -50,4 +50,20 @@ test("settle panel skeleton namespaces every control by prefix", () => {
   }
   assert.ok(html.includes("settleGenerate('cash')"));
   assert.ok(html.includes("settleCopyRecap('cash')"));
+});
+
+test("combinedNetsHTML shows tournament, cash and combined nets", () => {
+  const html = combinedNetsHTML([
+    { name: "Ann <b>", tournament_net_cents: 7500, cash_net_cents: -2000,
+      combined_net_cents: 5500 },
+    { name: "Ben", tournament_net_cents: -500, cash_net_cents: 2000,
+      net_cents: 1500 },
+  ]);
+  assert.ok(html.includes("Tournament"));
+  assert.ok(html.includes("Ann &lt;b&gt;"), "names are escaped");
+  assert.ok(html.includes("$75"));
+  assert.ok(html.includes("-$20"));
+  assert.ok(html.includes("<b>$55</b>"));
+  assert.ok(html.includes("<b>$15</b>"), "settle-view net_cents works too");
+  assert.equal(combinedNetsHTML([]), "No players yet.");
 });

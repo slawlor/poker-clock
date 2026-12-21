@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Mixed nights.** A cash session can link to a tournament
+  (from the control room's new Mixed night card, or from the
+  session itself): busted players take a cash seat — or a
+  waitlist spot — in one tap with a buy-in prompt, combined
+  tournament + cash nets show on both pages (provisional, and
+  labelled as such, until the tournament is finalized), and
+  combined settle-up squares the whole night with one minimised
+  or host-is-bank checklist, separate from the cash-only and
+  tournament-only ones. Unlinking keeps the session, ledger and
+  checklist; relinking restores them. Mixed nights exist exactly
+  while both the cash and tournaments modules are enabled
+  (`/api/mixed/…` 404s otherwise, and `GET /api/features` reports
+  `mixed`), and the link plus combined checklists travel in
+  exports and merge by content on import.
 - **Settle-up.** Cash sessions and finished tournaments now end
   with a who-pays-whom panel: fewest-transfers minimisation or
   host-is-bank mode, a persisted paid checklist (regenerating a

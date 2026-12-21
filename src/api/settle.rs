@@ -1,10 +1,16 @@
-//! Admin-only settle-up API: who-pays-whom for a cash session or
-//! a finished tournament, with a persisted paid checklist.
+//! Admin-only settle-up API: who-pays-whom for a cash session, a
+//! finished tournament, or a mixed night (the two linked), with a
+//! persisted paid checklist.
 //!
 //! Settle-up is not its own module: the cash endpoints live under
-//! `/api/cash/…` (gated by the cash module) and the tournament
-//! endpoints under `/api/tournaments/…` (gated by tournaments),
-//! so each source settles exactly while its module is enabled.
+//! `/api/cash/…` (gated by the cash module), the tournament
+//! endpoints under `/api/tournaments/…` (gated by tournaments) and
+//! the mixed-night endpoints under `/api/mixed/…` (gated by both),
+//! so each source settles exactly while its modules are enabled.
+//! A mixed checklist is its own source kind (`mixed`, keyed by the
+//! cash session id — the tournament follows from the link), never
+//! the cash checklist reused: the same session can carry a
+//! cash-only and a combined checklist side by side.
 //! The math is pure (`crate::settle`); this module loads nets,
 //! persists checklists in `settlements`, and renders recaps.
 //!
@@ -219,15 +225,18 @@ fn cash_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
     })
 }
 
-fn tournament_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
+/// Per-player tournament nets without the finished check, so the
+/// mixed-night combined view can show provisional figures while
+/// the tournament is still running. Before finalize, payouts are
+/// not awarded yet (`payout_cents` stays 0), so a provisional net
+/// is bounties won so far minus everything paid in — alive
+/// players' remaining equity is not counted, which the combined
+/// view warns about. Settle-up itself still requires final
+/// payouts (see `tournament_source` / `mixed_source`).
+fn tournament_nets(conn: &Connection, id: i64) -> Result<(db::Tournament, Vec<NetRow>), ApiError> {
     let tournament = db::get_tournament(conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("Tournament not found"))?;
-    if tournament.status != "finished" {
-        return Err(conflict(
-            "Settle-up needs final payouts; finalize the tournament first",
-        ));
-    }
     // Net = payout + bounty − everything paid in. The promo slice
     // (and a removed surrendered bounty) leaves the pool, so the
     // nets can sum below zero; that remainder is the residual,
@@ -260,17 +269,31 @@ fn tournament_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
             }),
         });
     }
+    Ok((tournament, nets))
+}
+
+fn residual_warning(residual: i64) -> String {
+    format!(
+        "Nets sum to {}: money that left the pool (promo slice, removed \
+         surrendered bounties) is not owed between players. It stays as \
+         the residual unless the host absorbs it or acts as the bank.",
+        money_text(residual)
+    )
+}
+
+fn tournament_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
+    let (tournament, nets) = tournament_nets(conn, id)?;
+    if tournament.status != "finished" {
+        return Err(conflict(
+            "Settle-up needs final payouts; finalize the tournament first",
+        ));
+    }
     let residual: i64 = nets
         .iter()
         .fold(0i64, |acc, n| acc.saturating_add(n.net_cents));
     let mut warnings = Vec::new();
     if residual != 0 {
-        warnings.push(format!(
-            "Nets sum to {}: money that left the pool (promo slice, removed \
-             surrendered bounties) is not owed between players. It stays as \
-             the residual unless the host absorbs it or acts as the bank.",
-            money_text(residual)
-        ));
+        warnings.push(residual_warning(residual));
     }
     Ok(Source {
         kind: "tournament",
@@ -279,6 +302,126 @@ fn tournament_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
         tournament_id: Some(id),
         nets,
         warnings,
+    })
+}
+
+/// Combined nets for one linked cash session: tournament net +
+/// cash net per player, over the union of both rosters (a player
+/// who only played one side carries a zero on the other).
+/// Always readable while linked — an unfinished tournament yields
+/// provisional tournament nets with a warning, not an error — but
+/// combined settle-up (`mixed_source`) waits for final payouts,
+/// exactly like tournament settle-up.
+pub struct CombinedNets {
+    pub session_id: i64,
+    pub session_name: String,
+    pub session_status: String,
+    pub tournament_id: i64,
+    pub tournament_name: String,
+    pub tournament_status: String,
+    pub tournament_final: bool,
+    /// (player_id, tournament_net, cash_net, combined_net)
+    pub rows: Vec<(i64, i64, i64, i64)>,
+    pub warnings: Vec<String>,
+}
+
+pub fn combined_nets(conn: &Connection, session_id: i64) -> Result<CombinedNets, ApiError> {
+    let session = super::cash::load_session(conn, session_id)?
+        .ok_or_else(|| not_found("Cash session not found"))?;
+    let tournament_id = session
+        .tournament_id
+        .ok_or_else(|| conflict("This cash session is not linked to a tournament"))?;
+    let cash = cash_source(conn, session_id)?;
+    let (tournament, tournament_rows) = tournament_nets(conn, tournament_id)?;
+    let tournament_final = tournament.status == "finished";
+
+    let mut by_player: HashMap<i64, (i64, i64)> = HashMap::new();
+    for row in &tournament_rows {
+        by_player.entry(row.player_id).or_default().0 = row.net_cents;
+    }
+    for row in &cash.nets {
+        by_player.entry(row.player_id).or_default().1 = row.net_cents;
+    }
+    let mut rows: Vec<(i64, i64, i64, i64)> = by_player
+        .into_iter()
+        .map(|(player_id, (tournament_net, cash_net))| {
+            (
+                player_id,
+                tournament_net,
+                cash_net,
+                tournament_net.saturating_add(cash_net),
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+    let mut warnings = Vec::new();
+    if !tournament_final {
+        warnings.push(format!(
+            "The tournament is not finished ({}), so tournament nets are \
+             provisional: bounties won so far minus money paid in, with no \
+             payouts awarded yet and no value on chips still in play. \
+             Combined settle-up unlocks at finalize.",
+            tournament.status
+        ));
+    }
+    warnings.extend(cash.warnings.iter().cloned());
+    if tournament_final {
+        let residual: i64 = rows.iter().fold(0i64, |acc, r| acc.saturating_add(r.3));
+        // Name the combined residual when nonzero; the cash
+        // warnings above already explain its cash-side part.
+        if residual != 0 {
+            warnings.push(format!(
+                "Combined nets sum to {}: money that left or entered \
+                 either pool (promo slice, removed surrendered \
+                 bounties, cash adjustments, chips still on the \
+                 table) is not owed between players. It stays as the \
+                 residual unless the host absorbs it or acts as the bank.",
+                money_text(residual)
+            ));
+        }
+    }
+    Ok(CombinedNets {
+        session_id,
+        session_name: session.name,
+        session_status: session.status,
+        tournament_id,
+        tournament_name: tournament.name,
+        tournament_status: tournament.status,
+        tournament_final,
+        rows,
+        warnings,
+    })
+}
+
+fn mixed_source(conn: &Connection, session_id: i64) -> Result<Source, ApiError> {
+    let combined = combined_nets(conn, session_id)?;
+    if !combined.tournament_final {
+        return Err(conflict(
+            "Combined settle-up needs final tournament payouts; \
+             finalize the tournament first",
+        ));
+    }
+    Ok(Source {
+        kind: "mixed",
+        id: session_id,
+        name: format!("{} + {}", combined.tournament_name, combined.session_name),
+        tournament_id: Some(combined.tournament_id),
+        nets: combined
+            .rows
+            .iter()
+            .map(
+                |(player_id, tournament_net, cash_net, combined_net)| NetRow {
+                    player_id: *player_id,
+                    net_cents: *combined_net,
+                    detail: json!({
+                        "tournament_net_cents": tournament_net,
+                        "cash_net_cents": cash_net,
+                    }),
+                },
+            )
+            .collect(),
+        warnings: combined.warnings,
     })
 }
 
@@ -873,5 +1016,50 @@ pub async fn tournament_recap(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     let source = tournament_source(&state.lock_db(), id)?;
+    recap(&state, source, &query)
+}
+
+// Mixed wrappers (both cash and tournaments gate /api/mixed/).
+pub async fn get_mixed_settle(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let source = mixed_source(&state.lock_db(), id)?;
+    get_settle(&state, source, &query)
+}
+
+pub async fn generate_mixed_settle(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let source = mixed_source(&state.lock_db(), id)?;
+    generate_settle(&state, source, &body)
+}
+
+pub async fn mark_mixed_paid(
+    State(state): State<AppState>,
+    Path((id, settlement)): Path<(i64, i64)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let source = mixed_source(&state.lock_db(), id)?;
+    mark_paid(&state, source, settlement, &body)
+}
+
+pub async fn record_mixed_credit(
+    State(state): State<AppState>,
+    Path((id, settlement)): Path<(i64, i64)>,
+) -> ApiResult {
+    let source = mixed_source(&state.lock_db(), id)?;
+    record_credit(&state, source, settlement)
+}
+
+pub async fn mixed_recap(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let source = mixed_source(&state.lock_db(), id)?;
     recap(&state, source, &query)
 }
