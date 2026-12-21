@@ -1,0 +1,106 @@
+# Manual tests before releasing
+
+Run through this on a build of current `main` (head data is fine) before
+tagging a release. Automated tests cover the math; this list covers what
+only a person with a browser, a phone and a TV can check. Tick each box;
+note anything odd next to it rather than fixing on the spot.
+
+Setup: fresh database, plus one run against a copy of a real database if
+available. Have a second device (phone) and a Chromecast / Google TV on
+the same LAN.
+
+## Modules
+
+- [ ] Default start: tournaments, cash, seasons, casting on; credit off
+      (no Credit nav/admin card). Startup banner and `config check` agree.
+- [ ] `--credit` (or `CREDIT_ENABLED=true`, or `[modules] credit = true`)
+      turns credit on; `--no-cash` hides cash UI and `/api/cash/...` 404s.
+- [ ] Precedence: flag beats env beats config file beats default, for one
+      module each way.
+- [ ] `--no-tournaments`: cash-only deployment works; seasons and casting
+      warn at startup and serve as off; mixed-night UI hidden.
+- [ ] Disable then re-enable a module: existing data is still there.
+
+## Cash games
+
+- [ ] Open a session with stakes and a buy-in range; seat players, add one
+      to the waitlist, admit them when a seat frees.
+- [ ] Buy-in, top-up and cash-out by chip count; an out-of-range buy-in
+      asks for confirmation before recording.
+- [ ] Edit a ledger entry; totals and nets follow.
+- [ ] Close with chips unaccounted for: balancing warning shows the
+      mismatch and closing requires acknowledging it.
+- [ ] Session timer ticks while open and freezes at close; seated time
+      excludes waitlist time; hourly rate looks sane (blank at zero time).
+- [ ] Player page (admin) shows cash history; public view does not.
+- [ ] Link the session to a season; season page shows cash nets to admin
+      only. CSV export opens cleanly in a spreadsheet.
+
+## Settle-up
+
+- [ ] Known example (e.g. nets +50 / −30 / −20) produces the minimised
+      transfers you expect, in both minimised and host-is-bank modes.
+- [ ] Non-zero residual (promo/house slice, chips on table) is shown, not
+      hidden; host-absorb option works.
+- [ ] Generate checklist, mark transfers paid, regenerate unchanged: paid
+      marks survive. Change a net and regenerate: confirmation before any
+      paid mark is dropped.
+- [ ] Payment handles (Admin → Players): PayPal.Me link carries the amount;
+      Interac shows instruction text. Handles never appear on public pages.
+- [ ] Text recap copies (including over plain HTTP), email draft and
+      download all carry the same transfers.
+- [ ] With credit on: "Record in credit ledger" posts once, never twice.
+
+## Mixed night
+
+- [ ] Link a cash session to a tournament from the control room; combined
+      nets table matches tournament net + cash net per player.
+- [ ] Bust a player and seat them in cash in one tap (buy-in prompt;
+      waitlist if full). Winner can take a seat after finalize.
+- [ ] Combined settle-up unlocks only after finalize; cash-only and
+      tournament-only checklists still exist independently.
+- [ ] Unlink and relink: session, ledger and checklist survive.
+
+## Casting
+
+- [ ] Admin cast picker discovers the Chromecast/Google TV by name;
+      audio-only devices are listed but not selectable.
+- [ ] Cast a live tournament clock: DashCast launches and the clock renders
+      full-screen and stays live (timer, level changes).
+- [ ] Re-cast to the same device (e.g. after a level break): page refreshes
+      rather than showing the stale clock. Stop casting returns TV to idle.
+- [ ] Cast the `/tv` kiosk; scan its QR with a phone and land on the clock.
+- [ ] Clock sounds/announcements audible on the TV if expected; if not,
+      note it as a known limitation.
+
+## House fee and seat lookup
+
+- [ ] Set a house fee in a profile: split line, pool totals and finalize
+      payouts reconcile (payouts + bounties = collected − promo − house).
+      Fee larger than buy-in minus bounty/promo is rejected.
+- [ ] Seat-lookup QR on the clock scans to `/seat/...`; searching a name
+      shows table/seat, busted players show finish, no PIN needed, and no
+      money/email data is exposed. Toggling the QR off hides the code only.
+
+## Rebrand sanity
+
+- [ ] Header, dashboard, admin home, `/help` titles and PWA install name
+      read "Poker Clock — home game manager"; phone header stays compact.
+- [ ] Note for later: dashboard/admin screenshots still show the old header.
+
+## Regression spot-checks
+
+- [ ] Tournament end to end: create from profile, seat, run clock through a
+      break, bust players, finalize, payouts and standings look right.
+- [ ] Credit module on: deposit/borrow/repay and a statement still work.
+- [ ] Backup, then restore into a fresh directory; data intact.
+- [ ] Export all data, import into a fresh database: tournaments, cash,
+      settlements (paid marks included) and links round-trip; importing
+      with a module off skips that section with a note, not an error.
+
+## Release gate
+
+- [ ] Every box above checked (or the exception written down and accepted).
+- [ ] Maintainer manual audit sign-off: __________  Date: __________
+
+Only then tag the release.
