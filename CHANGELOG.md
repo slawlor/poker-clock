@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Cash extras.** Cash sessions now carry a live elapsed timer
+  (wall clock, freezing at close), per-player seated time summed
+  over stints (waitlist time excluded, still-seated players cap at
+  close) and an hourly rate (net per seated hour, display-only,
+  blank at zero seated time). Player cash history — sessions, net,
+  seated hours, hourly, best/worst session — shows on the admin
+  roster and, for admin callers only, on each player's stats page;
+  it vanishes with the cash module off and never reaches public
+  callers. A session can optionally link to a season (picker only
+  while seasons are enabled; setting a link while they are off is
+  a 404): admin callers then see a cash-net column and cash
+  section on the season page, while points, ranks and the
+  standings CSV stay tournament-only. Sessions export **Ledger
+  CSV** (every entry, voided rows flagged, Unix-second timestamps)
+  and **Summary CSV** (per-player in/out/net, seated time, hourly)
+  from the session page, admin-only like the rest of cash. The
+  season link travels in all-data exports and merges by content on
+  import, like the tournament link.
+
 - **Casting + TV kiosk.** The casting module is live: the
   tournament control room and Admin home discover Chromecast /
   Google TV devices on the LAN (mDNS `_googlecast._tcp`) and cast

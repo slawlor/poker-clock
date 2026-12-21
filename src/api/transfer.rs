@@ -101,6 +101,10 @@ struct CashSessionExport {
     status: String,
     #[serde(default)]
     tournament_id: Option<i64>,
+    /// Optional season link. Absent in older files; only
+    /// exported when the season itself travels in the file.
+    #[serde(default)]
+    season_id: Option<i64>,
     opened_at: i64,
     #[serde(default)]
     closed_at: Option<i64>,
@@ -485,6 +489,7 @@ fn archive_snapshot(
     if modules.cash && scope == "all" {
         let exported_tournaments: HashSet<i64> =
             data.tournaments.iter().map(|e| e.tournament.id).collect();
+        let exported_seasons: HashSet<i64> = data.seasons.iter().map(|s| s.id).collect();
         data.cash = Some(CashExport {
             sessions: super::cash::load_sessions(conn)?
                 .into_iter()
@@ -502,6 +507,8 @@ fn archive_snapshot(
                     tournament_id: s
                         .tournament_id
                         .filter(|id| exported_tournaments.contains(id)),
+                    // Only reference seasons that travel in the file.
+                    season_id: s.season_id.filter(|id| exported_seasons.contains(id)),
                     opened_at: s.opened_at,
                     closed_at: s.closed_at,
                     counted_chips_cents: s.counted_chips_cents,
@@ -1176,6 +1183,9 @@ fn validate_archive(
                     || session
                         .tournament_id
                         .is_some_and(|id| !tournament_ids.contains(&id))
+                    || session
+                        .season_id
+                        .is_some_and(|id| !season_ids.contains(&id))
                 {
                     return Err(bad("Invalid cash session in file"));
                 }
@@ -2367,6 +2377,7 @@ fn merge_cash(
     cash: &CashExport,
     players: &IdMap,
     tournaments: &IdMap,
+    seasons: &IdMap,
     report: &mut Report,
 ) -> Result<IdMap, ApiError> {
     use std::collections::VecDeque;
@@ -2375,8 +2386,11 @@ fn merge_cash(
         std::collections::HashMap::new();
     let mut local_links: std::collections::HashMap<i64, Option<i64>> =
         std::collections::HashMap::new();
+    let mut local_season_links: std::collections::HashMap<i64, Option<i64>> =
+        std::collections::HashMap::new();
     for local in super::cash::load_sessions(tx)? {
         local_links.insert(local.id, local.tournament_id);
+        local_season_links.insert(local.id, local.season_id);
         local_sessions
             .entry(session_key(
                 &local.name,
@@ -2430,6 +2444,21 @@ fn merge_cash(
                     )?;
                 }
             }
+            // Same fill-if-unlinked rule for the season link.
+            if local_season_links
+                .get(&local_id)
+                .copied()
+                .flatten()
+                .is_none()
+            {
+                if let Some(season_id) = session.season_id.and_then(|id| seasons.get(&id).copied())
+                {
+                    tx.execute(
+                        "UPDATE cash_sessions SET season_id=?1 WHERE id=?2",
+                        params![season_id, local_id],
+                    )?;
+                }
+            }
             session_ids.insert(session.id, local_id);
             report.cash_sessions.matched += 1;
             continue;
@@ -2445,17 +2474,21 @@ fn merge_cash(
             seats: session.seats,
             status: session.status.clone(),
             tournament_id: None,
+            season_id: None,
             opened_at: session.opened_at,
             closed_at: session.closed_at,
             counted_chips_cents: session.counted_chips_cents,
             close_discrepancy_cents: session.close_discrepancy_cents,
             notes: session.notes.clone(),
         };
-        // An unresolved/conflicting tournament stays unlinked.
+        // An unresolved/conflicting tournament/season stays
+        // unlinked (e.g. seasons module off: the seasons map is
+        // empty, so the link simply does not land).
         let tournament_id = session
             .tournament_id
             .and_then(|id| tournaments.get(&id).copied());
-        let id = super::cash::insert_session_row(tx, &row, tournament_id)?;
+        let season_id = session.season_id.and_then(|id| seasons.get(&id).copied());
+        let id = super::cash::insert_session_row(tx, &row, tournament_id, season_id)?;
         session_ids.insert(session.id, id);
         report.cash_sessions.added += 1;
     }
@@ -2873,7 +2906,7 @@ fn import_validated(
     let mut cash_sessions = IdMap::new();
     if let Some(cash) = &data.cash {
         if modules.cash {
-            cash_sessions = merge_cash(&tx, cash, &players, &tournaments, &mut report)?;
+            cash_sessions = merge_cash(&tx, cash, &players, &tournaments, &seasons, &mut report)?;
         } else {
             report.skipped.push("Cash-game sessions (cash module disabled; restart with --cash or CASH_ENABLED=1 and import again to include them)".into());
         }

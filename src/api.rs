@@ -507,6 +507,16 @@ pub async fn player_stats(
         )
         .map_err(|e| internal(e.into()))?;
 
+    // Cash history is admin-only data (cash sessions never show
+    // on public pages): served only to an admin caller while the
+    // cash module is enabled. With no PIN everyone is admin, the
+    // same boundary as email/payment handles above.
+    let cash = if admin && state.modules.cash {
+        Some(cash::player_cash_view(&conn, id)?)
+    } else {
+        None
+    };
+
     Ok(Json(json!({
         "player": player_view(&player, admin),
         "summary": {
@@ -520,6 +530,7 @@ pub async fn player_stats(
             "bounties_won": bounties,
         },
         "history": history,
+        "cash": cash,
     })))
 }
 
@@ -1228,12 +1239,38 @@ pub fn season_standings_excluding(
     Ok(standings)
 }
 
-pub async fn get_standings(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+pub async fn get_standings(
+    State(state): State<AppState>,
+    session: tower_sessions::Session,
+    Path(id): Path<i64>,
+) -> ApiResult {
+    let admin = state.auth.session_is_admin(&session).await;
     let conn = state.lock_db();
     let season = db::get_season(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("season not found"))?;
-    let standings = season_standings(&conn, id).map_err(internal)?;
+    let mut standings = season_standings(&conn, id).map_err(internal)?;
+    // Cash sessions linked to the season: admin-only data, so the
+    // cash net column and session list ride along only for an
+    // admin caller while the cash module is enabled. Points and
+    // ranks stay tournament-only; a cash-only player appears in
+    // the cash list, not as a standings row.
+    let cash = if admin && state.modules.cash {
+        let view = cash::season_cash_view(&conn, id)?;
+        if let Some(net_by_player) = view["net_by_player"].as_object() {
+            for row in standings.iter_mut() {
+                let net = row["player_id"]
+                    .as_i64()
+                    .and_then(|pid| net_by_player.get(&pid.to_string()))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                row["cash_net_cents"] = json!(net);
+            }
+        }
+        Some(view)
+    } else {
+        None
+    };
     // Tournaments in the season, for the standings page.
     let tournaments: Vec<Value> = db::list_tournaments(&conn)
         .map_err(internal)?
@@ -1250,6 +1287,7 @@ pub async fn get_standings(State(state): State<AppState>, Path(id): Path<i64>) -
         "season": season,
         "standings": standings,
         "tournaments": tournaments,
+        "cash": cash,
     })))
 }
 
@@ -1257,7 +1295,7 @@ pub async fn get_standings(State(state): State<AppState>, Path(id): Path<i64>) -
 // CSV exports (public, like the standings/results they mirror)
 // ---------------------------------------------------------------------------
 
-fn csv_field(value: &str) -> String {
+pub(crate) fn csv_field(value: &str) -> String {
     // Formula injection: a player named "=2+5+cmd|…" or "@SUM(…)" must
     // not become a live formula when the CSV is opened in a
     // spreadsheet. Prefixing a single quote forces text, mirroring
@@ -1278,14 +1316,14 @@ fn csv_field(value: &str) -> String {
 }
 
 /// Cents as a plain decimal for spreadsheets: 12345 -> "123.45".
-fn csv_money(cents: i64) -> String {
+pub(crate) fn csv_money(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     // unsigned_abs: i64::MIN has no positive counterpart.
     let abs = cents.unsigned_abs();
     format!("{sign}{}.{:02}", abs / 100, abs % 100)
 }
 
-fn csv_response(filename: String, body: String) -> Response {
+pub(crate) fn csv_response(filename: String, body: String) -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
@@ -1299,7 +1337,7 @@ fn csv_response(filename: String, body: String) -> Response {
         .into_response()
 }
 
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let slug: String = name
         .chars()
         .map(|c| {

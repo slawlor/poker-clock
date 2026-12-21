@@ -187,6 +187,22 @@ function durationText(seconds) {
   return seconds % 60 ? mmss(seconds) : (seconds / 60) + " min";
 }
 
+// Cash-session durations: h:mm:ss elapsed/seated time, floored
+// (a timer counts whole seconds it has actually run), hours
+// with one decimal for history stats, and the hourly rate
+// (null/undefined = no seated time recorded, shown as a dash
+// rather than a made-up rate).
+function cashDurationText(seconds) {
+  const whole = Math.max(0, Math.floor(seconds || 0));
+  return Math.floor(whole / 3600) + ":" + mmss(whole % 3600).padStart(5, "0");
+}
+function hoursText(seconds) {
+  return ((seconds || 0) / 3600).toFixed(1) + " h";
+}
+function hourlyText(cents) {
+  return cents == null ? "—" : money(cents) + "/h";
+}
+
 // Per-event clock sound modes. `sound_modes` is the current schema;
 // the legacy fallback keeps an older state payload audible the same
 // way (assigned custom + optional voice, otherwise tone + voice).

@@ -6,7 +6,15 @@
 //! Linking a session to a tournament is a mixed-night action
 //! (api::mixed, needs tournaments too); setting `tournament_id`
 //! here is refused with the same plain 404 while tournaments
-//! are off, so cash alone cannot create a link.
+//! are off, so cash alone cannot create a link. The optional
+//! `season_id` link is refused the same way while seasons are
+//! not effectively enabled (seasons need tournaments).
+//!
+//! Durations are derived, never stored: session elapsed is
+//! opened -> closed/now, per-player seated time sums the seat
+//! stints that actually held a seat (waitlist time excluded),
+//! and the hourly rate is net per seated hour (display-only,
+//! absent at zero seated time). See src/cash.rs.
 //!
 //! A session is seats + a ledger. Entries are editable and
 //! voidable but never hard-deleted, so the history always explains
@@ -29,6 +37,7 @@ pub struct CashSessionRow {
     pub seats: i64,
     pub status: String,
     pub tournament_id: Option<i64>,
+    pub season_id: Option<i64>,
     pub opened_at: i64,
     pub closed_at: Option<i64>,
     pub counted_chips_cents: Option<i64>,
@@ -64,7 +73,7 @@ pub struct CashEntryRow {
 const SESSION_COLS: &str = "id, name, stakes_label, small_blind_cents, \
     big_blind_cents, min_buyin_cents, max_buyin_cents, seats, status, \
     tournament_id, opened_at, closed_at, counted_chips_cents, \
-    close_discrepancy_cents, notes";
+    close_discrepancy_cents, notes, season_id";
 const SEAT_COLS: &str =
     "id, session_id, player_id, seat_no, waitlist_pos, status, joined_at, left_at";
 const ENTRY_COLS: &str = "id, session_id, player_id, kind, amount_cents, \
@@ -87,6 +96,7 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashSessionRow> {
         counted_chips_cents: r.get(12)?,
         close_discrepancy_cents: r.get(13)?,
         notes: r.get(14)?,
+        season_id: r.get(15)?,
     })
 }
 
@@ -189,13 +199,14 @@ pub fn insert_session_row(
     conn: &Connection,
     row: &CashSessionRow,
     tournament_id: Option<i64>,
+    season_id: Option<i64>,
 ) -> Result<i64, ApiError> {
     conn.execute(
         "INSERT INTO cash_sessions(name, stakes_label, small_blind_cents, \
          big_blind_cents, min_buyin_cents, max_buyin_cents, seats, status, \
          tournament_id, opened_at, closed_at, counted_chips_cents, \
-         close_discrepancy_cents, notes) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+         close_discrepancy_cents, notes, season_id) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
             row.name,
             row.stakes_label,
@@ -211,6 +222,7 @@ pub fn insert_session_row(
             row.counted_chips_cents,
             row.close_discrepancy_cents,
             row.notes,
+            season_id,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -295,12 +307,46 @@ pub(crate) fn session_view(session: &CashSessionRow) -> Value {
         "seats": session.seats,
         "status": session.status,
         "tournament_id": session.tournament_id,
+        "season_id": session.season_id,
         "opened_at": session.opened_at,
         "closed_at": session.closed_at,
+        // Wall-clock length at read time; the page ticks it live
+        // from opened_at while the session is open.
+        "elapsed_secs": cash::elapsed_secs(
+            session.opened_at,
+            session.closed_at,
+            db::now_secs(),
+        ),
         "counted_chips_cents": session.counted_chips_cents,
         "close_discrepancy_cents": session.close_discrepancy_cents,
         "notes": session.notes,
     })
+}
+
+/// When seated time stops accruing for a session: its close
+/// time, or now while it is still open.
+fn session_end_cap(session: &CashSessionRow, now: i64) -> i64 {
+    session.closed_at.unwrap_or(now)
+}
+
+/// Whether a seat row is a seated stint (held a chair) rather
+/// than waitlist time. Admitting rewrites joined_at to the admit
+/// moment, and leaving keeps seat_no, so a left row with a seat
+/// number was seated; a left waitlist row has none.
+fn is_seated_stint(seat: &CashSeatRow) -> bool {
+    seat.status == "seated" || (seat.status == "left" && seat.seat_no.is_some())
+}
+
+/// One player's seated seconds in one session, summed over
+/// stints and capped at the session end.
+fn seated_secs_for(seats: &[CashSeatRow], player_id: i64, end_cap: i64) -> i64 {
+    cash::seated_secs(
+        seats
+            .iter()
+            .filter(|s| s.player_id == player_id && is_seated_stint(s))
+            .map(|s| (s.joined_at, s.left_at)),
+        end_cap,
+    )
 }
 
 /// Full session detail: seats, waitlist, ledger, per-player roll-up
@@ -327,6 +373,7 @@ pub(crate) fn detail_view(
             .unwrap_or_else(|| format!("Player {id}"))
     };
 
+    let end_cap = session_end_cap(session, db::now_secs());
     let seat_view = |seat: &CashSeatRow| {
         json!({
             "id": seat.id,
@@ -337,6 +384,11 @@ pub(crate) fn detail_view(
             "status": seat.status,
             "joined_at": seat.joined_at,
             "left_at": seat.left_at,
+            "seated_secs": if is_seated_stint(seat) {
+                cash::stint_secs(seat.joined_at, seat.left_at, end_cap)
+            } else {
+                0
+            },
         })
     };
     let mut seated: Vec<&CashSeatRow> = seats.iter().filter(|s| s.status == "seated").collect();
@@ -389,6 +441,7 @@ pub(crate) fn detail_view(
         .map(|id| {
             let t = rollup.get(id).copied().unwrap_or_default();
             let seat = latest_seat.get(id);
+            let seated_secs = seated_secs_for(&seats, *id, end_cap);
             json!({
                 "player_id": id,
                 "name": player_name(*id),
@@ -402,6 +455,8 @@ pub(crate) fn detail_view(
                 "adjustment_cents": t.adjustment_cents,
                 "net_cents": t.net_cents(),
                 "entry_count": entry_counts.get(id).copied().unwrap_or(0),
+                "seated_secs": seated_secs,
+                "hourly_cents": cash::hourly_cents(t.net_cents(), seated_secs),
             })
         })
         .collect();
@@ -537,15 +592,35 @@ pub(crate) fn session_fields(
             }
         };
     }
+    if let Some(v) = body.get("season_id") {
+        row.season_id = match v {
+            Value::Null => None,
+            v => {
+                let id = v.as_i64().ok_or_else(|| bad("Invalid season"))?;
+                if db::get_season(conn, id).map_err(internal)?.is_none() {
+                    return Err(not_found("Season not found"));
+                }
+                Some(id)
+            }
+        };
+    }
     Ok(row)
 }
 
 /// Refuse to set a tournament link while the tournaments module
 /// is off: linking is a mixed-night action, and mixed routes 404
 /// unless both modules are on — the cash endpoints must not be a
-/// side door. Clearing a link (null) is always allowed cleanup.
+/// side door. The season link is the same shape: seasons are
+/// only served while effectively enabled (they need
+/// tournaments), so setting one then is a plain 404 too.
+/// Clearing a link (null) is always allowed cleanup.
 fn check_link_allowed(state: &AppState, body: &Value) -> Result<(), ApiError> {
     if !state.modules.tournaments && matches!(body.get("tournament_id"), Some(v) if !v.is_null()) {
+        return Err(not_found("not found"));
+    }
+    if !state.modules.seasons_effective()
+        && matches!(body.get("season_id"), Some(v) if !v.is_null())
+    {
         return Err(not_found("not found"));
     }
     Ok(())
@@ -571,6 +646,7 @@ pub(crate) fn create_session_row(
         seats: 9,
         status: "open".into(),
         tournament_id: None,
+        season_id: None,
         opened_at: db::now_secs(),
         closed_at: None,
         counted_chips_cents: None,
@@ -598,7 +674,7 @@ pub(crate) fn create_session_row(
     if tournament_id.is_some() {
         row.tournament_id = tournament_id;
     }
-    let id = insert_session_row(conn, &row, row.tournament_id)?;
+    let id = insert_session_row(conn, &row, row.tournament_id, row.season_id)?;
     ensure_session(conn, id)
 }
 
@@ -646,7 +722,7 @@ pub async fn update_session(
             || row.seats != current.seats)
     {
         return Err(conflict(
-            "This cash session is closed; only its name, notes and tournament link can change",
+            "This cash session is closed; only its name, notes and tournament/season links can change",
         ));
     }
     // Shrinking the table must not strand a seated player past the
@@ -666,7 +742,7 @@ pub async fn update_session(
     conn.execute(
         "UPDATE cash_sessions SET name=?1, stakes_label=?2, small_blind_cents=?3, \
          big_blind_cents=?4, min_buyin_cents=?5, max_buyin_cents=?6, seats=?7, \
-         tournament_id=?8, notes=?9 WHERE id=?10",
+         tournament_id=?8, notes=?9, season_id=?10 WHERE id=?11",
         params![
             row.name,
             row.stakes_label,
@@ -677,6 +753,7 @@ pub async fn update_session(
             row.seats,
             row.tournament_id,
             row.notes,
+            row.season_id,
             id,
         ],
     )?;
@@ -1162,4 +1239,357 @@ pub async fn reopen_session(State(state): State<AppState>, Path(id): Path<i64>) 
     )?;
     let session = ensure_session(&conn, id)?;
     Ok(Json(detail_view(&conn, &session, None)?))
+}
+
+// ---------------------------------------------------------------------------
+// Cash history stats + CSV export
+// ---------------------------------------------------------------------------
+
+/// One player's result in one session: ledger roll-up plus
+/// seated time. `played` separates actually playing (held a
+/// seat, or has a counting ledger entry) from merely waitlisting
+/// and leaving, which is not a session in anyone's history.
+struct PlayerSessionCash {
+    session_id: i64,
+    session_name: String,
+    status: String,
+    opened_at: i64,
+    closed_at: Option<i64>,
+    season_id: Option<i64>,
+    totals: Totals,
+    seated_secs: i64,
+    played: bool,
+}
+
+impl PlayerSessionCash {
+    fn view(&self) -> Value {
+        json!({
+            "session_id": self.session_id,
+            "name": self.session_name,
+            "status": self.status,
+            "opened_at": self.opened_at,
+            "closed_at": self.closed_at,
+            "season_id": self.season_id,
+            "in_cents": self.totals.in_cents,
+            "out_cents": self.totals.out_cents,
+            "adjustment_cents": self.totals.adjustment_cents,
+            "net_cents": self.totals.net_cents(),
+            "seated_secs": self.seated_secs,
+            "hourly_cents": cash::hourly_cents(self.totals.net_cents(), self.seated_secs),
+        })
+    }
+}
+
+/// Every player's per-session cash results, keyed by player.
+/// One pass over sessions/seats/entries; home-game volumes make
+/// anything cleverer unnecessary.
+fn player_session_cash(
+    conn: &Connection,
+    now: i64,
+) -> Result<HashMap<i64, Vec<PlayerSessionCash>>, ApiError> {
+    let sessions = load_sessions(conn)?;
+    let seats = load_all_seats(conn)?;
+    let entries = load_all_entries(conn)?;
+    let mut out: HashMap<i64, Vec<PlayerSessionCash>> = HashMap::new();
+    for session in &sessions {
+        let end_cap = session_end_cap(session, now);
+        let mut totals: HashMap<i64, Totals> = HashMap::new();
+        let mut counting_entry: std::collections::HashSet<i64> = Default::default();
+        for entry in entries.iter().filter(|e| e.session_id == session.id) {
+            totals
+                .entry(entry.player_id)
+                .or_default()
+                .add(entry_amounts(entry));
+            if entry.voided_at.is_none() {
+                counting_entry.insert(entry.player_id);
+            }
+        }
+        let session_seats: Vec<&CashSeatRow> = seats
+            .iter()
+            .filter(|s| s.session_id == session.id)
+            .collect();
+        let mut player_ids: Vec<i64> = totals.keys().copied().collect();
+        for seat in &session_seats {
+            if !totals.contains_key(&seat.player_id) && !player_ids.contains(&seat.player_id) {
+                player_ids.push(seat.player_id);
+            }
+        }
+        for player_id in player_ids {
+            let seated_secs = cash::seated_secs(
+                session_seats
+                    .iter()
+                    .filter(|s| s.player_id == player_id && is_seated_stint(s))
+                    .map(|s| (s.joined_at, s.left_at)),
+                end_cap,
+            );
+            let held_seat = session_seats
+                .iter()
+                .any(|s| s.player_id == player_id && is_seated_stint(s));
+            out.entry(player_id).or_default().push(PlayerSessionCash {
+                session_id: session.id,
+                session_name: session.name.clone(),
+                status: session.status.clone(),
+                opened_at: session.opened_at,
+                closed_at: session.closed_at,
+                season_id: session.season_id,
+                totals: totals.get(&player_id).copied().unwrap_or_default(),
+                seated_secs,
+                played: held_seat || counting_entry.contains(&player_id),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Summary over a player's played sessions: count, net, seated
+/// time, hourly rate, best/worst session by net (ties go to the
+/// earlier session, deterministically).
+fn cash_summary(rows: &[PlayerSessionCash]) -> Value {
+    let played: Vec<&PlayerSessionCash> = rows.iter().filter(|r| r.played).collect();
+    let net: i64 = played
+        .iter()
+        .fold(0i64, |acc, r| acc.saturating_add(r.totals.net_cents()));
+    let seated_secs: i64 = played
+        .iter()
+        .fold(0i64, |acc, r| acc.saturating_add(r.seated_secs));
+    let extreme = |want_best: bool| {
+        played
+            .iter()
+            .min_by(|a, b| {
+                let by_net = if want_best {
+                    b.totals.net_cents().cmp(&a.totals.net_cents())
+                } else {
+                    a.totals.net_cents().cmp(&b.totals.net_cents())
+                };
+                by_net
+                    .then_with(|| a.opened_at.cmp(&b.opened_at))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            })
+            .map(|r| r.view())
+    };
+    json!({
+        "sessions": played.len(),
+        "net_cents": net,
+        "seated_secs": seated_secs,
+        "hourly_cents": cash::hourly_cents(net, seated_secs),
+        "best_session": extreme(true),
+        "worst_session": extreme(false),
+    })
+}
+
+/// One player's cash history for the player stats endpoint.
+/// Admin-only data: the caller gates on admin + cash module.
+pub fn player_cash_view(conn: &Connection, player_id: i64) -> Result<Value, ApiError> {
+    let all = player_session_cash(conn, db::now_secs())?;
+    let rows = all.get(&player_id).map(Vec::as_slice).unwrap_or(&[]);
+    let mut history: Vec<&PlayerSessionCash> = rows.iter().filter(|r| r.played).collect();
+    history.sort_by(|a, b| {
+        b.opened_at
+            .cmp(&a.opened_at)
+            .then_with(|| b.session_id.cmp(&a.session_id))
+    });
+    let mut view = cash_summary(rows);
+    view["history"] = json!(history.iter().map(|r| r.view()).collect::<Vec<_>>());
+    Ok(view)
+}
+
+/// Per-player cash summaries for the admin roster. Admin-only
+/// route (cash module), like every cash endpoint.
+pub async fn list_player_stats(State(state): State<AppState>) -> ApiResult {
+    let conn = state.lock_db();
+    let all = player_session_cash(&conn, db::now_secs())?;
+    let mut players: Vec<Value> = all
+        .iter()
+        .filter_map(|(player_id, rows)| {
+            let summary = cash_summary(rows);
+            if summary["sessions"].as_u64().unwrap_or(0) == 0 {
+                return None;
+            }
+            let mut row = summary;
+            row["player_id"] = json!(player_id);
+            Some(row)
+        })
+        .collect();
+    players.sort_by_key(|p| p["player_id"].as_i64().unwrap_or(0));
+    Ok(Json(json!({ "players": players })))
+}
+
+/// Cash picture for one season: net per player (for the
+/// standings column), the linked sessions, and per-player
+/// totals including players who only played cash. Admin-only
+/// data: the caller gates on admin + cash module.
+pub fn season_cash_view(conn: &Connection, season_id: i64) -> Result<Value, ApiError> {
+    let now = db::now_secs();
+    let sessions: Vec<CashSessionRow> = load_sessions(conn)?
+        .into_iter()
+        .filter(|s| s.season_id == Some(season_id))
+        .collect();
+    let all = player_session_cash(conn, now)?;
+    let names: HashMap<i64, String> = db::list_players(conn, true)
+        .map_err(internal)?
+        .into_iter()
+        .map(|p| (p.id, p.name))
+        .collect();
+
+    let mut by_player: HashMap<i64, Vec<&PlayerSessionCash>> = HashMap::new();
+    for (player_id, rows) in &all {
+        for row in rows
+            .iter()
+            .filter(|r| r.played && r.season_id == Some(season_id))
+        {
+            by_player.entry(*player_id).or_default().push(row);
+        }
+    }
+    let mut net_by_player = serde_json::Map::new();
+    let mut players: Vec<Value> = Vec::new();
+    for (player_id, rows) in &by_player {
+        let net: i64 = rows
+            .iter()
+            .fold(0i64, |acc, r| acc.saturating_add(r.totals.net_cents()));
+        let seated_secs: i64 = rows
+            .iter()
+            .fold(0i64, |acc, r| acc.saturating_add(r.seated_secs));
+        net_by_player.insert(player_id.to_string(), json!(net));
+        players.push(json!({
+            "player_id": player_id,
+            "name": names
+                .get(player_id)
+                .cloned()
+                .unwrap_or_else(|| format!("Player {player_id}")),
+            "sessions": rows.len(),
+            "net_cents": net,
+            "seated_secs": seated_secs,
+            "hourly_cents": cash::hourly_cents(net, seated_secs),
+        }));
+    }
+    players.sort_by(|a, b| {
+        b["net_cents"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["net_cents"].as_i64().unwrap_or(0))
+            .then_with(|| {
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or(""))
+            })
+    });
+
+    let entries = load_all_entries(conn)?;
+    let session_views: Vec<Value> = sessions
+        .iter()
+        .map(|session| {
+            let totals = cash::totals(
+                entries
+                    .iter()
+                    .filter(|e| e.session_id == session.id)
+                    .map(entry_amounts),
+            );
+            let mut view = session_view(session);
+            view["totals"] = totals_view(&totals);
+            view["player_count"] = json!(by_player
+                .values()
+                .filter(|rows| rows.iter().any(|r| r.session_id == session.id))
+                .count());
+            view
+        })
+        .collect();
+
+    Ok(json!({
+        "net_by_player": Value::Object(net_by_player),
+        "players": players,
+        "sessions": session_views,
+    }))
+}
+
+fn csv_filename(session: &CashSessionRow, suffix: &str) -> String {
+    let base = slug(&session.name);
+    let base = if base.is_empty() {
+        format!("cash-session-{}", session.id)
+    } else {
+        base
+    };
+    format!("{base}-{suffix}.csv")
+}
+
+/// Session ledger as CSV (admin-only, cash module). Amounts are
+/// plain decimals; buy-in/top-up/cash-out are positive magnitudes
+/// whose direction is the kind, adjustments are signed — the
+/// stored convention. Voided rows are included and flagged, so
+/// the file explains the totals like the ledger page does.
+/// Timestamps are Unix seconds.
+pub async fn entries_csv(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    let detail = detail_view(&conn, &session, None)?;
+    let mut out = String::from(
+        "entry_id,created_at_unix,player,kind,amount,chips,note,voided,voided_at_unix\n",
+    );
+    if let Some(entries) = detail["entries"].as_array() {
+        for e in entries {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{}\n",
+                e["id"].as_i64().unwrap_or(0),
+                e["created_at"].as_i64().unwrap_or(0),
+                csv_field(e["name"].as_str().unwrap_or("")),
+                csv_field(e["kind"].as_str().unwrap_or("")),
+                csv_money(e["amount_cents"].as_i64().unwrap_or(0)),
+                e["chips"]
+                    .as_i64()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
+                csv_field(e["note"].as_str().unwrap_or("")),
+                if e["voided_at"].is_null() {
+                    "no"
+                } else {
+                    "yes"
+                },
+                e["voided_at"]
+                    .as_i64()
+                    .map(|t| t.to_string())
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+    Ok(csv_response(csv_filename(&session, "cash-entries"), out))
+}
+
+/// Per-player session summary as CSV (admin-only, cash module):
+/// in/out/adjustments/net, seated time and hourly rate (blank
+/// when no seated time is recorded).
+pub async fn summary_csv(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    let detail = detail_view(&conn, &session, None)?;
+    let mut out = String::from(
+        "player,seat_status,in,out,adjustments,net,seated_hours,seated_secs,hourly,entries\n",
+    );
+    if let Some(players) = detail["players"].as_array() {
+        for p in players {
+            let seated_secs = p["seated_secs"].as_i64().unwrap_or(0);
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{:.2},{},{},{}\n",
+                csv_field(p["name"].as_str().unwrap_or("")),
+                csv_field(p["seat_status"].as_str().unwrap_or("")),
+                csv_money(p["in_cents"].as_i64().unwrap_or(0)),
+                csv_money(p["out_cents"].as_i64().unwrap_or(0)),
+                csv_money(p["adjustment_cents"].as_i64().unwrap_or(0)),
+                csv_money(p["net_cents"].as_i64().unwrap_or(0)),
+                seated_secs as f64 / 3600.0,
+                seated_secs,
+                p["hourly_cents"]
+                    .as_i64()
+                    .map(csv_money)
+                    .unwrap_or_default(),
+                p["entry_count"].as_i64().unwrap_or(0),
+            ));
+        }
+    }
+    Ok(csv_response(csv_filename(&session, "cash-summary"), out))
 }
