@@ -16,16 +16,17 @@
   .clockbar { display: flex; align-items: center; gap: 1.4rem; flex-wrap: wrap; }
   .clockbar .time { font-size: 3.2rem; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
   .clockbar .blinds { font-size: 1.5rem; font-weight: 700; }
-  .modal-bg {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.65);
-    display: none; align-items: center; justify-content: center; z-index: 50; padding: 1rem;
-  }
-  .modal-bg.open { display: flex; }
+  /* Native modal dialogs sit above the fixed clock controls and Undo. */
+  #bust-modal { color: var(--text); max-height: calc(100dvh - 2rem); }
+  #bust-modal[open] { display: flex; flex-direction: column; }
+  #bust-modal h2 { max-height: 25dvh; overflow-y: auto; overflow-wrap: anywhere; }
+  #bust-modal .row { flex: none; margin-top: 1rem; }
+  #bust-modal .row button { min-height: 44px; }
   .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
            padding: 1.3rem; max-width: 440px; width: 100%; }
   .modal h2 { margin-top: 0; }
-  .hunter-list { display: flex; flex-direction: column; gap: 0.45rem; max-height: 50vh; overflow-y: auto; }
-  .hunter-list button { text-align: left; min-height: 52px; font-size: 1.05rem; }
+  .hunter-list { display: flex; flex-direction: column; gap: 0.45rem; max-height: 50vh; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .hunter-list button { flex-shrink: 0; text-align: left; overflow-wrap: anywhere; min-height: 52px; font-size: 1.05rem; }
 
   /* Phone-first control room layer (desktop keeps the table). */
   #pinned, #thumbbar, #player-cards-card { display: none; }
@@ -75,7 +76,10 @@
     }
     #thumbbar button { min-height: 56px; border-radius: 12px; font-size: 0.98rem; }
     #thumbbar button.h4h-on { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 800; }
-    .modal-bg { align-items: flex-end; padding: 0; }
+    #bust-modal {
+      margin: auto 0 0;
+      max-height: calc(100dvh - env(safe-area-inset-top) - 0.5rem);
+    }
     .modal {
       max-width: none; border-radius: 18px 18px 0 0;
       padding-bottom: calc(1.3rem + env(safe-area-inset-bottom));
@@ -291,15 +295,13 @@
   <button id="thumb-add" onclick="thumbAdd()">Add player</button>
 </div>
 
-<div class="modal-bg" id="bust-modal">
-  <div class="modal">
-    <h2 id="bust-title">Who busted them?</h2>
-    <div class="hunter-list" id="hunter-list"></div>
-    <div class="row" style="margin-top:1rem">
-      <button onclick="closeBust()">Cancel</button>
-    </div>
+<dialog class="modal" id="bust-modal" aria-labelledby="bust-title" oncancel="closeBust()">
+  <h2 id="bust-title">Who busted them?</h2>
+  <div class="hunter-list" id="hunter-list"></div>
+  <div class="row">
+    <button onclick="closeBust()" autofocus>Cancel</button>
   </div>
-</div>
+</dialog>
 
 <script src="/static/app.js"></script>
 <script>
@@ -442,10 +444,11 @@ function openBust(playerId) {
     hunters.map(p =>
       `<button onclick="confirmBust(${p.player_id})">${esc(p.name)}</button>`).join("") +
     (state.options.progressive || state.mystery ? "" : `<button onclick="confirmBust(null)" style="color:var(--muted)">Nobody / split pot / unknown</button>`);
-  document.getElementById("bust-modal").classList.add("open");
+  document.getElementById("bust-modal").showModal();
+  document.getElementById("hunter-list").scrollTop = 0;
 }
 function closeBust() {
-  document.getElementById("bust-modal").classList.remove("open");
+  document.getElementById("bust-modal").close();
   bustVictim = null;
 }
 function confirmBust(hunterId) {
