@@ -23,7 +23,7 @@ rand = "0.10"
 # some CI cross builds); ring prebuilds cleanly on all five platforms.
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rcgen = "0.13"
+rcgen = "0.14"
 sha2 = "0.11"
 time = "0.3"
 tower-sessions = "0.15"
