@@ -56,23 +56,40 @@
 <script>
 document.getElementById("nav").innerHTML = nav("Players");
 let players = [];
+let cashStats = null;
 
 async function load() {
   const all = document.getElementById("show-inactive").checked;
-  const d = await api("/api/players" + (all ? "?all=1" : ""));
+  const [d, features] = await Promise.all([
+    api("/api/players" + (all ? "?all=1" : "")), loadFeatures(),
+  ]);
   players = d.players;
+  // Cash history columns while the cash module is on (the
+  // endpoint 404s with it off, which simply hides the columns).
+  cashStats = null;
+  if (features.cash) {
+    const stats = await api("/api/cash/players/stats").catch(() => null);
+    if (stats) {
+      cashStats = new Map(stats.players.map(p => [p.player_id, p]));
+    }
+  }
   document.getElementById("list").innerHTML = players.length === 0
     ? "No players yet."
     : `<table>
-        <tr><th>Name</th><th>Nickname</th><th>Email</th><th>Payment</th><th></th><th></th></tr>
-        ${players.map(p => `<tr class="${p.active ? "" : "busted"}">
+        <tr><th>Name</th><th>Nickname</th><th>Email</th><th>Payment</th>
+        ${cashStats ? '<th class="num">Cash sessions</th><th class="num">Cash net</th><th class="num">Cash hourly</th>' : ""}
+        <th></th><th></th></tr>
+        ${players.map(p => { const c = cashStats && cashStats.get(p.id); return `<tr class="${p.active ? "" : "busted"}">
           <td><a href="/players/${p.id}">${esc(p.name)}</a>${p.active ? "" : ' <span class="badge">inactive</span>'}</td>
           <td>${esc(p.nickname)}</td>
           <td>${esc(p.email)}</td>
           <td>${p.payment_handle ? esc((p.payment_method ? p.payment_method + ": " : "") + p.payment_handle) : ""}</td>
+          ${cashStats ? `<td class="num">${c ? c.sessions : "—"}</td>
+          <td class="num ${c && c.net_cents >= 0 ? "pos" : "neg"}">${c ? money(c.net_cents) : "—"}</td>
+          <td class="num">${c ? hourlyText(c.hourly_cents) : "—"}</td>` : ""}
           <td class="num"><button class="small" onclick="editPlayer(${p.id})">Edit</button></td>
           <td class="num">${p.active ? `<button class="small danger" onclick="deactivate(${p.id})">Deactivate</button>` : ""}</td>
-        </tr>`).join("")}
+        </tr>`; }).join("")}
       </table>`;
 }
 

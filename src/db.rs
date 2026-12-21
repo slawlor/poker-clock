@@ -436,6 +436,9 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             seats INTEGER NOT NULL DEFAULT 9,
             status TEXT NOT NULL DEFAULT 'open',
             tournament_id INTEGER REFERENCES tournaments(id) ON DELETE SET NULL,
+            -- Optional season the session counts toward (cash net
+            -- on the season page; points stay tournament-only).
+            season_id INTEGER REFERENCES seasons(id) ON DELETE SET NULL,
             opened_at INTEGER NOT NULL,
             closed_at INTEGER,
             -- Host's chip count at close (cash value) and the
@@ -478,6 +481,8 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             ON cash_entries(player_id, created_at, id);
         "#,
         )?;
+        // Sessions opened before the season link existed.
+        add_column_if_missing(conn, "cash_sessions", "season_id")?;
     }
     Ok(())
 }
@@ -497,6 +502,10 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
             || column == "payment_handle"
         {
             "TEXT NOT NULL DEFAULT ''"
+        } else if column == "season_id" {
+            // Nullable foreign key (cash_sessions.season_id):
+            // NULL = not in a season; deleting the season unlinks.
+            "INTEGER REFERENCES seasons(id) ON DELETE SET NULL"
         } else if column == "deal_payout_cents" {
             // -1 = no deal override; finalize uses the payout table.
             "INTEGER NOT NULL DEFAULT -1"
@@ -1957,6 +1966,58 @@ mod tests {
         let ann = get_player(&old, 1).unwrap().unwrap();
         assert_eq!(ann.payment_method, "");
         assert_eq!(ann.payment_handle, "");
+    }
+
+    #[test]
+    fn cash_session_season_column_migrates_onto_old_table() {
+        // A cash_sessions table from before the season link: the
+        // column arrives nullable, existing rows read as unlinked,
+        // and deleting a season unlinks rather than cascading.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE cash_sessions (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL,
+                 stakes_label TEXT NOT NULL DEFAULT '',
+                 small_blind_cents INTEGER NOT NULL DEFAULT 0,
+                 big_blind_cents INTEGER NOT NULL DEFAULT 0,
+                 min_buyin_cents INTEGER NOT NULL DEFAULT 0,
+                 max_buyin_cents INTEGER NOT NULL DEFAULT 0,
+                 seats INTEGER NOT NULL DEFAULT 9,
+                 status TEXT NOT NULL DEFAULT 'open',
+                 tournament_id INTEGER,
+                 opened_at INTEGER NOT NULL,
+                 closed_at INTEGER,
+                 counted_chips_cents INTEGER,
+                 close_discrepancy_cents INTEGER,
+                 notes TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO cash_sessions(name, opened_at) VALUES ('Friday', 1);",
+        )
+        .unwrap();
+        migrate(&conn, crate::modules::Modules::default()).unwrap();
+        let season_id: Option<i64> = conn
+            .query_row("SELECT season_id FROM cash_sessions WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(season_id, None, "old session starts unlinked");
+        conn.execute("INSERT INTO seasons(name) VALUES ('Winter')", [])
+            .unwrap();
+        conn.execute("UPDATE cash_sessions SET season_id=1 WHERE id=1", [])
+            .unwrap();
+        conn.execute("DELETE FROM seasons WHERE id=1", []).unwrap();
+        let season_id: Option<i64> = conn
+            .query_row("SELECT season_id FROM cash_sessions WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(season_id, None, "deleting the season unlinks the session");
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cash_sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "the session itself survives");
     }
 
     #[test]

@@ -24,7 +24,9 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
   <p class="muted">Open cash sessions: seats and a waitlist, buy-ins,
     top-ups and cash-outs on one ledger, with a balancing chip count
     before you close. Entries can be edited or voided (never deleted),
-    and every total recomputes from the ledger. Admin-only — nothing
+    and every total recomputes from the ledger. The session timer,
+    each player's seated time and hourly rate run live; a session can
+    optionally count toward a season. Admin-only — nothing
     here shows on the clock or public pages.</p>
   <p class="error" id="error"></p>
 
@@ -49,6 +51,8 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
         <input id="new-seats" type="number" min="2" max="20" value="9"></div>
       <div class="field"><label for="new-notes">Notes (optional)</label>
         <input id="new-notes" maxlength="500"></div>
+      <div class="field" id="new-season-field" hidden><label for="new-season">Season (optional)</label>
+        <select id="new-season"></select></div>
     </div>
     <button class="primary" onclick="createSession()">Open session</button>
   </section>
@@ -57,6 +61,8 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
     <div class="row" style="justify-content:space-between">
       <h2 style="margin:0" id="detail-title">Session</h2>
       <span class="row">
+        <a class="btn small" id="entries-csv">Ledger CSV</a>
+        <a class="btn small" id="summary-csv">Summary CSV</a>
         <button id="close-btn" onclick="closeSession()">Close session</button>
         <button id="reopen-btn" onclick="reopenSession()" hidden>Reopen</button>
         <button id="delete-btn" class="danger" onclick="deleteSession()">Delete</button>
@@ -145,6 +151,8 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
         <input id="edit-seats" type="number" min="2" max="20"></div>
       <div class="field"><label for="edit-notes">Notes</label>
         <input id="edit-notes" maxlength="500"></div>
+      <div class="field" id="edit-season-field" hidden><label for="edit-season">Season (optional)</label>
+        <select id="edit-season"></select></div>
     </div>
     <button onclick="saveSession()">Save settings</button>
   </section>
@@ -169,20 +177,29 @@ function whenText(secs) {
 }
 
 let mixedEnabled = false;
+let seasonsEnabled = false;
+let seasonOptions = [];
 async function load() {
   const [sessions, players, features] = await Promise.all([
     api("/api/cash/sessions"), api("/api/players"), loadFeatures(),
   ]);
   mixedEnabled = !!features.mixed;
+  seasonsEnabled = !!features.seasons;
+  if (seasonsEnabled) {
+    const seasons = await api("/api/seasons").catch(() => ({ seasons: [] }));
+    seasonOptions = seasons.seasons;
+  }
+  fillSeasonSelect("new-season", el("new-season").value);
   roster = players.players;
   el("sessions").innerHTML = sessions.sessions.length === 0
     ? "No cash sessions yet. Open one below."
-    : `<table><tr><th>Session</th><th>Status</th><th class="num">Seated</th>
+    : `<table><tr><th>Session</th><th>Status</th><th class="num">Duration</th><th class="num">Seated</th>
        <th class="num">In</th><th class="num">Out</th>
        <th class="num">On table</th><th>Opened</th><th></th></tr>` +
       sessions.sessions.map(s => `<tr>
         <td><b>${esc(s.name)}</b>${s.stakes_label ? ` <span class="muted">${esc(s.stakes_label)}</span>` : ""}${mixedEnabled && s.tournament_id ? ' <span class="badge">mixed night</span>' : ""}</td>
         <td>${esc(s.status)}</td>
+        <td class="num"><span data-elapsed-opened="${s.opened_at}" data-elapsed-closed="${s.closed_at ?? ""}">${cashDurationText(s.elapsed_secs)}</span></td>
         <td class="num">${s.seated_count}/${s.seats}${s.waitlist_count ? ` (+${s.waitlist_count} waiting)` : ""}</td>
         <td class="num">${money(s.totals.in_cents)}</td>
         <td class="num">${money(s.totals.out_cents)}</td>
@@ -193,12 +210,52 @@ async function load() {
   if (selected) await selectSession(selected, true);
 }
 
+function fillSeasonSelect(id, value) {
+  const select = el(id);
+  select.innerHTML = `<option value="">No season</option>` +
+    seasonOptions.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  select.value = value == null ? "" : String(value);
+  el(id + "-field").hidden = !seasonsEnabled;
+}
+function seasonName(id) {
+  const season = seasonOptions.find(s => s.id === id);
+  return season ? season.name : null;
+}
+
+// Live timers: session elapsed (opened -> closed/now), seated
+// time for players still in a chair (server base + time since
+// the fetch), and the hourly rate that follows from it.
+function tickTimers() {
+  const now = Date.now() / 1000;
+  document.querySelectorAll("[data-elapsed-opened]").forEach(elm => {
+    const opened = Number(elm.dataset.elapsedOpened);
+    const closed = elm.dataset.elapsedClosed === ""
+      ? null : Number(elm.dataset.elapsedClosed);
+    elm.textContent = cashDurationText((closed ?? now) - opened);
+  });
+  document.querySelectorAll("[data-seated-base]").forEach(elm => {
+    const secs = Number(elm.dataset.seatedBase) +
+      (elm.dataset.seatedLive === "1"
+        ? Math.max(0, now - Number(elm.dataset.fetchedAt)) : 0);
+    elm.textContent = cashDurationText(secs);
+  });
+  document.querySelectorAll("[data-hourly-net]").forEach(elm => {
+    const secs = Number(elm.dataset.seatedBase) +
+      (elm.dataset.seatedLive === "1"
+        ? Math.max(0, now - Number(elm.dataset.fetchedAt)) : 0);
+    elm.textContent = secs > 0
+      ? money(Math.round(Number(elm.dataset.hourlyNet) * 3600 / secs)) + "/h"
+      : "—";
+  });
+}
+setInterval(tickTimers, 1000);
+
 function sessionBody(prefix) {
   const dollars = id => {
     const v = el(prefix + id).value.trim();
     return v === "" ? 0 : dollarsToCents(v);
   };
-  return {
+  const body = {
     name: el(prefix + "name").value.trim(),
     stakes_label: el(prefix + "stakes").value.trim(),
     small_blind_cents: dollars("sb"),
@@ -208,6 +265,14 @@ function sessionBody(prefix) {
     seats: parseInt(el(prefix + "seats").value) || 9,
     notes: el(prefix + "notes").value.trim(),
   };
+  // Only send the season link while seasons are served: with the
+  // module off the field is hidden, and omitting it keeps any
+  // existing link instead of clearing it by accident.
+  if (seasonsEnabled) {
+    const season = el(prefix + "season").value;
+    body.season_id = season === "" ? null : parseInt(season);
+  }
+  return body;
 }
 
 async function createSession() {
@@ -216,6 +281,7 @@ async function createSession() {
     const d = await post("/api/cash/sessions", sessionBody("new-"));
     selected = d.id;
     el("new-name").value = "";
+    el("new-season").value = "";
     await load();
     el("detail-card").scrollIntoView({ behavior: "smooth" });
   } catch (e) { fail(e); }
@@ -237,12 +303,18 @@ function renderDetail(d) {
     ? `Blinds ${money(d.small_blind_cents)}/${money(d.big_blind_cents)} · ` : "";
   const range = d.min_buyin_cents || d.max_buyin_cents
     ? `Buy-in ${d.min_buyin_cents ? money(d.min_buyin_cents) : "—"}–${d.max_buyin_cents ? money(d.max_buyin_cents) : "—"} · ` : "";
+  const linkedSeason = seasonName(d.season_id);
   el("detail-meta").textContent =
     `${d.stakes_label ? d.stakes_label + " · " : ""}${blinds}${range}` +
     `${d.seats} seats · ${d.status} · opened ${whenText(d.opened_at)}` +
     (d.closed_at ? ` · closed ${whenText(d.closed_at)}` : "") +
+    (linkedSeason ? ` · season: ${linkedSeason}` : "") +
     (d.notes ? ` · ${d.notes}` : "");
+  el("entries-csv").href = `/api/cash/sessions/${d.id}/entries.csv`;
+  el("summary-csv").href = `/api/cash/sessions/${d.id}/summary.csv`;
+  const fetchedAt = Date.now() / 1000;
   el("detail-totals").innerHTML =
+    `<span class="chip">${d.status === "open" ? "Elapsed" : "Duration"} <b><span data-elapsed-opened="${d.opened_at}" data-elapsed-closed="${d.closed_at ?? ""}">${cashDurationText(d.elapsed_secs)}</span></b></span>` +
     `<span class="chip">Bought in <b>${money(d.totals.in_cents)}</b></span>` +
     `<span class="chip">Cashed out <b>${money(d.totals.out_cents)}</b></span>` +
     `<span class="chip">Money on table <b>${money(d.totals.money_on_table_cents)}</b></span>` +
@@ -258,14 +330,16 @@ function renderDetail(d) {
   const rollup = new Map(d.players.map(p => [p.player_id, p]));
   el("seats").innerHTML = d.seats_list.length === 0
     ? "Nobody seated yet."
-    : `<table><tr><th>Seat</th><th>Player</th><th class="num">In</th>
-       <th class="num">Out</th><th class="num">Net</th><th></th></tr>` +
+    : `<table><tr><th>Seat</th><th>Player</th><th class="num">Seated</th><th class="num">In</th>
+       <th class="num">Out</th><th class="num">Net</th><th class="num">Hourly</th><th></th></tr>` +
       d.seats_list.map(s => {
         const p = rollup.get(s.player_id) || {};
         return `<tr><td>${s.seat_no}</td><td><b>${esc(s.name)}</b></td>
+          <td class="num"><span data-seated-base="${p.seated_secs || 0}" data-seated-live="${d.status === "open" ? 1 : 0}" data-fetched-at="${fetchedAt}">${cashDurationText(p.seated_secs || 0)}</span></td>
           <td class="num">${money(p.in_cents || 0)}</td>
           <td class="num">${money(p.out_cents || 0)}</td>
           <td class="num ${netClass(p.net_cents || 0)}">${money(p.net_cents || 0)}</td>
+          <td class="num ${netClass(p.hourly_cents || 0)}"><span data-hourly-net="${p.net_cents || 0}" data-seated-base="${p.seated_secs || 0}" data-seated-live="${d.status === "open" ? 1 : 0}" data-fetched-at="${fetchedAt}">${hourlyText(p.hourly_cents)}</span></td>
           <td>
             <button class="small" onclick="quickEntry(${s.player_id},'topup')">Top-up</button>
             <button class="small" onclick="quickEntry(${s.player_id},'cashout')">Cash out</button>
@@ -292,18 +366,20 @@ function renderDetail(d) {
 
   el("players").innerHTML = d.players.length === 0
     ? "No players yet."
-    : `<table><tr><th>Player</th><th>Where</th><th class="num">In</th>
+    : `<table><tr><th>Player</th><th>Where</th><th class="num">Seated</th><th class="num">In</th>
        <th class="num">Out</th><th class="num">Adj.</th>
-       <th class="num">Net</th></tr>` +
+       <th class="num">Net</th><th class="num">Hourly</th></tr>` +
       d.players.map(p => `<tr>
         <td><b>${esc(p.name)}</b>${p.active ? "" : ' <span class="muted">(inactive)</span>'}</td>
         <td>${p.seat_status === "seated" ? "Seat " + p.seat_no
           : p.seat_status === "waitlist" ? "Waitlist #" + p.waitlist_pos
           : p.seat_status === "left" ? "Left" : "—"}</td>
+        <td class="num"><span data-seated-base="${p.seated_secs}" data-seated-live="${d.status === "open" && p.seat_status === "seated" ? 1 : 0}" data-fetched-at="${fetchedAt}">${cashDurationText(p.seated_secs)}</span></td>
         <td class="num">${money(p.in_cents)}</td>
         <td class="num">${money(p.out_cents)}</td>
         <td class="num">${money(p.adjustment_cents)}</td>
         <td class="num ${netClass(p.net_cents)}"><b>${money(p.net_cents)}</b></td>
+        <td class="num ${netClass(p.hourly_cents || 0)}"><span data-hourly-net="${p.net_cents}" data-seated-base="${p.seated_secs}" data-seated-live="${d.status === "open" && p.seat_status === "seated" ? 1 : 0}" data-fetched-at="${fetchedAt}">${hourlyText(p.hourly_cents)}</span></td>
       </tr>`).join("") + "</table>";
 
   el("entries").innerHTML = d.entries.length === 0
@@ -332,6 +408,7 @@ function renderDetail(d) {
   el("edit-max").value = centsToDollars(d.max_buyin_cents);
   el("edit-seats").value = d.seats;
   el("edit-notes").value = d.notes;
+  fillSeasonSelect("edit-season", d.season_id);
 }
 
 function renderBalancing(b) {

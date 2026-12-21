@@ -30,7 +30,8 @@ vm.runInContext(readFileSync(appJs, "utf8"), sandbox, { filename: "app.js" });
 
 const {
   esc, money, chips, mmss, hms, blindsText, dollarsToCents, centsToDollars,
-  durationText, seatText, registrationText, pathId, playerCSV, parseCSV,
+  durationText, cashDurationText, hoursText, hourlyText,
+  seatText, registrationText, pathId, playerCSV, parseCSV,
   eventSoundMode, eventSoundPlan, castDeviceLabel, castCurrentText,
 } = sandbox;
 
@@ -59,6 +60,20 @@ test("chips, mmss, hms and duration formatting", () => {
   assert.equal(hms(59.2), "0:01:00");
   assert.equal(durationText(1200), "20 min");
   assert.equal(durationText(90), "1:30");
+});
+
+test("cash duration, hours and hourly formatting", () => {
+  assert.equal(cashDurationText(0), "0:00:00");
+  assert.equal(cashDurationText(3661.9), "1:01:01");
+  assert.equal(cashDurationText(-5), "0:00:00");
+  assert.equal(cashDurationText(null), "0:00:00");
+  assert.equal(hoursText(5400), "1.5 h");
+  assert.equal(hoursText(0), "0.0 h");
+  assert.equal(hourlyText(1250), "$12.50/h");
+  assert.equal(hourlyText(-500), "-$5/h");
+  assert.equal(hourlyText(0), "$0/h");
+  assert.equal(hourlyText(null), "—");
+  assert.equal(hourlyText(undefined), "—");
 });
 
 test("blindsText covers breaks and antes", () => {

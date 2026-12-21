@@ -2027,6 +2027,383 @@ fn cash_module_disabled_404s_and_skips_transfer() {
 }
 
 #[test]
+fn cash_extras_stats_csv_season_link_and_gating() {
+    // Deterministic durations come from importing sessions with
+    // known timestamps: Ann plays two season-linked sessions
+    // (3h + 1h seated, +$60 then -$50), Ben one (2h, -$60), and
+    // Cat waitlists through the first (not a played session)
+    // before playing the second (2h, +$50).
+    let server = Server::start(None);
+    let season = server.post("/api/seasons", json!({ "name": "Winter" }));
+    let season_id = season["season"]["id"].as_i64().unwrap();
+    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let (ann, ben, cat) = (players[0], players[1], players[2]);
+
+    // A finished season tournament so the standings have rows;
+    // Cat is cash-only and must not gain a standings row.
+    let tid = server.start_tournament("NLHE $100 Re-Entry", &[ann, ben], Some(season_id));
+    server.bust(tid, ben, ann);
+    server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let mut archive: Value = serde_json::from_slice(&body).unwrap();
+    let t: i64 = 1_700_000_000;
+    archive["cash"] = json!({
+        "sessions": [
+            { "id": 41, "name": "Friday cash", "stakes_label": "1/2",
+              "seats": 9, "status": "closed", "season_id": season_id,
+              "opened_at": t, "closed_at": t + 14_400 },
+            { "id": 42, "name": "Saturday cash", "stakes_label": "1/2",
+              "seats": 9, "status": "closed", "season_id": season_id,
+              "opened_at": t + 86_400, "closed_at": t + 86_400 + 7_200 }
+        ],
+        "seats": [
+            // Ann: 1h, left, back for the last 2h (still seated
+            // at close, so the stint caps at closed_at).
+            { "id": 1, "session_id": 41, "player_id": ann, "seat_no": 1,
+              "status": "left", "joined_at": t, "left_at": t + 3_600 },
+            { "id": 2, "session_id": 41, "player_id": ann, "seat_no": 1,
+              "status": "seated", "joined_at": t + 7_200 },
+            { "id": 3, "session_id": 41, "player_id": ben, "seat_no": 2,
+              "status": "left", "joined_at": t, "left_at": t + 7_200 },
+            // Cat only waitlisted on Friday: no seated time, and
+            // Friday is not one of her played sessions.
+            { "id": 4, "session_id": 41, "player_id": cat,
+              "status": "left", "joined_at": t, "left_at": t + 1_800 },
+            { "id": 5, "session_id": 42, "player_id": ann, "seat_no": 1,
+              "status": "left", "joined_at": t + 86_400,
+              "left_at": t + 86_400 + 3_600 },
+            { "id": 6, "session_id": 42, "player_id": cat, "seat_no": 2,
+              "status": "left", "joined_at": t + 86_400,
+              "left_at": t + 86_400 + 7_200 }
+        ],
+        "entries": [
+            { "id": 1, "session_id": 41, "player_id": ann, "kind": "buyin",
+              "amount_cents": 10_000, "created_at": t + 60 },
+            { "id": 2, "session_id": 41, "player_id": ann, "kind": "cashout",
+              "amount_cents": 16_000, "created_at": t + 14_000 },
+            { "id": 3, "session_id": 41, "player_id": ben, "kind": "buyin",
+              "amount_cents": 10_000, "created_at": t + 60 },
+            { "id": 4, "session_id": 41, "player_id": ben, "kind": "cashout",
+              "amount_cents": 4_000, "created_at": t + 7_200 },
+            { "id": 5, "session_id": 42, "player_id": ann, "kind": "buyin",
+              "amount_cents": 10_000, "created_at": t + 86_460 },
+            { "id": 6, "session_id": 42, "player_id": ann, "kind": "cashout",
+              "amount_cents": 5_000, "created_at": t + 86_400 + 3_600 },
+            { "id": 7, "session_id": 42, "player_id": cat, "kind": "buyin",
+              "amount_cents": 5_000, "created_at": t + 86_460 },
+            { "id": 8, "session_id": 42, "player_id": cat, "kind": "cashout",
+              "amount_cents": 10_000, "created_at": t + 86_400 + 7_200 }
+        ]
+    });
+    let (status, report) = server.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["cash_sessions"]["added"], 2);
+
+    let sessions = server.get("/api/cash/sessions");
+    let friday = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Friday cash")
+        .unwrap()
+        .clone();
+    let friday_id = friday["id"].as_i64().unwrap();
+    assert_eq!(friday["season_id"], season_id);
+    assert_eq!(friday["elapsed_secs"], 14_400, "closed session duration");
+
+    let detail = server.get(&format!("/api/cash/sessions/{friday_id}"));
+    assert_eq!(detail["elapsed_secs"], 14_400);
+    let ann_row = player(&detail, ann);
+    assert_eq!(
+        ann_row["seated_secs"], 10_800,
+        "two stints summed, capped at close"
+    );
+    assert_eq!(ann_row["hourly_cents"], 2_000, "+$60 over 3h");
+    let ben_row = player(&detail, ben);
+    assert_eq!(ben_row["seated_secs"], 7_200);
+    assert_eq!(ben_row["hourly_cents"], -3_000, "-$60 over 2h");
+    let cat_row = player(&detail, cat);
+    assert_eq!(
+        cat_row["seated_secs"], 0,
+        "waitlist time is not seated time"
+    );
+    assert_eq!(
+        cat_row["hourly_cents"],
+        Value::Null,
+        "no rate at zero duration"
+    );
+
+    // Player history stats (admin caller: no PIN on this server).
+    let ann_stats = server.get(&format!("/api/players/{ann}/stats"));
+    let cash = &ann_stats["cash"];
+    assert_eq!(cash["sessions"], 2);
+    assert_eq!(cash["net_cents"], 1_000);
+    assert_eq!(cash["seated_secs"], 14_400);
+    assert_eq!(cash["hourly_cents"], 250, "+$10 over 4h");
+    assert_eq!(cash["best_session"]["name"], "Friday cash");
+    assert_eq!(cash["best_session"]["net_cents"], 6_000);
+    assert_eq!(cash["worst_session"]["name"], "Saturday cash");
+    assert_eq!(cash["worst_session"]["net_cents"], -5_000);
+    assert_eq!(cash["history"].as_array().unwrap().len(), 2);
+    assert_eq!(cash["history"][0]["name"], "Saturday cash", "newest first");
+    let cat_stats = server.get(&format!("/api/players/{cat}/stats"));
+    assert_eq!(
+        cat_stats["cash"]["sessions"], 1,
+        "waitlist-only Friday excluded"
+    );
+    assert_eq!(cat_stats["cash"]["net_cents"], 5_000);
+    assert_eq!(cat_stats["cash"]["hourly_cents"], 2_500);
+
+    // Roster summaries for Admin -> Players.
+    let roster = server.get("/api/cash/players/stats");
+    let roster_rows = roster["players"].as_array().unwrap();
+    assert_eq!(roster_rows.len(), 3);
+    let roster_ann = roster_rows.iter().find(|p| p["player_id"] == ann).unwrap();
+    assert_eq!(roster_ann["sessions"], 2);
+    assert_eq!(roster_ann["hourly_cents"], 250);
+
+    // Season page data: cash net column on standings rows, the
+    // linked sessions, and cash totals incl. cash-only Cat.
+    let standings = server.get(&format!("/api/seasons/{season_id}/standings"));
+    let rows = standings["standings"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "cash-only Cat gains no standings row");
+    let row_ann = rows.iter().find(|r| r["player_id"] == ann).unwrap();
+    assert_eq!(row_ann["cash_net_cents"], 1_000);
+    let row_ben = rows.iter().find(|r| r["player_id"] == ben).unwrap();
+    assert_eq!(row_ben["cash_net_cents"], -6_000);
+    assert_eq!(standings["cash"]["sessions"].as_array().unwrap().len(), 2);
+    let cash_players = standings["cash"]["players"].as_array().unwrap();
+    assert_eq!(cash_players.len(), 3);
+    assert_eq!(cash_players[0]["name"], "Cat", "sorted by cash net");
+    assert_eq!(cash_players[0]["net_cents"], 5_000);
+
+    // CSV exports: ledger rows and per-player summary.
+    let (status, headers, body) = server.raw(
+        "GET",
+        &format!("/api/cash/sessions/{friday_id}/entries.csv"),
+        None,
+        "text/csv",
+    );
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].contains("text/csv"), "{headers:?}");
+    assert!(
+        headers["content-disposition"].contains("friday-cash-cash-entries.csv"),
+        "{headers:?}"
+    );
+    let entries_csv = String::from_utf8(body).unwrap();
+    assert!(entries_csv.starts_with(
+        "entry_id,created_at_unix,player,kind,amount,chips,note,voided,voided_at_unix\n"
+    ));
+    assert!(entries_csv.contains(",Ann,buyin,100.00,"), "{entries_csv}");
+    assert!(entries_csv.contains(",Ben,cashout,40.00,"), "{entries_csv}");
+    assert_eq!(entries_csv.lines().count(), 5, "header + 4 entries");
+
+    let (status, _, body) = server.raw(
+        "GET",
+        &format!("/api/cash/sessions/{friday_id}/summary.csv"),
+        None,
+        "text/csv",
+    );
+    assert_eq!(status, 200);
+    let summary_csv = String::from_utf8(body).unwrap();
+    assert!(summary_csv.starts_with(
+        "player,seat_status,in,out,adjustments,net,seated_hours,seated_secs,hourly,entries\n"
+    ));
+    assert!(
+        summary_csv.contains("Ann,seated,100.00,160.00,0.00,60.00,3.00,10800,20.00,2"),
+        "{summary_csv}"
+    );
+    assert!(
+        summary_csv.contains("Ben,left,100.00,40.00,0.00,-60.00,2.00,7200,-30.00,2"),
+        "{summary_csv}"
+    );
+    assert!(
+        summary_csv.contains("Cat,left,0.00,0.00,0.00,0.00,0.00,0,,0"),
+        "blank hourly at zero seated time: {summary_csv}"
+    );
+    let (status, _) = server.json("GET", "/api/cash/sessions/99999/entries.csv", None);
+    assert_eq!(status, 404, "CSV of a missing session");
+
+    // Live session: elapsed/seated tick from opened/joined.
+    let live = server.post(
+        "/api/cash/sessions",
+        json!({ "name": "Live cash", "season_id": season_id }),
+    );
+    let live_id = live["id"].as_i64().unwrap();
+    assert_eq!(live["season_id"], season_id, "season link set at create");
+    assert!(live["elapsed_secs"].as_i64().unwrap() < 60);
+    server.post(
+        &format!("/api/cash/sessions/{live_id}/seats"),
+        json!({ "player_id": ann }),
+    );
+    let live_detail = server.get(&format!("/api/cash/sessions/{live_id}"));
+    let live_ann = player(&live_detail, ann);
+    assert!(live_ann["seated_secs"].as_i64().unwrap() < 60);
+    // Unlink/relink by patch; a bogus season is a 404.
+    let (status, patched) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{live_id}"),
+        Some(json!({ "season_id": null })),
+    );
+    assert_eq!(status, 200, "{patched}");
+    assert_eq!(patched["season_id"], Value::Null);
+    let (status, _) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{live_id}"),
+        Some(json!({ "season_id": 99999 })),
+    );
+    assert_eq!(status, 404, "unknown season");
+    // Remove the live session (no entries yet) so the export
+    // below carries exactly the two imported sessions.
+    let (status, _) = server.json("DELETE", &format!("/api/cash/sessions/{live_id}"), None);
+    assert_eq!(status, 200);
+
+    // The season link travels in exports and lands on import.
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        archive["cash"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "Friday cash" && s["season_id"] == season_id),
+        "export carries the season link"
+    );
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    let dest_sessions = dest.get("/api/cash/sessions");
+    let dest_friday = dest_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Friday cash")
+        .unwrap()
+        .clone();
+    let dest_seasons = dest.get("/api/seasons");
+    let dest_season_id = dest_seasons["seasons"][0]["id"].as_i64().unwrap();
+    assert_eq!(
+        dest_friday["season_id"], dest_season_id,
+        "season link remapped on import"
+    );
+    let dest_players = dest.get("/api/players?all=1");
+    let dest_ann = dest_players["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Ann")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let dest_stats = dest.get(&format!("/api/players/{dest_ann}/stats"));
+    assert_eq!(
+        dest_stats["cash"]["sessions"], 2,
+        "history survives the trip"
+    );
+    assert_eq!(dest_stats["cash"]["net_cents"], 1_000);
+
+    // Module gating: with cash off the new endpoints 404 and the
+    // player/season payloads carry no cash at all.
+    let no_cash = Server::start_args(None, &["--no-cash"]);
+    let no_cash_players = no_cash.add_players(&["Ann"]);
+    let no_cash_season = no_cash.post("/api/seasons", json!({ "name": "Winter" }));
+    let no_cash_season_id = no_cash_season["season"]["id"].as_i64().unwrap();
+    for path in [
+        "/api/cash/players/stats",
+        "/api/cash/sessions/1/entries.csv",
+        "/api/cash/sessions/1/summary.csv",
+    ] {
+        let (status, _, _) = no_cash.raw("GET", path, None, "application/json");
+        assert_eq!(status, 404, "GET {path} with cash disabled");
+    }
+    let stats = no_cash.get(&format!("/api/players/{}/stats", no_cash_players[0]));
+    assert_eq!(stats["cash"], Value::Null, "no cash stats with module off");
+    let standings = no_cash.get(&format!("/api/seasons/{no_cash_season_id}/standings"));
+    assert_eq!(standings["cash"], Value::Null);
+
+    // With seasons off, setting a season link is a plain 404
+    // (cash alone cannot create one); unlinked sessions work.
+    let no_seasons = Server::start_args(None, &["--no-seasons"]);
+    let (status, _) = no_seasons.json(
+        "POST",
+        "/api/cash/sessions",
+        Some(json!({ "name": "No season", "season_id": 1 })),
+    );
+    assert_eq!(status, 404, "season link with seasons disabled");
+    let created = no_seasons.post("/api/cash/sessions", json!({ "name": "Plain cash" }));
+    let plain_id = created["id"].as_i64().unwrap();
+    let (status, _) = no_seasons.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{plain_id}"),
+        Some(json!({ "season_id": 1 })),
+    );
+    assert_eq!(status, 404, "season link patch with seasons disabled");
+
+    // Privacy: with a PIN set, a non-admin caller sees no cash
+    // stats, no cash column, and cannot fetch the CSVs.
+    let mut pinned = Server::start(Some("4242"));
+    let (status, headers, _) = pinned.raw(
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    pinned.cookie = Some(headers["set-cookie"].split(';').next().unwrap().to_string());
+    let pinned_players = pinned.add_players(&["Ann"]);
+    let pinned_season = pinned.post("/api/seasons", json!({ "name": "Winter" }));
+    let pinned_season_id = pinned_season["season"]["id"].as_i64().unwrap();
+    let pinned_session = pinned.post(
+        "/api/cash/sessions",
+        json!({ "name": "Private cash", "season_id": pinned_season_id }),
+    );
+    let pinned_session_id = pinned_session["id"].as_i64().unwrap();
+    pinned.post(
+        &format!("/api/cash/sessions/{pinned_session_id}/seats"),
+        json!({ "player_id": pinned_players[0] }),
+    );
+    pinned.post(
+        &format!("/api/cash/sessions/{pinned_session_id}/entries"),
+        json!({ "player_id": pinned_players[0], "kind": "buyin", "amount_cents": 10_000 }),
+    );
+    let admin_stats = pinned.get(&format!("/api/players/{}/stats", pinned_players[0]));
+    assert_eq!(
+        admin_stats["cash"]["sessions"], 1,
+        "admin sees cash history"
+    );
+    pinned.cookie = None;
+    let public_stats = pinned.get(&format!("/api/players/{}/stats", pinned_players[0]));
+    assert_eq!(
+        public_stats["cash"],
+        Value::Null,
+        "public caller sees no cash"
+    );
+    let public_standings = pinned.get(&format!("/api/seasons/{pinned_season_id}/standings"));
+    assert_eq!(public_standings["cash"], Value::Null);
+    for path in [
+        "/api/cash/players/stats".to_string(),
+        format!("/api/cash/sessions/{pinned_session_id}/entries.csv"),
+        format!("/api/cash/sessions/{pinned_session_id}/summary.csv"),
+    ] {
+        let (status, _, _) = pinned.raw("GET", &path, None, "application/json");
+        assert_eq!(status, 401, "GET {path} without admin session");
+    }
+}
+
+#[test]
 fn season_standings_best_n() {
     let server = Server::start(None);
     let season = server.post(

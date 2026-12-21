@@ -1470,6 +1470,19 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             "/api/cash/sessions/{id}/reopen",
             post(api::cash::reopen_session),
         )
+        // Cash extras: per-player history summaries for the admin
+        // roster, and session CSV exports. Under /api/cash/, so
+        // the module guard 404s them with cash off; admin-only
+        // like the rest of this router.
+        .route("/api/cash/players/stats", get(api::cash::list_player_stats))
+        .route(
+            "/api/cash/sessions/{id}/entries.csv",
+            get(api::cash::entries_csv),
+        )
+        .route(
+            "/api/cash/sessions/{id}/summary.csv",
+            get(api::cash::summary_csv),
+        )
         // Settle-up: each source's endpoints live under its own
         // module prefix, so the module guard gates them per
         // source (cash settle needs cash, tournament settle needs

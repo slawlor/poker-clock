@@ -10,7 +10,10 @@ then return 404 and it disappears from the navigation. See
 switches, including running cash-only with `--no-tournaments`.
 
 Cash sessions are admin-only. Nothing about them appears on the
-clock, the TV view or any public page.
+clock, the TV view or any public page. (With no admin PIN set
+there is no admin boundary — see
+[Configuration](03-configuration.md) — so treat the whole
+interface as trusted.)
 
 ## Opening a session
 
@@ -19,6 +22,9 @@ stakes label ("1/2 NLHE"), blinds, an optional buy-in range and the
 number of seats (2–20, default 9). A buy-in outside the stated range
 is not blocked — the page asks you to confirm it, so a deliberate
 exception (a short stack, a straddle fund) still records cleanly.
+While the seasons module is enabled you can also attach the session
+to a **season** (see [Seasons](#seasons) below); the link can be
+changed later under **Session settings**, including after closing.
 
 ## Seats and the waitlist
 
@@ -57,6 +63,60 @@ Per player the page shows **in** (buy-ins + top-ups), **out**
 (cash-outs) and **net** (`out + adjustments − in`). The session
 totals show total in, total out and **money on table** (`in − out`):
 the cash value of the chips that should still be in play.
+
+## Timers, seated time and hourly rate
+
+The session list and detail page show a live **elapsed** timer
+(opened → now, freezing at the close time once closed; there is no
+pause — it is wall clock). Each player also accrues **seated time**:
+the sum of the stints they actually held a seat, so leaving and
+coming back adds both stints, waitlist time does not count, and a
+player still seated when the session closes stops accruing at the
+close. **Hourly** is net per seated hour, shown live while the
+session runs; it is display-only, and a player with no seated time
+recorded shows a dash rather than a made-up rate.
+
+## Player cash history
+
+Cash history follows the player (admin-only, like the sessions
+themselves — a public caller never sees it, and it disappears
+entirely with the cash module off):
+
+- **Admin → Players** gains cash sessions / net / hourly columns.
+- Each player's stats page gains a **Cash games** card for admin
+  callers: sessions played, net, seated hours, hourly rate, best
+  and worst session by net, and the per-session history. A session
+  counts as played when the player held a seat or has a counting
+  ledger entry; waitlisting and leaving does not count.
+
+## CSV export
+
+**Ledger CSV** and **Summary CSV** on a session download
+spreadsheet-ready files (admin-only, like the session):
+
+- The ledger file has one row per entry — id, `created_at_unix`
+  (Unix seconds), player, kind, amount as a plain decimal, chip
+  count, note, and voided flag/time. Buy-in/top-up/cash-out amounts
+  are positive magnitudes whose direction is the kind; adjustments
+  are signed. Voided rows are included and flagged, so the file
+  explains the totals like the ledger page does.
+- The summary file has one row per player — seat status, in, out,
+  adjustments, net, seated hours (and exact seated seconds), hourly
+  rate (blank at zero seated time) and entry count.
+
+## Seasons
+
+A session can optionally count toward a season (pick one when
+opening it, or under **Session settings**; the picker appears only
+while the seasons module is enabled, and setting a link while it is
+off is refused). For admin callers the
+[season page](07-players-and-seasons.md#standings) then shows a
+**Cash net** column in the standings plus a **Cash games** section
+listing the linked sessions and cash net by player — including
+players who only played cash. Points, ranks and the standings CSV
+stay tournament-only: cash never moves a player's standing.
+Deleting a season unlinks its sessions; the sessions and their
+history stay.
 
 ## Balancing and closing
 

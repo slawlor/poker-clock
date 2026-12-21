@@ -61,6 +61,14 @@ the standings) showing, across all finished tournaments:
 The page is public — anyone who can reach the server can view it —
 but it never shows email or notes.
 
+For a logged-in admin (or anyone, when no PIN is set) the page also
+gains a **Cash games** card while the cash module is enabled:
+sessions played, cash net, seated hours, hourly rate, best/worst
+session and per-session history. Cash data is admin-only, so a
+public caller never sees the card, and **Admin → Players** shows
+the same cash totals as roster columns. See
+[Cash games](13-cash-games.md#player-cash-history).
+
 ## Seasons
 
 A season is a series of tournaments with points standings. Create
@@ -74,6 +82,11 @@ locked when a tournament is finalized, and the season standings
 update immediately. Tournaments with no season still record points
 on each player's stats page; they just do not feed a standings
 table.
+
+Cash sessions can attach to a season too (see
+[Cash games](13-cash-games.md#seasons)). That only affects the
+admin-only cash figures on the season page below — points and
+standings remain tournament-only.
 
 ## Points formulas
 
@@ -132,7 +145,15 @@ event — so the room can see who is climbing.
 
 **Standings CSV** on the season page downloads the table
 (`rank,player,points,events,wins,top3,cashes,spent,won,net`) with
-money as plain decimals for spreadsheets.
+money as plain decimals for spreadsheets. The CSV stays
+tournament-only even when cash sessions are linked to the season.
+
+When cash sessions are linked to the season and the cash module is
+enabled, an admin caller also sees a **Cash net** column in the
+standings table and a **Cash games** section under it: the linked
+sessions and cash net by player, including players who only played
+cash (they do not gain a standings row). A public caller sees
+neither — cash figures are admin-only.
 
 ## Player CSV import and export
 
