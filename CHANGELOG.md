@@ -17,6 +17,18 @@
   tournaments — enabling either without it warns at startup and
   serves it as off. `--no-tournaments` gives a cash-only
   deployment. `GET /api/features` now reports every module.
+- **Cash games.** The cash module is live: sessions with stakes,
+  blinds and an optional buy-in range (buy-ins outside it ask for
+  confirmation rather than failing), seats with a waitlist, and a
+  ledger of buy-ins, top-ups, cash-outs by counted chip value and
+  signed adjustments. Entries can be edited and voided — never
+  deleted — and per-player in/out/net, money on table and the
+  balancing check all derive from the ledger. Closing with a chip
+  count that disagrees with the ledger requires confirmation and
+  records the discrepancy; sessions can be reopened. Cash data
+  travels in all-data exports and merges by content on import.
+  Admin-only and on by default; `--no-cash` turns it off. See the
+  new Cash games manual chapter.
 
 ## v0.7.0 — 2026-12-20
 

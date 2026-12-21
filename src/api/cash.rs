@@ -1,0 +1,1116 @@
+//! Admin-only cash-game session API. Every route here is mounted
+//! behind the admin middleware in main; nothing cash-related is
+//! served on public/clock routes. The whole module is optional
+//! (--cash / CASH_ENABLED, off by default): the shared module
+//! guard in api.rs 404s every cash route while it is disabled.
+//!
+//! A session is seats + a ledger. Entries are editable and
+//! voidable but never hard-deleted, so the history always explains
+//! the totals; per-player in/out/net, money on the table and the
+//! balancing discrepancy are derived from the entries on every
+//! read (src/cash.rs), never stored.
+
+use super::*;
+use crate::cash::{self, EntryAmounts, Totals};
+
+#[derive(Debug, Clone)]
+pub struct CashSessionRow {
+    pub id: i64,
+    pub name: String,
+    pub stakes_label: String,
+    pub small_blind_cents: i64,
+    pub big_blind_cents: i64,
+    pub min_buyin_cents: i64,
+    pub max_buyin_cents: i64,
+    pub seats: i64,
+    pub status: String,
+    pub tournament_id: Option<i64>,
+    pub opened_at: i64,
+    pub closed_at: Option<i64>,
+    pub counted_chips_cents: Option<i64>,
+    pub close_discrepancy_cents: Option<i64>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CashSeatRow {
+    pub id: i64,
+    pub session_id: i64,
+    pub player_id: i64,
+    pub seat_no: Option<i64>,
+    pub waitlist_pos: Option<i64>,
+    pub status: String,
+    pub joined_at: i64,
+    pub left_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CashEntryRow {
+    pub id: i64,
+    pub session_id: i64,
+    pub player_id: i64,
+    pub kind: String,
+    pub amount_cents: i64,
+    pub chips: Option<i64>,
+    pub note: String,
+    pub voided_at: Option<i64>,
+    pub created_at: i64,
+}
+
+const SESSION_COLS: &str = "id, name, stakes_label, small_blind_cents, \
+    big_blind_cents, min_buyin_cents, max_buyin_cents, seats, status, \
+    tournament_id, opened_at, closed_at, counted_chips_cents, \
+    close_discrepancy_cents, notes";
+const SEAT_COLS: &str =
+    "id, session_id, player_id, seat_no, waitlist_pos, status, joined_at, left_at";
+const ENTRY_COLS: &str = "id, session_id, player_id, kind, amount_cents, \
+    chips, note, voided_at, created_at";
+
+fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashSessionRow> {
+    Ok(CashSessionRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        stakes_label: r.get(2)?,
+        small_blind_cents: r.get(3)?,
+        big_blind_cents: r.get(4)?,
+        min_buyin_cents: r.get(5)?,
+        max_buyin_cents: r.get(6)?,
+        seats: r.get(7)?,
+        status: r.get(8)?,
+        tournament_id: r.get(9)?,
+        opened_at: r.get(10)?,
+        closed_at: r.get(11)?,
+        counted_chips_cents: r.get(12)?,
+        close_discrepancy_cents: r.get(13)?,
+        notes: r.get(14)?,
+    })
+}
+
+fn seat_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashSeatRow> {
+    Ok(CashSeatRow {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        player_id: r.get(2)?,
+        seat_no: r.get(3)?,
+        waitlist_pos: r.get(4)?,
+        status: r.get(5)?,
+        joined_at: r.get(6)?,
+        left_at: r.get(7)?,
+    })
+}
+
+fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashEntryRow> {
+    Ok(CashEntryRow {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        player_id: r.get(2)?,
+        kind: r.get(3)?,
+        amount_cents: r.get(4)?,
+        chips: r.get(5)?,
+        note: r.get(6)?,
+        voided_at: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+pub fn load_sessions(conn: &Connection) -> Result<Vec<CashSessionRow>, ApiError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SESSION_COLS} FROM cash_sessions ORDER BY opened_at DESC, id DESC"
+    ))?;
+    let rows = stmt.query_map([], session_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn load_session(conn: &Connection, id: i64) -> Result<Option<CashSessionRow>, ApiError> {
+    let row = conn
+        .query_row(
+            &format!("SELECT {SESSION_COLS} FROM cash_sessions WHERE id=?1"),
+            params![id],
+            session_from_row,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn ensure_session(conn: &Connection, id: i64) -> Result<CashSessionRow, ApiError> {
+    load_session(conn, id)?.ok_or_else(|| not_found("Cash session not found"))
+}
+
+fn ensure_open(session: &CashSessionRow) -> Result<(), ApiError> {
+    if session.status == "open" {
+        Ok(())
+    } else {
+        Err(conflict(
+            "This cash session is closed; reopen it to make changes",
+        ))
+    }
+}
+
+pub fn load_seats(conn: &Connection, session_id: i64) -> Result<Vec<CashSeatRow>, ApiError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SEAT_COLS} FROM cash_seats WHERE session_id=?1 ORDER BY id"
+    ))?;
+    let rows = stmt.query_map(params![session_id], seat_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn load_all_seats(conn: &Connection) -> Result<Vec<CashSeatRow>, ApiError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SEAT_COLS} FROM cash_seats ORDER BY session_id, id"
+    ))?;
+    let rows = stmt.query_map([], seat_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn load_entries(conn: &Connection, session_id: i64) -> Result<Vec<CashEntryRow>, ApiError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ENTRY_COLS} FROM cash_entries WHERE session_id=?1 \
+         ORDER BY created_at, id"
+    ))?;
+    let rows = stmt.query_map(params![session_id], entry_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn load_all_entries(conn: &Connection) -> Result<Vec<CashEntryRow>, ApiError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ENTRY_COLS} FROM cash_entries ORDER BY session_id, created_at, id"
+    ))?;
+    let rows = stmt.query_map([], entry_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Insert helpers shared with the transfer import, which remaps
+/// player/session/tournament IDs to local ones.
+pub fn insert_session_row(
+    conn: &Connection,
+    row: &CashSessionRow,
+    tournament_id: Option<i64>,
+) -> Result<i64, ApiError> {
+    conn.execute(
+        "INSERT INTO cash_sessions(name, stakes_label, small_blind_cents, \
+         big_blind_cents, min_buyin_cents, max_buyin_cents, seats, status, \
+         tournament_id, opened_at, closed_at, counted_chips_cents, \
+         close_discrepancy_cents, notes) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![
+            row.name,
+            row.stakes_label,
+            row.small_blind_cents,
+            row.big_blind_cents,
+            row.min_buyin_cents,
+            row.max_buyin_cents,
+            row.seats,
+            row.status,
+            tournament_id,
+            row.opened_at,
+            row.closed_at,
+            row.counted_chips_cents,
+            row.close_discrepancy_cents,
+            row.notes,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn insert_seat_row(
+    conn: &Connection,
+    row: &CashSeatRow,
+    session_id: i64,
+    player_id: i64,
+) -> Result<i64, ApiError> {
+    conn.execute(
+        "INSERT INTO cash_seats(session_id, player_id, seat_no, waitlist_pos, \
+         status, joined_at, left_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            session_id,
+            player_id,
+            row.seat_no,
+            row.waitlist_pos,
+            row.status,
+            row.joined_at,
+            row.left_at,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn insert_entry_row(
+    conn: &Connection,
+    row: &CashEntryRow,
+    session_id: i64,
+    player_id: i64,
+) -> Result<i64, ApiError> {
+    conn.execute(
+        "INSERT INTO cash_entries(session_id, player_id, kind, amount_cents, \
+         chips, note, voided_at, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            session_id,
+            player_id,
+            row.kind,
+            row.amount_cents,
+            row.chips,
+            row.note,
+            row.voided_at,
+            row.created_at,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn entry_amounts(entry: &CashEntryRow) -> EntryAmounts<'_> {
+    EntryAmounts {
+        kind: &entry.kind,
+        amount_cents: entry.amount_cents,
+        voided: entry.voided_at.is_some(),
+    }
+}
+
+fn session_totals(entries: &[CashEntryRow]) -> Totals {
+    cash::totals(entries.iter().map(entry_amounts))
+}
+
+fn totals_view(totals: &Totals) -> Value {
+    json!({
+        "in_cents": totals.in_cents,
+        "out_cents": totals.out_cents,
+        "adjustment_cents": totals.adjustment_cents,
+        "net_cents": totals.net_cents(),
+        "money_on_table_cents": totals.money_on_table_cents(),
+    })
+}
+
+fn session_view(session: &CashSessionRow) -> Value {
+    json!({
+        "id": session.id,
+        "name": session.name,
+        "stakes_label": session.stakes_label,
+        "small_blind_cents": session.small_blind_cents,
+        "big_blind_cents": session.big_blind_cents,
+        "min_buyin_cents": session.min_buyin_cents,
+        "max_buyin_cents": session.max_buyin_cents,
+        "seats": session.seats,
+        "status": session.status,
+        "tournament_id": session.tournament_id,
+        "opened_at": session.opened_at,
+        "closed_at": session.closed_at,
+        "counted_chips_cents": session.counted_chips_cents,
+        "close_discrepancy_cents": session.close_discrepancy_cents,
+        "notes": session.notes,
+    })
+}
+
+/// Full session detail: seats, waitlist, ledger, per-player roll-up
+/// and the balancing check. `counted_override` is a live chip count
+/// from the query string (not persisted); without one the count
+/// stored at close is used.
+fn detail_view(
+    conn: &Connection,
+    session: &CashSessionRow,
+    counted_override: Option<i64>,
+) -> Result<Value, ApiError> {
+    let seats = load_seats(conn, session.id)?;
+    let entries = load_entries(conn, session.id)?;
+    let totals = session_totals(&entries);
+    let players: HashMap<i64, db::Player> = db::list_players(conn, true)
+        .map_err(internal)?
+        .into_iter()
+        .map(|p| (p.id, p))
+        .collect();
+    let player_name = |id: i64| {
+        players
+            .get(&id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("Player {id}"))
+    };
+
+    let seat_view = |seat: &CashSeatRow| {
+        json!({
+            "id": seat.id,
+            "player_id": seat.player_id,
+            "name": player_name(seat.player_id),
+            "seat_no": seat.seat_no,
+            "waitlist_pos": seat.waitlist_pos,
+            "status": seat.status,
+            "joined_at": seat.joined_at,
+            "left_at": seat.left_at,
+        })
+    };
+    let mut seated: Vec<&CashSeatRow> = seats.iter().filter(|s| s.status == "seated").collect();
+    seated.sort_by_key(|s| s.seat_no.unwrap_or(i64::MAX));
+    let mut waitlist: Vec<&CashSeatRow> = seats.iter().filter(|s| s.status == "waitlist").collect();
+    waitlist.sort_by_key(|s| (s.waitlist_pos.unwrap_or(i64::MAX), s.id));
+
+    // Per-player roll-up over everyone who sat, waited, left or has
+    // ledger entries. The latest seat row decides the status shown.
+    let mut rollup: HashMap<i64, Totals> = HashMap::new();
+    let mut entry_counts: HashMap<i64, usize> = HashMap::new();
+    for entry in &entries {
+        rollup
+            .entry(entry.player_id)
+            .or_default()
+            .add(entry_amounts(entry));
+        *entry_counts.entry(entry.player_id).or_default() += 1;
+    }
+    let mut latest_seat: HashMap<i64, &CashSeatRow> = HashMap::new();
+    for seat in &seats {
+        latest_seat.insert(seat.player_id, seat);
+    }
+    let mut player_ids: Vec<i64> = rollup.keys().copied().collect();
+    for id in latest_seat.keys() {
+        if !rollup.contains_key(id) {
+            player_ids.push(*id);
+        }
+    }
+    let status_rank = |id: i64| match latest_seat.get(&id).map(|s| s.status.as_str()) {
+        Some("seated") => 0,
+        Some("waitlist") => 1,
+        _ => 2,
+    };
+    player_ids.sort_by(|a, b| {
+        status_rank(*a)
+            .cmp(&status_rank(*b))
+            .then_with(|| {
+                let seat_key = |id: i64| {
+                    latest_seat
+                        .get(&id)
+                        .and_then(|s| s.seat_no.or(s.waitlist_pos))
+                        .unwrap_or(i64::MAX)
+                };
+                seat_key(*a).cmp(&seat_key(*b))
+            })
+            .then_with(|| player_name(*a).cmp(&player_name(*b)))
+    });
+    let player_views: Vec<Value> = player_ids
+        .iter()
+        .map(|id| {
+            let t = rollup.get(id).copied().unwrap_or_default();
+            let seat = latest_seat.get(id);
+            json!({
+                "player_id": id,
+                "name": player_name(*id),
+                "nickname": players.get(id).map(|p| p.nickname.clone()).unwrap_or_default(),
+                "active": players.get(id).map(|p| p.active).unwrap_or(false),
+                "seat_status": seat.map(|s| s.status.clone()),
+                "seat_no": seat.and_then(|s| s.seat_no),
+                "waitlist_pos": seat.and_then(|s| s.waitlist_pos),
+                "in_cents": t.in_cents,
+                "out_cents": t.out_cents,
+                "adjustment_cents": t.adjustment_cents,
+                "net_cents": t.net_cents(),
+                "entry_count": entry_counts.get(id).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let counted = counted_override.or(session.counted_chips_cents);
+    let discrepancy = counted
+        .map(|c| cash::discrepancy_cents(&totals, c))
+        .or(session.close_discrepancy_cents);
+    let mut view = session_view(session);
+    view["seats_list"] = json!(seated.iter().map(|s| seat_view(s)).collect::<Vec<_>>());
+    view["waitlist"] = json!(waitlist.iter().map(|s| seat_view(s)).collect::<Vec<_>>());
+    view["entries"] = json!(entries
+        .iter()
+        .map(|e| json!({
+            "id": e.id,
+            "player_id": e.player_id,
+            "name": player_name(e.player_id),
+            "kind": e.kind,
+            "amount_cents": e.amount_cents,
+            "chips": e.chips,
+            "note": e.note,
+            "voided_at": e.voided_at,
+            "created_at": e.created_at,
+        }))
+        .collect::<Vec<_>>());
+    view["players"] = json!(player_views);
+    view["totals"] = totals_view(&totals);
+    view["balancing"] = json!({
+        "counted_chips_cents": counted,
+        "expected_chips_cents": totals.money_on_table_cents(),
+        "discrepancy_cents": discrepancy,
+        "balanced": discrepancy.map(|d| d == 0),
+    });
+    Ok(view)
+}
+
+pub async fn list_sessions(State(state): State<AppState>) -> ApiResult {
+    let conn = state.lock_db();
+    let sessions = load_sessions(&conn)?;
+    let all_entries = load_all_entries(&conn)?;
+    let all_seats = load_all_seats(&conn)?;
+    let mut views = Vec::new();
+    for session in &sessions {
+        let entries: Vec<&CashEntryRow> = all_entries
+            .iter()
+            .filter(|e| e.session_id == session.id)
+            .collect();
+        let totals = cash::totals(entries.iter().map(|e| entry_amounts(e)));
+        let mut view = session_view(session);
+        view["totals"] = totals_view(&totals);
+        view["seated_count"] = json!(all_seats
+            .iter()
+            .filter(|s| s.session_id == session.id && s.status == "seated")
+            .count());
+        view["waitlist_count"] = json!(all_seats
+            .iter()
+            .filter(|s| s.session_id == session.id && s.status == "waitlist")
+            .count());
+        views.push(view);
+    }
+    Ok(Json(json!({ "sessions": views })))
+}
+
+fn body_i64(body: &Value, key: &str, default: i64) -> Result<i64, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| bad(format!("{key} must be a whole number"))),
+    }
+}
+
+fn body_str(body: &Value, key: &str, default: &str) -> Result<String, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(default.to_string()),
+        Some(v) => v
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .ok_or_else(|| bad(format!("{key} must be text"))),
+    }
+}
+
+/// Parse + validate the editable session fields over `base`
+/// (defaults for create, the stored row for patch).
+fn session_fields(
+    conn: &Connection,
+    body: &Value,
+    base: &CashSessionRow,
+) -> Result<CashSessionRow, ApiError> {
+    let mut row = base.clone();
+    row.name = body_str(body, "name", &base.name)?;
+    if row.name.is_empty() {
+        return Err(bad("Give the session a name"));
+    }
+    check_len(&row.name, limits::MAX_NAME_CHARS, "Session name")?;
+    row.stakes_label = body_str(body, "stakes_label", &base.stakes_label)?;
+    check_len(&row.stakes_label, limits::MAX_GAME_CHARS, "Stakes label")?;
+    row.notes = body_str(body, "notes", &base.notes)?;
+    check_len(&row.notes, limits::MAX_NOTES_CHARS, "Notes")?;
+    for (key, field) in [
+        ("small_blind_cents", &mut row.small_blind_cents),
+        ("big_blind_cents", &mut row.big_blind_cents),
+        ("min_buyin_cents", &mut row.min_buyin_cents),
+        ("max_buyin_cents", &mut row.max_buyin_cents),
+    ] {
+        *field = body_i64(body, key, *field)?;
+        if !(0..=limits::MAX_AMOUNT_CENTS).contains(field) {
+            return Err(bad(format!("{key} is out of range")));
+        }
+    }
+    if row.min_buyin_cents > 0
+        && row.max_buyin_cents > 0
+        && row.min_buyin_cents > row.max_buyin_cents
+    {
+        return Err(bad("Minimum buy-in cannot exceed the maximum buy-in"));
+    }
+    row.seats = body_i64(body, "seats", base.seats)?;
+    if !(2..=limits::MAX_CASH_SEATS).contains(&row.seats) {
+        return Err(bad(format!(
+            "Seats must be between 2 and {}",
+            limits::MAX_CASH_SEATS
+        )));
+    }
+    if let Some(v) = body.get("tournament_id") {
+        row.tournament_id = match v {
+            Value::Null => None,
+            v => {
+                let id = v.as_i64().ok_or_else(|| bad("Invalid tournament"))?;
+                if db::get_tournament(conn, id).map_err(internal)?.is_none() {
+                    return Err(not_found("Tournament not found"));
+                }
+                Some(id)
+            }
+        };
+    }
+    Ok(row)
+}
+
+pub async fn create_session(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
+    let conn = state.lock_db();
+    let base = CashSessionRow {
+        id: 0,
+        name: String::new(),
+        stakes_label: String::new(),
+        small_blind_cents: 0,
+        big_blind_cents: 0,
+        min_buyin_cents: 0,
+        max_buyin_cents: 0,
+        seats: 9,
+        status: "open".into(),
+        tournament_id: None,
+        opened_at: db::now_secs(),
+        closed_at: None,
+        counted_chips_cents: None,
+        close_discrepancy_cents: None,
+        notes: String::new(),
+    };
+    let row = session_fields(&conn, &body, &base)?;
+    let id = insert_session_row(&conn, &row, row.tournament_id)?;
+    let session = ensure_session(&conn, id)?;
+    Ok(Json(detail_view(&conn, &session, None)?))
+}
+
+pub async fn get_session(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    let counted = match query.get("counted_chips_cents") {
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<i64>()
+                .ok()
+                .filter(|c| (0..=limits::MAX_AMOUNT_CENTS).contains(c))
+                .ok_or_else(|| bad("counted_chips_cents is out of range"))?,
+        ),
+    };
+    Ok(Json(detail_view(&conn, &session, counted)?))
+}
+
+pub async fn update_session(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let conn = state.lock_db();
+    let current = ensure_session(&conn, id)?;
+    let row = session_fields(&conn, &body, &current)?;
+    if current.status != "open"
+        && (row.stakes_label != current.stakes_label
+            || row.small_blind_cents != current.small_blind_cents
+            || row.big_blind_cents != current.big_blind_cents
+            || row.min_buyin_cents != current.min_buyin_cents
+            || row.max_buyin_cents != current.max_buyin_cents
+            || row.seats != current.seats)
+    {
+        return Err(conflict(
+            "This cash session is closed; only its name, notes and tournament link can change",
+        ));
+    }
+    // Shrinking the table must not strand a seated player past the
+    // new last seat.
+    let max_seat_in_use: Option<i64> = conn.query_row(
+        "SELECT MAX(seat_no) FROM cash_seats WHERE session_id=?1 AND status='seated'",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if let Some(in_use) = max_seat_in_use {
+        if row.seats < in_use {
+            return Err(bad(format!(
+                "Seat {in_use} is occupied; the table cannot shrink below it"
+            )));
+        }
+    }
+    conn.execute(
+        "UPDATE cash_sessions SET name=?1, stakes_label=?2, small_blind_cents=?3, \
+         big_blind_cents=?4, min_buyin_cents=?5, max_buyin_cents=?6, seats=?7, \
+         tournament_id=?8, notes=?9 WHERE id=?10",
+        params![
+            row.name,
+            row.stakes_label,
+            row.small_blind_cents,
+            row.big_blind_cents,
+            row.min_buyin_cents,
+            row.max_buyin_cents,
+            row.seats,
+            row.tournament_id,
+            row.notes,
+            id,
+        ],
+    )?;
+    let session = ensure_session(&conn, id)?;
+    Ok(Json(detail_view(&conn, &session, None)?))
+}
+
+/// Delete a session that never took money. A session with ledger
+/// entries (even voided ones) is history and stays; close it
+/// instead.
+pub async fn delete_session(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let mut conn = state.lock_db();
+    ensure_session(&conn, id)?;
+    let entries: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM cash_entries WHERE session_id=?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if entries > 0 {
+        return Err(conflict(
+            "This session has ledger entries and cannot be deleted; close it instead",
+        ));
+    }
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM cash_seats WHERE session_id=?1", params![id])?;
+    tx.execute("DELETE FROM cash_sessions WHERE id=?1", params![id])?;
+    tx.commit()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Keep waitlist positions contiguous 1..=n in arrival order after
+/// an admit/remove.
+fn renumber_waitlist(conn: &Connection, session_id: i64) -> Result<(), ApiError> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM cash_seats WHERE session_id=?1 AND status='waitlist' \
+         ORDER BY waitlist_pos, id",
+    )?;
+    let ids = stmt
+        .query_map(params![session_id], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (index, seat_id) in ids.iter().enumerate() {
+        conn.execute(
+            "UPDATE cash_seats SET waitlist_pos=?1 WHERE id=?2",
+            params![index as i64 + 1, seat_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn free_seat(seats: &[CashSeatRow], table_seats: i64) -> Option<i64> {
+    let taken: std::collections::HashSet<i64> = seats
+        .iter()
+        .filter(|s| s.status == "seated")
+        .filter_map(|s| s.seat_no)
+        .collect();
+    (1..=table_seats).find(|n| !taken.contains(n))
+}
+
+fn check_seat_no(
+    seats: &[CashSeatRow],
+    session: &CashSessionRow,
+    seat_no: i64,
+) -> Result<(), ApiError> {
+    if !(1..=session.seats).contains(&seat_no) {
+        return Err(bad(format!("Seat must be between 1 and {}", session.seats)));
+    }
+    if seats
+        .iter()
+        .any(|s| s.status == "seated" && s.seat_no == Some(seat_no))
+    {
+        return Err(conflict(format!("Seat {seat_no} is taken")));
+    }
+    Ok(())
+}
+
+fn ensure_player(conn: &Connection, player_id: i64) -> Result<db::Player, ApiError> {
+    db::get_player(conn, player_id)
+        .map_err(internal)?
+        .ok_or_else(|| not_found("Player not found"))
+}
+
+/// Seat a player, or waitlist them when the table is full (or when
+/// `waitlist: true` forces it). An explicit `seat_no` must be free.
+pub async fn add_seat(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    ensure_open(&session)?;
+    let player_id = body["player_id"]
+        .as_i64()
+        .ok_or_else(|| bad("Choose a player"))?;
+    ensure_player(&conn, player_id)?;
+    let seats = load_seats(&conn, id)?;
+    if seats
+        .iter()
+        .any(|s| s.player_id == player_id && s.status != "left")
+    {
+        return Err(conflict("That player is already seated or on the waitlist"));
+    }
+    let force_waitlist = body["waitlist"].as_bool() == Some(true);
+    let (status, seat_no, waitlist_pos) = match body.get("seat_no") {
+        Some(v) if !v.is_null() => {
+            let seat_no = v.as_i64().ok_or_else(|| bad("Invalid seat"))?;
+            check_seat_no(&seats, &session, seat_no)?;
+            ("seated", Some(seat_no), None)
+        }
+        _ if !force_waitlist => match free_seat(&seats, session.seats) {
+            Some(seat_no) => ("seated", Some(seat_no), None),
+            None => ("waitlist", None, Some(next_waitlist_pos(&seats))),
+        },
+        _ => ("waitlist", None, Some(next_waitlist_pos(&seats))),
+    };
+    insert_seat_row(
+        &conn,
+        &CashSeatRow {
+            id: 0,
+            session_id: id,
+            player_id,
+            seat_no,
+            waitlist_pos,
+            status: status.into(),
+            joined_at: db::now_secs(),
+            left_at: None,
+        },
+        id,
+        player_id,
+    )?;
+    Ok(Json(detail_view(&conn, &session, None)?))
+}
+
+fn next_waitlist_pos(seats: &[CashSeatRow]) -> i64 {
+    seats
+        .iter()
+        .filter(|s| s.status == "waitlist")
+        .filter_map(|s| s.waitlist_pos)
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+fn ensure_seat(conn: &Connection, session_id: i64, seat_id: i64) -> Result<CashSeatRow, ApiError> {
+    let row = conn
+        .query_row(
+            &format!("SELECT {SEAT_COLS} FROM cash_seats WHERE id=?1 AND session_id=?2"),
+            params![seat_id, session_id],
+            seat_from_row,
+        )
+        .optional()?;
+    row.ok_or_else(|| not_found("Seat not found"))
+}
+
+/// Admit a waitlisted player to a seat (the lowest free one, or an
+/// explicit `seat_no`).
+pub async fn admit_seat(
+    State(state): State<AppState>,
+    Path((id, seat_id)): Path<(i64, i64)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let mut conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    ensure_open(&session)?;
+    let seat = ensure_seat(&conn, id, seat_id)?;
+    if seat.status != "waitlist" {
+        return Err(conflict("That player is not on the waitlist"));
+    }
+    let seats = load_seats(&conn, id)?;
+    let seat_no = match body.get("seat_no") {
+        Some(v) if !v.is_null() => {
+            let seat_no = v.as_i64().ok_or_else(|| bad("Invalid seat"))?;
+            check_seat_no(&seats, &session, seat_no)?;
+            seat_no
+        }
+        _ => free_seat(&seats, session.seats)
+            .ok_or_else(|| conflict("The table is full; no seat is free"))?,
+    };
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE cash_seats SET status='seated', seat_no=?1, waitlist_pos=NULL, \
+         joined_at=?2 WHERE id=?3",
+        params![seat_no, db::now_secs(), seat_id],
+    )?;
+    renumber_waitlist(&tx, id)?;
+    tx.commit()?;
+    Ok(Json(detail_view(&conn, &session, None)?))
+}
+
+/// Remove a seated or waitlisted player (they left). The row stays
+/// as history; the player can rejoin later as a new row.
+pub async fn remove_seat(
+    State(state): State<AppState>,
+    Path((id, seat_id)): Path<(i64, i64)>,
+) -> ApiResult {
+    let mut conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    ensure_open(&session)?;
+    let seat = ensure_seat(&conn, id, seat_id)?;
+    if seat.status == "left" {
+        return Err(conflict("That player has already left"));
+    }
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE cash_seats SET status='left', waitlist_pos=NULL, left_at=?1 WHERE id=?2",
+        params![db::now_secs(), seat_id],
+    )?;
+    renumber_waitlist(&tx, id)?;
+    tx.commit()?;
+    Ok(Json(detail_view(&conn, &session, None)?))
+}
+
+fn check_entry_amount(kind: &str, amount: i64) -> Result<(), ApiError> {
+    if !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS).contains(&amount) {
+        return Err(bad("Amount is out of range"));
+    }
+    if !cash::sign_ok(kind, amount) {
+        return Err(bad(if kind == "adjustment" {
+            "Adjustment amount cannot be zero"
+        } else {
+            "Amount must be positive"
+        }));
+    }
+    Ok(())
+}
+
+fn body_chips(body: &Value, default: Option<i64>) -> Result<Option<i64>, ApiError> {
+    match body.get("chips") {
+        None => Ok(default),
+        Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let chips = v
+                .as_i64()
+                .filter(|c| (0..=limits::MAX_CHIPS).contains(c))
+                .ok_or_else(|| bad("Chip count is out of range"))?;
+            Ok(Some(chips))
+        }
+    }
+}
+
+/// Record a buy-in / top-up / cash-out / adjustment. Buy-ins
+/// outside the session's stated min/max ask for confirmation
+/// (409 + `requires_confirmation`, retry with `confirm: true`)
+/// rather than refusing outright — home games bend their own
+/// rules, but not by accident.
+pub async fn create_entry(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    ensure_open(&session)?;
+    let player_id = body["player_id"]
+        .as_i64()
+        .ok_or_else(|| bad("Choose a player"))?;
+    ensure_player(&conn, player_id)?;
+    let kind = body["kind"]
+        .as_str()
+        .filter(|k| cash::KINDS.contains(k))
+        .ok_or_else(|| bad("Kind must be buyin, topup, cashout or adjustment"))?
+        .to_string();
+    let amount = body["amount_cents"]
+        .as_i64()
+        .ok_or_else(|| bad("Enter an amount"))?;
+    check_entry_amount(&kind, amount)?;
+    let chips = body_chips(&body, None)?;
+    let note = body_str(&body, "note", "")?;
+    check_len(&note, limits::MAX_NOTES_CHARS, "Note")?;
+
+    // The player must belong to the session: buy-ins/top-ups need a
+    // seat, a cash-out can be recorded after leaving, adjustments
+    // can correct anyone who took part.
+    let seats = load_seats(&conn, id)?;
+    let mine: Vec<&CashSeatRow> = seats.iter().filter(|s| s.player_id == player_id).collect();
+    let seated = mine.iter().any(|s| s.status == "seated");
+    let took_part = mine.iter().any(|s| s.status != "waitlist");
+    match kind.as_str() {
+        "buyin" | "topup" if !seated => {
+            return Err(bad("Seat the player before recording a buy-in or top-up"));
+        }
+        "cashout" if !took_part => {
+            return Err(bad("That player has not played in this session"));
+        }
+        "adjustment" if mine.is_empty() => {
+            return Err(bad("That player is not part of this session"));
+        }
+        _ => {}
+    }
+
+    let mut warnings = Vec::new();
+    if kind == "buyin" {
+        if session.min_buyin_cents > 0 && amount < session.min_buyin_cents {
+            warnings.push(format!(
+                "Buy-in of {} cents is below the session minimum of {} cents.",
+                amount, session.min_buyin_cents
+            ));
+        }
+        if session.max_buyin_cents > 0 && amount > session.max_buyin_cents {
+            warnings.push(format!(
+                "Buy-in of {} cents is above the session maximum of {} cents.",
+                amount, session.max_buyin_cents
+            ));
+        }
+    }
+    if !warnings.is_empty() && body["confirm"].as_bool() != Some(true) {
+        return Ok(warning_response(warnings));
+    }
+
+    insert_entry_row(
+        &conn,
+        &CashEntryRow {
+            id: 0,
+            session_id: id,
+            player_id,
+            kind,
+            amount_cents: amount,
+            chips,
+            note,
+            voided_at: None,
+            created_at: db::now_secs(),
+        },
+        id,
+        player_id,
+    )?;
+    Ok(Json(detail_view(&conn, &session, None)?).into_response())
+}
+
+fn ensure_entry(
+    conn: &Connection,
+    session_id: i64,
+    entry_id: i64,
+) -> Result<CashEntryRow, ApiError> {
+    let row = conn
+        .query_row(
+            &format!("SELECT {ENTRY_COLS} FROM cash_entries WHERE id=?1 AND session_id=?2"),
+            params![entry_id, session_id],
+            entry_from_row,
+        )
+        .optional()?;
+    row.ok_or_else(|| not_found("Entry not found"))
+}
+
+/// Edit an entry's amount, chip count or note. Totals recompute
+/// from the ledger on the next read, so an edit is the whole fix.
+pub async fn update_entry(
+    State(state): State<AppState>,
+    Path((id, entry_id)): Path<(i64, i64)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    ensure_open(&session)?;
+    let entry = ensure_entry(&conn, id, entry_id)?;
+    if entry.voided_at.is_some() {
+        return Err(conflict(
+            "A voided entry cannot be edited; record a new entry instead",
+        ));
+    }
+    let amount = body_i64(&body, "amount_cents", entry.amount_cents)?;
+    check_entry_amount(&entry.kind, amount)?;
+    let chips = body_chips(&body, entry.chips)?;
+    let note = body_str(&body, "note", &entry.note)?;
+    check_len(&note, limits::MAX_NOTES_CHARS, "Note")?;
+    conn.execute(
+        "UPDATE cash_entries SET amount_cents=?1, chips=?2, note=?3 WHERE id=?4",
+        params![amount, chips, note, entry_id],
+    )?;
+    Ok(Json(detail_view(&conn, &session, None)?))
+}
+
+/// Void an entry: it stops counting everywhere, but the row stays
+/// visible (struck through in the UI) as the audit trail.
+pub async fn void_entry(
+    State(state): State<AppState>,
+    Path((id, entry_id)): Path<(i64, i64)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    ensure_open(&session)?;
+    let entry = ensure_entry(&conn, id, entry_id)?;
+    if entry.voided_at.is_some() {
+        return Err(conflict("That entry has already been voided"));
+    }
+    let reason = body_str(&body, "note", "")?;
+    let note = if reason.is_empty() {
+        entry.note.clone()
+    } else if entry.note.is_empty() {
+        format!("[void: {reason}]")
+    } else {
+        format!("{} [void: {reason}]", entry.note)
+    };
+    check_len(&note, limits::MAX_NOTES_CHARS, "Note")?;
+    conn.execute(
+        "UPDATE cash_entries SET voided_at=?1, note=?2 WHERE id=?3",
+        params![db::now_secs(), note, entry_id],
+    )?;
+    Ok(Json(detail_view(&conn, &session, None)?))
+}
+
+/// Close the session. The host may pass the counted value of the
+/// chips still on the table; the balancing discrepancy is
+/// `(out + counted) − in` (a missing count counts as zero chips
+/// left). A nonzero discrepancy needs `confirm: true` — the first
+/// attempt returns 409 with the numbers, like the credit ledger's
+/// warnings — and the count + discrepancy are stored for audit.
+pub async fn close_session(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    if session.status != "open" {
+        return Err(conflict("This cash session is already closed"));
+    }
+    let counted = match body.get("counted_chips_cents") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|c| (0..=limits::MAX_AMOUNT_CENTS).contains(c))
+                .ok_or_else(|| bad("Counted chips value is out of range"))?,
+        ),
+    };
+    let totals = session_totals(&load_entries(&conn, id)?);
+    let discrepancy = cash::discrepancy_cents(&totals, counted.unwrap_or(0));
+    if discrepancy != 0 && body["confirm"].as_bool() != Some(true) {
+        let warning = if counted.is_some() {
+            format!(
+                "The chip count does not balance: {} cents {} (bought in {}, \
+                 cashed out {}, counted {}).",
+                discrepancy.abs(),
+                if discrepancy < 0 { "short" } else { "over" },
+                totals.in_cents,
+                totals.out_cents,
+                counted.unwrap_or(0)
+            )
+        } else {
+            format!(
+                "Money is still on the table or unaccounted for: {} cents \
+                 (bought in {}, cashed out {}). Cash everyone out or enter \
+                 a chip count, or confirm to close anyway.",
+                totals.money_on_table_cents(),
+                totals.in_cents,
+                totals.out_cents
+            )
+        };
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "The session does not balance",
+                "warnings": [warning],
+                "requires_confirmation": true,
+                "discrepancy_cents": discrepancy,
+                "money_on_table_cents": totals.money_on_table_cents(),
+            })),
+        )
+            .into_response());
+    }
+    conn.execute(
+        "UPDATE cash_sessions SET status='closed', closed_at=?1, \
+         counted_chips_cents=?2, close_discrepancy_cents=?3 WHERE id=?4",
+        params![db::now_secs(), counted, discrepancy, id],
+    )?;
+    let session = ensure_session(&conn, id)?;
+    Ok(Json(detail_view(&conn, &session, None)?).into_response())
+}
+
+/// Reopen a closed session to fix the ledger. The stored count and
+/// discrepancy stay as the record of the last close until the next
+/// close overwrites them.
+pub async fn reopen_session(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let conn = state.lock_db();
+    let session = ensure_session(&conn, id)?;
+    if session.status == "open" {
+        return Err(conflict("This cash session is already open"));
+    }
+    conn.execute(
+        "UPDATE cash_sessions SET status='open', closed_at=NULL WHERE id=?1",
+        params![id],
+    )?;
+    let session = ensure_session(&conn, id)?;
+    Ok(Json(detail_view(&conn, &session, None)?))
+}

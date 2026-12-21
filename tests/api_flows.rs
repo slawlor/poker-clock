@@ -1588,6 +1588,330 @@ fn modules_seasons_and_casting_off_independently() {
 }
 
 #[test]
+fn cash_session_lifecycle_waitlist_and_balancing() {
+    // Cash is on by default.
+    let server = Server::start(None);
+    assert_eq!(server.get("/api/features")["cash"], true);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
+    let (ann, ben, cat, dan) = (players[0], players[1], players[2], players[3]);
+
+    let session = server.post(
+        "/api/cash/sessions",
+        json!({
+            "name": "Friday cash", "stakes_label": "1/2 NLHE",
+            "small_blind_cents": 100, "big_blind_cents": 200,
+            "min_buyin_cents": 5000, "max_buyin_cents": 30000, "seats": 2,
+        }),
+    );
+    let sid = session["id"].as_i64().unwrap();
+    assert_eq!(session["status"], "open");
+    assert_eq!(session["totals"]["money_on_table_cents"], 0);
+
+    // Seat two, waitlist the rest in arrival order.
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/seats"),
+        json!({"player_id": ann}),
+    );
+    assert_eq!(d["seats_list"][0]["seat_no"], 1);
+    server.post(
+        &format!("/api/cash/sessions/{sid}/seats"),
+        json!({"player_id": ben, "seat_no": 2}),
+    );
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/seats"),
+        json!({"player_id": cat}),
+    );
+    assert_eq!(d["waitlist"][0]["player_id"], cat);
+    assert_eq!(d["waitlist"][0]["waitlist_pos"], 1);
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/seats"),
+        json!({"player_id": dan}),
+    );
+    assert_eq!(d["waitlist"].as_array().unwrap().len(), 2);
+    assert_eq!(d["waitlist"][1]["waitlist_pos"], 2);
+    // Duplicate active player and taken seat are refused.
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/seats"),
+        Some(json!({"player_id": ann})),
+    );
+    assert_eq!(status, 409);
+    // Waitlisted player cannot buy in yet.
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/entries"),
+        Some(json!({"player_id": cat, "kind": "buyin", "amount_cents": 10000})),
+    );
+    assert_eq!(status, 400);
+
+    // Buy-ins: below the minimum asks for confirmation first.
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/entries"),
+        Some(json!({"player_id": ann, "kind": "buyin", "amount_cents": 2000})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["requires_confirmation"], true);
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ann, "kind": "buyin", "amount_cents": 10000}),
+    );
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ben, "kind": "buyin", "amount_cents": 10000}),
+    );
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ann, "kind": "topup", "amount_cents": 5000}),
+    );
+    assert_eq!(d["totals"]["in_cents"], 25000);
+    assert_eq!(d["totals"]["money_on_table_cents"], 25000);
+
+    // Ben cashes out by chip count; Ann is still in for 15000.
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ben, "kind": "cashout", "amount_cents": 8000, "chips": 80}),
+    );
+    assert_eq!(d["totals"]["out_cents"], 8000);
+    assert_eq!(d["totals"]["money_on_table_cents"], 17000);
+    let ben_row = d["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["player_id"] == ben)
+        .unwrap();
+    assert_eq!(ben_row["net_cents"], -2000);
+
+    // Ben leaves; Cat is admitted from the waitlist head, Dan moves up.
+    let ben_seat = d["seats_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["player_id"] == ben)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (status, d) = server.json(
+        "DELETE",
+        &format!("/api/cash/sessions/{sid}/seats/{ben_seat}"),
+        None,
+    );
+    assert_eq!(status, 200, "{d}");
+    let cat_seat = d["waitlist"][0]["id"].as_i64().unwrap();
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/seats/{cat_seat}/admit"),
+        json!({}),
+    );
+    assert_eq!(d["seats_list"].as_array().unwrap().len(), 2);
+    assert!(d["seats_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["player_id"] == cat && s["seat_no"] == 2));
+    assert_eq!(d["waitlist"][0]["player_id"], dan);
+    assert_eq!(d["waitlist"][0]["waitlist_pos"], 1);
+
+    // Cat buys in; an adjustment corrects Ann's net without
+    // touching the chip balance.
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": cat, "kind": "buyin", "amount_cents": 10000}),
+    );
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ann, "kind": "adjustment", "amount_cents": 500,
+               "note": "host covers the pizza"}),
+    );
+    assert_eq!(d["totals"]["in_cents"], 35000);
+    assert_eq!(d["totals"]["money_on_table_cents"], 27000);
+
+    // Edit + void recompute: fix Cat's buy-in to 9000, void the
+    // adjustment, then try to edit the voided row (refused).
+    let cat_buyin = d["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["player_id"] == cat && e["kind"] == "buyin")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (status, d) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}/entries/{cat_buyin}"),
+        Some(json!({"amount_cents": 9000})),
+    );
+    assert_eq!(status, 200, "{d}");
+    assert_eq!(d["totals"]["in_cents"], 34000);
+    let adj = d["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "adjustment")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/entries/{adj}/void"),
+        json!({"note": "entered twice"}),
+    );
+    assert_eq!(d["totals"]["adjustment_cents"], 0);
+    let (status, _) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}/entries/{adj}"),
+        Some(json!({"amount_cents": 600})),
+    );
+    assert_eq!(status, 409, "voided entries cannot be edited");
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/entries/{adj}/void"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "double void refused");
+
+    // Balancing: 34000 in, 8000 out, so 26000 should be on the
+    // table. A short count flags the discrepancy; closing with it
+    // needs confirmation.
+    let d = server.get(&format!(
+        "/api/cash/sessions/{sid}?counted_chips_cents=25500"
+    ));
+    assert_eq!(d["balancing"]["expected_chips_cents"], 26000);
+    assert_eq!(d["balancing"]["discrepancy_cents"], -500);
+    assert_eq!(d["balancing"]["balanced"], false);
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/close"),
+        Some(json!({"counted_chips_cents": 25500})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["requires_confirmation"], true);
+    assert_eq!(v["discrepancy_cents"], -500);
+    // Everyone cashes out instead: Ann 15000, Cat 11000 (9000 in,
+    // +2000 won; Ben lost 2000, the missing 500 was a miscount
+    // that the cash-outs now absorb... totals must balance).
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ann, "kind": "cashout", "amount_cents": 15000}),
+    );
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": cat, "kind": "cashout", "amount_cents": 11000}),
+    );
+    assert_eq!(d["totals"]["money_on_table_cents"], 0);
+    let ann_row = d["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["player_id"] == ann)
+        .unwrap();
+    assert_eq!(ann_row["net_cents"], 0);
+    let cat_row = d["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["player_id"] == cat)
+        .unwrap();
+    assert_eq!(cat_row["net_cents"], 2000);
+
+    // Balanced close needs no confirmation; closed sessions refuse
+    // entries until reopened.
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/close"),
+        json!({"counted_chips_cents": 0}),
+    );
+    assert_eq!(d["status"], "closed");
+    assert_eq!(d["close_discrepancy_cents"], 0);
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/entries"),
+        Some(json!({"player_id": ann, "kind": "topup", "amount_cents": 1000})),
+    );
+    assert_eq!(status, 409, "closed session refuses entries");
+    // A session with entries cannot be deleted.
+    let (status, _) = server.json("DELETE", &format!("/api/cash/sessions/{sid}"), None);
+    assert_eq!(status, 409);
+    let d = server.post(&format!("/api/cash/sessions/{sid}/reopen"), json!({}));
+    assert_eq!(d["status"], "open");
+    assert!(d["closed_at"].is_null());
+
+    // Transfer: cash travels in all-data exports and dedupes on
+    // re-import.
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(archive["cash"]["sessions"].as_array().unwrap().len(), 1);
+    assert!(archive["cash"]["entries"].as_array().unwrap().len() >= 7);
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive.clone()));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["cash_sessions"]["added"], 1);
+    assert!(report["cash_entries"]["added"].as_u64().unwrap() >= 7);
+    let imported = dest.get("/api/cash/sessions");
+    assert_eq!(imported["sessions"][0]["totals"]["in_cents"], 34000);
+    assert_eq!(imported["sessions"][0]["totals"]["out_cents"], 34000);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["cash_sessions"]["added"], 0, "re-import dedupes");
+    assert_eq!(report["cash_entries"]["added"], 0, "re-import dedupes");
+}
+
+#[test]
+fn cash_module_disabled_404s_and_skips_transfer() {
+    let server = Server::start_args(None, &["--no-cash"]);
+    assert_eq!(server.get("/api/features")["cash"], false);
+    for path in ["/admin/cash", "/api/cash/sessions", "/api/cash/sessions/1"] {
+        let (status, _, _) = server.raw("GET", path, None, "application/json");
+        assert_eq!(status, 404, "GET {path} with cash disabled");
+    }
+    let (status, _) = server.json("POST", "/api/cash/sessions", Some(json!({"name": "Nope"})));
+    assert_eq!(status, 404, "cash mutation with module disabled");
+
+    // Export omits cash; importing a file that carries it skips
+    // the section with a note and imports the rest.
+    let players = server.add_players(&["Ann"]);
+    let _ = players;
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let mut archive: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        archive.get("cash").is_none(),
+        "export omits cash while disabled"
+    );
+    archive["cash"] = json!({
+        "sessions": [{
+            "id": 1, "name": "Imported cash", "stakes_label": "1/2",
+            "seats": 9, "status": "closed", "opened_at": 1700000000,
+            "closed_at": 1700003600
+        }],
+        "seats": [],
+        "entries": [{
+            "id": 1, "session_id": 1,
+            "player_id": archive["players"][0]["id"],
+            "kind": "buyin", "amount_cents": 10000,
+            "created_at": 1700000100
+        }]
+    });
+    let (status, report) = server.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["cash_sessions"]["added"], 0);
+    assert!(
+        report["skipped"]
+            .to_string()
+            .contains("cash module disabled"),
+        "import report names the skipped cash data: {report}"
+    );
+}
+
+#[test]
 fn season_standings_best_n() {
     let server = Server::start(None);
     let season = server.post(

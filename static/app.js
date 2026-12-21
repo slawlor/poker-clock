@@ -125,6 +125,7 @@ const NAV_LINKS = [
   ["/admin/profiles", "Profiles", "tournaments"],
   ["/admin/seasons", "Seasons", "seasons"],
   ["/admin/sounds", "Sounds", "tournaments"],
+  ["/admin/cash", "Cash", "cash"],
   ["/admin/credit", "Credit", "credit"],
   ["/admin/data", "Data", null],
   ["/admin", "Admin", null],
