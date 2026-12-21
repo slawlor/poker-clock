@@ -7,6 +7,7 @@
 //! No config file present means behaviour identical to the flag/env-only
 //! era, including the `./poker-clock.db` default.
 
+use crate::modules::{ModuleOverrides, Modules};
 use serde::Deserialize;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,7 @@ pub struct Settings {
     pub http_admin: bool,
     pub mdns_enabled: bool,
     pub mdns_name: String,
-    pub credit: bool,
+    pub modules: Modules,
     pub log_level: LogLevel,
     pub log_file: Option<PathBuf>,
     pub log_format: LogFormat,
@@ -118,7 +119,7 @@ impl Default for Settings {
             http_admin: false,
             mdns_enabled: true,
             mdns_name: crate::mdns::DEFAULT_NAME.into(),
-            credit: false,
+            modules: Modules::default(),
             log_level: LogLevel::Info,
             log_file: None,
             log_format: LogFormat::Text,
@@ -144,7 +145,7 @@ pub struct Overrides {
     pub http_admin: Option<bool>,
     pub mdns_enabled: Option<bool>,
     pub mdns_name: Option<String>,
-    pub credit: Option<bool>,
+    pub modules: ModuleOverrides,
     pub log_level: Option<LogLevel>,
     pub log_file: Option<PathBuf>,
     pub log_format: Option<LogFormat>,
@@ -195,7 +196,11 @@ pub struct MdnsSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ModulesSection {
+    pub tournaments: Option<bool>,
+    pub cash: Option<bool>,
     pub credit: Option<bool>,
+    pub seasons: Option<bool>,
+    pub casting: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -235,7 +240,11 @@ impl FileConfig {
         push(self.tls.http_admin.is_some(), "http_admin");
         push(self.mdns.enabled.is_some(), "mdns_enabled");
         push(self.mdns.name.is_some(), "mdns_name");
+        push(self.modules.tournaments.is_some(), "tournaments");
+        push(self.modules.cash.is_some(), "cash");
         push(self.modules.credit.is_some(), "credit");
+        push(self.modules.seasons.is_some(), "seasons");
+        push(self.modules.casting.is_some(), "casting");
         push(self.logging.level.is_some(), "log_level");
         push(self.logging.file.is_some(), "log_file");
         push(self.logging.format.is_some(), "log_format");
@@ -260,7 +269,11 @@ fn override_present(overrides: &Overrides, key: &str) -> bool {
         "http_admin" => overrides.http_admin.is_some(),
         "mdns_enabled" => overrides.mdns_enabled.is_some(),
         "mdns_name" => overrides.mdns_name.is_some(),
-        "credit" => overrides.credit.is_some(),
+        "tournaments" => overrides.modules.tournaments.is_some(),
+        "cash" => overrides.modules.cash.is_some(),
+        "credit" => overrides.modules.credit.is_some(),
+        "seasons" => overrides.modules.seasons.is_some(),
+        "casting" => overrides.modules.casting.is_some(),
         "log_level" => overrides.log_level.is_some(),
         "log_file" => overrides.log_file.is_some(),
         "log_format" => overrides.log_format.is_some(),
@@ -493,7 +506,11 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
                             | "tls_key"
                             | "tls_dir"
                             | "log_file"
+                            | "tournaments"
+                            | "cash"
                             | "credit"
+                            | "seasons"
+                            | "casting"
                             | "http_admin"
                     ) && !overridden_key(key)
                 })
@@ -572,8 +589,20 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
                     .map_err(|e| format!("{}: {e}", at("mdns.name")))?;
             }
         }
+        if let Some(v) = file.modules.tournaments {
+            settings.modules.tournaments = v;
+        }
+        if let Some(v) = file.modules.cash {
+            settings.modules.cash = v;
+        }
         if let Some(v) = file.modules.credit {
-            settings.credit = v;
+            settings.modules.credit = v;
+        }
+        if let Some(v) = file.modules.seasons {
+            settings.modules.seasons = v;
+        }
+        if let Some(v) = file.modules.casting {
+            settings.modules.casting = v;
         }
         if let Some(level) = &file.logging.level {
             if !overridden_key("log_level") {
@@ -643,8 +672,20 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
     if let Some(v) = &overrides.mdns_name {
         settings.mdns_name = v.clone();
     }
-    if let Some(v) = overrides.credit {
-        settings.credit = v;
+    if let Some(v) = overrides.modules.tournaments {
+        settings.modules.tournaments = v;
+    }
+    if let Some(v) = overrides.modules.cash {
+        settings.modules.cash = v;
+    }
+    if let Some(v) = overrides.modules.credit {
+        settings.modules.credit = v;
+    }
+    if let Some(v) = overrides.modules.seasons {
+        settings.modules.seasons = v;
+    }
+    if let Some(v) = overrides.modules.casting {
+        settings.modules.casting = v;
     }
     if let Some(v) = overrides.log_level {
         settings.log_level = v;
@@ -688,6 +729,9 @@ pub fn validate(
     let where_ = source
         .map(|p| format!("{}: ", p.display()))
         .unwrap_or_default();
+    // Module dependencies: seasons/casting switched on without
+    // tournaments are served as off; say so at startup.
+    warnings.extend(settings.modules.dependency_warnings());
 
     // An empty PIN from any source (config, env, flag) must never
     // silently mean "no PIN": that is exactly how a templating
@@ -913,7 +957,16 @@ enabled = true            # --mdns / --no-mdns / NO_MDNS
 name = "pokerclock"       # --mdns-name / MDNS_NAME (<name>.local)
 
 [modules]
+# Major features per deployment. Everything is on by default
+# except the host credit ledger. A disabled module's pages and
+# API routes return 404 and its data is omitted from exports;
+# existing data is kept, so re-enabling restores it. Seasons and
+# casting need tournaments.
+tournaments = true        # --tournaments / TOURNAMENTS_ENABLED (clock, profiles)
+cash = true               # --cash / CASH_ENABLED (cash-game sessions)
 credit = false            # --credit / CREDIT_ENABLED (host credit ledger)
+seasons = true            # --seasons / SEASONS_ENABLED (points, standings)
+casting = true            # --casting / CASTING_ENABLED (cast clock to a TV)
 
 [logging]
 level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL)
@@ -987,7 +1040,11 @@ mod tests {
         let loaded = load(ConfigSource::None, &Overrides::default()).unwrap();
         assert_eq!(loaded.settings.port, 3000);
         assert_eq!(loaded.settings.database_path, "./poker-clock.db");
-        assert!(!loaded.settings.credit && !loaded.settings.tls);
+        assert!(!loaded.settings.modules.credit && !loaded.settings.tls);
+        assert!(loaded.settings.modules.tournaments);
+        assert!(loaded.settings.modules.cash);
+        assert!(loaded.settings.modules.seasons);
+        assert!(loaded.settings.modules.casting);
         assert!(loaded.settings.mdns_enabled);
         assert_eq!(loaded.overridden, 0);
     }
@@ -998,13 +1055,48 @@ mod tests {
             temp_config("[server]\nport = 4000\n[tls]\nenabled = true\n[modules]\ncredit = true\n");
         let overrides = Overrides {
             port: Some(5000),
-            credit: Some(false), // --no-credit beats config true
+            modules: ModuleOverrides {
+                credit: Some(false), // --no-credit beats config true
+                ..Default::default()
+            },
             ..Default::default()
         };
         let loaded = load(ConfigSource::Explicit(path), &overrides).unwrap();
         assert_eq!(loaded.settings.port, 5000);
         assert!(loaded.settings.tls);
-        assert!(!loaded.settings.credit);
+        assert!(!loaded.settings.modules.credit);
+        assert_eq!(loaded.overridden, 2);
+    }
+
+    #[test]
+    fn module_resolution_defaults_file_and_overrides() {
+        // Defaults: everything on except credit.
+        let loaded = load(ConfigSource::None, &Overrides::default()).unwrap();
+        assert_eq!(loaded.settings.modules, Modules::default());
+        // TOML [modules] flips individual switches.
+        let (_dir, path) =
+            temp_config("[modules]\ntournaments = false\ncredit = true\ncash = false\n");
+        let loaded = load(ConfigSource::Explicit(path.clone()), &Overrides::default()).unwrap();
+        assert!(!loaded.settings.modules.tournaments);
+        assert!(loaded.settings.modules.credit);
+        assert!(!loaded.settings.modules.cash);
+        assert!(loaded.settings.modules.seasons);
+        // Seasons/casting without tournaments warn (served as off).
+        assert_eq!(loaded.warnings.len(), 2, "{:?}", loaded.warnings);
+        assert!(loaded.warnings.iter().all(|w| w.contains("tournaments")));
+        // Flag/env overrides beat the file, per module.
+        let overrides = Overrides {
+            modules: ModuleOverrides {
+                tournaments: Some(true),
+                credit: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let loaded = load(ConfigSource::Explicit(path), &overrides).unwrap();
+        assert!(loaded.settings.modules.tournaments);
+        assert!(!loaded.settings.modules.credit);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(loaded.overridden, 2);
     }
 

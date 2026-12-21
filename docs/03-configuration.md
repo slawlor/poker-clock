@@ -5,8 +5,8 @@ and it listens on port 3000 with a database next to where you ran
 it (or in the per-user location in `run` mode — see
 [Quick start](02-quick-start.md#where-your-data-lives)). This
 chapter is for when you want to change something: a different
-port, an admin PIN, HTTPS, a log file, the credit module, or
-turning the update check off.
+port, an admin PIN, HTTPS, a log file, which feature modules
+run, or turning the update check off.
 
 Every setting can be given three ways — a command-line flag, an
 environment variable, or a TOML config file — and this chapter
@@ -40,8 +40,10 @@ Two refinements worth knowing:
   not parsed or validated at all. A stale bad value in the file
   will not fail startup while you are overriding it — but it will
   bite again once you stop overriding it, so fix it in the file.
-- The `--no-*` flags (`--no-credit`, `--no-tls`, `--no-mdns`,
-  `--no-http-admin`, `--no-update-check`) override both the config
+- The `--no-*` flags (`--no-tournaments`, `--no-cash`,
+  `--no-credit`, `--no-seasons`, `--no-casting`, `--no-tls`,
+  `--no-mdns`, `--no-http-admin`, `--no-update-check`) override
+  both the config
   file and the corresponding environment variable. They are an
   escape hatch for service units and compose files that set the
   environment variable: adding `--no-credit` to the command line
@@ -106,7 +108,7 @@ together are an error.
 
 When a working-directory config sets security-relevant keys
 (`admin_pin`, `database_path`, `bind`, `tls_cert`, `tls_key`,
-`tls_dir`, `log_file`, `credit`, `http_admin`) that you have not
+`tls_dir`, `log_file`, the module switches, `http_admin`) that you have not
 overridden, startup prints a loud warning naming them. The
 warning goes to stderr unconditionally, so log filtering cannot
 hide it.
@@ -205,7 +207,16 @@ enabled = true            # --mdns / --no-mdns / NO_MDNS
 name = "pokerclock"       # --mdns-name / MDNS_NAME (<name>.local)
 
 [modules]
+# Major features per deployment. Everything is on by default
+# except the host credit ledger. A disabled module's pages and
+# API routes return 404 and its data is omitted from exports;
+# existing data is kept, so re-enabling restores it. Seasons and
+# casting need tournaments.
+tournaments = true        # --tournaments / TOURNAMENTS_ENABLED (clock, profiles)
+cash = true               # --cash / CASH_ENABLED (cash-game sessions)
 credit = false            # --credit / CREDIT_ENABLED (host credit ledger)
+seasons = true            # --seasons / SEASONS_ENABLED (points, standings)
+casting = true            # --casting / CASTING_ENABLED (cast clock to a TV)
 
 [logging]
 level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL)
@@ -339,16 +350,46 @@ decided the setting, in which case it is not consulted).
 
 ### `[modules]`
 
+Major features are modules you can switch per deployment.
+**Everything is enabled by default except the host credit
+ledger**, which most deployments never need. Players/roster,
+auth, help, data transfer and the club logo are core, not
+modules.
+
 | Key | Flag | Environment | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `credit` | `--credit` / `--no-credit` | `CREDIT_ENABLED` | `false` | Enable the optional host credit ledger (player bank: deposits, borrowing, repayments, statements). |
+| `tournaments` | `--tournaments` / `--no-tournaments` | `TOURNAMENTS_ENABLED` | `true` | Tournament clock, profiles/templates, structure planner, seating, custom-sounds admin. Turn it off for a cash-only deployment. |
+| `cash` | `--cash` / `--no-cash` | `CASH_ENABLED` | `true` | Cash-game sessions: seats, waitlist, buy-ins, top-ups, cash-outs. |
+| `credit` | `--credit` / `--no-credit` | `CREDIT_ENABLED` | `false` | Host credit ledger (player bank: deposits, borrowing, repayments, statements). See [Credit ledger](08-credit-ledger.md). |
+| `seasons` | `--seasons` / `--no-seasons` | `SEASONS_ENABLED` | `true` | Seasons: points formulas and standings. Needs `tournaments`. |
+| `casting` | `--casting` / `--no-casting` | `CASTING_ENABLED` | `true` | Casting the clock to a TV. Needs `tournaments`. |
 
-The credit module is off by default and most deployments never
-need it. With it off, credit routes return 404, the admin UI
-shows no credit surfaces, exports omit credit data, and a fresh
-database does not even create the credit tables. Existing credit
-data is left untouched, so turning it back on restores it. See
-[Credit ledger](08-credit-ledger.md).
+Gating is uniform. A disabled module's pages and API routes
+return **404** (before the PIN check, so they look like routes
+that do not exist), its navigation links and admin cards are
+hidden, exports omit its data, and imports skip its sections
+with a note in the import report — re-enable the module and
+import again to pick them up. Existing data is never deleted:
+turning a module back on restores it. The add-on modules
+(credit, cash) also create their database tables only while
+enabled, so a fresh database with credit off has no credit
+tables at all.
+
+Dependencies: `seasons` and `casting` need `tournaments`
+(standings derive from tournament results; casting sends the
+clock page). Switching either on while tournaments are off
+prints a startup warning and serves it as off. `cash` and
+`credit` stand alone.
+
+```toml
+# A cash-only deployment: no clock, no seasons, no casting.
+[modules]
+tournaments = false
+```
+
+The startup banner and `poker-clock config check` print the
+resolved module switches, and `GET /api/features` reports them
+(seasons/casting as their effective state).
 
 ### `[logging]`
 

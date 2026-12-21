@@ -67,6 +67,10 @@ impl Server {
             "MDNS_NAME",
             "NO_MDNS",
             "CREDIT_ENABLED",
+            "TOURNAMENTS_ENABLED",
+            "CASH_ENABLED",
+            "SEASONS_ENABLED",
+            "CASTING_ENABLED",
             "POKER_CLOCK_CONFIG",
             "MDNS_ENABLED",
             "LOG_LEVEL",
@@ -1415,6 +1419,172 @@ fn credit_module_disabled_by_default() {
     assert_eq!(status, 200);
     let after: Value = serde_json::from_slice(&body).unwrap();
     assert!(after.get("credit").is_none());
+}
+
+#[test]
+fn modules_default_all_on_except_credit() {
+    let server = Server::start(None);
+    let features = server.get("/api/features");
+    assert_eq!(features["tournaments"], true);
+    assert_eq!(features["cash"], true);
+    assert_eq!(features["credit"], false);
+    assert_eq!(features["seasons"], true);
+    assert_eq!(features["casting"], true);
+    for path in [
+        "/admin/tournaments",
+        "/admin/profiles",
+        "/admin/seasons",
+        "/api/tournaments",
+        "/api/profiles",
+        "/api/seasons",
+    ] {
+        let (status, _, _) = server.raw("GET", path, None, "application/json");
+        assert_eq!(status, 200, "GET {path} by default");
+    }
+}
+
+#[test]
+fn modules_tournaments_off_gates_dependents_and_transfer() {
+    // A file with a tournament + season, from a default install.
+    let source = Server::start(None);
+    let players = source.add_players(&["Ann", "Ben"]);
+    let season = source.post("/api/seasons", json!({ "name": "Winter" }));
+    let season_id = season["season"]["id"].as_i64().unwrap();
+    let tid = source.start_tournament("NLHE $100 Bounty", &players, Some(season_id));
+    let _ = tid;
+    let (status, _, body) = source.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(archive["tournaments"].as_array().unwrap().len(), 1);
+    assert_eq!(archive["seasons"].as_array().unwrap().len(), 1);
+
+    // Cash-only deployment: tournaments off takes seasons and
+    // casting with it; cash and core stay up.
+    let server = Server::start_args(None, &["--no-tournaments"]);
+    let features = server.get("/api/features");
+    assert_eq!(features["tournaments"], false);
+    assert_eq!(features["seasons"], false, "seasons needs tournaments");
+    assert_eq!(features["casting"], false, "casting needs tournaments");
+    assert_eq!(features["cash"], true, "cash stands alone");
+    assert_eq!(features["credit"], false);
+    for path in [
+        "/admin/tournaments",
+        "/admin/tournaments/1",
+        "/admin/profiles",
+        "/admin/profiles/new",
+        "/admin/seasons",
+        "/admin/sounds",
+        "/clock/1",
+        "/seasons/1",
+        "/tournaments/1/structure",
+        "/api/tournaments",
+        "/api/tournaments/1/state",
+        "/api/profiles",
+        "/api/seasons",
+        "/api/seasons/1/standings",
+        "/api/sounds",
+    ] {
+        let (status, _, _) = server.raw("GET", path, None, "application/json");
+        assert_eq!(status, 404, "GET {path} with tournaments off");
+    }
+    let (status, _) = server.json("POST", "/api/tournaments", Some(json!({"profile_id": 1})));
+    assert_eq!(status, 404, "tournament mutation with module off");
+    for path in [
+        "/",
+        "/admin",
+        "/admin/players",
+        "/admin/data",
+        "/api/players",
+        "/api/dashboard",
+        "/api/features",
+        "/help",
+    ] {
+        let (status, _, _) = server.raw("GET", path, None, "text/html");
+        assert_eq!(status, 200, "GET {path} is core");
+    }
+    // Dashboard carries no tournament furniture.
+    let dash = server.get("/api/dashboard");
+    assert!(dash["live"].as_array().unwrap().is_empty());
+    assert!(dash["profiles"].as_array().unwrap().is_empty());
+    assert!(dash["season"].is_null());
+
+    // Import: players land, tournament/season/template sections
+    // are skipped with notes.
+    let (status, report) = server.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["tournaments"]["added"], 0);
+    assert_eq!(report["seasons"]["added"], 0);
+    let skipped = report["skipped"].to_string();
+    assert!(
+        skipped.contains("Tournaments (tournaments module disabled"),
+        "{report}"
+    );
+    assert!(
+        skipped.contains("Seasons (seasons module disabled"),
+        "{report}"
+    );
+    assert_eq!(
+        server.get("/api/players")["players"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Export omits the disabled sections; a module-only scope is
+    // an error, not an empty file.
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert!(archive["tournaments"].as_array().unwrap().is_empty());
+    assert!(archive["profiles"].as_array().unwrap().is_empty());
+    assert!(archive["seasons"].as_array().unwrap().is_empty());
+    assert_eq!(archive["players"].as_array().unwrap().len(), 2);
+    let (status, _) = server.json("GET", "/api/data/export?scope=tournaments", None);
+    assert_eq!(status, 400, "tournaments-only export with module off");
+}
+
+#[test]
+fn modules_seasons_and_casting_off_independently() {
+    let server = Server::start_args(None, &["--no-seasons", "--no-casting", "--no-cash"]);
+    let features = server.get("/api/features");
+    assert_eq!(features["tournaments"], true);
+    assert_eq!(features["seasons"], false);
+    assert_eq!(features["casting"], false);
+    assert_eq!(features["cash"], false);
+    for path in ["/admin/seasons", "/seasons/1", "/api/seasons"] {
+        let (status, _, _) = server.raw("GET", path, None, "application/json");
+        assert_eq!(status, 404, "GET {path} with seasons off");
+    }
+    for path in ["/admin/tournaments", "/api/tournaments", "/api/profiles"] {
+        let (status, _, _) = server.raw("GET", path, None, "application/json");
+        assert_eq!(status, 200, "GET {path} with only seasons off");
+    }
+    // Season links are stripped from tournament exports while the
+    // seasons module is off, so the file never dangles.
+    let players = server.add_players(&["Ann", "Ben"]);
+    let _ = players;
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert!(archive["seasons"].as_array().unwrap().is_empty());
+    let (status, _) = server.json("GET", "/api/data/export?scope=seasons", None);
+    assert_eq!(status, 400, "seasons-only export with module off");
 }
 
 #[test]

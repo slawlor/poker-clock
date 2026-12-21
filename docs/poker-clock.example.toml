@@ -24,7 +24,16 @@ enabled = true            # --mdns / --no-mdns / NO_MDNS
 name = "pokerclock"       # --mdns-name / MDNS_NAME (<name>.local)
 
 [modules]
+# Major features per deployment. Everything is on by default
+# except the host credit ledger. A disabled module's pages and
+# API routes return 404 and its data is omitted from exports;
+# existing data is kept, so re-enabling restores it. Seasons and
+# casting need tournaments.
+tournaments = true        # --tournaments / TOURNAMENTS_ENABLED (clock, profiles)
+cash = true               # --cash / CASH_ENABLED (cash-game sessions)
 credit = false            # --credit / CREDIT_ENABLED (host credit ledger)
+seasons = true            # --seasons / SEASONS_ENABLED (points, standings)
+casting = true            # --casting / CASTING_ENABLED (cast clock to a TV)
 
 [logging]
 level = "info"            # error|warn|info|debug|trace (--log-level / LOG_LEVEL)

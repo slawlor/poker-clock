@@ -73,23 +73,23 @@
     </div>
   </section>
 
-  <section class="card">
+  <section class="card" id="quick-card">
     <h2 style="margin-top:0">Quick start</h2>
     <div id="quick" class="muted">Loading…</div>
   </section>
 
   <div class="grid">
-    <section class="card">
+    <section class="card" id="upcoming-card">
       <h2 style="margin-top:0">Upcoming</h2>
       <div id="upcoming" class="muted">Loading…</div>
     </section>
-    <section class="card">
+    <section class="card" id="standings-card">
       <h2 style="margin-top:0" id="standings-title">Season standings</h2>
       <div id="standings" class="muted">Loading…</div>
     </section>
   </div>
 
-  <section class="card">
+  <section class="card" id="recent-card">
     <h2 style="margin-top:0">Recent results</h2>
     <div id="recent" class="muted">Loading…</div>
   </section>
@@ -116,6 +116,16 @@
 <script src="/static/app.js"></script>
 <script>
 document.getElementById("nav").innerHTML = nav("Dashboard");
+// Module-gated cards: a cash-only deployment gets no tournament
+// furniture (the dashboard API already returns empty sections).
+loadFeatures().then(d => {
+  if (!d.tournaments) {
+    for (const id of ["live", "quick-card", "upcoming-card", "recent-card"]) {
+      document.getElementById(id).style.display = "none";
+    }
+  }
+  if (!d.seasons) document.getElementById("standings-card").style.display = "none";
+});
 let dashboardSeasonId = null;
 
 // Install suggestion: only when the browser offers a prompt (Android /

@@ -243,9 +243,26 @@ pub fn config_check(loaded: &Loaded) -> anyhow::Result<()> {
             "off"
         }
     );
-    if settings.credit {
-        println!("note: host credit module is enabled");
-    }
+    println!(
+        "modules: tournaments={} cash={} credit={} seasons={} casting={}",
+        if settings.modules.tournaments {
+            "on"
+        } else {
+            "off"
+        },
+        if settings.modules.cash { "on" } else { "off" },
+        if settings.modules.credit { "on" } else { "off" },
+        if settings.modules.seasons_effective() {
+            "on"
+        } else {
+            "off"
+        },
+        if settings.modules.casting_effective() {
+            "on"
+        } else {
+            "off"
+        }
+    );
     if loaded.errors.is_empty() {
         println!("ok");
         Ok(())

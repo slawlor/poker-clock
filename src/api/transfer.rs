@@ -150,7 +150,7 @@ pub struct Selection {
 
 #[cfg(test)]
 fn archive(conn: &Connection, selection: Selection) -> Result<Archive, ApiError> {
-    Ok(archive_snapshot(conn, selection, false)?.into_archive())
+    Ok(archive_snapshot(conn, selection, crate::modules::Modules::default())?.into_archive())
 }
 
 /// Snapshot rows under the caller's lock/connection; the logo and
@@ -188,7 +188,7 @@ impl Snapshot {
 fn archive_snapshot(
     conn: &Connection,
     selection: Selection,
-    credit_enabled: bool,
+    modules: crate::modules::Modules,
 ) -> Result<Snapshot, ApiError> {
     let mut data = Archive {
         format: FORMAT.into(),
@@ -213,16 +213,35 @@ fn archive_snapshot(
     {
         return Err(bad("Choose an export scope"));
     }
+    // A scope that is entirely a disabled module's data is an
+    // error, not an empty file; "all" simply omits disabled
+    // modules' sections (see below).
+    if matches!(scope, "profiles" | "tournaments" | "season") && !modules.tournaments {
+        return Err(bad(
+            "The tournaments module is disabled; enable it (--tournaments) to export this",
+        ));
+    }
+    if matches!(scope, "seasons" | "season") && !modules.seasons_effective() {
+        return Err(bad(
+            "The seasons module is disabled; enable it (--seasons, with tournaments) to export this",
+        ));
+    }
     let mut players = HashSet::new();
     let mut profiles = HashSet::new();
     let mut seasons = HashSet::new();
-    if matches!(scope, "all" | "tournaments" | "season") {
+    if modules.tournaments && matches!(scope, "all" | "tournaments" | "season") {
         for tournament in db::list_tournaments(conn).map_err(internal)? {
             let tid = tournament.id;
             if (scope == "season" && tournament.season_id != id)
                 || (scope == "tournaments" && !selected(tid))
             {
                 continue;
+            }
+            let mut tournament = tournament;
+            if !modules.seasons_effective() {
+                // Seasons omitted from the file; the link must not
+                // dangle into a section that is not travelling.
+                tournament.season_id = None;
             }
             let event = Event {
                 levels: db::tournament_levels(conn, tid).map_err(internal)?,
@@ -248,7 +267,7 @@ fn archive_snapshot(
             })
             .collect();
     }
-    if matches!(scope, "all" | "profiles") || !profiles.is_empty() {
+    if modules.tournaments && (matches!(scope, "all" | "profiles") || !profiles.is_empty()) {
         data.profiles = db::list_profiles(conn)
             .map_err(internal)?
             .into_iter()
@@ -257,7 +276,9 @@ fn archive_snapshot(
             })
             .collect();
     }
-    if matches!(scope, "all" | "seasons" | "season") || !seasons.is_empty() {
+    if modules.seasons_effective()
+        && (matches!(scope, "all" | "seasons" | "season") || !seasons.is_empty())
+    {
         data.seasons = db::list_seasons(conn)
             .map_err(internal)?
             .into_iter()
@@ -295,7 +316,7 @@ fn archive_snapshot(
                 .flat_map(|e| e.tournament.settings.options.sounds.assigned_ids()),
         )
         .collect();
-    let sounds = if scope == "all" || !referenced.is_empty() {
+    let sounds = if modules.tournaments && (scope == "all" || !referenced.is_empty()) {
         super::sounds::list_sounds(conn)
             .map_err(internal)?
             .into_iter()
@@ -304,7 +325,7 @@ fn archive_snapshot(
     } else {
         Vec::new()
     };
-    if credit_enabled && matches!(scope, "all" | "players") {
+    if modules.credit && matches!(scope, "all" | "players") {
         let exported_tournaments: HashSet<i64> =
             data.tournaments.iter().map(|e| e.tournament.id).collect();
         let mut accounts = Vec::new();
@@ -374,18 +395,18 @@ pub async fn export(
     // the clock engine and every other request — is never held for
     // the duration of a large export.
     let job_state = state.clone();
-    let credit_enabled = state.credit_enabled;
+    let modules = state.modules;
     let data = tokio::task::spawn_blocking(move || -> Result<Archive, ApiError> {
         let snapshot = match &job_state.db_path {
             Some(path) => {
                 let conn = second_connection(path)?;
                 conn.execute_batch("BEGIN")
                     .map_err(|e| internal(e.into()))?;
-                let snapshot = archive_snapshot(&conn, selection, credit_enabled);
+                let snapshot = archive_snapshot(&conn, selection, modules);
                 let _ = conn.execute_batch("ROLLBACK");
                 snapshot?
             }
-            None => archive_snapshot(&job_state.lock_db(), selection, credit_enabled)?,
+            None => archive_snapshot(&job_state.lock_db(), selection, modules)?,
         };
         Ok(snapshot.into_archive())
     })
@@ -698,7 +719,10 @@ struct DecodedSound {
 /// This is the feeder fix for C4/C11: imported rows must satisfy the
 /// same invariants the live code maintains, or state the rest of the
 /// code assumes impossible gets in.
-fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, ApiError> {
+fn validate_archive(
+    data: &Archive,
+    modules: crate::modules::Modules,
+) -> Result<Validated, ApiError> {
     if data.format != FORMAT || data.version != VERSION {
         return Err(bad(
             "Unsupported file. Choose a Poker Clock version 1 export.",
@@ -775,10 +799,12 @@ fn validate_archive(data: &Archive, credit_enabled: bool) -> Result<Validated, A
         }
     }
     // Credit data in the file is only validated (and later
-    // applied) when the optional module is enabled; while
-    // disabled it is skipped wholesale, so a file from a
-    // credit-enabled install still imports cleanly here.
-    if credit_enabled {
+    // applied) when the credit module is enabled; while disabled
+    // it is skipped wholesale, so a file from a credit-enabled
+    // install still imports cleanly here. Tournaments/seasons
+    // sections are always validated for file integrity, then
+    // skipped at merge time while their module is off.
+    if modules.credit {
         if let Some(credit) = &data.credit {
             credit.settings.validate().map_err(bad)?;
             if credit.accounts.len() > limits::MAX_IMPORT_PLAYERS
@@ -1384,7 +1410,16 @@ fn import_data_with_credit(
     apply: bool,
     credit_enabled: bool,
 ) -> Result<Report, ApiError> {
-    import_data_options(conn, data, apply, credit_enabled, false)
+    import_data_options(
+        conn,
+        data,
+        apply,
+        crate::modules::Modules {
+            credit: credit_enabled,
+            ..Default::default()
+        },
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -1392,10 +1427,10 @@ fn import_data_options(
     conn: &Connection,
     data: Archive,
     apply: bool,
-    credit_enabled: bool,
+    modules: crate::modules::Modules,
     changed_as_copy: bool,
 ) -> Result<Report, ApiError> {
-    let validated = validate_archive(&data, credit_enabled)?;
+    let validated = validate_archive(&data, modules)?;
     import_validated(
         conn,
         data,
@@ -1405,7 +1440,7 @@ fn import_data_options(
             ..Default::default()
         },
         validated,
-        credit_enabled,
+        modules,
         &std::sync::atomic::AtomicBool::new(false),
     )
 }
@@ -1885,7 +1920,7 @@ fn import_validated(
     mut data: Archive,
     mode: &ImportMode,
     validated: Validated,
-    credit_enabled: bool,
+    modules: crate::modules::Modules,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Report, ApiError> {
     let Validated {
@@ -1894,7 +1929,8 @@ fn import_validated(
         legacy_bounties,
     } = validated;
     let apply = mode.apply;
-    if apply && !legacy_bounties.is_empty() && !mode.preserve_legacy_bounties {
+    if apply && modules.tournaments && !legacy_bounties.is_empty() && !mode.preserve_legacy_bounties
+    {
         return Err(conflict(
             "Preview and confirm the historical unawarded fixed bounties before importing",
         ));
@@ -1907,17 +1943,26 @@ fn import_validated(
     };
     // Sounds first: profile/tournament assignments are remapped to
     // local IDs before those records merge (content matching and
-    // the save-path existence check both see local IDs).
-    let sound_ids = merge_sounds(&tx, &sounds, &mut report.sounds)?;
-    for profile in &mut data.profiles {
-        if !profile.settings.options.sounds.remap(&sound_ids) {
-            return Err(bad("Unresolved sound reference in file"));
+    // the save-path existence check both see local IDs). Sounds
+    // gate with tournaments; with that module off the library in
+    // the file is skipped like the tournaments themselves.
+    if modules.tournaments {
+        let sound_ids = merge_sounds(&tx, &sounds, &mut report.sounds)?;
+        for profile in &mut data.profiles {
+            if !profile.settings.options.sounds.remap(&sound_ids) {
+                return Err(bad("Unresolved sound reference in file"));
+            }
         }
-    }
-    for event in &mut data.tournaments {
-        if !event.tournament.settings.options.sounds.remap(&sound_ids) {
-            return Err(bad("Unresolved sound reference in file"));
+        for event in &mut data.tournaments {
+            if !event.tournament.settings.options.sounds.remap(&sound_ids) {
+                return Err(bad("Unresolved sound reference in file"));
+            }
         }
+    } else if !sounds.is_empty() {
+        report.skipped.push(
+            "Custom sounds (tournaments module disabled; enable it and import again to include them)"
+                .into(),
+        );
     }
     let players = merge(
         &data.players,
@@ -1932,29 +1977,70 @@ fn import_validated(
             Ok(tx.last_insert_rowid())
         },
     )?;
-    let profiles = merge(
-        &data.profiles,
-        db::list_profiles(&tx).map_err(internal)?,
-        &mut report.profiles,
-        |p| save_profile(&tx, None, &json!(p)),
-    )?;
-    let seasons = merge(
-        &data.seasons,
-        db::list_seasons(&tx).map_err(internal)?,
-        &mut report.seasons,
-        |s| write_season(&tx, None, &json!(s)),
-    )?;
-    let tournaments = merge_tournaments(
-        &tx,
-        &mut data,
-        mode,
-        &players,
-        &profiles,
-        &seasons,
-        &mut report,
-    )?;
+    // Disabled modules' sections are skipped with a note; the
+    // rest of the file still lands (the credit behaviour,
+    // generalized). Re-enabling the module and importing again
+    // picks the skipped sections up.
+    let profiles = if modules.tournaments {
+        merge(
+            &data.profiles,
+            db::list_profiles(&tx).map_err(internal)?,
+            &mut report.profiles,
+            |p| save_profile(&tx, None, &json!(p)),
+        )?
+    } else {
+        if !data.profiles.is_empty() {
+            report.skipped.push(
+                "Tournament templates (tournaments module disabled; enable it and import again to include them)"
+                    .into(),
+            );
+        }
+        IdMap::new()
+    };
+    let seasons = if modules.seasons_effective() {
+        merge(
+            &data.seasons,
+            db::list_seasons(&tx).map_err(internal)?,
+            &mut report.seasons,
+            |s| write_season(&tx, None, &json!(s)),
+        )?
+    } else {
+        if !data.seasons.is_empty() {
+            report.skipped.push(
+                "Seasons (seasons module disabled; enable it and import again to include them)"
+                    .into(),
+            );
+        }
+        IdMap::new()
+    };
+    if !modules.seasons_effective() {
+        // Tournaments still import; their season link does not
+        // dangle into a skipped section.
+        for event in &mut data.tournaments {
+            event.tournament.season_id = None;
+        }
+    }
+    let tournaments = if modules.tournaments {
+        merge_tournaments(
+            &tx,
+            &mut data,
+            mode,
+            &players,
+            &profiles,
+            &seasons,
+            &mut report,
+        )?
+    } else {
+        if !data.tournaments.is_empty() {
+            report.skipped.push(
+                "Tournaments (tournaments module disabled; enable it and import again to include them)"
+                    .into(),
+            );
+        }
+        IdMap::new()
+    };
     if let Some(credit) = &data.credit {
-        if credit_enabled {
+        if modules.credit {
             merge_credit_settings(
                 &tx,
                 credit,
@@ -2055,19 +2141,18 @@ pub async fn import(
     let job_state = state.clone();
     let apply = mode.apply;
 
-    let credit_enabled = state.credit_enabled;
+    let modules = state.modules;
     let report = tokio::task::spawn_blocking(move || -> Result<Report, ApiError> {
         let data: Archive = serde_json::from_slice(&body)
             .map_err(|e| bad(format!("Invalid Poker Clock file: {e}")))?;
-        let validated = validate_archive(&data, credit_enabled)?;
+        let validated = validate_archive(&data, modules)?;
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(conflict(
                 "import was cancelled before it was applied; nothing was imported",
             ));
         }
-        let merge = |conn: &Connection| {
-            import_validated(conn, data, &mode, validated, credit_enabled, &cancelled)
-        };
+        let merge =
+            |conn: &Connection| import_validated(conn, data, &mode, validated, modules, &cancelled);
         if apply {
             return match &job_state.db_path {
                 Some(path) => merge(&second_connection(path)?),
@@ -3072,8 +3157,17 @@ mod tests {
         // Apply as copy: both versions exist, identity fields kept
         // so a later re-import of the changed file matches the copy
         // instead of duplicating it.
-        let copied =
-            import_data_options(&dest.lock_db(), read(&changed_bytes), true, true, true).unwrap();
+        let copied = import_data_options(
+            &dest.lock_db(),
+            read(&changed_bytes),
+            true,
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
         assert_eq!(copied.tournaments.added, 1);
         assert_eq!(copied.conflicts, vec!["Weekly".to_string()]);
         {
@@ -3096,7 +3190,17 @@ mod tests {
         // attaches to the copy, not the pre-existing tournament.
         let dest2 = app();
         import_data(&dest2.lock_db(), read(&bytes), true).unwrap();
-        import_data_options(&dest2.lock_db(), read(&changed_bytes), true, true, true).unwrap();
+        import_data_options(
+            &dest2.lock_db(),
+            read(&changed_bytes),
+            true,
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
         let db = dest2.lock_db();
         let copy_id = db::list_tournaments(&db)
             .unwrap()

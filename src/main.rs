@@ -12,6 +12,7 @@ mod help;
 mod limits;
 mod logging;
 mod mdns;
+mod modules;
 mod money;
 mod ops;
 mod pages;
@@ -350,6 +351,34 @@ struct ServeArgs {
           value_parser = clap::builder::BoolishValueParser::new())]
     no_mdns: Option<bool>,
 
+    /// Enable the tournaments module: clock, profiles/templates,
+    /// structure planner, seating (the default). Disable it for a
+    /// cash-only deployment: tournament pages and routes return
+    /// 404, the UI hides them, exports omit tournament data, and
+    /// seasons/casting turn off with it. Existing data is kept.
+    #[arg(long, env = "TOURNAMENTS_ENABLED", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    tournaments: Option<bool>,
+
+    /// Disable the tournaments module (overrides config/env).
+    #[arg(long = "no-tournaments")]
+    no_tournaments: bool,
+
+    /// Enable the cash-game module: cash sessions with seats,
+    /// waitlist, buy-ins, top-ups and cash-outs (the default).
+    /// When off, cash routes return 404, the admin UI hides cash
+    /// entirely, and exports omit cash data (existing cash tables
+    /// and data are left untouched, so re-enabling restores them).
+    #[arg(long, env = "CASH_ENABLED", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    cash: Option<bool>,
+
+    /// Disable the cash-game module (overrides config/env).
+    #[arg(long = "no-cash")]
+    no_cash: bool,
+
     /// Enable the optional host credit ledger module (player bank:
     /// deposits, borrowing, repayments, statements). Off by
     /// default; most deployments never need it. When off, credit
@@ -364,6 +393,31 @@ struct ServeArgs {
     /// Disable the host credit ledger module (overrides config/env).
     #[arg(long = "no-credit")]
     no_credit: bool,
+
+    /// Enable the seasons module: points formulas and standings
+    /// (the default). Needs the tournaments module; with
+    /// tournaments off, seasons are off too. When off, season
+    /// pages and routes return 404 and exports omit seasons.
+    #[arg(long, env = "SEASONS_ENABLED", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    seasons: Option<bool>,
+
+    /// Disable the seasons module (overrides config/env).
+    #[arg(long = "no-seasons")]
+    no_seasons: bool,
+
+    /// Enable the casting module: send the clock to a TV (the
+    /// default). Needs the tournaments module; with tournaments
+    /// off, casting is off too.
+    #[arg(long, env = "CASTING_ENABLED", num_args = 0..=1,
+          default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    casting: Option<bool>,
+
+    /// Disable the casting module (overrides config/env).
+    #[arg(long = "no-casting")]
+    no_casting: bool,
 
     /// Log level: error, warn, info, debug or trace. Logs go to
     /// stderr (plus the log file, if set); CLI output stays stdout.
@@ -435,10 +489,28 @@ impl ServeArgs {
                     .map(|no_mdns| !no_mdns)
             },
             mdns_name: self.mdns_name.clone(),
-            credit: if self.no_credit {
-                Some(false)
-            } else {
-                self.credit
+            modules: modules::ModuleOverrides {
+                tournaments: if self.no_tournaments {
+                    Some(false)
+                } else {
+                    self.tournaments
+                },
+                cash: if self.no_cash { Some(false) } else { self.cash },
+                credit: if self.no_credit {
+                    Some(false)
+                } else {
+                    self.credit
+                },
+                seasons: if self.no_seasons {
+                    Some(false)
+                } else {
+                    self.seasons
+                },
+                casting: if self.no_casting {
+                    Some(false)
+                } else {
+                    self.casting
+                },
             },
             log_level: self.log_level,
             log_file: self.log_file.clone(),
@@ -473,6 +545,14 @@ impl ServeArgs {
 
 /// Boolean spellings accepted for env vars clap does not fold
 /// (currently NO_MDNS), matching clap's BoolishValueParser.
+fn on_off(enabled: bool) -> &'static str {
+    if enabled {
+        "on"
+    } else {
+        "off"
+    }
+}
+
 fn parse_boolish(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "1" | "y" | "t" => Some(true),
@@ -1072,7 +1152,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     };
     // Setup done: parallel ephemeral instances may now serve.
     drop(_tls_setup_lock);
-    let conn = db::open_with_credit(db_path, settings.credit)?;
+    let conn = db::open_with_modules(db_path, settings.modules)?;
 
     // Admin sessions (tower-sessions) in the same SQLite file, so
     // logins survive restarts. Ephemeral mode gets its own in-memory
@@ -1116,7 +1196,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         })
         .auth(std::sync::Arc::new(admin_auth))
         .maybe_tls(tls_setup.as_ref().map(|setup| setup.info.clone()))
-        .credit_enabled(settings.credit)
+        .modules(settings.modules)
         .update_check(settings.update_check)
         .build();
     {
@@ -1198,7 +1278,13 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/api/branding/logo", get(api::branding::serve_logo))
         // Custom event sounds: clock screens are public, so serving
         // is too; listing/uploading/deleting is admin-only below.
-        .route("/api/sounds/{id}", get(api::sounds::serve));
+        .route("/api/sounds/{id}", get(api::sounds::serve))
+        // Module guard: a disabled module's public pages/routes
+        // (clock, standings, read-only API) are plain 404s too.
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            api::require_modules_enabled,
+        ));
 
     // Login/logout: public routes, but the POSTs are CSRF-guarded
     // like every other mutation.
@@ -1224,11 +1310,11 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             app_state.clone(),
             auth::require_admin_page,
         ))
-        // Optional-module guard runs first: with credit disabled the
-        // credit page is a plain 404, signed in or not.
+        // Module guard runs first: a disabled module's admin page
+        // is a plain 404, signed in or not.
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
-            api::credit::require_enabled,
+            api::require_modules_enabled,
         ));
 
     // Protected API: mutations, check-in desk, data transfer.
@@ -1346,11 +1432,11 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         // CSRF: cross-origin mutations are refused before auth, so a
         // hostile page cannot ride the admin's cookie (see auth.rs).
         .route_layer(axum::middleware::from_fn(auth::csrf_guard))
-        // Optional-module guard runs first: with credit disabled
-        // every credit route is a plain 404, signed in or not.
+        // Module guard runs first: a disabled module's API routes
+        // are plain 404s, signed in or not.
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
-            api::credit::require_enabled,
+            api::require_modules_enabled,
         ));
 
     let app = public
@@ -1369,9 +1455,14 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         let port = addr.port();
         println!("poker-clock listening on https://{addr}  (db: {db_path})");
         print_config_banner(&loaded);
-        if settings.credit {
-            tracing::info!("  host credit module: enabled (--credit)");
-        }
+        tracing::info!(
+            "  modules: tournaments={} cash={} credit={} seasons={} casting={}",
+            on_off(settings.modules.tournaments),
+            on_off(settings.modules.cash),
+            on_off(settings.modules.credit),
+            on_off(settings.modules.seasons_effective()),
+            on_off(settings.modules.casting_effective())
+        );
         for ip in tls::lan_ips() {
             tracing::info!("  phones (installable app): https://{ip}:{port}/");
             if settings.http_port != 0 {
@@ -1511,9 +1602,14 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         let port = addr.port();
         println!("poker-clock listening on http://{addr}  (db: {db_path})");
         print_config_banner(&loaded);
-        if settings.credit {
-            tracing::info!("  host credit module: enabled (--credit)");
-        }
+        tracing::info!(
+            "  modules: tournaments={} cash={} credit={} seasons={} casting={}",
+            on_off(settings.modules.tournaments),
+            on_off(settings.modules.cash),
+            on_off(settings.modules.credit),
+            on_off(settings.modules.seasons_effective()),
+            on_off(settings.modules.casting_effective())
+        );
         tracing::info!("  clock display:  http://<this-machine>:{port}/clock/<tournament-id>");
         tracing::info!("  admin:          http://<this-machine>:{port}/admin");
         run_banner(&run, "http", port);
@@ -1563,6 +1659,8 @@ mod tests {
             &["--admin-pin", "9999", "backup"],
             &["--port", "31997", "healthcheck"],
             &["--credit=true", "version"],
+            &["--no-tournaments", "version"],
+            &["--cash=false", "serve"],
         ] {
             let err = parse(args).err().expect("misplaced flags must error");
             assert_eq!(err.exit_code(), 2, "{args:?}");

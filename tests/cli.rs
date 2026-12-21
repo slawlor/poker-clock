@@ -40,6 +40,22 @@ fn help_describes_storage_and_hides_pin() {
     assert!(help.contains("--database-path") && help.contains("--ephemeral"));
     assert!(help.contains("--mdns-name") && help.contains("--no-mdns"));
     assert!(help.contains("--credit") && help.contains("CREDIT_ENABLED"));
+    for flag in [
+        "--tournaments",
+        "--no-tournaments",
+        "--cash",
+        "--no-cash",
+        "--seasons",
+        "--no-seasons",
+        "--casting",
+        "--no-casting",
+        "TOURNAMENTS_ENABLED",
+        "CASH_ENABLED",
+        "SEASONS_ENABLED",
+        "CASTING_ENABLED",
+    ] {
+        assert!(help.contains(flag), "help missing {flag}");
+    }
     assert!(help.contains("ADMIN_PIN") && !help.contains("private-test-pin"));
 }
 
@@ -878,6 +894,10 @@ fn no_flags_override_env_and_empty_pin_is_an_error() {
         ("HTTP_ADMIN", "--no-http-admin"),
         ("UPDATE_CHECK", "--no-update-check"),
         ("CREDIT_ENABLED", "--no-credit"),
+        ("TOURNAMENTS_ENABLED", "--no-tournaments"),
+        ("CASH_ENABLED", "--no-cash"),
+        ("SEASONS_ENABLED", "--no-seasons"),
+        ("CASTING_ENABLED", "--no-casting"),
         ("TLS", "--no-tls"),
         ("MDNS_ENABLED", "--no-mdns"),
     ] {
