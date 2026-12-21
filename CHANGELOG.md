@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## v0.7.0 — 2026-12-20
+
+- **Mobile controls.** The bust-out dialog stays above the clock controls
+  and Undo. The player list scrolls independently to keep Cancel visible.
+- **Credit statements.** Copy works over LAN HTTP and offers a manual
+  fallback. Email opens a draft for players with an address. Borrowing
+  no longer requires tracking cash buy-ins. Older exports still import.
+- **LAN discovery and TLS.** Bonjour advertises addresses that match the
+  listener. macOS also registers the name for local lookups. Updated
+  rcgen to 0.14.12. Existing valid certificates are reused.
+- **Tournament accounting.** Quick Undo targets the selected knockout.
+  Re-entry preserves earlier bounty awards. Import previews flag credit
+  policy changes and historical unawarded bounties for confirmation.
 
 - **Built-in searchable help.** The manual is now embedded in the
   binary and served at `/help` (Help link in the navigation and on
@@ -117,9 +129,8 @@
   API (documented exactly in the README), cached in the database,
   silent offline, prereleases only offered to prerelease builds,
   never downloads anything; opt out with `[updates] check = false`,
-  `--no-update-check`, or `UPDATE_CHECK=false`. Ready-to-publish
-  Homebrew formula, winget manifests (pointing at the MSI) and
-  Scoop manifest under `packaging/`, parse-checked in CI, with
+  `--no-update-check`, or `UPDATE_CHECK=false`. CI generates and validates
+  Homebrew, WinGet and Scoop manifests from the archive checksums, with
   the one-time tap/bucket/submission steps in
   `packaging/README.md`. Installers stay unsigned with documented
   SmartScreen/Gatekeeper click-through.
@@ -192,7 +203,7 @@
   withdrawals, borrowing, repayments, interest and adjustments, with
   void-by-offsetting-entry corrections and optional backdating /
   tournament links. Configurable policy: host name, currency symbol,
-  statement length, cash buy-ins before credit (warning), same-night
+  statement length, same-night
   repayment reminder, grace period (21 days by default) with overdue
   flags and FIFO debt ageing, optional annual interest (off by
   default; previewed, then posted explicitly, never double-charged),

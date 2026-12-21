@@ -15,10 +15,9 @@ first game night. If you want it to start at boot or login, see
 
 Download from
 [GitHub Releases](https://github.com/slawlor/poker-clock/releases).
-**Version 0.6.0** ships portable archives and checksums only.
-Use an archive or build from source for that version. The installer,
-GHCR and Sigstore instructions below apply to later releases that
-include those assets.
+The v0.7.0 release workflow builds native installers, portable archives
+and a multi-architecture Docker image. It signs the archive and installer
+checksums with Sigstore.
 
 | Choice | Best for | What you get |
 | --- | --- | --- |
@@ -51,7 +50,7 @@ artifact first, then extract the platform archive inside it.
 
 Every installer is built and install-tested in CI on each pull
 request. Replace `<version>` below with the release version you
-downloaded (for example `0.6.0`).
+downloaded (for example `0.7.0`).
 
 | Platform | File |
 | --- | --- |

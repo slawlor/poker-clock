@@ -1,0 +1,13 @@
+PackageIdentifier: SeanLawlor.PokerClock
+PackageVersion: 0.7.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: poker-clock.exe
+    PortableCommandAlias: poker-clock
+Installers:
+  - Architecture: x64
+    InstallerUrl: "https://github.com/slawlor/poker-clock/releases/download/v0.7.0/poker-clock-windows-x86_64.zip"
+    InstallerSha256: "@SHA256@"
+ManifestType: installer
+ManifestVersion: 1.6.0

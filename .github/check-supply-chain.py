@@ -16,9 +16,10 @@ even with no commits) and by the distribution job. Fails when:
 * ci.yml regresses on the pinned-tool rules: unpinned cargo-audit,
   a floating fedora tag, or a checkout that persists credentials.
 
-Package manifests must include complete SHA-256 digests.
+With --checksums, render manifests using the build digests and validate the output.
 """
 
+import argparse
 import datetime
 import json
 import pathlib
@@ -97,36 +98,70 @@ if persisted_off < checkouts:
 # --- Manifest versions match Cargo.toml -----------------------------
 cargo_version = re.search(r'^version = "([^"]+)"', read("Cargo.toml"), re.M).group(1)
 
-homebrew = read("packaging/homebrew/poker-clock.rb")
+if lockfile_version("poker-clock") != cargo_version:
+    errors.append("Cargo.lock version mismatch")
+if f"image: ghcr.io/slawlor/poker-clock:{cargo_version}\n" not in read("docker-compose.yml"):
+    errors.append("Compose image version mismatch")
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--checksums", type=pathlib.Path, help="render manifests using SHA256SUMS")
+args = parser.parse_args()
+digests = {}
+if args.checksums:
+    for line in args.checksums.read_text().splitlines():
+        digest, name = line.split()
+        name = name.lstrip("*")
+        if name in digests or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            sys.exit(f"Duplicate or invalid digest for {name}")
+        digests[name] = digest.lower()
+
+# A tag rebuilds archives, so PR build hashes cannot be reused for release.
+# Pair each template slot with the archive named in its download URL.
+outputs = {}
+
+
+def manifest(path, slots=0):
+    text = read("packaging/" + path + ".in")
+    names = re.findall(r'/releases/download/v(?:#\{version\}|' + re.escape(cargo_version)
+                       + r')/(poker-clock-[\w-]+\.(?:tar\.gz|zip))"', text)
+    if len(set(names)) != slots or len(names) != slots or text.count("@SHA256@") != slots:
+        sys.exit(f"{path}: expected {slots} versioned archive URLs and checksum slots")
+    if args.checksums:
+        for name in names:
+            if name not in digests:
+                sys.exit(f"{path}: missing checksum for {name}")
+            text = text.replace("@SHA256@", digests[name], 1)
+        outputs[path] = text
+    return text
+
+
+homebrew = manifest("homebrew/poker-clock.rb", 4)
 match = re.search(r'^\s*version "([^"]+)"', homebrew, re.M)
 if not match or match.group(1) != cargo_version:
     errors.append(f"homebrew formula version != Cargo.toml {cargo_version}")
 
-scoop = json.loads(read("packaging/scoop/poker-clock.json"))
+scoop = json.loads(manifest("scoop/poker-clock.json", 1))
 if scoop.get("version") != cargo_version:
     errors.append(f"scoop manifest version != Cargo.toml {cargo_version}")
 
-winget_dir = ROOT / "packaging/winget/manifests/s/SeanLawlor/PokerClock" / cargo_version
-if not winget_dir.is_dir():
-    errors.append(f"winget manifest directory for {cargo_version} is missing")
-else:
-    for manifest in sorted(winget_dir.glob("*.yaml")):
-        match = re.search(r"^PackageVersion:\s*(\S+)", manifest.read_text(), re.M)
-        if not match or match.group(1) != cargo_version:
-            errors.append(f"{manifest.name}: PackageVersion != {cargo_version}")
+winget = f"winget/manifests/s/SeanLawlor/PokerClock/{cargo_version}/SeanLawlor.PokerClock"
+installer = manifest(winget + ".installer.yaml", 1)
+for text in (installer, manifest(winget + ".yaml"), manifest(winget + ".locale.en-US.yaml")):
+    if f"PackageVersion: {cargo_version}\n" not in text:
+        errors.append(f"WinGet version != Cargo.toml {cargo_version}")
 
 # Keep all three builds on the same Rust compiler.
 rust = re.search(r'^rust-version = "([^"]+)"', read("Cargo.toml"), re.M).group(1)
 if f"RUST_TOOLCHAIN: '{rust}'" not in ci or f"FROM rust:{rust}-bookworm@sha256:" not in read("Dockerfile"):
     errors.append("Rust version mismatch across Cargo.toml, CI and Dockerfile")
 
-if len(re.findall(r'sha256 "[0-9a-f]{64}"', homebrew)) != 4:
-    errors.append("Homebrew needs all four archive digests")
-if not re.fullmatch(r"[0-9a-f]{64}", scoop["architecture"]["64bit"]["hash"]):
-    errors.append("Scoop needs a Windows archive digest")
-installer = winget_dir / "SeanLawlor.PokerClock.installer.yaml"
-if not installer.exists() or not re.search(r"InstallerSha256: [0-9a-fA-F]{64}$", installer.read_text(), re.M):
-    errors.append("WinGet needs a Windows package digest")
+if args.checksums:
+    if len(re.findall(r'sha256 "[0-9a-f]{64}"', homebrew)) != 4:
+        errors.append("Homebrew needs all four archive digests")
+    if not re.fullmatch(r"[0-9a-f]{64}", scoop["architecture"]["64bit"]["hash"]):
+        errors.append("Scoop needs a Windows archive digest")
+    if not re.search(r'InstallerSha256: "[0-9a-fA-F]{64}"$', installer, re.M):
+        errors.append("WinGet needs a Windows package digest")
 
 for warning in warnings:
     print(f"::warning::{warning}")
@@ -134,5 +169,9 @@ for error in errors:
     print(f"::error::{error}")
 if errors:
     sys.exit(1)
+for path, text in outputs.items():
+    destination = ROOT / "target" / "distribution" / path
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(text)
 print(f"supply-chain checks ok (Cargo version {cargo_version}, "
       f"ignored advisories: {', '.join(ignored) or 'none'})")

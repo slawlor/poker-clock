@@ -342,7 +342,7 @@ poker-clock --version
 poker-clock -V
 ```
 
-Prints the version, e.g. `poker-clock 0.6.0`, and exits.
+Prints the version, e.g. `poker-clock 0.7.0`, and exits.
 
 ## `generate` (hidden)
 

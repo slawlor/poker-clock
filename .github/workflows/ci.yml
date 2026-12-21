@@ -340,6 +340,7 @@ jobs:
     # their versions match Cargo.toml. Read-only: this job runs on
     # PRs, so it holds no signing identity (see signing-dry-run).
     name: distribution manifests
+    needs: binaries
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -349,16 +350,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Manifest versions match Cargo.toml, pins in date
-        run: python3 .github/check-supply-chain.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: checksums-*
+          path: fragments
+      - name: Render and validate manifests with this run's archive checksums
+        run: |
+          cat fragments/*/SHA256SUMS-*.txt > SHA256SUMS
+          python3 .github/check-supply-chain.py --checksums SHA256SUMS
       - name: Homebrew formula parses
-        run: ruby -c packaging/homebrew/poker-clock.rb
-      - name: winget manifests parse as YAML
+        run: ruby -c target/distribution/homebrew/poker-clock.rb
+      - name: WinGet manifests parse as YAML
         run: |
           ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f); puts "ok #{f}" }' \
-            packaging/winget/manifests/s/SeanLawlor/PokerClock/*/*.yaml
+            target/distribution/winget/manifests/s/SeanLawlor/PokerClock/*/*.yaml
       - name: Scoop manifest parses as JSON
-        run: python3 -m json.tool packaging/scoop/poker-clock.json > /dev/null
+        run: python3 -m json.tool target/distribution/scoop/poker-clock.json > /dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distribution-manifests
+          path: target/distribution/
+          if-no-files-found: error
 
   signing-dry-run:
     # The cosign keyless signing used on release tags, dry-run
