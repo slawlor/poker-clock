@@ -1747,15 +1747,21 @@ pub async fn get_seats(State(state): State<AppState>, Path(id): Path<i64>) -> Ap
 }
 
 pub async fn delete_tournament(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.lock_db();
+    let mut conn = state.lock_db();
     let t = db::get_tournament(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("tournament not found"))?;
     if t.status == "running" || t.status == "paused" {
         return Err(conflict("cannot delete a live tournament; cancel it first"));
     }
-    conn.execute("DELETE FROM tournaments WHERE id = ?1", params![id])
+    // Its settle checklists (tournament-only and combined, both
+    // keyed by the tournament) go with it; no orphaned
+    // settlement rows pointing at a gone source.
+    let tx = conn.transaction()?;
+    settle::delete_checklists_for_tournament(&tx, id)?;
+    tx.execute("DELETE FROM tournaments WHERE id = ?1", params![id])
         .map_err(|e| internal(e.into()))?;
+    tx.commit()?;
     drop(conn);
     state.broadcast_gone(id);
     Ok(Json(json!({"ok": true})))

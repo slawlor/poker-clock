@@ -431,11 +431,15 @@ reconcile.
 Once a tournament is finalized, the control room gains a
 **Settle up** panel: who pays whom so everyone ends square,
 from each player's net (`payout + bounties − everything paid
-in`). **Fewest transfers** pairs the biggest losers with the
-biggest winners; **Host is the bank** settles every player with
-the host alone. **Save paid checklist** persists the transfers
-to tick off as money moves, and regenerating a changed
-checklist asks before clearing paid marks.
+in`). **Fewest transfers** finds the shortest list that
+settles the night; **Host is the bank** settles every player
+with the host alone. **Save paid checklist** persists the
+transfers to tick off as money moves. There is one active
+checklist per night: saving a different mode/host/absorb
+setting — or the combined mixed-night checklist — replaces
+the old one, asking first whenever paid or credit-recorded
+marks would be replaced, and identical transfers keep their
+marks.
 
 The promo and house-fee slices (and surrendered bounties set to
 **Removed**) leave the pool by design, so tournament nets usually

@@ -713,6 +713,18 @@ pub async fn update_session(
     let conn = state.lock_db();
     let current = ensure_session(&conn, id)?;
     let row = session_fields(&conn, &body, &current)?;
+    // Same rule as the mixed link endpoint: a session linked to
+    // one tournament cannot be moved straight to another, so a
+    // combined checklist never silently changes which night it
+    // settles. Unlink first (tournament_id: null), then link.
+    if let (Some(existing), Some(new)) = (current.tournament_id, row.tournament_id) {
+        if existing != new {
+            return Err(conflict(
+                "That cash session is already linked to another tournament; \
+                 unlink it there first",
+            ));
+        }
+    }
     if current.status != "open"
         && (row.stakes_label != current.stakes_label
             || row.small_blind_cents != current.small_blind_cents
@@ -778,6 +790,9 @@ pub async fn delete_session(State(state): State<AppState>, Path(id): Path<i64>) 
         ));
     }
     let tx = conn.transaction()?;
+    // The session's own settle checklist goes with it; no
+    // orphaned settlement rows pointing at a gone source.
+    super::settle::delete_checklists_for_cash_session(&tx, id)?;
     tx.execute("DELETE FROM cash_seats WHERE session_id=?1", params![id])?;
     tx.execute("DELETE FROM cash_sessions WHERE id=?1", params![id])?;
     tx.commit()?;
@@ -1187,7 +1202,7 @@ pub async fn close_session(
             format!(
                 "The chip count does not balance: {} cents {} (bought in {}, \
                  cashed out {}, counted {}).",
-                discrepancy.abs(),
+                discrepancy.unsigned_abs(),
                 if discrepancy < 0 { "short" } else { "over" },
                 totals.in_cents,
                 totals.out_cents,

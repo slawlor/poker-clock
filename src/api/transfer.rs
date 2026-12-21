@@ -39,12 +39,17 @@ struct Archive {
     /// older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cash: Option<CashExport>,
-    /// Settle-up checklists whose source (cash session or
-    /// tournament) and players all travel in this file. Each row
-    /// gates with its source module on import, like the sections
-    /// above. Absent in older files.
+    /// Settle-up checklist transfers whose source (cash session,
+    /// tournament, or mixed night) and players all travel in
+    /// this file. Each row gates with its source module on
+    /// import, like the sections above. Absent in older files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     settlements: Vec<SettlementExport>,
+    /// Settle-up checklist headers (generation markers, so an
+    /// empty checklist travels too). Absent in older files;
+    /// headers are then backfilled from the transfer rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settlement_checklists: Vec<ChecklistExport>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,6 +57,11 @@ struct Archive {
 struct SettlementExport {
     id: i64,
     source_kind: String,
+    /// Cash session for `cash`; tournament for `tournament`
+    /// and `mixed` (combined settle-up aggregates every linked
+    /// session under the tournament). Older files keyed `mixed`
+    /// rows by cash session and have no `tournament_id`; import
+    /// resolves those through the session's link in the file.
     source_id: i64,
     #[serde(default = "default_settlement_mode")]
     mode: String,
@@ -66,7 +76,31 @@ struct SettlementExport {
     paid_at: Option<i64>,
     #[serde(default)]
     credit_recorded_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tournament_id: Option<i64>,
+    /// Credit-ledger pair from record-credit, remapped on
+    /// import when the credit section travels with the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credit_repayment_txn_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credit_withdrawal_txn_id: Option<i64>,
     created_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChecklistExport {
+    source_kind: String,
+    source_id: i64,
+    #[serde(default = "default_settlement_mode")]
+    mode: String,
+    #[serde(default)]
+    host_player_id: Option<i64>,
+    #[serde(default)]
+    absorb_residual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tournament_id: Option<i64>,
+    generated_at: i64,
 }
 
 fn default_settlement_mode() -> String {
@@ -322,6 +356,7 @@ fn archive_snapshot(
         credit: None,
         cash: None,
         settlements: vec![],
+        settlement_checklists: vec![],
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -548,7 +583,10 @@ fn archive_snapshot(
     // Settle-up checklists travel when their source and every
     // referenced player are in the file, and only for source
     // modules that are enabled (a disabled module's data is
-    // omitted, like its section above).
+    // omitted, like its section above). A mixed checklist is
+    // keyed by its tournament and aggregates every linked
+    // session, so it travels only when the tournament and at
+    // least one of its linked sessions are both in the file.
     if modules.cash || modules.tournaments {
         let exported_players: HashSet<i64> = data.players.iter().map(|p| p.id).collect();
         let exported_tournaments: HashSet<i64> =
@@ -558,22 +596,33 @@ fn archive_snapshot(
             .as_ref()
             .map(|cash| cash.sessions.iter().map(|s| s.id).collect())
             .unwrap_or_default();
+        let mixed_tournaments: HashSet<i64> = data
+            .cash
+            .as_ref()
+            .map(|cash| {
+                cash.sessions
+                    .iter()
+                    .filter_map(|s| s.tournament_id)
+                    .filter(|tid| exported_tournaments.contains(tid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let source_travels = |kind: &str, source_id: i64, tournament_id: Option<i64>| match kind {
+            "cash" => modules.cash && exported_sessions.contains(&source_id),
+            "tournament" => modules.tournaments && exported_tournaments.contains(&source_id),
+            // Unattributed legacy rows (tournament_id 0/NULL, or
+            // not matching the source) never travel.
+            "mixed" => {
+                modules.mixed_effective()
+                    && tournament_id == Some(source_id)
+                    && mixed_tournaments.contains(&source_id)
+            }
+            _ => false,
+        };
         data.settlements = super::settle::load_all_settlements(conn)?
             .into_iter()
             .filter(|row| {
-                let source_travels = match row.source_kind.as_str() {
-                    "cash" => modules.cash && exported_sessions.contains(&row.source_id),
-                    "tournament" => {
-                        modules.tournaments && exported_tournaments.contains(&row.source_id)
-                    }
-                    // Mixed checklists are keyed by cash session
-                    // and need both modules, like the routes.
-                    "mixed" => {
-                        modules.mixed_effective() && exported_sessions.contains(&row.source_id)
-                    }
-                    _ => false,
-                };
-                source_travels
+                source_travels(&row.source_kind, row.source_id, row.tournament_id)
                     && exported_players.contains(&row.from_player_id)
                     && exported_players.contains(&row.to_player_id)
                     && row
@@ -592,7 +641,28 @@ fn archive_snapshot(
                 amount_cents: row.amount_cents,
                 paid_at: row.paid_at,
                 credit_recorded_at: row.credit_recorded_at,
+                tournament_id: row.tournament_id,
+                credit_repayment_txn_id: row.credit_repayment_txn_id,
+                credit_withdrawal_txn_id: row.credit_withdrawal_txn_id,
                 created_at: row.created_at,
+            })
+            .collect();
+        data.settlement_checklists = super::settle::load_all_checklists(conn)?
+            .into_iter()
+            .filter(|header| {
+                source_travels(&header.source_kind, header.source_id, header.tournament_id)
+                    && header
+                        .host_player_id
+                        .is_none_or(|host| exported_players.contains(&host))
+            })
+            .map(|header| ChecklistExport {
+                source_kind: header.source_kind,
+                source_id: header.source_id,
+                mode: header.mode,
+                host_player_id: header.host_player_id,
+                absorb_residual: header.absorb_residual,
+                tournament_id: header.tournament_id,
+                generated_at: header.generated_at,
             })
             .collect();
     }
@@ -1259,7 +1329,9 @@ fn validate_archive(
     // and credit sections: a row whose source module is disabled
     // is skipped wholesale at merge time, so it is not validated
     // here either. References must resolve inside the file.
-    if data.settlements.len() > limits::MAX_SETTLEMENTS {
+    if data.settlements.len() > limits::MAX_SETTLEMENTS
+        || data.settlement_checklists.len() > limits::MAX_SETTLEMENTS
+    {
         return Err(bad("The file contains too many settlement records"));
     }
     {
@@ -1268,6 +1340,15 @@ fn validate_archive(
             .as_ref()
             .map(|cash| cash.sessions.iter().map(|s| s.id).collect())
             .unwrap_or_default();
+        // A mixed row in the current format is keyed by its
+        // tournament (tournament_id == source_id, resolving to
+        // a tournament in the file); an older file keyed it by
+        // cash session with no tournament_id, resolving to a
+        // session in the file.
+        let mixed_resolves = |source_id: i64, tournament_id: Option<i64>| match tournament_id {
+            Some(tid) => tid == source_id && tournament_ids.contains(&source_id),
+            None => cash_session_ids.contains(&source_id),
+        };
         let mut settlement_ids = HashSet::new();
         for row in &data.settlements {
             let source_enabled = match row.source_kind.as_str() {
@@ -1285,8 +1366,14 @@ fn validate_archive(
                 continue;
             }
             let source_resolves = match row.source_kind.as_str() {
-                "cash" | "mixed" => cash_session_ids.contains(&row.source_id),
+                "cash" => cash_session_ids.contains(&row.source_id),
+                "mixed" => mixed_resolves(row.source_id, row.tournament_id),
                 _ => tournament_ids.contains(&row.source_id),
+            };
+            let credit_pair_ok = match (row.credit_repayment_txn_id, row.credit_withdrawal_txn_id) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a > 0 && b > 0 && a != b && row.credit_recorded_at.is_some(),
+                _ => false,
             };
             if row.id <= 0
                 || !settlement_ids.insert(row.id)
@@ -1294,6 +1381,8 @@ fn validate_archive(
                 || (row.mode == "host_bank" && row.host_player_id.is_none())
                 || (row.absorb_residual && row.host_player_id.is_none())
                 || !source_resolves
+                || (row.source_kind != "mixed" && row.tournament_id.is_some())
+                || !credit_pair_ok
                 || !player_ids.contains(&row.from_player_id)
                 || !player_ids.contains(&row.to_player_id)
                 || row.from_player_id == row.to_player_id
@@ -1308,6 +1397,46 @@ fn validate_archive(
                     .is_some_and(|t| !limits::timestamp_ok(t))
             {
                 return Err(bad("Invalid settlement in file"));
+            }
+        }
+        let mut checklist_identities = HashSet::new();
+        for header in &data.settlement_checklists {
+            let source_enabled = match header.source_kind.as_str() {
+                "cash" => modules.cash,
+                "tournament" => modules.tournaments,
+                "mixed" => modules.mixed_effective(),
+                _ => false,
+            };
+            if !source_enabled {
+                if !matches!(header.source_kind.as_str(), "cash" | "tournament" | "mixed") {
+                    return Err(bad("Invalid settlement checklist in file"));
+                }
+                continue;
+            }
+            let source_resolves = match header.source_kind.as_str() {
+                "cash" => cash_session_ids.contains(&header.source_id),
+                "mixed" => mixed_resolves(header.source_id, header.tournament_id),
+                _ => tournament_ids.contains(&header.source_id),
+            };
+            let identity = (
+                header.source_kind.clone(),
+                header.source_id,
+                header.mode.clone(),
+                header.host_player_id,
+                header.absorb_residual,
+            );
+            if !matches!(header.mode.as_str(), "minimised" | "host_bank")
+                || (header.mode == "host_bank" && header.host_player_id.is_none())
+                || (header.absorb_residual && header.host_player_id.is_none())
+                || !source_resolves
+                || (header.source_kind != "mixed" && header.tournament_id.is_some())
+                || !checklist_identities.insert(identity)
+                || header
+                    .host_player_id
+                    .is_some_and(|host| !player_ids.contains(&host))
+                || !limits::timestamp_ok(header.generated_at)
+            {
+                return Err(bad("Invalid settlement checklist in file"));
             }
         }
     }
@@ -2223,7 +2352,7 @@ fn merge_transactions(
     players: &IdMap,
     tournament_ids: &IdMap,
     report: &mut Report,
-) -> Result<(), ApiError> {
+) -> Result<IdMap, ApiError> {
     // Dedupe by content, consuming each local match once, so
     // re-importing the same file never doubles the ledger.
     let local = super::credit::load_all_txns(tx)?;
@@ -2333,7 +2462,7 @@ fn merge_transactions(
             params![target, id],
         )?;
     }
-    Ok(())
+    Ok(txn_ids)
 }
 
 /// Merge cash sessions/seats/entries by content, consuming each
@@ -2641,17 +2770,30 @@ fn merge_cash(
 /// match once (the cash-seat pattern), so re-importing the same
 /// file never doubles a checklist or its paid marks. Rows whose
 /// source module is disabled are skipped with a note; the rest
-/// still land.
+/// still land. Mixed rows resolve to the tournament (current
+/// files key them by tournament; older files keyed them by
+/// cash session, resolved through the session's link in the
+/// file). Checklist headers merge alongside, and are backfilled
+/// for rows from files that predate them.
+#[allow(clippy::too_many_arguments)]
 fn merge_settlements(
     tx: &Connection,
     settlements: &[SettlementExport],
+    checklists: &[ChecklistExport],
     players: &IdMap,
     tournaments: &IdMap,
     cash_sessions: &IdMap,
+    credit_txns: &IdMap,
+    session_tournaments: &HashMap<i64, Option<i64>>,
     modules: crate::modules::Modules,
     report: &mut Report,
 ) -> Result<(), ApiError> {
     use std::collections::VecDeque;
+    // Content key excludes the credit transaction ids: they are
+    // local identities that only remap when the credit section
+    // travels, and including them would duplicate a row on an
+    // import where credit was skipped. A matched row missing
+    // its pair is repaired from the file instead (below).
     let key = |row: &super::settle::SettlementRow| {
         json!([
             row.source_kind,
@@ -2664,43 +2806,95 @@ fn merge_settlements(
             row.amount_cents,
             row.paid_at,
             row.credit_recorded_at,
+            row.tournament_id,
             row.created_at,
         ])
         .to_string()
     };
-    // The table exists while either source module is enabled
+    // Resolve a file source to (enabled, local source id,
+    // local tournament identity for mixed rows).
+    let resolve = |kind: &str, source_id: i64, tournament_id: Option<i64>| -> (bool, Option<i64>) {
+        match kind {
+            "cash" => (modules.cash, cash_sessions.get(&source_id).copied()),
+            "mixed" => {
+                let local = match tournament_id {
+                    // Current format: keyed by tournament.
+                    Some(_) => tournaments.get(&source_id).copied(),
+                    // Older format: keyed by cash session; the
+                    // tournament follows from its link in the
+                    // file. Unlinked in the file = unattributed,
+                    // cannot attach.
+                    None => session_tournaments
+                        .get(&source_id)
+                        .copied()
+                        .flatten()
+                        .and_then(|tid| tournaments.get(&tid).copied()),
+                };
+                (modules.mixed_effective(), local)
+            }
+            _ => (modules.tournaments, tournaments.get(&source_id).copied()),
+        }
+    };
+    // Sessions a mixed header aggregated, as now linked
+    // locally; used for overlap recognition after unlink.
+    let linked_session_ids = |tournament_id: i64| -> Vec<i64> {
+        let mut stmt =
+            match tx.prepare("SELECT id FROM cash_sessions WHERE tournament_id=?1 ORDER BY id") {
+                Ok(stmt) => stmt,
+                Err(_) => return Vec::new(),
+            };
+        stmt.query_map(params![tournament_id], |r| r.get::<_, i64>(0))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    };
+    let ensure_header = |kind: &str,
+                         source_id: i64,
+                         mode: &str,
+                         host_player_id: Option<i64>,
+                         absorb_residual: bool,
+                         generated_at: i64|
+     -> Result<(), ApiError> {
+        super::settle::insert_checklist_row(
+            tx,
+            &super::settle::ChecklistRow {
+                id: 0,
+                source_kind: kind.to_string(),
+                source_id,
+                mode: mode.to_string(),
+                host_player_id,
+                absorb_residual,
+                tournament_id: (kind == "mixed").then_some(source_id),
+                cash_session_ids: if kind == "mixed" {
+                    linked_session_ids(source_id)
+                } else {
+                    Vec::new()
+                },
+                generated_at,
+            },
+        )?;
+        Ok(())
+    };
+    // The tables exist while either source module is enabled
     // (see db::migrate); with both off every row skips below and
-    // the table is never touched.
-    let mut local: std::collections::HashMap<String, VecDeque<i64>> =
-        std::collections::HashMap::new();
+    // the tables are never touched.
+    let mut local: HashMap<String, VecDeque<super::settle::SettlementRow>> = HashMap::new();
     if modules.cash || modules.tournaments {
         for row in super::settle::load_all_settlements(tx)? {
-            local.entry(key(&row)).or_default().push_back(row.id);
+            local.entry(key(&row)).or_default().push_back(row);
         }
     }
     let mut skipped_cash = false;
     let mut skipped_tournament = false;
     let mut skipped_mixed = false;
+    let mut note_skip = |kind: &str| match kind {
+        "cash" => skipped_cash = true,
+        "mixed" => skipped_mixed = true,
+        _ => skipped_tournament = true,
+    };
     for row in settlements {
-        let (enabled, source_id) = match row.source_kind.as_str() {
-            "cash" => (modules.cash, cash_sessions.get(&row.source_id).copied()),
-            // Mixed rows key on the cash session, like cash rows,
-            // but need both modules enabled.
-            "mixed" => (
-                modules.mixed_effective(),
-                cash_sessions.get(&row.source_id).copied(),
-            ),
-            _ => (
-                modules.tournaments,
-                tournaments.get(&row.source_id).copied(),
-            ),
-        };
+        let (enabled, source_id) = resolve(&row.source_kind, row.source_id, row.tournament_id);
         if !enabled {
-            match row.source_kind.as_str() {
-                "cash" => skipped_cash = true,
-                "mixed" => skipped_mixed = true,
-                _ => skipped_tournament = true,
-            }
+            note_skip(&row.source_kind);
             continue;
         }
         let Some(source_id) = source_id else {
@@ -2727,18 +2921,79 @@ fn merge_settlements(
             amount_cents: row.amount_cents,
             paid_at: row.paid_at,
             credit_recorded_at: row.credit_recorded_at,
+            tournament_id: (row.source_kind == "mixed").then_some(source_id),
+            // Remapped only when the credit section travelled
+            // and landed; otherwise the pair stays unidentified
+            // and checklist replacement warns specifically.
+            credit_repayment_txn_id: row
+                .credit_repayment_txn_id
+                .and_then(|id| credit_txns.get(&id).copied()),
+            credit_withdrawal_txn_id: row
+                .credit_withdrawal_txn_id
+                .and_then(|id| credit_txns.get(&id).copied()),
             created_at: row.created_at,
         };
-        if local
+        ensure_header(
+            &local_row.source_kind,
+            local_row.source_id,
+            &local_row.mode,
+            local_row.host_player_id,
+            local_row.absorb_residual,
+            local_row.created_at,
+        )?;
+        if let Some(existing) = local
             .get_mut(&key(&local_row))
             .and_then(VecDeque::pop_front)
-            .is_some()
         {
+            // Repair a matched row that never learned its
+            // credit-ledger pair (e.g. first imported without
+            // the credit section).
+            if existing.credit_repayment_txn_id.is_none()
+                && local_row.credit_repayment_txn_id.is_some()
+            {
+                tx.execute(
+                    "UPDATE settlements SET credit_repayment_txn_id=?1, \
+                     credit_withdrawal_txn_id=?2 WHERE id=?3",
+                    params![
+                        local_row.credit_repayment_txn_id,
+                        local_row.credit_withdrawal_txn_id,
+                        existing.id
+                    ],
+                )?;
+            }
             report.settlements.matched += 1;
             continue;
         }
         super::settle::insert_settlement_row(tx, &local_row)?;
         report.settlements.added += 1;
+    }
+    // Headers travel in their own right so an empty checklist
+    // (everyone square) survives the round trip.
+    for header in checklists {
+        let (enabled, source_id) =
+            resolve(&header.source_kind, header.source_id, header.tournament_id);
+        if !enabled {
+            note_skip(&header.source_kind);
+            continue;
+        }
+        let Some(source_id) = source_id else {
+            report.skipped.push(format!(
+                "Settle-up checklist for {} {} (its source was not imported)",
+                header.source_kind, header.source_id
+            ));
+            continue;
+        };
+        ensure_header(
+            &header.source_kind,
+            source_id,
+            &header.mode,
+            header
+                .host_player_id
+                .map(|host| mapped(players, host))
+                .transpose()?,
+            header.absorb_residual,
+            header.generated_at,
+        )?;
     }
     if skipped_cash {
         report.skipped.push(
@@ -2888,6 +3143,7 @@ fn import_validated(
         }
         IdMap::new()
     };
+    let mut credit_txns = IdMap::new();
     if let Some(credit) = &data.credit {
         if modules.credit {
             merge_credit_settings(
@@ -2898,7 +3154,7 @@ fn import_validated(
                 mode.replace_credit_settings,
                 &mut report,
             )?;
-            merge_transactions(
+            credit_txns = merge_transactions(
                 &tx,
                 &credit.transactions,
                 &players,
@@ -2917,13 +3173,28 @@ fn import_validated(
             report.skipped.push("Cash-game sessions (cash module disabled; restart with --cash or CASH_ENABLED=1 and import again to include them)".into());
         }
     }
-    if !data.settlements.is_empty() {
+    if !data.settlements.is_empty() || !data.settlement_checklists.is_empty() {
+        // File session -> its tournament link in the file, for
+        // resolving older mixed rows keyed by session.
+        let session_tournaments: HashMap<i64, Option<i64>> = data
+            .cash
+            .as_ref()
+            .map(|cash| {
+                cash.sessions
+                    .iter()
+                    .map(|s| (s.id, s.tournament_id))
+                    .collect()
+            })
+            .unwrap_or_default();
         merge_settlements(
             &tx,
             &data.settlements,
+            &data.settlement_checklists,
             &players,
             &tournaments,
             &cash_sessions,
+            &credit_txns,
+            &session_tournaments,
             modules,
             &mut report,
         )?;
@@ -3716,6 +3987,7 @@ mod tests {
             sounds: vec![],
             cash: None,
             settlements: vec![],
+            settlement_checklists: vec![],
             credit: Some(CreditExport {
                 settings: crate::credit::CreditSettings::default(),
                 accounts: vec![],

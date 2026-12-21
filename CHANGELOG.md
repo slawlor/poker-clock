@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Settle-up money integrity (Dec 21 audit fixes).** One active
+  checklist per night: saving a different mode/host/absorb
+  setting — or the combined mixed-night checklist instead of
+  the cash-only or tournament-only one — replaces the
+  overlapping checklist instead of minting a parallel one that
+  could be paid or recorded in the credit ledger a second
+  time. Replacement confirms whenever paid/recorded marks
+  exist, identical transfers keep their marks, panels surface
+  overlapping checklists' paid/recorded counts, and marking or
+  recording is refused from a stale checklist or while an
+  overlapping sibling already has marks. Combined settle-up
+  now aggregates the tournament (counted once) plus *all*
+  linked cash sessions under one tournament-keyed checklist,
+  whichever session's panel you open; the control room shows
+  one combined panel. Replacing a checklist reverses the
+  credit-ledger pair of any recorded transfer that is no
+  longer in the set (offsetting adjustments), so re-recording
+  never duplicates it, and record-credit now obeys the
+  ledger's amount cap and credit-limit policy. Fewest-transfers
+  is exact for up to 18 nonzero nets (30 + 30 → 60 beats greedy
+  pairing) with subset shortcuts beyond that. Empty checklists
+  are saved as generated and go stale when nets move; deleting
+  a session or tournament deletes its checklists; a linked
+  session cannot be moved to another tournament via the
+  session edit form without unlinking first; absorbed and
+  host-bank residuals are stated in the panel and recap.
+  Existing mixed checklists are rekeyed to their tournament on
+  upgrade, and exports carry checklist headers plus the
+  credit-ledger pair ids (older files still import).
+
 - **Rebrand (display only): Poker Clock — home game manager.** The
   product now positions itself as a home game manager — tournament
   clock, cash games, settle-up, seasons and casting, with the host
@@ -79,17 +109,17 @@
   tournament + cash nets show on both pages (provisional, and
   labelled as such, until the tournament is finalized), and
   combined settle-up squares the whole night with one minimised
-  or host-is-bank checklist, separate from the cash-only and
-  tournament-only ones. Unlinking keeps the session, ledger and
-  checklist; relinking restores them. Mixed nights exist exactly
+  or host-is-bank checklist. Unlinking keeps the session and
+  ledger; the combined checklist stays with the tournament. Mixed nights exist exactly
   while both the cash and tournaments modules are enabled
   (`/api/mixed/…` 404s otherwise, and `GET /api/features` reports
   `mixed`), and the link plus combined checklists travel in
   exports and merge by content on import.
 - **Settle-up.** Cash sessions and finished tournaments now end
   with a who-pays-whom panel: fewest-transfers minimisation or
-  host-is-bank mode, a persisted paid checklist (regenerating a
-  changed checklist confirms before clearing paid marks), and a
+  host-is-bank mode, a persisted paid checklist (one active
+  checklist per night; replacing it confirms before replacing
+  paid marks), and a
   plain-text recap to copy, email or download. Money that left
   the pool (promo slice, removed surrendered bounties, cash
   adjustments, chips still on the table) shows as an explicit

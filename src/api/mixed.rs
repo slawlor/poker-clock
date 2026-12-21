@@ -1,4 +1,4 @@
-//! Admin-only mixed-night API: a cash session linked to a
+//! Admin-only mixed-night API: cash sessions linked to a
 //! tournament night (`cash_sessions.tournament_id`), so busted
 //! players flow into the cash game and the night settles once on
 //! combined nets.
@@ -7,13 +7,14 @@
 //! `/api/mixed/…`, which the module guard 404s unless BOTH the
 //! cash and tournaments modules are enabled (see modules.rs).
 //! The link itself is just the column — unlinking never deletes
-//! the session, its ledger, or a combined settle checklist
-//! (keyed by session id, it reappears if the session is
-//! relinked). Combined nets and settle-up live in api::settle
-//! (`combined_nets` / the `mixed` source kind); this module owns
-//! linking, opening a linked session, the tournament overview
-//! the control room renders, and one-tap seating of busted
-//! players.
+//! the session or its ledger. Combined nets aggregate the
+//! tournament (counted once) plus *all* linked sessions, and
+//! the combined checklist is keyed by the tournament (see
+//! api::settle), so it survives unlink/relink of any one
+//! session and can never be retargeted at another tournament.
+//! This module owns linking, opening a linked session, the
+//! tournament overview the control room renders, and one-tap
+//! seating of busted players.
 
 use super::*;
 
@@ -123,8 +124,10 @@ pub async fn link_session(
     Ok(Json(overview(&conn, id)?))
 }
 
-/// Unlink a session from this tournament. The session, its
-/// ledger and any combined checklist stay; only the link goes.
+/// Unlink a session from this tournament. The session and its
+/// ledger stay; only the link goes. The combined checklist
+/// belongs to the tournament and stays with it (going stale if
+/// this session contributed nets).
 pub async fn unlink_session(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -162,6 +165,13 @@ pub async fn get_combined(State(state): State<AppState>, Path(id): Path<i64>) ->
         "cash_session_id": combined.session_id,
         "cash_session_name": combined.session_name,
         "cash_session_status": combined.session_status,
+        // Combined figures aggregate every linked session; the
+        // tournament net is counted once.
+        "linked_sessions": combined.linked_sessions.iter()
+            .map(|(id, name, status)| json!({
+                "id": id, "name": name, "status": status,
+            }))
+            .collect::<Vec<_>>(),
         "tournament_id": combined.tournament_id,
         "tournament_name": combined.tournament_name,
         "tournament_status": combined.tournament_status,

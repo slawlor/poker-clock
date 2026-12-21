@@ -606,9 +606,11 @@ function settleParams(mode, hostId, absorb) {
 function settlePanelHTML(prefix) {
   return `
   <p class="muted">Who pays whom so everyone ends square. Fewest
-    transfers pairs the biggest losers with the biggest winners;
+    transfers finds the shortest list that settles the night;
     host-is-bank settles everyone with the host alone. Tick
-    transfers off as they are paid — the checklist is saved.</p>
+    transfers off as they are paid — the checklist is saved, and
+    saving a different checklist for the same night replaces the
+    old one, so the night is only ever settled once.</p>
   <div class="form-grid">
     <div class="field"><label for="${prefix}-settle-mode">Mode</label>
       <select id="${prefix}-settle-mode" onchange="settleControlsChanged('${prefix}')">
@@ -726,14 +728,35 @@ function settleRender(prefix, d) {
           d.nets.map(n => `<tr><td><b>${esc(n.name)}</b></td>
             <td class="num ${n.net_cents > 0 ? "pos" : n.net_cents < 0 ? "neg" : ""}">${money(n.net_cents)}</td></tr>`)
             .join("") + "</table>";
-  const residual = d.residual_cents && !d.absorb_residual && d.mode !== "host_bank"
-    ? `<p>Residual ${money(d.residual_cents)} is not owed between players
-       (money that left or entered the pool).</p>` : "";
+  // The residual is stated in every mode: absorbed and
+  // host-bank residuals are money the host takes on.
+  const rawResidual = d.raw_residual_cents ?? d.residual_cents;
+  const hostName = (d.roster.find(p => p.id === d.host_player_id) || {}).name || "the host";
+  const residual = !rawResidual ? ""
+    : d.absorb_residual
+      ? `<p>Residual ${money(rawResidual)} is absorbed by ${esc(hostName)}
+         (host net adjusted by ${money(-rawResidual)}).</p>`
+      : d.mode === "host_bank"
+        ? (rawResidual < 0
+          ? `<p>Residual ${money(rawResidual)} stays with ${esc(hostName)} as
+             bank (host keeps ${money(-rawResidual)} — money that left the pool).</p>`
+          : `<p>Residual ${money(rawResidual)} is covered by ${esc(hostName)}
+             as bank, beyond what the losers pay in.</p>`)
+        : `<p>Residual ${money(rawResidual)} is not owed between players
+           (money that left or entered the pool).</p>`;
+  // Marking/recording is blocked server-side while this
+  // checklist is stale or an overlapping sibling already has
+  // marks; mirror that here instead of offering dead controls.
+  const siblingMarked = (d.other_checklists || []).some(o =>
+    o.paid_count > 0 || o.credit_recorded_count > 0);
+  const markBlocked = d.stale || siblingMarked;
   settleEl(prefix, "transfers").innerHTML = (d.transfers.length === 0
     ? "<p>Nobody owes anybody. Square.</p>"
     : `<table><tr><th>Paid</th><th>Transfer</th><th class="num">Amount</th><th>How</th><th></th></tr>` +
       d.transfers.map((t, i) => `<tr>
         <td><input type="checkbox" ${t.paid_at ? "checked" : ""}
+          ${markBlocked && !t.paid_at ? "disabled" : ""}
+          ${t.credit_recorded_at ? "disabled title=\"Recorded in the credit ledger\"" : ""}
           aria-label="Mark paid"
           onchange="settleTogglePaid('${prefix}', ${i}, this.checked)"></td>
         <td><b>${esc(t.from_name)}</b> pays <b>${esc(t.to_name)}</b></td>
@@ -745,7 +768,8 @@ function settleRender(prefix, d) {
         <td>${d.credit_enabled && t.id
           ? (t.credit_recorded_at
             ? '<span class="muted">in credit ledger</span>'
-            : `<button class="small" onclick="settleRecordCredit('${prefix}', ${t.id})">Record in credit ledger</button>`)
+            : `<button class="small" ${markBlocked ? "disabled" : ""}
+                 onclick="settleRecordCredit('${prefix}', ${t.id})">Record in credit ledger</button>`)
           : ""}</td>
       </tr>`).join("") + "</table>") + residual;
   settleEl(prefix, "generate").textContent = !d.generated
@@ -753,10 +777,15 @@ function settleRender(prefix, d) {
     : d.stale ? "Regenerate checklist" : "Checklist saved";
   settleEl(prefix, "status").textContent = d.stale
     ? "The transfers have changed since this checklist was saved; " +
-      "paid marks below may no longer match. Regenerate to update it."
-    : d.generated
-      ? `Checklist saved · ${d.paid_count} of ${d.transfers.length} paid.`
-      : "Preview only — save the checklist to tick transfers off as paid.";
+      "paid marks below may no longer match. Regenerate to update it " +
+      "before marking transfers paid."
+    : siblingMarked
+      ? "Another checklist for this night already has paid/recorded " +
+        "transfers (see above). Save this checklist to replace it " +
+        "before marking transfers here."
+      : d.generated
+        ? `Checklist saved · ${d.paid_count} of ${d.transfers.length} paid.`
+        : "Preview only — save the checklist to tick transfers off as paid.";
 }
 
 async function settleLoadRecap(prefix) {
@@ -834,16 +863,28 @@ async function settleTogglePaid(prefix, index, paid) {
   }
 }
 
-async function settleRecordCredit(prefix, settlementId) {
+async function settleRecordCredit(prefix, settlementId, confirmWarnings) {
   const panel = settlePanels[prefix];
-  if (!confirm(
+  if (!confirmWarnings && !confirm(
     "Record this transfer in the host credit ledger? The payer's " +
     "debt to the host falls by the amount (repayment) and the " +
     "recipient's deposit with the host falls by the amount " +
     "(withdrawal). This cannot be recorded twice.")) return;
   try {
-    const data = await post(
-      `${panel.base}/settle/transfers/${settlementId}/record-credit`, {});
+    const res = await fetch(
+      `${panel.base}/settle/transfers/${settlementId}/record-credit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: !!confirmWarnings }),
+      });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.requires_confirmation) {
+      if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
+        return settleRecordCredit(prefix, settlementId, true);
+      }
+      return;
+    }
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
     panel.data = data;
     settleRender(prefix, data);
     await settleLoadRecap(prefix);

@@ -344,12 +344,34 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
     add_column_if_missing(conn, "players", "payment_handle")?;
     if modules.cash || modules.tournaments {
         // Settle-up checklists (admin-only): the persisted
-        // who-pays-whom transfers for one cash session or one
-        // finished tournament, with paid marks. Settle-up is not
-        // its own module — it serves whichever source modules are
-        // enabled, and each source's routes gate with that module
-        // (see modules.rs) — so the table exists while either is
-        // on and is never dropped when both go off.
+        // who-pays-whom transfers for one cash session, one
+        // finished tournament, or one mixed night, with paid
+        // marks. Settle-up is not its own module — it serves
+        // whichever source modules are enabled, and each source's
+        // routes gate with that module (see modules.rs) — so the
+        // tables exist while either is on and are never dropped
+        // when both go off.
+        //
+        // Checklist identity: `settlement_checklists` is the
+        // header (one row per generated checklist, including an
+        // empty "everyone is square" one, so generated/stale is
+        // distinguishable from never-generated) and `settlements`
+        // holds its transfers. `source_id` is the cash session
+        // for kind 'cash' and the tournament for kinds
+        // 'tournament' and 'mixed' — a mixed checklist settles
+        // the tournament plus *all* its linked cash sessions, so
+        // it is keyed by the tournament, never by one session
+        // (keying by session counted the tournament net once per
+        // linked session). Mixed rows also stamp `tournament_id`
+        // (same value) so a checklist can never be retargeted at
+        // a different tournament by relinking. Generating a
+        // checklist replaces every overlapping one (same source,
+        // or mixed vs its cash/tournament parts) in api::settle,
+        // so parallel checklists for one night cannot both be
+        // paid/recorded. `cash_session_ids` on the header is the
+        // JSON list of sessions a mixed checklist aggregated
+        // when generated, so overlap is still recognised after
+        // a session unlinks.
         conn.execute_batch(
             r#"
         CREATE TABLE IF NOT EXISTS settlements (
@@ -357,8 +379,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             source_kind TEXT NOT NULL,
             source_id INTEGER NOT NULL,
             -- 'minimised' (fewest peer transfers) or 'host_bank'
-            -- (everyone settles with the host). One checklist per
-            -- (source, mode, host, absorb) combination.
+            -- (everyone settles with the host).
             mode TEXT NOT NULL DEFAULT 'minimised',
             host_player_id INTEGER REFERENCES players(id),
             absorb_residual INTEGER NOT NULL DEFAULT 0,
@@ -367,13 +388,101 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             amount_cents INTEGER NOT NULL,
             paid_at INTEGER,
             -- Set when the transfer was also recorded in the host
-            -- credit ledger, so it cannot be recorded twice.
+            -- credit ledger, so it cannot be recorded twice. The
+            -- two transaction ids name the repayment/withdrawal
+            -- pair so replacing the checklist can reverse exactly
+            -- those entries instead of duplicating them.
             credit_recorded_at INTEGER,
+            tournament_id INTEGER,
+            credit_repayment_txn_id INTEGER,
+            credit_withdrawal_txn_id INTEGER,
             created_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_settlements_source
             ON settlements(source_kind, source_id, mode, host_player_id, absorb_residual);
+        CREATE TABLE IF NOT EXISTS settlement_checklists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_kind TEXT NOT NULL,
+            source_id INTEGER NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'minimised',
+            host_player_id INTEGER REFERENCES players(id),
+            absorb_residual INTEGER NOT NULL DEFAULT 0,
+            tournament_id INTEGER,
+            cash_session_ids TEXT NOT NULL DEFAULT '[]',
+            generated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_settlement_checklists_identity
+            ON settlement_checklists(
+                source_kind, source_id, mode,
+                COALESCE(host_player_id, 0), absorb_residual);
         "#,
+        )?;
+        // Columns added after settlements first shipped.
+        for col in [
+            "tournament_id",
+            "credit_repayment_txn_id",
+            "credit_withdrawal_txn_id",
+        ] {
+            add_column_if_missing(conn, "settlements", col)?;
+        }
+        // One-time rekey of mixed checklists written before the
+        // aggregate identity existed: they were keyed by cash
+        // session, so move them to their session's tournament.
+        // Rows whose session is currently unlinked cannot be
+        // attributed to a tournament; stamp tournament_id = 0
+        // (never a real tournament) so they stay inert instead
+        // of resurrecting under whatever tournament the session
+        // links to next. The app_meta marker makes this run
+        // exactly once — new mixed rows always stamp a real
+        // tournament_id, so a later run must not reinterpret
+        // them.
+        let rekeyed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_meta WHERE key='settlements_mixed_rekey_v1')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !rekeyed {
+            let has_cash_sessions: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                 WHERE type='table' AND name='cash_sessions')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_cash_sessions {
+                conn.execute_batch(
+                    "UPDATE settlements
+                        SET tournament_id = (SELECT tournament_id FROM cash_sessions
+                                              WHERE id = settlements.source_id),
+                            source_id = (SELECT tournament_id FROM cash_sessions
+                                          WHERE id = settlements.source_id)
+                      WHERE source_kind = 'mixed' AND tournament_id IS NULL
+                        AND EXISTS (SELECT 1 FROM cash_sessions
+                                     WHERE id = settlements.source_id
+                                       AND tournament_id IS NOT NULL);
+                     UPDATE settlements SET tournament_id = 0
+                      WHERE source_kind = 'mixed' AND tournament_id IS NULL;",
+                )?;
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO app_meta(key, value) \
+                 VALUES ('settlements_mixed_rekey_v1', '1')",
+                [],
+            )?;
+        }
+        // Backfill headers for transfer rows that predate the
+        // header table (or arrived via an older export), so
+        // every persisted checklist has a generation marker.
+        // INSERT OR IGNORE against the identity index keeps this
+        // idempotent on every start.
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO settlement_checklists(
+                 source_kind, source_id, mode, host_player_id,
+                 absorb_residual, tournament_id, cash_session_ids, generated_at)
+             SELECT source_kind, source_id, mode, host_player_id,
+                    absorb_residual, tournament_id, '[]', MIN(created_at)
+               FROM settlements
+              GROUP BY source_kind, source_id, mode,
+                       COALESCE(host_player_id, 0), absorb_residual, tournament_id;",
         )?;
     }
     if modules.credit {
@@ -512,6 +621,13 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
         } else if column == "deal_payout_cents" {
             // -1 = no deal override; finalize uses the payout table.
             "INTEGER NOT NULL DEFAULT -1"
+        } else if matches!(
+            column,
+            "tournament_id" | "credit_repayment_txn_id" | "credit_withdrawal_txn_id"
+        ) {
+            // Nullable settle-up identity / credit-ledger links:
+            // NULL = not a mixed checklist / not recorded.
+            "INTEGER"
         } else {
             "INTEGER NOT NULL DEFAULT 0"
         };
@@ -1992,6 +2108,82 @@ mod tests {
         let ann = get_player(&old, 1).unwrap().unwrap();
         assert_eq!(ann.payment_method, "");
         assert_eq!(ann.payment_handle, "");
+    }
+
+    #[test]
+    fn legacy_mixed_settlements_rekey_to_tournament_once() {
+        // Pre-aggregate mixed rows were keyed by cash session
+        // with no tournament stamp. Migration moves linked rows
+        // to their tournament, stamps unlinked rows inert
+        // (tournament_id = 0), backfills checklist headers, and
+        // never reinterprets rows on a later start.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cash_sessions (
+                 id INTEGER PRIMARY KEY, tournament_id INTEGER);
+             INSERT INTO cash_sessions VALUES (10, 7), (11, NULL);
+             CREATE TABLE settlements (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 source_kind TEXT NOT NULL, source_id INTEGER NOT NULL,
+                 mode TEXT NOT NULL DEFAULT 'minimised',
+                 host_player_id INTEGER,
+                 absorb_residual INTEGER NOT NULL DEFAULT 0,
+                 from_player_id INTEGER NOT NULL,
+                 to_player_id INTEGER NOT NULL,
+                 amount_cents INTEGER NOT NULL,
+                 paid_at INTEGER, credit_recorded_at INTEGER,
+                 created_at INTEGER NOT NULL);
+             INSERT INTO settlements(source_kind, source_id, from_player_id,
+                 to_player_id, amount_cents, paid_at, created_at) VALUES
+                 ('mixed', 10, 1, 2, 5000, 100, 90),
+                 ('mixed', 11, 1, 2, 3000, NULL, 91),
+                 ('cash', 10, 2, 1, 1000, NULL, 92);",
+        )
+        .unwrap();
+        migrate(&conn, crate::modules::Modules::default()).unwrap();
+        let rows: Vec<(String, i64, Option<i64>)> = conn
+            .prepare(
+                "SELECT source_kind, source_id, tournament_id                  FROM settlements ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("mixed".to_string(), 7, Some(7)),
+                ("mixed".to_string(), 11, Some(0)),
+                ("cash".to_string(), 10, None),
+            ]
+        );
+        let headers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM settlement_checklists", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(headers, 3, "headers backfilled for legacy rows");
+        // Linking the previously unlinked session afterwards
+        // must not resurrect its inert row under the new
+        // tournament on the next start.
+        conn.execute("UPDATE cash_sessions SET tournament_id=9 WHERE id=11", [])
+            .unwrap();
+        migrate(&conn, crate::modules::Modules::default()).unwrap();
+        let (source_id, tournament_id): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT source_id, tournament_id FROM settlements WHERE id=2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((source_id, tournament_id), (11, Some(0)));
+        let headers: i64 = conn
+            .query_row("SELECT COUNT(*) FROM settlement_checklists", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(headers, 3, "backfill is idempotent");
     }
 
     #[test]

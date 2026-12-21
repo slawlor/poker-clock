@@ -114,8 +114,11 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
   on by default (`--no-cash` turns it off).
 - **Settle-up**: cash sessions and finished tournaments get a
   who-pays-whom panel — fewest-transfers minimisation or
-  host-is-bank, a saved paid checklist (regeneration confirms
-  before clearing paid marks), an explicit residual for money
+  host-is-bank, one saved paid checklist per night (saving a
+  different mode/host/absorb setting, or the combined
+  mixed-night checklist, replaces the old one and confirms
+  before replacing paid/recorded marks), an explicit residual
+  for money
   that left the pool (promo/house-fee slices, adjustments) that the host can
   absorb, PayPal.Me amount links and Interac e-Transfer
   instructions from admin-only roster payment handles, a
@@ -1015,13 +1018,19 @@ GET    /api/cash/sessions/:id/settle   admin settle-up preview
                                         (?mode=host_bank&host_player_id=&absorb_residual=1)
 POST   /api/cash/sessions/:id/settle/generate  {mode?, host_player_id?, absorb_residual?, confirm?}
 POST   /api/cash/sessions/:id/settle/transfers/:tid/paid  {paid}
-POST   /api/cash/sessions/:id/settle/transfers/:tid/record-credit
+POST   /api/cash/sessions/:id/settle/transfers/:tid/record-credit  {confirm?}
 GET    /api/cash/sessions/:id/settle.txt  admin text recap
 GET    /api/tournaments/:id/settle     admin settle-up preview (finished only)
 POST   /api/tournaments/:id/settle/generate
 POST   /api/tournaments/:id/settle/transfers/:tid/paid  {paid}
-POST   /api/tournaments/:id/settle/transfers/:tid/record-credit
+POST   /api/tournaments/:id/settle/transfers/:tid/record-credit  {confirm?}
 GET    /api/tournaments/:id/settle.txt admin text recap
+GET    /api/mixed/cash-sessions/:id/combined  admin combined nets (tournament + all linked sessions)
+GET    /api/mixed/cash-sessions/:id/settle    admin combined settle-up preview
+POST   /api/mixed/cash-sessions/:id/settle/generate  {mode?, host_player_id?, absorb_residual?, confirm?}
+POST   /api/mixed/cash-sessions/:id/settle/transfers/:tid/paid  {paid}
+POST   /api/mixed/cash-sessions/:id/settle/transfers/:tid/record-credit  {confirm?}
+GET    /api/mixed/cash-sessions/:id/settle.txt  admin text recap
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
 POST   /admin/logout                   clear the session cookie

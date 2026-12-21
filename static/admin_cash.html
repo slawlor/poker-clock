@@ -682,7 +682,7 @@ async function linkTournament() {
 }
 
 async function unlinkTournament(tournamentId) {
-  if (!confirm("Unlink this session from its tournament? The session, its ledger and any combined checklist stay; only the link goes.")) return;
+  if (!confirm("Unlink this session from its tournament? The session and its ledger stay, and the combined checklist stays with the tournament; only the link goes.")) return;
   el("error").textContent = "";
   try {
     await post(`/api/mixed/tournaments/${tournamentId}/unlink`,

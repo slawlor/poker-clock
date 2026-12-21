@@ -1080,27 +1080,32 @@ function renderMixed() {
                   ? '<span class="muted">in the cash game</span>'
                   : `<button class="small primary" onclick="seatInCash(${session.id}, ${p.player_id}, ${esc(JSON.stringify(p.name))})">${d.linked_sessions.length > 1 ? "Seat in " + esc(session.name) : "Seat in cash"}</button>`}</td>
               </tr>`).join("")}</table>`}` : ""}
-          <h3>Combined nets</h3>
-          <div id="mixed-combined-${session.id}" class="muted" style="overflow:auto">Loading…</div>
-          ${finished
-            ? `<h3>Combined settle up</h3><div id="mixed${session.id}-settle"></div>`
-            : `<p class="muted">Combined settle-up unlocks when the tournament is finalized.</p>`}
-        </div>`).join("");
+        </div>`).join("") +
+      // One combined view for the whole night: the tournament
+      // net counted once plus every linked session's cash nets,
+      // and one combined checklist — not one per session.
+      `<h3>Combined nets${d.linked_sessions.length > 1
+          ? " (tournament + all linked cash sessions)" : ""}</h3>
+       <div id="mixed-combined" class="muted" style="overflow:auto">Loading…</div>
+       ${finished
+         ? `<h3>Combined settle up</h3><div id="mixed-settle"></div>`
+         : `<p class="muted">Combined settle-up unlocks when the tournament is finalized.</p>`}`;
   const linkRow = document.getElementById("mixed-link-row");
   linkRow.hidden = d.available_sessions.length === 0;
   document.getElementById("mixed-link-select").innerHTML =
     d.available_sessions.map(session =>
       `<option value="${session.id}">${esc(session.name)} (${esc(session.status)})</option>`).join("");
-  for (const session of d.linked_sessions) {
-    loadCombined(session.id);
+  if (d.linked_sessions.length > 0) {
+    // Any linked session addresses the same aggregate night.
+    const first = d.linked_sessions[0];
+    loadCombined(first.id);
     if (finished) {
-      initSettlePanel("mixed" + session.id,
-        `/api/mixed/cash-sessions/${session.id}`);
+      initSettlePanel("mixed", `/api/mixed/cash-sessions/${first.id}`);
     }
   }
 }
 async function loadCombined(sessionId) {
-  const box = document.getElementById("mixed-combined-" + sessionId);
+  const box = document.getElementById("mixed-combined");
   if (!box) return;
   try {
     const d = await api(`/api/mixed/cash-sessions/${sessionId}/combined`);
@@ -1141,11 +1146,11 @@ async function linkExistingCash() {
   } catch (e) { err(e); }
 }
 async function unlinkCash(sessionId, name) {
-  if (!confirm("Unlink \"" + name + "\" from this tournament? The session, its ledger and any combined checklist stay; only the link goes.")) return;
+  if (!confirm("Unlink \"" + name + "\" from this tournament? The session and its ledger stay, and the combined checklist stays with the tournament; only the link goes.")) return;
   clearErr();
   try {
     await post(`/api/mixed/tournaments/${id}/unlink`, { cash_session_id: sessionId });
-    delete settlePanels["mixed" + sessionId];
+    delete settlePanels.mixed;
     await loadMixed();
   } catch (e) { err(e); }
 }
