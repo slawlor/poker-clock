@@ -73,6 +73,9 @@ admin pages can be locked behind a PIN.
     where the logs are.
 12. [CLI reference](12-cli-reference.md) — every subcommand and
     flag, with environment variables and defaults.
+13. [Cash games](13-cash-games.md) — cash sessions: seats and a
+    waitlist, buy-ins, top-ups, cash-outs, per-player nets and the
+    balancing check before closing.
 
 ## Conventions
 

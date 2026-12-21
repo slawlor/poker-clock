@@ -5,6 +5,7 @@
 
 mod api;
 mod auth;
+mod cash;
 mod config;
 mod credit;
 mod db;
@@ -22,7 +23,7 @@ mod structure;
 mod tls;
 mod updates;
 
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use config::{Loaded, LogFormat, LogLevel, Overrides, Settings};
@@ -1304,6 +1305,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/admin/seasons", get(pages::admin_seasons))
         .route("/admin/sounds", get(pages::admin_sounds))
         .route("/admin/credit", get(pages::admin_credit))
+        .route("/admin/cash", get(pages::admin_cash))
         .route("/admin/tournaments", get(pages::admin_tournaments))
         .route("/admin/tournaments/{id}", get(pages::admin_control))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -1424,6 +1426,45 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route(
             "/api/tournaments/{id}/credit",
             get(api::credit::tournament_credit),
+        )
+        .route(
+            "/api/cash/sessions",
+            get(api::cash::list_sessions).post(api::cash::create_session),
+        )
+        .route(
+            "/api/cash/sessions/{id}",
+            get(api::cash::get_session)
+                .patch(api::cash::update_session)
+                .delete(api::cash::delete_session),
+        )
+        .route("/api/cash/sessions/{id}/seats", post(api::cash::add_seat))
+        .route(
+            "/api/cash/sessions/{id}/seats/{seat}/admit",
+            post(api::cash::admit_seat),
+        )
+        .route(
+            "/api/cash/sessions/{id}/seats/{seat}",
+            delete(api::cash::remove_seat),
+        )
+        .route(
+            "/api/cash/sessions/{id}/entries",
+            post(api::cash::create_entry),
+        )
+        .route(
+            "/api/cash/sessions/{id}/entries/{entry}",
+            patch(api::cash::update_entry),
+        )
+        .route(
+            "/api/cash/sessions/{id}/entries/{entry}/void",
+            post(api::cash::void_entry),
+        )
+        .route(
+            "/api/cash/sessions/{id}/close",
+            post(api::cash::close_session),
+        )
+        .route(
+            "/api/cash/sessions/{id}/reopen",
+            post(api::cash::reopen_session),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             app_state.clone(),

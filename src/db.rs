@@ -372,6 +372,73 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         "#,
         )?;
     }
+    if modules.cash {
+        // Cash-game sessions (admin-only; --cash, on by default).
+        // A session is a ledger plus seats: entries are never hard
+        // deleted (voiding stamps voided_at and keeps the row as
+        // the audit trail), and per-player in/out/net plus the
+        // balancing check are always derived from them (src/cash.rs).
+        // `tournament_id` links a session to a tournament night
+        // (mixed nights); stored now so the link needs no migration
+        // later. Created only while the module is enabled; existing
+        // tables are never dropped, so toggling preserves history.
+        conn.execute_batch(
+            r#"
+        CREATE TABLE IF NOT EXISTS cash_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            stakes_label TEXT NOT NULL DEFAULT '',
+            small_blind_cents INTEGER NOT NULL DEFAULT 0,
+            big_blind_cents INTEGER NOT NULL DEFAULT 0,
+            -- 0 = no stated limit.
+            min_buyin_cents INTEGER NOT NULL DEFAULT 0,
+            max_buyin_cents INTEGER NOT NULL DEFAULT 0,
+            seats INTEGER NOT NULL DEFAULT 9,
+            status TEXT NOT NULL DEFAULT 'open',
+            tournament_id INTEGER REFERENCES tournaments(id) ON DELETE SET NULL,
+            opened_at INTEGER NOT NULL,
+            closed_at INTEGER,
+            -- Host's chip count at close (cash value) and the
+            -- balancing discrepancy it produced; NULL until closed.
+            counted_chips_cents INTEGER,
+            close_discrepancy_cents INTEGER,
+            notes TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS cash_seats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES cash_sessions(id) ON DELETE CASCADE,
+            player_id INTEGER NOT NULL REFERENCES players(id),
+            -- NULL while waitlisted; kept after leaving as history.
+            seat_no INTEGER,
+            -- 1-based arrival order while waitlisted, else NULL.
+            waitlist_pos INTEGER,
+            status TEXT NOT NULL DEFAULT 'seated',
+            joined_at INTEGER NOT NULL,
+            left_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS cash_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES cash_sessions(id) ON DELETE CASCADE,
+            player_id INTEGER NOT NULL REFERENCES players(id),
+            kind TEXT NOT NULL,
+            -- Positive magnitude for buyin/topup/cashout (direction
+            -- from the kind); signed for adjustment. See cash.rs.
+            amount_cents INTEGER NOT NULL,
+            -- Optional chip count behind a cash-out's value.
+            chips INTEGER,
+            note TEXT NOT NULL DEFAULT '',
+            voided_at INTEGER,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cash_seats_session
+            ON cash_seats(session_id, status, waitlist_pos, seat_no);
+        CREATE INDEX IF NOT EXISTS idx_cash_entries_session
+            ON cash_entries(session_id, created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_cash_entries_player
+            ON cash_entries(player_id, created_at, id);
+        "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -1732,18 +1799,19 @@ mod tests {
 
     #[test]
     fn credit_tables_only_created_when_module_enabled() {
-        let tables = |conn: &Connection| -> Vec<String> {
+        let tables = |conn: &Connection, like: &str| -> Vec<String> {
             let mut stmt = conn
                 .prepare(
-                    "SELECT name FROM sqlite_master WHERE type='table'                      AND name LIKE 'credit_%' ORDER BY name",
+                    "SELECT name FROM sqlite_master WHERE type='table'                      AND name LIKE ?1 ORDER BY name",
                 )
                 .unwrap();
-            stmt.query_map([], |r| r.get(0))
+            stmt.query_map([like], |r| r.get(0))
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap()
         };
-        // Fresh DB, module off: no credit tables at all.
+        // Fresh DB, credit off (cash on by default): no credit
+        // tables, cash tables present.
         let conn = Connection::open_in_memory().unwrap();
         migrate(
             &conn,
@@ -1753,7 +1821,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(tables(&conn).is_empty());
+        assert!(tables(&conn, "credit_%").is_empty());
+        assert_eq!(tables(&conn, "cash_%").len(), 3);
         // Enabling later creates them; data then survives a
         // disabled run (tables are never dropped).
         migrate(
@@ -1764,7 +1833,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(tables(&conn).len(), 3);
+        assert_eq!(tables(&conn, "credit_%").len(), 3);
         conn.execute(
             "INSERT INTO credit_settings(id, settings) VALUES (1, '{}')",
             [],
@@ -1778,7 +1847,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(tables(&conn).len(), 3);
+        assert_eq!(tables(&conn, "credit_%").len(), 3);
         let kept: i64 = conn
             .query_row("SELECT COUNT(*) FROM credit_settings", [], |r| r.get(0))
             .unwrap();

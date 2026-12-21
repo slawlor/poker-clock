@@ -359,7 +359,7 @@ modules.
 | Key | Flag | Environment | Default | Meaning |
 | --- | --- | --- | --- | --- |
 | `tournaments` | `--tournaments` / `--no-tournaments` | `TOURNAMENTS_ENABLED` | `true` | Tournament clock, profiles/templates, structure planner, seating, custom-sounds admin. Turn it off for a cash-only deployment. |
-| `cash` | `--cash` / `--no-cash` | `CASH_ENABLED` | `true` | Cash-game sessions: seats, waitlist, buy-ins, top-ups, cash-outs. |
+| `cash` | `--cash` / `--no-cash` | `CASH_ENABLED` | `true` | [Cash-game sessions](13-cash-games.md): seats, waitlist, buy-ins, top-ups, cash-outs, balancing. |
 | `credit` | `--credit` / `--no-credit` | `CREDIT_ENABLED` | `false` | Host credit ledger (player bank: deposits, borrowing, repayments, statements). See [Credit ledger](08-credit-ledger.md). |
 | `seasons` | `--seasons` / `--no-seasons` | `SEASONS_ENABLED` | `true` | Seasons: points formulas and standings. Needs `tournaments`. |
 | `casting` | `--casting` / `--no-casting` | `CASTING_ENABLED` | `true` | Casting the clock to a TV. Needs `tournaments`. |

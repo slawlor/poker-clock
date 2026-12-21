@@ -59,6 +59,13 @@ pub const MAX_IMPORT_TOURNAMENTS: usize = 5_000;
 pub const MAX_CREDIT_TRANSACTIONS: usize = 100_000;
 pub const MAX_CREDIT_IMPORT_ROWS: usize = 100_000;
 
+/// Cash-game ceilings: seats at one table, and import archive rows
+/// (sessions, seats and entries across the whole file).
+pub const MAX_CASH_SEATS: i64 = 20;
+pub const MAX_CASH_SESSIONS: usize = 10_000;
+pub const MAX_CASH_SEAT_ROWS: usize = 100_000;
+pub const MAX_CASH_ENTRIES: usize = 100_000;
+
 // Custom sound library ceilings. The total keeps an all-data export
 // (base64 inflates by 4/3) comfortably inside the 64 MiB import cap.
 pub const MAX_SOUND_BYTES: usize = 5 * 1024 * 1024;

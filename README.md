@@ -101,6 +101,12 @@ reference, chapter by chapter. The same manual is built into the app at `/help` 
   tournament's surrender disposition (above), and finalize conserves
   money exactly in every mode. Finalize refuses to run unless finish
   positions are exactly 1st..last and payouts add up to the pool.
+- **Cash games**: cash sessions with seats and a waitlist, buy-ins
+  (with a confirm-past-the-range warning), top-ups, cash-outs by
+  counted chip value, signed adjustments, per-player in/out/net,
+  money on table and a balancing chip count before closing.
+  Entries are editable and voidable, never deleted. Admin-only,
+  on by default (`--no-cash` turns it off).
 - **Feature modules**: major features switch per deployment —
   `tournaments` (clock, profiles, seating), `cash` (cash-game
   sessions), `credit` (host credit ledger), `seasons` (points,

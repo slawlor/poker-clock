@@ -324,18 +324,6 @@ pub async fn update_account(
     )?))
 }
 
-fn warning_response(warnings: Vec<String>) -> Response {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({
-            "error": warnings.join(" "),
-            "warnings": warnings,
-            "requires_confirmation": true,
-        })),
-    )
-        .into_response()
-}
-
 /// Record a deposit / withdrawal / borrow / repayment / adjustment.
 /// Amount is a positive magnitude, except adjustments which are
 /// signed. Borrows over the credit limit return 409 with warnings unless confirmed; in "block"
