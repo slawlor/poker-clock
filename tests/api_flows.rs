@@ -2351,6 +2351,30 @@ fn cash_extras_stats_csv_season_link_and_gating() {
         Some(json!({ "season_id": 1 })),
     );
     assert_eq!(status, 404, "season link patch with seasons disabled");
+    // The other season-link doors are shut too (Dec 21 audit
+    // M6): creating a tournament with a season_id, and opening
+    // a mixed-night cash session carrying one, are plain 404s —
+    // while the unlinked forms keep working.
+    let (status, _) = no_seasons.json(
+        "POST",
+        "/api/tournaments",
+        Some(json!({ "profile_id": 1, "season_id": 1 })),
+    );
+    assert_eq!(status, 404, "tournament season link with seasons disabled");
+    let tournament = no_seasons.post("/api/tournaments", json!({ "profile_id": 1 }));
+    let tournament_id = tournament["tournament"]["id"].as_i64().unwrap();
+    let (status, _) = no_seasons.json(
+        "POST",
+        &format!("/api/mixed/tournaments/{tournament_id}/cash-sessions"),
+        Some(json!({ "season_id": 1 })),
+    );
+    assert_eq!(status, 404, "mixed season link with seasons disabled");
+    let linked = no_seasons.post(
+        &format!("/api/mixed/tournaments/{tournament_id}/cash-sessions"),
+        json!({}),
+    );
+    assert_eq!(linked["tournament_id"], tournament_id);
+    assert!(linked["season_id"].is_null());
 
     // Privacy: with a PIN set, a non-admin caller sees no cash
     // stats, no cash column, and cannot fetch the CSVs.
@@ -3001,6 +3025,55 @@ fn http_listener_is_public_only_unless_http_admin() {
     assert_eq!(status, 403, "no admin export over HTTP");
     let (status, _, _) = http_request(http_port, "GET", "/api/cast/devices", None, Some(&cookie));
     assert_eq!(status, 403, "no cast discovery over HTTP");
+    // Every admin GET family is blocked by construction (the
+    // admin routers refuse TV-port requests), not by a path
+    // denylist — Dec 21 audit part 3 M1: cash/settle/mixed/
+    // credit GETs used to fall through to a 401 (and, in no-PIN
+    // mode, to cleartext data incl. settle payment handles).
+    for path in [
+        "/api/cash/sessions",
+        "/api/cash/sessions/1",
+        "/api/cash/players/stats",
+        "/api/cash/sessions/1/entries.csv",
+        "/api/cash/sessions/1/summary.csv",
+        "/api/cash/sessions/1/settle",
+        "/api/cash/sessions/1/settle.txt",
+        "/api/tournaments/1/settle",
+        "/api/tournaments/1/settle.txt",
+        "/api/tournaments/1/desk",
+        "/api/tournaments/1/credit",
+        "/api/mixed/tournaments/1",
+        "/api/mixed/cash-sessions/1/combined",
+        "/api/mixed/cash-sessions/1/settle",
+        "/api/mixed/cash-sessions/1/settle.txt",
+        "/api/credit",
+        "/api/credit/players/1",
+        "/api/credit/players/1/statement.txt",
+        "/api/credit/statements.txt",
+        "/api/sounds",
+        "/api/update",
+        "/admin/cash",
+        "/admin/data",
+        "/admin/login",
+    ] {
+        let (status, _, _) = http_request(http_port, "GET", path, None, Some(&cookie));
+        assert_eq!(status, 403, "no admin GET {path} over HTTP");
+    }
+    // Public GETs that share a prefix with admin routes still
+    // serve (routing is by router + method, not by prefix):
+    // player stats render public-only (cookie stripped), the
+    // QR endpoint is core, and a missing sound is a plain 404.
+    let (status, _) = http_get(http_port, "/api/features");
+    assert_eq!(status, 200, "features on HTTP listener");
+    let (status, _) = http_get(http_port, "/api/qr.svg?path=/tv");
+    assert_eq!(status, 200, "QR on HTTP listener");
+    let (status, _) = http_get(http_port, "/api/players/1/stats");
+    assert_eq!(
+        status, 404,
+        "public player stats route on HTTP (no such player)"
+    );
+    let (status, _) = http_get(http_port, "/api/sounds/1");
+    assert_eq!(status, 404, "public sound route on HTTP (no such sound)");
     // The /tv kiosk is public TV furniture and stays reachable.
     let (status, _) = http_get(http_port, "/tv");
     assert_eq!(status, 200, "/tv picker on HTTP listener");

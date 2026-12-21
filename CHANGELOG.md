@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Module gating, HTTP listener and config (Dec 21 audit
+  fixes).** With seasons off, the New Tournament form works
+  again (the season picker is only fetched/shown when seasons
+  are on) and no path can mint a season link: creating a
+  tournament or opening a mixed-night session with a
+  `season_id` is a plain 404, and duplicating a tournament
+  drops the link. With tournaments off, player pages and
+  `/api/players/:id/stats` no longer publish retained
+  tournament history (points likewise read as zero with
+  seasons off), the dashboard shows a cash-games card instead
+  of an empty page, and the clock engine does not advance
+  running clocks behind the module's 404s — re-enabling
+  resumes from the stored state. The plain-HTTP TV listener
+  now blocks the admin surface by construction (the admin
+  routers refuse TV-port requests) instead of by a path
+  denylist that had missed the cash/settle/mixed/credit GETs,
+  so no admin data — settle-up payment handles included — is
+  served in cleartext in no-PIN mode. Module environment
+  variables are read manually: an empty `CASH_ENABLED=` means
+  unset, and `--no-cash` (or any module flag) overrides even
+  an unparsable env value without parsing it; an unparsable
+  value with no flag is still a loud startup error. A failed
+  `/api/features` fetch falls back to the module defaults
+  instead of hiding every module surface, and the import/
+  export page no longer offers scopes for disabled modules.
+
 - **Settle-up money integrity (Dec 21 audit fixes).** One active
   checklist per night: saving a different mode/host/absorb
   setting — or the combined mixed-night checklist instead of

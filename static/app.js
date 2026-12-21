@@ -107,12 +107,23 @@ function pathId() {
 // cached on window. A disabled module's nav links and admin cards
 // are hidden; the server also 404s its routes. Defaults are
 // everything on except credit, which is what the first render
-// assumes until the switch is known.
+// assumes until the switch is known — and what a failed fetch
+// falls back to, so a transient error never hides every module
+// surface on an enabled deployment. A failed fetch is not
+// cached: the next caller retries.
+const FEATURE_DEFAULTS = {
+  tournaments: true, cash: true, credit: false,
+  seasons: true, casting: true, mixed: true,
+};
 function loadFeatures() {
   if (!window.__featuresPromise) {
     window.__featuresPromise = api("/api/features")
       .then(d => { window.__features = d; return d; })
-      .catch(() => { window.__features = {}; return {}; });
+      .catch(() => {
+        window.__featuresPromise = null;
+        window.__features = { ...FEATURE_DEFAULTS };
+        return window.__features;
+      });
   }
   return window.__featuresPromise;
 }

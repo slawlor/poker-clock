@@ -114,7 +114,20 @@ async function selectScope() {
   } catch(e) { showError(el("export-error"),e); }
 }
 el("scope").onchange = selectScope;
-selectScope();
+// Export scopes for disabled modules only error (the fetch
+// 404s / the server refuses the scope), so drop them once the
+// switches are known; all/players/CSV are core and stay.
+loadFeatures().then(features => {
+  const scopeModules = {
+    profiles: "tournaments", tournaments: "tournaments",
+    seasons: "seasons", season: "seasons",
+  };
+  for (const option of [...el("scope").options]) {
+    const module = scopeModules[option.value];
+    if (module && !features[module]) option.remove();
+  }
+  selectScope();
+});
 
 function saveCSV(players) {
   const link = document.createElement("a");

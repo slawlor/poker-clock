@@ -22,7 +22,7 @@
     <form id="form">
       <div class="form-grid">
         <div class="field"><label>Profile *</label><select id="f-profile" required></select></div>
-        <div class="field"><label>Season (optional)</label><select id="f-season"></select></div>
+        <div class="field" id="season-field" hidden><label>Season (optional)</label><select id="f-season"></select></div>
         <div class="field"><label>Name (blank = profile name)</label><input id="f-name"></div>
         <div class="field"><label>Date</label><input id="f-date" type="date"></div>
       </div>
@@ -43,15 +43,25 @@
 document.getElementById("nav").innerHTML = nav("Tournaments");
 
 async function loadForm() {
-  const [profiles, seasons] = await Promise.all([api("/api/profiles"), api("/api/seasons")]);
+  // Seasons are a module: with them off /api/seasons 404s, so
+  // only fetch (and show) the season picker when enabled —
+  // otherwise the whole form failed to populate.
+  const features = await loadFeatures();
+  const [profiles, seasons] = await Promise.all([
+    api("/api/profiles"),
+    features.seasons ? api("/api/seasons") : Promise.resolve({ seasons: [] }),
+  ]);
   document.getElementById("f-profile").innerHTML = profiles.profiles.map(p =>
     `<option value="${p.id}">${esc(p.name)} — ${money(p.buyin_cents)} ${esc(p.game)}</option>`).join("");
   const selector = document.getElementById("f-profile");
   selector.onchange = () => loadStructure(profiles.profiles[selector.selectedIndex]);
   if (selector.selectedIndex >= 0) selector.onchange();
-  document.getElementById("f-season").innerHTML =
-    `<option value="">No season</option>` + seasons.seasons.map(s =>
-      `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  if (features.seasons) {
+    document.getElementById("season-field").hidden = false;
+    document.getElementById("f-season").innerHTML =
+      `<option value="">No season</option>` + seasons.seasons.map(s =>
+        `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+  }
   document.getElementById("f-date").value = new Date().toISOString().slice(0, 10);
 }
 
@@ -105,7 +115,10 @@ document.getElementById("form").addEventListener("submit", async (ev) => {
   } catch (e) { showError(document.getElementById("error"), e); }
 });
 
-Promise.all([loadForm(), load()]).catch(e => showError(document.getElementById("list"), e));
+// Separate catches: a form failure must not overwrite the
+// tournament list (or vice versa) depending on race order.
+loadForm().catch(e => showError(document.getElementById("error"), e));
+load().catch(e => showError(document.getElementById("list"), e));
 </script>
 </body>
 </html>

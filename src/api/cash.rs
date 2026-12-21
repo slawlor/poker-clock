@@ -1,7 +1,7 @@
 //! Admin-only cash-game session API. Every route here is mounted
 //! behind the admin middleware in main; nothing cash-related is
 //! served on public/clock routes. The whole module is optional
-//! (--cash / CASH_ENABLED, off by default): the shared module
+//! (--cash / CASH_ENABLED, on by default; --no-cash turns it off): the shared module
 //! guard in api.rs 404s every cash route while it is disabled.
 //! Linking a session to a tournament is a mixed-night action
 //! (api::mixed, needs tournaments too); setting `tournament_id`
@@ -614,7 +614,7 @@ pub(crate) fn session_fields(
 /// only served while effectively enabled (they need
 /// tournaments), so setting one then is a plain 404 too.
 /// Clearing a link (null) is always allowed cleanup.
-fn check_link_allowed(state: &AppState, body: &Value) -> Result<(), ApiError> {
+pub(crate) fn check_link_allowed(state: &AppState, body: &Value) -> Result<(), ApiError> {
     if !state.modules.tournaments && matches!(body.get("tournament_id"), Some(v) if !v.is_null()) {
         return Err(not_found("not found"));
     }

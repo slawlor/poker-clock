@@ -396,12 +396,56 @@ fn split_authority(authority: &str) -> (&str, Option<u16>) {
     }
 }
 
-/// Guard for the plain-HTTP listener when TLS is on (the TV port):
-/// public/read-only only. Admin pages, login/logout, mutations and
-/// the admin-only GETs are refused, and cookies are stripped so a
-/// session can neither be used nor leaked over cleartext. TVs only
-/// need the clock/dashboard/standings; phones administer over HTTPS.
-/// `--http-admin` opts out of this guard (documented cleartext risk).
+/// Marker the plain-HTTP listener guard stamps on every request
+/// it serves (see `http_public_only_guard`). The admin routers
+/// carry `block_on_http_public_only`, which refuses any request
+/// bearing it — so admin routes are blocked on the TV port *by
+/// construction* (whichever router a route is mounted on), not
+/// by a path denylist that silently goes stale when a new admin
+/// GET is added. Public routes never see the check.
+#[derive(Clone, Copy)]
+struct HttpPublicOnly {
+    https_port: u16,
+}
+
+fn https_only_response(https_port: u16) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [("content-type", "text/plain; charset=utf-8")],
+        format!(
+            "Admin is HTTPS-only on this server, so the PIN and session \
+             never cross the network in cleartext. Use \
+             https://<this-machine>:{https_port}/admin — this plain-HTTP \
+             port serves the public clock/dashboard for TV displays. \
+             (Operators can re-enable HTTP admin with --http-admin.)\n"
+        ),
+    )
+        .into_response()
+}
+
+/// Route-layer middleware for the admin routers (admin pages,
+/// admin API, login/logout): refuse requests that arrived on
+/// the public-only plain-HTTP listener, whatever the path or
+/// method. Layer it outermost so the answer is the HTTPS-only
+/// 403, not a module 404, a CSRF refusal or a 401 — and so no
+/// admin handler (or its data, e.g. cash ledgers and settle-up
+/// payment handles in no-PIN mode) is ever served in cleartext.
+pub async fn block_on_http_public_only(request: Request, next: Next) -> Response {
+    if let Some(marker) = request.extensions().get::<HttpPublicOnly>() {
+        return https_only_response(marker.https_port);
+    }
+    next.run(request).await
+}
+
+/// Guard for the plain-HTTP listener when TLS is on (the TV
+/// port): public/read-only only. It strips cookies so a session
+/// can neither be used nor leaked over cleartext (conditional-
+/// admin payloads on public routes therefore render as public),
+/// and stamps the request so the admin routers refuse it (see
+/// `block_on_http_public_only`). TVs only need the
+/// clock/dashboard/standings; phones administer over HTTPS.
+/// `--http-admin` opts out of this guard (documented cleartext
+/// risk).
 pub async fn http_public_only_guard(
     State((https_port, enabled)): State<(u16, bool)>,
     mut request: Request,
@@ -411,31 +455,10 @@ pub async fn http_public_only_guard(
         // --http-admin: full app over HTTP, at the operator's risk.
         return next.run(request).await;
     }
-    let path = request.uri().path();
-    let method = request.method().clone();
-    let admin_path = path == "/admin" || path.starts_with("/admin/");
-    let mutation = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
-        && path.starts_with("/api/");
-    let admin_get = path == "/api/data/export"
-        || (path.starts_with("/api/tournaments/") && path.ends_with("/desk"))
-        // Cast discovery names the LAN's TVs and their addresses;
-        // admin-only even though it is a GET.
-        || path.starts_with("/api/cast/");
-    if admin_path || mutation || admin_get {
-        return (
-            StatusCode::FORBIDDEN,
-            [("content-type", "text/plain; charset=utf-8")],
-            format!(
-                "Admin is HTTPS-only on this server, so the PIN and session \
-                 never cross the network in cleartext. Use \
-                 https://<this-machine>:{https_port}/admin — this plain-HTTP \
-                 port serves the public clock/dashboard for TV displays. \
-                 (Operators can re-enable HTTP admin with --http-admin.)\n"
-            ),
-        )
-            .into_response();
-    }
     request.headers_mut().remove(header::COOKIE);
+    request
+        .extensions_mut()
+        .insert(HttpPublicOnly { https_port });
     next.run(request).await
 }
 
