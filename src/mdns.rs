@@ -82,50 +82,8 @@ fn accepts_address(bind: IpAddr, address: IpAddr) -> bool {
         && (bind.is_unspecified() || bind == address)
 }
 
-// macOS may ignore multicast replies from another responder on the same
-// machine. LocalOnly makes the name available to browsers on the host
-// without publishing an additional record to other devices.
 #[cfg(target_os = "macos")]
-async fn local_record(host: &str, bind: IpAddr) -> Option<async_dnssd::Record> {
-    match register_local(host, bind).await {
-        Ok(record) => record,
-        Err(err) => {
-            tracing::warn!("Could not register {host} with local Bonjour: {err}");
-            None
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-async fn register_local(host: &str, bind: IpAddr) -> std::io::Result<Option<async_dnssd::Record>> {
-    use async_dnssd::{Interface, RegisterRecordData, RegisterRecordFlags, Type};
-    let address = if bind.is_unspecified() {
-        let Some(ip) = if_addrs::get_if_addrs()?
-            .into_iter()
-            .filter(|iface| iface.is_oper_up() && !iface.is_loopback() && !iface.is_p2p())
-            .map(|iface| iface.ip())
-            .find(|ip| accepts_address(bind, *ip))
-        else {
-            return Ok(None);
-        };
-        ip
-    } else {
-        bind
-    };
-    let (kind, bytes) = match address {
-        IpAddr::V4(ip) => (Type::A, ip.octets().to_vec()),
-        IpAddr::V6(ip) => (Type::AAAA, ip.octets().to_vec()),
-    };
-    let options = RegisterRecordData {
-        interface: Interface::LocalOnly,
-        flags: RegisterRecordFlags::UNIQUE,
-        ..Default::default()
-    };
-    async_dnssd::connect()?
-        .register_record_extended(host, kind, &bytes, options)?
-        .await
-        .map(Some)
-}
+mod bonjour;
 
 /// Register `label.local` plus one DNS-SD service per listener.
 ///
@@ -182,19 +140,19 @@ pub fn start(
 
     // Keep the local record alive until the daemon closes the channel.
     if let Ok(monitor) = daemon.monitor() {
-        tokio::spawn(async move {
+        std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
             let mut local_name = host_fqdn;
             #[cfg(target_os = "macos")]
-            let mut local = local_record(&local_name, bind).await;
-            while let Ok(event) = monitor.recv_async().await {
+            let mut local = bonjour::local_record(&local_name, bind);
+            while let Ok(event) = monitor.recv() {
                 match event {
                     DaemonEvent::NameChange(change) => {
                         #[cfg(target_os = "macos")]
                         if change.original == local_name {
                             drop(local);
                             local_name.clone_from(&change.new_name);
-                            local = local_record(&local_name, bind).await;
+                            local = bonjour::local_record(&local_name, bind);
                         }
                         tracing::warn!(
                             "mDNS name conflict: {} is now {} \
@@ -209,7 +167,7 @@ pub fn start(
                     #[cfg(target_os = "macos")]
                     DaemonEvent::IpAdd(_) | DaemonEvent::IpDel(_) if bind.is_unspecified() => {
                         drop(local);
-                        local = local_record(&local_name, bind).await;
+                        local = bonjour::local_record(&local_name, bind);
                     }
                     _ => {}
                 }
