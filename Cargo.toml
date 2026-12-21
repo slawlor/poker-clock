@@ -75,4 +75,4 @@ windows-service = "0.8"
 # Register the host's own .local lookup with the macOS Bonjour daemon.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
-if-addrs = "0.15"
+if-addrs = "0.16"
