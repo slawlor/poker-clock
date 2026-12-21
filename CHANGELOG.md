@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Rebrand (display only): Poker Clock — home game manager.** The
+  product now positions itself as a home game manager — tournament
+  clock, cash games, settle-up, seasons and casting, with the host
+  credit ledger optional and off by default — in the README and
+  manual titles/intros, the UI header, dashboard and admin home,
+  the TV picker, help titles, the PWA manifest name/description
+  (the home-screen short name stays "Poker Clock"), and installer
+  package descriptions. Nothing technical was renamed: the repo,
+  binary, crate, config file, data directories, `pokerclock.local`,
+  service and package names, URLs and the GHCR image path are all
+  unchanged, so existing installs, bookmarks and scripts keep
+  working exactly as before.
+
 - **House fee + seat-lookup QR.** Profiles and tournaments gain a
   **house fee portion of buy-in** alongside bounty and promo: every
   buy-in and re-entry funds it, rebuys/add-ons do not, and the

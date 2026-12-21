@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Poker Clock">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-<title>Poker Clock</title>
+<title>Poker Clock — home game manager</title>
 <link rel="stylesheet" href="/static/app.css">
 <style>
   .hero-card { border-color: var(--accent); }
@@ -65,7 +65,7 @@
     <div class="hero-top">
       <div>
         <h2 style="margin-top:0">Install the app</h2>
-        <p class="muted" id="install-text" style="margin:0">Add Poker Clock to
+        <p class="muted" id="install-text" style="margin:0">Add Poker Clock — home game manager to
           this device's home screen for a full-screen app window. The server
           still runs on your network — this is just a nicer way in.</p>
       </div>
@@ -149,7 +149,8 @@ let dashboardSeasonId = null;
     } else if (isIosDevice()) {
       button.style.display = "none";
       document.getElementById("install-text").textContent =
-        "Add Poker Clock to this device's home screen: tap Share, then " +
+        "Add Poker Clock — home game manager to this device's home screen: " +
+        "tap Share, then " +
         "“Add to Home Screen”. The server still runs on your network — " +
         "this is just a nicer way in.";
       card.style.display = "";

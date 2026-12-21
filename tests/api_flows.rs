@@ -2462,7 +2462,7 @@ fn pwa_manifest_service_worker_and_icons_are_served() {
         headers["content-type"]
     );
     let manifest: Value = serde_json::from_slice(&body).expect("manifest is JSON");
-    assert_eq!(manifest["name"], "Poker Clock");
+    assert_eq!(manifest["name"], "Poker Clock — home game manager");
     assert_eq!(manifest["short_name"], "Poker Clock");
     assert_eq!(manifest["start_url"], "/");
     assert_eq!(manifest["scope"], "/");
@@ -3753,7 +3753,10 @@ fn built_in_help_serves_manual_and_search_without_pin() {
     let (status, _, body) = server.raw("GET", "/help", None, "text/html");
     assert_eq!(status, 200);
     let home = String::from_utf8(body).unwrap();
-    assert!(home.contains("Poker Clock manual"), "{home:.200}");
+    assert!(
+        home.contains("Poker Clock — home game manager manual"),
+        "{home:.200}"
+    );
     assert!(home.contains("href=\"/help/installation\""));
     assert!(home.contains("id=\"help-search-input\""));
 

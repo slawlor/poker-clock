@@ -518,6 +518,14 @@ fn page_shell(title: &str, current: Option<usize>, body: &str) -> String {
         }
         _ => String::new(),
     };
+    // The manual home's own title already carries the tagline
+    // ("Poker Clock — home game manager manual"), so it only
+    // needs "help" appended; other pages get the full suffix.
+    let doc_title = if current == Some(0) {
+        format!("{title} help")
+    } else {
+        format!("{title} · Poker Clock — home game manager · Help")
+    };
     format!(
         r##"<!DOCTYPE html>
 <html lang="en">
@@ -527,13 +535,13 @@ fn page_shell(title: &str, current: Option<usize>, body: &str) -> String {
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#0d1117">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-<title>{title} — Poker Clock help</title>
+<title>{doc_title}</title>
 <link rel="stylesheet" href="/static/app.css">
 <style>{HELP_CSS}</style>
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="/">♠ Poker Clock</a>
+  <a class="brand" href="/">♠ Poker Clock <span class="brand-tagline">— home game manager</span></a>
   <nav>
     <a href="/">Dashboard</a>
     <a href="/admin/tournaments">Tournaments</a>
@@ -568,7 +576,7 @@ fn page_shell(title: &str, current: Option<usize>, body: &str) -> String {
 <script src="/static/help.js" defer></script>
 </body>
 </html>"##,
-        title = esc(title),
+        doc_title = esc(&doc_title),
     )
 }
 

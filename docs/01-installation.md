@@ -1,7 +1,7 @@
 # Installation
 
-Poker Clock is a single self-contained binary. There is no account,
-no cloud service and no separate database server to install:
+Poker Clock — the home game manager — is a single self-contained
+binary. There is no account, no cloud service and no separate database server to install:
 everything lives in one SQLite file that the binary creates and
 manages. This chapter covers choosing a download, installing it on
 each operating system, the one-time unsigned-download click-through,

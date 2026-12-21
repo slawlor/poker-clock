@@ -1,12 +1,13 @@
-# Poker Clock manual
+# Poker Clock — home game manager manual
 
-Poker Clock is a poker tournament clock for home games: one
-self-contained binary that runs the clock, tracks buy-ins, rebuys,
-re-entries, add-ons and bounties, computes payouts, and keeps
-season-long points standings. Everything lives in a single SQLite
-file, served as a web UI you put on the TV and drive from your
-phone. No account, no cloud, no internet connection required on
-game night.
+Poker Clock is a home game manager for poker night: one
+self-contained binary that runs the tournament clock (buy-ins, rebuys,
+re-entries, add-ons, bounties and payouts), cash games, settle-up,
+season-long points standings, and casting the clock to a TV — plus an
+optional host credit ledger, off by default. Everything lives in a
+single SQLite file, served as a web UI you put on the TV and drive
+from your phone. No account, no cloud, no internet connection
+required on game night.
 
 This manual is for the **host** who installs and runs the binary,
 and for anyone helping run the room. Players mostly need a URL:
@@ -54,7 +55,8 @@ admin pages can be locked behind a PIN.
    hand-for-hand, payouts and ICM deals.
 6. [Running the clock](06-running-the-clock.md) — Hero and
    Broadcast layouts, themes and branding, rotating panels,
-   tones, voice announcements and custom sounds, chip counts.
+   tones, voice announcements and custom sounds, chip counts,
+   casting to a Chromecast / Google TV and the `/tv` picker.
 7. [Players & seasons](07-players-and-seasons.md) — the roster,
    player stats pages, points formulas and standings, CSV
    import.
@@ -74,8 +76,9 @@ admin pages can be locked behind a PIN.
 12. [CLI reference](12-cli-reference.md) — every subcommand and
     flag, with environment variables and defaults.
 13. [Cash games](13-cash-games.md) — cash sessions: seats and a
-    waitlist, buy-ins, top-ups, cash-outs, per-player nets and the
-    balancing check before closing.
+    waitlist, buy-ins, top-ups, cash-outs, per-player nets, the
+    balancing check before closing, and settle-up for cash and
+    tournaments.
 
 ## Conventions
 

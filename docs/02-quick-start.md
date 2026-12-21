@@ -5,6 +5,10 @@ Your first game night in about ten minutes: start the server with
 register your players, put the clock on the TV, drive it from your
 phone, and finalize at the end of the night.
 
+Running a cash game instead of (or alongside) a tournament? The
+same server does both: see [Cash games](13-cash-games.md) for seats,
+buy-ins, cash-outs and settle-up.
+
 This chapter assumes you have already installed Poker Clock — see
 [Installation](01-installation.md). It uses `run` mode, the
 one-time foreground mode built for exactly this. If you would
