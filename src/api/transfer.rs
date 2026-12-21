@@ -39,6 +39,38 @@ struct Archive {
     /// older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cash: Option<CashExport>,
+    /// Settle-up checklists whose source (cash session or
+    /// tournament) and players all travel in this file. Each row
+    /// gates with its source module on import, like the sections
+    /// above. Absent in older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settlements: Vec<SettlementExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettlementExport {
+    id: i64,
+    source_kind: String,
+    source_id: i64,
+    #[serde(default = "default_settlement_mode")]
+    mode: String,
+    #[serde(default)]
+    host_player_id: Option<i64>,
+    #[serde(default)]
+    absorb_residual: bool,
+    from_player_id: i64,
+    to_player_id: i64,
+    amount_cents: i64,
+    #[serde(default)]
+    paid_at: Option<i64>,
+    #[serde(default)]
+    credit_recorded_at: Option<i64>,
+    created_at: i64,
+}
+
+fn default_settlement_mode() -> String {
+    "minimised".into()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,6 +317,7 @@ fn archive_snapshot(
         sounds: vec![],
         credit: None,
         cash: None,
+        settlements: vec![],
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -504,6 +537,52 @@ fn archive_snapshot(
                 })
                 .collect(),
         });
+    }
+    // Settle-up checklists travel when their source and every
+    // referenced player are in the file, and only for source
+    // modules that are enabled (a disabled module's data is
+    // omitted, like its section above).
+    if modules.cash || modules.tournaments {
+        let exported_players: HashSet<i64> = data.players.iter().map(|p| p.id).collect();
+        let exported_tournaments: HashSet<i64> =
+            data.tournaments.iter().map(|e| e.tournament.id).collect();
+        let exported_sessions: HashSet<i64> = data
+            .cash
+            .as_ref()
+            .map(|cash| cash.sessions.iter().map(|s| s.id).collect())
+            .unwrap_or_default();
+        data.settlements = super::settle::load_all_settlements(conn)?
+            .into_iter()
+            .filter(|row| {
+                let source_travels = match row.source_kind.as_str() {
+                    "cash" => modules.cash && exported_sessions.contains(&row.source_id),
+                    "tournament" => {
+                        modules.tournaments && exported_tournaments.contains(&row.source_id)
+                    }
+                    _ => false,
+                };
+                source_travels
+                    && exported_players.contains(&row.from_player_id)
+                    && exported_players.contains(&row.to_player_id)
+                    && row
+                        .host_player_id
+                        .is_none_or(|host| exported_players.contains(&host))
+            })
+            .map(|row| SettlementExport {
+                id: row.id,
+                source_kind: row.source_kind,
+                source_id: row.source_id,
+                mode: row.mode,
+                host_player_id: row.host_player_id,
+                absorb_residual: row.absorb_residual,
+                from_player_id: row.from_player_id,
+                to_player_id: row.to_player_id,
+                amount_cents: row.amount_cents,
+                paid_at: row.paid_at,
+                credit_recorded_at: row.credit_recorded_at,
+                created_at: row.created_at,
+            })
+            .collect();
     }
     Ok(Snapshot { data, logo, sounds })
 }
@@ -812,6 +891,7 @@ struct Report {
     cash_sessions: Counts,
     cash_seats: Counts,
     cash_entries: Counts,
+    settlements: Counts,
     credit_changes: Vec<Value>,
     credit_links: usize,
     credit_warnings: Vec<String>,
@@ -879,6 +959,7 @@ fn validate_archive(
         && data.sounds.is_empty()
         && data.credit.is_none()
         && data.cash.is_none()
+        && data.settlements.is_empty()
     {
         return Err(bad("The file contains no records"));
     }
@@ -904,6 +985,14 @@ fn validate_archive(
         check_len(&p.nickname, limits::MAX_NAME_CHARS, "Player nickname")?;
         check_len(&p.email, limits::MAX_EMAIL_CHARS, "Player email")?;
         check_len(&p.notes, limits::MAX_NOTES_CHARS, "Player notes")?;
+        if !crate::settle::PAYMENT_METHODS.contains(&p.payment_method.as_str()) {
+            return Err(bad("Invalid payment method in file"));
+        }
+        check_len(
+            &p.payment_handle,
+            limits::MAX_PAYMENT_HANDLE_CHARS,
+            "Player payment handle",
+        )?;
     }
     let mut profile_ids = HashSet::new();
     for p in &data.profiles {
@@ -1148,6 +1237,61 @@ fn validate_archive(
                     return Err(bad("Invalid cash entry in file"));
                 }
                 check_len(&entry.note, limits::MAX_NOTES_CHARS, "Cash entry note")?;
+            }
+        }
+    }
+    // Settle-up rows validate per source module, like the cash
+    // and credit sections: a row whose source module is disabled
+    // is skipped wholesale at merge time, so it is not validated
+    // here either. References must resolve inside the file.
+    if data.settlements.len() > limits::MAX_SETTLEMENTS {
+        return Err(bad("The file contains too many settlement records"));
+    }
+    {
+        let cash_session_ids: HashSet<i64> = data
+            .cash
+            .as_ref()
+            .map(|cash| cash.sessions.iter().map(|s| s.id).collect())
+            .unwrap_or_default();
+        let mut settlement_ids = HashSet::new();
+        for row in &data.settlements {
+            let source_enabled = match row.source_kind.as_str() {
+                "cash" => modules.cash,
+                "tournament" => modules.tournaments,
+                _ => false,
+            };
+            if !source_enabled {
+                // Unknown kinds are invalid files, not a disabled
+                // module; known-but-disabled rows skip validation.
+                if !matches!(row.source_kind.as_str(), "cash" | "tournament") {
+                    return Err(bad("Invalid settlement in file"));
+                }
+                continue;
+            }
+            let source_resolves = match row.source_kind.as_str() {
+                "cash" => cash_session_ids.contains(&row.source_id),
+                _ => tournament_ids.contains(&row.source_id),
+            };
+            if row.id <= 0
+                || !settlement_ids.insert(row.id)
+                || !matches!(row.mode.as_str(), "minimised" | "host_bank")
+                || (row.mode == "host_bank" && row.host_player_id.is_none())
+                || (row.absorb_residual && row.host_player_id.is_none())
+                || !source_resolves
+                || !player_ids.contains(&row.from_player_id)
+                || !player_ids.contains(&row.to_player_id)
+                || row.from_player_id == row.to_player_id
+                || row
+                    .host_player_id
+                    .is_some_and(|host| !player_ids.contains(&host))
+                || !(1..=limits::MAX_POOL_CENTS).contains(&row.amount_cents)
+                || !limits::timestamp_ok(row.created_at)
+                || row.paid_at.is_some_and(|t| !limits::timestamp_ok(t))
+                || row
+                    .credit_recorded_at
+                    .is_some_and(|t| !limits::timestamp_ok(t))
+            {
+                return Err(bad("Invalid settlement in file"));
             }
         }
     }
@@ -2218,7 +2362,7 @@ fn merge_cash(
     players: &IdMap,
     tournaments: &IdMap,
     report: &mut Report,
-) -> Result<(), ApiError> {
+) -> Result<IdMap, ApiError> {
     use std::collections::VecDeque;
     // Sessions: match on identity + settings content.
     let mut local_sessions: std::collections::HashMap<_, VecDeque<i64>> =
@@ -2426,6 +2570,117 @@ fn merge_cash(
         super::cash::insert_entry_row(tx, &row, session_id, player_id)?;
         report.cash_entries.added += 1;
     }
+    Ok(session_ids)
+}
+
+/// Merge settle-up checklists by content, consuming each local
+/// match once (the cash-seat pattern), so re-importing the same
+/// file never doubles a checklist or its paid marks. Rows whose
+/// source module is disabled are skipped with a note; the rest
+/// still land.
+fn merge_settlements(
+    tx: &Connection,
+    settlements: &[SettlementExport],
+    players: &IdMap,
+    tournaments: &IdMap,
+    cash_sessions: &IdMap,
+    modules: crate::modules::Modules,
+    report: &mut Report,
+) -> Result<(), ApiError> {
+    use std::collections::VecDeque;
+    let key = |row: &super::settle::SettlementRow| {
+        json!([
+            row.source_kind,
+            row.source_id,
+            row.mode,
+            row.host_player_id,
+            row.absorb_residual,
+            row.from_player_id,
+            row.to_player_id,
+            row.amount_cents,
+            row.paid_at,
+            row.credit_recorded_at,
+            row.created_at,
+        ])
+        .to_string()
+    };
+    // The table exists while either source module is enabled
+    // (see db::migrate); with both off every row skips below and
+    // the table is never touched.
+    let mut local: std::collections::HashMap<String, VecDeque<i64>> =
+        std::collections::HashMap::new();
+    if modules.cash || modules.tournaments {
+        for row in super::settle::load_all_settlements(tx)? {
+            local.entry(key(&row)).or_default().push_back(row.id);
+        }
+    }
+    let mut skipped_cash = false;
+    let mut skipped_tournament = false;
+    for row in settlements {
+        let (enabled, source_id) = match row.source_kind.as_str() {
+            "cash" => (modules.cash, cash_sessions.get(&row.source_id).copied()),
+            _ => (
+                modules.tournaments,
+                tournaments.get(&row.source_id).copied(),
+            ),
+        };
+        if !enabled {
+            if row.source_kind == "cash" {
+                skipped_cash = true;
+            } else {
+                skipped_tournament = true;
+            }
+            continue;
+        }
+        let Some(source_id) = source_id else {
+            // The source tournament/session was a conflict or
+            // otherwise did not land; its checklist cannot attach.
+            report.skipped.push(format!(
+                "Settle-up checklist for {} {} (its source was not imported)",
+                row.source_kind, row.source_id
+            ));
+            continue;
+        };
+        let local_row = super::settle::SettlementRow {
+            id: 0,
+            source_kind: row.source_kind.clone(),
+            source_id,
+            mode: row.mode.clone(),
+            host_player_id: row
+                .host_player_id
+                .map(|host| mapped(players, host))
+                .transpose()?,
+            absorb_residual: row.absorb_residual,
+            from_player_id: mapped(players, row.from_player_id)?,
+            to_player_id: mapped(players, row.to_player_id)?,
+            amount_cents: row.amount_cents,
+            paid_at: row.paid_at,
+            credit_recorded_at: row.credit_recorded_at,
+            created_at: row.created_at,
+        };
+        if local
+            .get_mut(&key(&local_row))
+            .and_then(VecDeque::pop_front)
+            .is_some()
+        {
+            report.settlements.matched += 1;
+            continue;
+        }
+        super::settle::insert_settlement_row(tx, &local_row)?;
+        report.settlements.added += 1;
+    }
+    if skipped_cash {
+        report.skipped.push(
+            "Cash settle-up checklists (cash module disabled; restart with --cash or CASH_ENABLED=1 and import again to include them)"
+                .into(),
+        );
+    }
+    if skipped_tournament {
+        report.skipped.push(
+            "Tournament settle-up checklists (tournaments module disabled; enable it and import again to include them)"
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -2489,8 +2744,8 @@ fn import_validated(
             if p.name.trim().is_empty() {
                 return Err(bad("Player name is required"));
             }
-            tx.execute("INSERT INTO players (name,nickname,email,notes,active,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![p.name,p.nickname,p.email,p.notes,p.active,p.created_at])?;
+            tx.execute("INSERT INTO players (name,nickname,email,notes,payment_method,payment_handle,active,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![p.name,p.nickname,p.email,p.notes,p.payment_method,p.payment_handle,p.active,p.created_at])?;
             Ok(tx.last_insert_rowid())
         },
     )?;
@@ -2577,12 +2832,24 @@ fn import_validated(
             report.skipped.push("Host credit ledger (credit module disabled; restart with --credit or CREDIT_ENABLED=1 and import again to include it)".into());
         }
     }
+    let mut cash_sessions = IdMap::new();
     if let Some(cash) = &data.cash {
         if modules.cash {
-            merge_cash(&tx, cash, &players, &tournaments, &mut report)?;
+            cash_sessions = merge_cash(&tx, cash, &players, &tournaments, &mut report)?;
         } else {
             report.skipped.push("Cash-game sessions (cash module disabled; restart with --cash or CASH_ENABLED=1 and import again to include them)".into());
         }
+    }
+    if !data.settlements.is_empty() {
+        merge_settlements(
+            &tx,
+            &data.settlements,
+            &players,
+            &tournaments,
+            &cash_sessions,
+            modules,
+            &mut report,
+        )?;
     }
     if let Some((bytes, content_type)) = &branding {
         super::branding::set_logo(&tx, bytes, content_type).map_err(internal)?;
@@ -3348,6 +3615,8 @@ mod tests {
                     nickname: String::new(),
                     email: String::new(),
                     notes: String::new(),
+                    payment_method: String::new(),
+                    payment_handle: String::new(),
                     active: true,
                     created_at: 1_700_000_000,
                 },
@@ -3357,6 +3626,8 @@ mod tests {
                     nickname: String::new(),
                     email: String::new(),
                     notes: String::new(),
+                    payment_method: String::new(),
+                    payment_handle: String::new(),
                     active: true,
                     created_at: 1_700_000_000,
                 },
@@ -3367,6 +3638,7 @@ mod tests {
             branding: None,
             sounds: vec![],
             cash: None,
+            settlements: vec![],
             credit: Some(CreditExport {
                 settings: crate::credit::CreditSettings::default(),
                 accounts: vec![],

@@ -6,6 +6,7 @@ pub mod branding;
 pub mod cash;
 pub mod credit;
 mod desk;
+pub mod settle;
 pub mod sounds;
 pub mod transfer;
 use crate::db::{self, Settings};
@@ -260,8 +261,8 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
 // Players
 // ---------------------------------------------------------------------------
 
-/// Player record as served by the public endpoints. Email and notes
-/// are admin-only (the export warning already treats them as
+/// Player record as served by the public endpoints. Email, notes
+/// and the payment handle are admin-only (the export warning already treats them as
 /// private); the public dashboard/standings/clock need only identity.
 /// With no PIN configured everyone is admin, so nothing is redacted.
 fn player_view(player: &db::Player, admin: bool) -> Value {
@@ -293,7 +294,7 @@ pub async fn list_players(
     Ok(Json(json!({"players": players})))
 }
 
-fn player_fields(body: &Value) -> (String, String, String, String, bool) {
+fn player_fields(body: &Value) -> (String, String, String, String, String, String, bool) {
     let s = |k: &str| {
         body.get(k)
             .and_then(|v| v.as_str())
@@ -306,6 +307,8 @@ fn player_fields(body: &Value) -> (String, String, String, String, bool) {
         s("nickname"),
         s("email"),
         s("notes"),
+        s("payment_method").to_ascii_lowercase(),
+        s("payment_handle"),
         body.get("active").and_then(|v| v.as_bool()).unwrap_or(true),
     )
 }
@@ -315,6 +318,8 @@ fn validate_player_fields(
     nickname: &str,
     email: &str,
     notes: &str,
+    payment_method: &str,
+    payment_handle: &str,
 ) -> Result<(), ApiError> {
     if name.is_empty() {
         return Err(bad("name is required"));
@@ -322,16 +327,34 @@ fn validate_player_fields(
     check_len(name, limits::MAX_NAME_CHARS, "Name")?;
     check_len(nickname, limits::MAX_NAME_CHARS, "Nickname")?;
     check_len(email, limits::MAX_EMAIL_CHARS, "Email")?;
-    check_len(notes, limits::MAX_NOTES_CHARS, "Notes")
+    check_len(notes, limits::MAX_NOTES_CHARS, "Notes")?;
+    if !crate::settle::PAYMENT_METHODS.contains(&payment_method) {
+        return Err(bad(
+            "Payment method must be paypal, interac, other or blank",
+        ));
+    }
+    check_len(
+        payment_handle,
+        limits::MAX_PAYMENT_HANDLE_CHARS,
+        "Payment handle",
+    )
 }
 
 pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
-    let (name, nickname, email, notes, active) = player_fields(&body);
-    validate_player_fields(&name, &nickname, &email, &notes)?;
+    let (name, nickname, email, notes, payment_method, payment_handle, active) =
+        player_fields(&body);
+    validate_player_fields(
+        &name,
+        &nickname,
+        &email,
+        &notes,
+        &payment_method,
+        &payment_handle,
+    )?;
     let conn = state.lock_db();
     conn.execute(
-        "INSERT INTO players (name, nickname, email, notes, active, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![name, nickname, email, notes, active as i64, db::now_secs()],
+        "INSERT INTO players (name, nickname, email, notes, payment_method, payment_handle, active, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![name, nickname, email, notes, payment_method, payment_handle, active as i64, db::now_secs()],
     )
     .map_err(|e| internal(e.into()))?;
     let id = conn.last_insert_rowid();
@@ -359,13 +382,21 @@ pub async fn update_player(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let (name, nickname, email, notes, active) = player_fields(&body);
-    validate_player_fields(&name, &nickname, &email, &notes)?;
+    let (name, nickname, email, notes, payment_method, payment_handle, active) =
+        player_fields(&body);
+    validate_player_fields(
+        &name,
+        &nickname,
+        &email,
+        &notes,
+        &payment_method,
+        &payment_handle,
+    )?;
     let conn = state.lock_db();
     let n = conn
         .execute(
-            "UPDATE players SET name=?1, nickname=?2, email=?3, notes=?4, active=?5 WHERE id=?6",
-            params![name, nickname, email, notes, active as i64, id],
+            "UPDATE players SET name=?1, nickname=?2, email=?3, notes=?4, payment_method=?5, payment_handle=?6, active=?7 WHERE id=?8",
+            params![name, nickname, email, notes, payment_method, payment_handle, active as i64, id],
         )
         .map_err(|e| internal(e.into()))?;
     if n == 0 {

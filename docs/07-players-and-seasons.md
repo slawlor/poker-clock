@@ -26,11 +26,16 @@ roster entry; **Edit** changes one. Each player has:
   the public API and pages expose name and nickname only. With no
   PIN set there is no admin boundary, so treat the whole interface
   as trusted (see [Configuration](03-configuration.md)).
+- **Payment method and handle** — admin-only, like email. Used by
+  settle-up (see [Cash games](13-cash-games.md#settle-up)):
+  PayPal.Me name or URL, Interac e-Transfer email/phone, or free
+  text. Never shown on public pages.
 - **Active** flag — **Deactivate** removes a player from the active
   roster without deleting their history. Deactivate rather than
   delete: past results, points, and stats survive.
 
-> **Warning:** email addresses and notes are private. They travel in
+> **Warning:** email addresses, notes and payment handles are
+> private. They travel in
 > exports and CSV downloads — treat those files as private (see
 > [Data and backups](10-data-and-backups.md)).
 

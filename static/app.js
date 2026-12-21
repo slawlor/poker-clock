@@ -531,3 +531,274 @@ function isIosDevice() {
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
   );
 }
+
+// ---------------------------------------------------------------------------
+// Settle-up panel, shared by the cash session page and the
+// tournament control room. The server computes nets/transfers and
+// persists the paid checklist; this panel renders it and drives
+// generate / mark-paid / record-in-credit / recap actions.
+// ---------------------------------------------------------------------------
+
+const settlePanels = {};
+
+// Query string for a settle view/recap. Host and absorb only
+// travel when they mean something, so plain minimised URLs stay
+// clean. Pure; unit-tested in tests/frontend/settle.test.mjs.
+function settleParams(mode, hostId, absorb) {
+  const params = new URLSearchParams();
+  if (mode && mode !== "minimised") params.set("mode", mode);
+  if (hostId) params.set("host_player_id", String(hostId));
+  if (absorb) params.set("absorb_residual", "1");
+  const query = params.toString();
+  return query ? "?" + query : "";
+}
+
+function settlePanelHTML(prefix) {
+  return `
+  <p class="muted">Who pays whom so everyone ends square. Fewest
+    transfers pairs the biggest losers with the biggest winners;
+    host-is-bank settles everyone with the host alone. Tick
+    transfers off as they are paid — the checklist is saved.</p>
+  <div class="form-grid">
+    <div class="field"><label for="${prefix}-settle-mode">Mode</label>
+      <select id="${prefix}-settle-mode" onchange="settleControlsChanged('${prefix}')">
+        <option value="minimised">Fewest transfers</option>
+        <option value="host_bank">Host is the bank</option>
+      </select></div>
+    <div class="field"><label for="${prefix}-settle-host">Host</label>
+      <select id="${prefix}-settle-host" onchange="settleControlsChanged('${prefix}')"></select></div>
+  </div>
+  <div class="check">
+    <input type="checkbox" id="${prefix}-settle-absorb"
+      onchange="settleControlsChanged('${prefix}')">
+    <label for="${prefix}-settle-absorb">Host absorbs the residual
+      (promo slice, adjustments, chips left on the table)</label>
+  </div>
+  <p id="${prefix}-settle-warnings" class="muted"></p>
+  <div id="${prefix}-settle-nets" class="muted" style="overflow:auto">Loading…</div>
+  <div id="${prefix}-settle-transfers" class="muted" style="overflow:auto;margin-top:0.6rem"></div>
+  <p id="${prefix}-settle-status" role="status" class="muted"></p>
+  <div class="row">
+    <button id="${prefix}-settle-generate" onclick="settleGenerate('${prefix}')">Save paid checklist</button>
+    <button onclick="settleCopyRecap('${prefix}')">Copy recap</button>
+    <a class="btn" id="${prefix}-settle-mail">Email recap</a>
+    <a class="btn" id="${prefix}-settle-download">Recap .txt</a>
+  </div>
+  <textarea id="${prefix}-settle-text" aria-label="Settle-up recap to copy"
+    readonly hidden rows="10" style="width:100%"></textarea>`;
+}
+
+// Mount (or refresh) the panel in #<prefix>-settle. Re-mounting
+// for the same source keeps the host/mode choices and just
+// reloads, so page refreshes show a stale checklist as stale.
+async function initSettlePanel(prefix, base) {
+  const existing = settlePanels[prefix];
+  if (existing && existing.base === base) {
+    return settleLoad(prefix);
+  }
+  settlePanels[prefix] = { base, data: null, recap: "" };
+  document.getElementById(prefix + "-settle").innerHTML = settlePanelHTML(prefix);
+  return settleLoad(prefix);
+}
+
+function settleEl(prefix, part) {
+  return document.getElementById(prefix + "-settle-" + part);
+}
+
+function settleSelection(prefix) {
+  const host = settleEl(prefix, "host").value;
+  return {
+    mode: settleEl(prefix, "mode").value,
+    hostId: host ? parseInt(host) : null,
+    absorb: settleEl(prefix, "absorb").checked,
+  };
+}
+
+async function settleLoad(prefix) {
+  const panel = settlePanels[prefix];
+  if (!panel) return;
+  const { mode, hostId, absorb } = settleSelection(prefix);
+  try {
+    const data = await api(
+      panel.base + "/settle" + settleParams(mode, hostId, absorb));
+    panel.data = data;
+    settleRender(prefix, data);
+    await settleLoadRecap(prefix);
+  } catch (e) {
+    settleEl(prefix, "status").textContent = e.message;
+  }
+}
+
+function settleControlsChanged(prefix) {
+  settleLoad(prefix);
+}
+
+function settleRender(prefix, d) {
+  // Host choices come from the roster; keep the current pick.
+  const hostSelect = settleEl(prefix, "host");
+  const picked = hostSelect.value || (d.host_player_id ? String(d.host_player_id) : "");
+  hostSelect.innerHTML = d.roster
+    .map(p => `<option value="${p.id}">${esc(p.name)}${p.active ? "" : " (inactive)"}</option>`)
+    .join("");
+  if (picked && d.roster.some(p => String(p.id) === picked)) {
+    hostSelect.value = picked;
+  }
+  settleEl(prefix, "warnings").innerHTML =
+    (d.warnings || []).map(w => esc(w)).join("<br>");
+  settleEl(prefix, "nets").innerHTML = d.nets.length === 0
+    ? "No players yet."
+    : `<table><tr><th>Player</th><th class="num">Net</th></tr>` +
+      d.nets.map(n => `<tr><td><b>${esc(n.name)}</b></td>
+        <td class="num ${n.net_cents > 0 ? "pos" : n.net_cents < 0 ? "neg" : ""}">${money(n.net_cents)}</td></tr>`)
+        .join("") + "</table>";
+  const residual = d.residual_cents && !d.absorb_residual && d.mode !== "host_bank"
+    ? `<p>Residual ${money(d.residual_cents)} is not owed between players
+       (money that left or entered the pool).</p>` : "";
+  settleEl(prefix, "transfers").innerHTML = (d.transfers.length === 0
+    ? "<p>Nobody owes anybody. Square.</p>"
+    : `<table><tr><th>Paid</th><th>Transfer</th><th class="num">Amount</th><th>How</th><th></th></tr>` +
+      d.transfers.map((t, i) => `<tr>
+        <td><input type="checkbox" ${t.paid_at ? "checked" : ""}
+          aria-label="Mark paid"
+          onchange="settleTogglePaid('${prefix}', ${i}, this.checked)"></td>
+        <td><b>${esc(t.from_name)}</b> pays <b>${esc(t.to_name)}</b></td>
+        <td class="num">${money(t.amount_cents)}</td>
+        <td>${t.payment.paypal_url
+          ? `<a href="${esc(t.payment.paypal_url)}" target="_blank" rel="noopener">PayPal.Me</a>`
+          : ""}${t.payment.instruction
+          ? `<span class="muted">${esc(t.payment.instruction)}</span>` : ""}</td>
+        <td>${d.credit_enabled && t.id
+          ? (t.credit_recorded_at
+            ? '<span class="muted">in credit ledger</span>'
+            : `<button class="small" onclick="settleRecordCredit('${prefix}', ${t.id})">Record in credit ledger</button>`)
+          : ""}</td>
+      </tr>`).join("") + "</table>") + residual;
+  settleEl(prefix, "generate").textContent = !d.generated
+    ? "Save paid checklist"
+    : d.stale ? "Regenerate checklist" : "Checklist saved";
+  settleEl(prefix, "status").textContent = d.stale
+    ? "The transfers have changed since this checklist was saved; " +
+      "paid marks below may no longer match. Regenerate to update it."
+    : d.generated
+      ? `Checklist saved · ${d.paid_count} of ${d.transfers.length} paid.`
+      : "Preview only — save the checklist to tick transfers off as paid.";
+}
+
+async function settleLoadRecap(prefix) {
+  const panel = settlePanels[prefix];
+  const { mode, hostId, absorb } = settleSelection(prefix);
+  const path = panel.base + "/settle.txt" + settleParams(mode, hostId, absorb);
+  settleEl(prefix, "download").href = path;
+  try {
+    const res = await fetch(path);
+    if (!res.ok) return;
+    panel.recap = await res.text();
+    settleEl(prefix, "text").value = panel.recap;
+    const subject = "Settle-up — " + (panel.data ? panel.data.source_name : "");
+    settleEl(prefix, "mail").href = "mailto:?subject=" +
+      encodeURIComponent(subject) + "&body=" +
+      encodeURIComponent(panel.recap.replace(/\r?\n/g, "\r\n"));
+  } catch (_) { /* recap is a convenience; the panel still works */ }
+}
+
+// POST generate, walking the 409 confirmation when paid marks
+// would be cleared. Returns true when a checklist is saved.
+async function settleGenerate(prefix, confirmWarnings) {
+  const panel = settlePanels[prefix];
+  const { mode, hostId, absorb } = settleSelection(prefix);
+  try {
+    const res = await fetch(panel.base + "/settle/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode, host_player_id: hostId, absorb_residual: absorb,
+        confirm: !!confirmWarnings,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.requires_confirmation) {
+      if (confirm(data.warnings.join("\n") + "\n\nRegenerate anyway?")) {
+        return settleGenerate(prefix, true);
+      }
+      await settleLoad(prefix);
+      return false;
+    }
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    panel.data = data;
+    settleRender(prefix, data);
+    await settleLoadRecap(prefix);
+    return true;
+  } catch (e) {
+    settleEl(prefix, "status").textContent = e.message;
+    return false;
+  }
+}
+
+async function settleTogglePaid(prefix, index, paid) {
+  const panel = settlePanels[prefix];
+  let transfer = panel.data && panel.data.transfers[index];
+  if (!transfer) return;
+  try {
+    if (!transfer.id) {
+      // First tick saves the checklist, then marks this transfer.
+      if (!await settleGenerate(prefix)) return;
+      transfer = panel.data.transfers.find(t =>
+        t.from_player_id === transfer.from_player_id &&
+        t.to_player_id === transfer.to_player_id &&
+        t.amount_cents === transfer.amount_cents);
+      if (!transfer || !transfer.id) return;
+    }
+    const data = await post(
+      `${panel.base}/settle/transfers/${transfer.id}/paid`, { paid });
+    panel.data = data;
+    settleRender(prefix, data);
+    await settleLoadRecap(prefix);
+  } catch (e) {
+    settleEl(prefix, "status").textContent = e.message;
+    await settleLoad(prefix);
+  }
+}
+
+async function settleRecordCredit(prefix, settlementId) {
+  const panel = settlePanels[prefix];
+  if (!confirm(
+    "Record this transfer in the host credit ledger? The payer's " +
+    "debt to the host falls by the amount (repayment) and the " +
+    "recipient's deposit with the host falls by the amount " +
+    "(withdrawal). This cannot be recorded twice.")) return;
+  try {
+    const data = await post(
+      `${panel.base}/settle/transfers/${settlementId}/record-credit`, {});
+    panel.data = data;
+    settleRender(prefix, data);
+    await settleLoadRecap(prefix);
+  } catch (e) {
+    settleEl(prefix, "status").textContent = e.message;
+  }
+}
+
+// Copy with the LAN-HTTP fallback the credit statements use:
+// Clipboard API on secure contexts, legacy selection copy
+// otherwise, manual copy of the selected text as the last resort.
+async function settleCopyRecap(prefix) {
+  const panel = settlePanels[prefix];
+  const field = settleEl(prefix, "text");
+  const status = settleEl(prefix, "status");
+  if (!panel.recap) await settleLoadRecap(prefix);
+  field.value = panel.recap;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(panel.recap);
+      status.textContent = "Recap copied.";
+      return;
+    } catch (_) { /* fall through to the selection copy */ }
+  }
+  field.hidden = false;
+  field.focus();
+  field.select();
+  let copied = false;
+  try { copied = document.execCommand("copy"); } catch (_) { /* manual copy */ }
+  status.textContent = copied
+    ? "Recap copied."
+    : "Automatic copy is unavailable. Use Copy on the selected text below.";
+}

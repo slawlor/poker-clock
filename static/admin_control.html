@@ -208,6 +208,11 @@
     </div>
   </section>
 
+  <section class="card" id="settle-card" style="display:none">
+    <h2 style="margin-top:0">Settle up</h2>
+    <div id="tournament-settle"></div>
+  </section>
+
   <section class="card" id="player-cards-card">
     <h2 style="margin-top:0">Players</h2>
     <div class="filter-row" role="group" aria-label="Filter players">
@@ -800,6 +805,11 @@ function render() {
   document.getElementById("register-card").style.display = t.registration_open ? "" : "none";
   document.getElementById("undo-btn").style.display = live ? "" : "none";
   document.getElementById("finalize-btn").style.display = live ? "" : "none";
+  document.getElementById("settle-card").style.display =
+    t.status === "finished" ? "" : "none";
+  if (t.status === "finished") {
+    initSettlePanel("tournament", `/api/tournaments/${id}`);
+  }
   document.getElementById("cancel-btn").style.display = live ? "" : "none";
 
   document.getElementById("s-left").textContent = t.players_remaining + " / " + t.unique_players;

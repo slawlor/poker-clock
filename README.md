@@ -107,6 +107,16 @@ reference, chapter by chapter. The same manual is built into the app at `/help` 
   money on table and a balancing chip count before closing.
   Entries are editable and voidable, never deleted. Admin-only,
   on by default (`--no-cash` turns it off).
+- **Settle-up**: cash sessions and finished tournaments get a
+  who-pays-whom panel — fewest-transfers minimisation or
+  host-is-bank, a saved paid checklist (regeneration confirms
+  before clearing paid marks), an explicit residual for money
+  that left the pool (promo, adjustments) that the host can
+  absorb, PayPal.Me amount links and Interac e-Transfer
+  instructions from admin-only roster payment handles, a
+  copy/email/download text recap, and an optional
+  record-in-credit-ledger action per transfer. Gates per source
+  module; checklists and handles travel in exports.
 - **Feature modules**: major features switch per deployment —
   `tournaments` (clock, profiles, seating), `cash` (cash-game
   sessions), `credit` (host credit ledger), `seasons` (points,
@@ -971,6 +981,30 @@ GET    /api/credit/players/:id/statement.txt  admin statement download
 GET    /api/credit/statements.txt      admin all statements, combined
 POST   /api/credit/players/:id/import-statement  {text, tz_offset_minutes}
 GET    /api/tournaments/:id/credit     admin entered players' balances
+GET    /api/cash/sessions              admin cash sessions (404 unless cash module)
+POST   /api/cash/sessions              {name, stakes_label?, blinds?, buy-in range?, seats?}
+GET    /api/cash/sessions/:id          admin session detail + balancing
+PATCH  /api/cash/sessions/:id          edit session settings
+DELETE /api/cash/sessions/:id          delete an empty session
+POST   /api/cash/sessions/:id/seats    {player_id, seat_no?, waitlist?}
+POST   /api/cash/sessions/:id/seats/:seat/admit
+DELETE /api/cash/sessions/:id/seats/:seat  mark left
+POST   /api/cash/sessions/:id/entries  {player_id, kind, amount_cents, chips?, note?, confirm?}
+PATCH  /api/cash/sessions/:id/entries/:entry
+POST   /api/cash/sessions/:id/entries/:entry/void
+POST   /api/cash/sessions/:id/close    {counted_chips_cents?, confirm?}
+POST   /api/cash/sessions/:id/reopen
+GET    /api/cash/sessions/:id/settle   admin settle-up preview
+                                        (?mode=host_bank&host_player_id=&absorb_residual=1)
+POST   /api/cash/sessions/:id/settle/generate  {mode?, host_player_id?, absorb_residual?, confirm?}
+POST   /api/cash/sessions/:id/settle/transfers/:tid/paid  {paid}
+POST   /api/cash/sessions/:id/settle/transfers/:tid/record-credit
+GET    /api/cash/sessions/:id/settle.txt  admin text recap
+GET    /api/tournaments/:id/settle     admin settle-up preview (finished only)
+POST   /api/tournaments/:id/settle/generate
+POST   /api/tournaments/:id/settle/transfers/:tid/paid  {paid}
+POST   /api/tournaments/:id/settle/transfers/:tid/record-credit
+GET    /api/tournaments/:id/settle.txt admin text recap
 WS     /ws/tournaments/:id             full state JSON on connect + every change
 POST   /admin/login                    {pin}
 POST   /admin/logout                   clear the session cookie

@@ -401,6 +401,34 @@ attribution it names, then try again. Do not work around it by
 editing amounts by hand — the refusal means the ledger does not
 reconcile.
 
+## Settle up
+
+Once a tournament is finalized, the control room gains a
+**Settle up** panel: who pays whom so everyone ends square,
+from each player's net (`payout + bounties − everything paid
+in`). **Fewest transfers** pairs the biggest losers with the
+biggest winners; **Host is the bank** settles every player with
+the host alone. **Save paid checklist** persists the transfers
+to tick off as money moves, and regenerating a changed
+checklist asks before clearing paid marks.
+
+The promo slice (and surrendered bounties set to **Removed**)
+leaves the pool by design, so tournament nets usually sum below
+zero. That remainder is shown as the **residual** — money that
+is not owed between players — unless you tick **Host absorbs
+the residual** or use host-is-bank, where the host absorbs it by
+construction.
+
+Payment handles from the roster (Admin → Players, admin-only)
+appear beside each transfer: PayPal.Me amount links, Interac
+e-Transfer instructions, or free text. **Copy recap**, **Email
+recap** and **Recap .txt** produce a plain-text summary for the
+group chat. With the [credit ledger](08-credit-ledger.md)
+enabled, a saved transfer can also be recorded there (payer
+repayment + recipient withdrawal); it is never automatic. The
+same panel serves cash sessions — see
+[Cash games](13-cash-games.md#settle-up).
+
 ## Copying a tournament
 
 **Copy tournament** (in the control room and on the tournaments
