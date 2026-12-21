@@ -6,6 +6,7 @@ pub mod branding;
 pub mod cash;
 pub mod credit;
 mod desk;
+pub mod mixed;
 pub mod settle;
 pub mod sounds;
 pub mod transfer;
@@ -106,6 +107,9 @@ pub async fn features(State(state): State<AppState>) -> ApiResult {
         "credit": m.credit,
         "seasons": m.seasons_effective(),
         "casting": m.casting_effective(),
+        // Not a module: mixed nights exist while both cash and
+        // tournaments are on (see modules.rs).
+        "mixed": m.mixed_effective(),
     })))
 }
 

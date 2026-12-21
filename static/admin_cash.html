@@ -117,6 +117,11 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
     <h2>Players</h2>
     <div id="players" class="muted" style="overflow:auto">—</div>
 
+    <div id="mixed-box" hidden>
+      <h2>Mixed night</h2>
+      <div id="mixed-body" class="muted">Loading…</div>
+    </div>
+
     <h2>Settle up</h2>
     <div id="cash-settle"></div>
     <h2>Ledger</h2>
@@ -163,10 +168,12 @@ function whenText(secs) {
   return secs ? new Date(secs * 1000).toLocaleString() : "—";
 }
 
+let mixedEnabled = false;
 async function load() {
-  const [sessions, players] = await Promise.all([
-    api("/api/cash/sessions"), api("/api/players"),
+  const [sessions, players, features] = await Promise.all([
+    api("/api/cash/sessions"), api("/api/players"), loadFeatures(),
   ]);
+  mixedEnabled = !!features.mixed;
   roster = players.players;
   el("sessions").innerHTML = sessions.sessions.length === 0
     ? "No cash sessions yet. Open one below."
@@ -174,7 +181,7 @@ async function load() {
        <th class="num">In</th><th class="num">Out</th>
        <th class="num">On table</th><th>Opened</th><th></th></tr>` +
       sessions.sessions.map(s => `<tr>
-        <td><b>${esc(s.name)}</b>${s.stakes_label ? ` <span class="muted">${esc(s.stakes_label)}</span>` : ""}</td>
+        <td><b>${esc(s.name)}</b>${s.stakes_label ? ` <span class="muted">${esc(s.stakes_label)}</span>` : ""}${mixedEnabled && s.tournament_id ? ' <span class="badge">mixed night</span>' : ""}</td>
         <td>${esc(s.status)}</td>
         <td class="num">${s.seated_count}/${s.seats}${s.waitlist_count ? ` (+${s.waitlist_count} waiting)` : ""}</td>
         <td class="num">${money(s.totals.in_cents)}</td>
@@ -316,6 +323,7 @@ function renderDetail(d) {
       </tr>`).join("") + "</table>";
 
   initSettlePanel("cash", `/api/cash/sessions/${d.id}`);
+  renderMixed(d);
   el("edit-name").value = d.name;
   el("edit-stakes").value = d.stakes_label;
   el("edit-sb").value = centsToDollars(d.small_blind_cents);
@@ -509,6 +517,7 @@ async function deleteSession() {
     detail = null;
     el("detail-card").hidden = true;
     delete settlePanels.cash;
+    delete settlePanels.mixed;
     await load();
   } catch (e) { fail(e); }
 }
@@ -523,6 +532,92 @@ async function saveSession() {
   } catch (e) { fail(e); }
 }
 
+
+// Mixed night: linked tournament, combined nets and combined
+// settle-up for this session — or a link control when unlinked.
+// Only while both cash and tournaments are enabled.
+let mixedRequest = 0;
+async function renderMixed(d) {
+  const box = el("mixed-box");
+  const request = ++mixedRequest;
+  if (!mixedEnabled) { box.hidden = true; return; }
+  box.hidden = false;
+  const body = el("mixed-body");
+  if (!d.tournament_id) {
+    delete settlePanels.mixed;
+    body.innerHTML = `
+      <p>Not linked to a tournament. Link one to settle the night
+        on combined tournament + cash nets, or open a linked
+        session from the tournament's control room.</p>
+      <div class="row">
+        <select id="mixed-link-tournament" style="flex:2;min-width:180px"></select>
+        <button onclick="linkTournament()">Link tournament</button>
+      </div>`;
+    try {
+      const tournaments = await api("/api/tournaments");
+      if (request !== mixedRequest) return;
+      el("mixed-link-tournament").innerHTML = tournaments.tournaments
+        .map(t => `<option value="${t.id}">${esc(t.name)} (${esc(t.status)})</option>`)
+        .join("");
+    } catch (e) { if (request === mixedRequest) fail(e); }
+    return;
+  }
+  body.innerHTML = "Loading…";
+  try {
+    const combined = await api(`/api/mixed/cash-sessions/${d.id}/combined`);
+    if (request !== mixedRequest) return;
+    body.innerHTML = `
+      <div class="row" style="justify-content:space-between">
+        <span>Linked tournament: <b>${esc(combined.tournament_name)}</b>
+          <span class="muted">(${esc(combined.tournament_status)})</span></span>
+        <span class="row">
+          <a class="btn small" href="/admin/tournaments/${combined.tournament_id}">Open control room</a>
+          <button class="small" onclick="unlinkTournament(${combined.tournament_id})">Unlink</button>
+        </span>
+      </div>
+      ${combined.warnings.length
+        ? `<p class="muted">${combined.warnings.map(w => esc(w)).join("<br>")}</p>` : ""}
+      <div style="overflow:auto">${combinedNetsHTML(combined.players)}</div>
+      ${combined.tournament_final
+        ? `<h3>Combined settle up</h3><div id="mixed-settle"></div>`
+        : `<p class="muted">Combined settle-up unlocks when the tournament is finalized; the nets above are provisional until then.</p>`}`;
+    if (combined.tournament_final) {
+      initSettlePanel("mixed", `/api/mixed/cash-sessions/${d.id}`);
+    } else {
+      delete settlePanels.mixed;
+    }
+  } catch (e) {
+    if (request === mixedRequest) {
+      body.innerHTML = `<span class="error">${esc(e.message)}</span>`;
+    }
+  }
+}
+
+async function linkTournament() {
+  el("error").textContent = "";
+  try {
+    const tournamentId = parseInt(el("mixed-link-tournament").value);
+    if (!tournamentId) { fail(new Error("No tournament to link yet.")); return; }
+    await post(`/api/mixed/tournaments/${tournamentId}/link`,
+      { cash_session_id: selected });
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+async function unlinkTournament(tournamentId) {
+  if (!confirm("Unlink this session from its tournament? The session, its ledger and any combined checklist stay; only the link goes.")) return;
+  el("error").textContent = "";
+  try {
+    await post(`/api/mixed/tournaments/${tournamentId}/unlink`,
+      { cash_session_id: selected });
+    delete settlePanels.mixed;
+    await refresh();
+  } catch (e) { fail(e); }
+}
+
+const wantedSession = parseInt(
+  new URLSearchParams(location.search).get("session"));
+if (wantedSession) selected = wantedSession;
 load().catch(fail);
 </script>
 </body>

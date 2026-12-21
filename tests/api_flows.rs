@@ -3886,3 +3886,299 @@ fn settle_up_gates_per_source_module() {
     assert_eq!(view["transfers"][0]["amount_cents"], 5000);
     assert_eq!(view["transfers"][0]["from_player_id"], players[1]);
 }
+
+#[test]
+fn mixed_night_combined_nets_and_settle() {
+    let server = Server::start(None);
+    assert_eq!(server.get("/api/features")["mixed"], true);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
+    let (ann, ben, cat, dan) = (players[0], players[1], players[2], players[3]);
+    let created = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "Friday mixed", "promo_cents": 0, "bounty_cents": 0}),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in [ann, ben, cat] {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    server.clock(tid, json!({"action": "start"}));
+
+    // Open a linked cash session from the tournament; the name
+    // defaults from the tournament.
+    let session = server.post(
+        &format!("/api/mixed/tournaments/{tid}/cash-sessions"),
+        json!({"name": "", "seats": 2, "min_buyin_cents": 5000, "max_buyin_cents": 20000}),
+    );
+    let sid = session["id"].as_i64().unwrap();
+    assert_eq!(session["tournament_id"], tid);
+    assert_eq!(session["name"], "Friday mixed — cash");
+    let overview = server.get(&format!("/api/mixed/tournaments/{tid}"));
+    assert_eq!(overview["linked_sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["available_sessions"].as_array().unwrap().len(), 0);
+
+    // Link/unlink an existing session; a session linked elsewhere
+    // cannot be stolen without unlinking first.
+    let other = server.post("/api/cash/sessions", json!({"name": "Side cash"}));
+    let other_sid = other["id"].as_i64().unwrap();
+    let overview = server.post(
+        &format!("/api/mixed/tournaments/{tid}/link"),
+        json!({"cash_session_id": other_sid}),
+    );
+    assert_eq!(overview["linked_sessions"].as_array().unwrap().len(), 2);
+    let created2 = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "Saturday"}),
+    );
+    let tid2 = created2["tournament"]["id"].as_i64().unwrap();
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/mixed/tournaments/{tid2}/link"),
+        Some(json!({"cash_session_id": other_sid})),
+    );
+    assert_eq!(status, 409, "linked elsewhere must unlink first");
+    server.post(
+        &format!("/api/mixed/tournaments/{tid}/unlink"),
+        json!({"cash_session_id": other_sid}),
+    );
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/mixed/tournaments/{tid}/unlink"),
+        Some(json!({"cash_session_id": other_sid})),
+    );
+    assert_eq!(status, 409, "double unlink is a conflict");
+
+    // One-tap seating: only busted, entered players, once.
+    let seat_busted = |player_id: i64, buyin: i64| {
+        server.json(
+            "POST",
+            &format!("/api/mixed/tournaments/{tid}/cash-sessions/{sid}/seat-busted"),
+            Some(json!({"player_id": player_id, "buyin_cents": buyin})),
+        )
+    };
+    assert_eq!(seat_busted(ann, 10000).0, 409, "still alive");
+    assert_eq!(seat_busted(dan, 10000).0, 409, "not entered");
+    server.bust(tid, cat, ann);
+    let (status, seated) = seat_busted(cat, 10000);
+    assert_eq!(status, 200, "{seated}");
+    assert_eq!(seated["seat_status"], "seated");
+    assert_eq!(seated["seat_no"], 1);
+    assert_eq!(seated["buyin_recorded"], true);
+    assert_eq!(seat_busted(cat, 10000).0, 409, "already in the cash game");
+    server.bust(tid, ben, ann);
+    // Buy-in outside the stated range confirms before seating.
+    let (status, warning) = seat_busted(ben, 1000);
+    assert_eq!(status, 409);
+    assert_eq!(warning["requires_confirmation"], true);
+    let (status, seated) = server.json(
+        "POST",
+        &format!("/api/mixed/tournaments/{tid}/cash-sessions/{sid}/seat-busted"),
+        Some(json!({"player_id": ben, "buyin_cents": 10000})),
+    );
+    assert_eq!(status, 200, "{seated}");
+    assert_eq!(seated["seat_no"], 2);
+
+    // Combined nets before finalize: provisional tournament nets
+    // (paid in, no payouts yet), warned about, and combined
+    // settle-up refuses until final payouts exist.
+    let combined = server.get(&format!("/api/mixed/cash-sessions/{sid}/combined"));
+    assert_eq!(combined["tournament_final"], false);
+    assert!(
+        combined["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("provisional"),
+        "{combined}"
+    );
+    let cat_row = combined["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["player_id"] == cat)
+        .unwrap();
+    assert_eq!(cat_row["tournament_net_cents"], -10000);
+    assert_eq!(cat_row["cash_net_cents"], -10000);
+    assert_eq!(cat_row["combined_net_cents"], -20000);
+    let (status, _) = server.json(
+        "GET",
+        &format!("/api/mixed/cash-sessions/{sid}/settle"),
+        None,
+    );
+    assert_eq!(status, 409, "no combined settle before finalize");
+
+    // Finalize: pool $300 pays $195/$105, so tournament nets are
+    // Ann +95, Ben +5, Cat -100. Cash: Cat cashes out $150 (+50),
+    // Ben $50 (-50). Combined: Ann +95, Ben -45, Cat -50.
+    server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    for (player_id, out) in [(cat, 15000), (ben, 5000)] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "cashout", "amount_cents": out}),
+        );
+    }
+    // The winner can take a cash seat after the finish; the table
+    // is full, so she waitlists and the buy-in is not recorded.
+    let (status, seated) = seat_busted(ann, 10000);
+    assert_eq!(status, 200, "{seated}");
+    assert_eq!(seated["seat_status"], "waitlist");
+    assert_eq!(seated["buyin_recorded"], false);
+    assert!(seated["note"].as_str().unwrap().contains("Waitlisted"));
+
+    let combined = server.get(&format!("/api/mixed/cash-sessions/{sid}/combined"));
+    assert_eq!(combined["tournament_final"], true);
+    let rows = combined["players"].as_array().unwrap();
+    assert_eq!(rows[0]["player_id"], ann);
+    assert_eq!(rows[0]["combined_net_cents"], 9500);
+    let ben_row = rows.iter().find(|p| p["player_id"] == ben).unwrap();
+    assert_eq!(ben_row["tournament_net_cents"], 500);
+    assert_eq!(ben_row["cash_net_cents"], -5000);
+    assert_eq!(ben_row["combined_net_cents"], -4500);
+
+    // Combined settle-up: its own source kind, minimised over the
+    // combined nets, with the split shown per player.
+    let view = server.get(&format!("/api/mixed/cash-sessions/{sid}/settle"));
+    assert_eq!(view["source_kind"], "mixed");
+    assert_eq!(view["residual_cents"], 0);
+    let transfers = view["transfers"].as_array().unwrap();
+    assert_eq!(transfers.len(), 2);
+    assert_eq!(transfers[0]["from_player_id"], cat);
+    assert_eq!(transfers[0]["to_player_id"], ann);
+    assert_eq!(transfers[0]["amount_cents"], 5000);
+    assert_eq!(transfers[1]["from_player_id"], ben);
+    assert_eq!(transfers[1]["amount_cents"], 4500);
+    let ann_net = view["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["player_id"] == ann)
+        .unwrap();
+    assert_eq!(ann_net["tournament_net_cents"], 9500);
+    assert_eq!(ann_net["cash_net_cents"], 0);
+
+    // Checklist + paid mark; the cash-only checklist for the same
+    // session stays separate and ungenerated.
+    let view = server.post(
+        &format!("/api/mixed/cash-sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    let first = view["transfers"][0]["id"].as_i64().unwrap();
+    server.post(
+        &format!("/api/mixed/cash-sessions/{sid}/settle/transfers/{first}/paid"),
+        json!({"paid": true}),
+    );
+    let cash_view = server.get(&format!("/api/cash/sessions/{sid}/settle"));
+    assert_eq!(cash_view["generated"], false, "mixed checklist is separate");
+    assert_eq!(cash_view["transfers"][0]["from_player_id"], ben);
+    assert_eq!(cash_view["transfers"][0]["to_player_id"], cat);
+    let (status, _, body) = server.raw(
+        "GET",
+        &format!("/api/mixed/cash-sessions/{sid}/settle.txt"),
+        None,
+        "text/plain",
+    );
+    assert_eq!(status, 200);
+    let recap = String::from_utf8(body).unwrap();
+    assert!(recap.contains("Cat pays Ann $50.00 (paid)"), "{recap}");
+
+    // Unlinking keeps the checklist: combined reads conflict
+    // while unlinked, and relinking brings the paid mark back.
+    server.post(
+        &format!("/api/mixed/tournaments/{tid}/unlink"),
+        json!({"cash_session_id": sid}),
+    );
+    let (status, _) = server.json(
+        "GET",
+        &format!("/api/mixed/cash-sessions/{sid}/combined"),
+        None,
+    );
+    assert_eq!(status, 409, "unlinked session has no combined nets");
+    server.post(
+        &format!("/api/mixed/tournaments/{tid}/link"),
+        json!({"cash_session_id": sid}),
+    );
+    let view = server.get(&format!("/api/mixed/cash-sessions/{sid}/settle"));
+    assert_eq!(view["paid_count"], 1, "checklist survives unlink/relink");
+
+    // The link and the mixed checklist travel in exports and land
+    // on import with the paid mark intact.
+    let export = server.get("/api/data/export?scope=all");
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(export));
+    assert_eq!(status, 200, "{report}");
+    let sessions = dest.get("/api/cash/sessions");
+    let imported = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| !s["tournament_id"].is_null())
+        .expect("linked session imported with its link");
+    let imported_sid = imported["id"].as_i64().unwrap();
+    let view = dest.get(&format!("/api/mixed/cash-sessions/{imported_sid}/settle"));
+    assert_eq!(view["source_kind"], "mixed");
+    assert_eq!(view["paid_count"], 1, "mixed paid mark imported: {view}");
+    assert_eq!(view["transfers"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn mixed_night_gates_on_both_modules() {
+    let mixed_paths = [
+        "/api/mixed/tournaments/1",
+        "/api/mixed/cash-sessions/1/combined",
+        "/api/mixed/cash-sessions/1/settle",
+        "/api/mixed/cash-sessions/1/settle.txt",
+    ];
+    // Cash off: every mixed route is the module guard's plain
+    // 404, and features report mixed off.
+    let server = Server::start_args(None, &["--no-cash"]);
+    let features = server.get("/api/features");
+    assert_eq!(features["mixed"], false);
+    assert_eq!(features["tournaments"], true);
+    for path in mixed_paths {
+        let (status, v) = server.json("GET", path, None);
+        assert_eq!(status, 404, "GET {path} with cash disabled");
+        assert_eq!(v["error"], "not found", "module guard 404: {v}");
+    }
+    let (status, _) = server.json(
+        "POST",
+        "/api/mixed/tournaments/1/link",
+        Some(json!({"cash_session_id": 1})),
+    );
+    assert_eq!(status, 404);
+
+    // Tournaments off (cash-only): the mirror image, and the cash
+    // endpoints are not a side door for creating a link.
+    let server = Server::start_args(None, &["--no-tournaments"]);
+    let features = server.get("/api/features");
+    assert_eq!(features["mixed"], false);
+    assert_eq!(features["cash"], true);
+    for path in mixed_paths {
+        let (status, v) = server.json("GET", path, None);
+        assert_eq!(status, 404, "GET {path} with tournaments disabled");
+        assert_eq!(v["error"], "not found", "module guard 404: {v}");
+    }
+    let (status, _) = server.json(
+        "POST",
+        "/api/cash/sessions",
+        Some(json!({"name": "Sneaky link", "tournament_id": 1})),
+    );
+    assert_eq!(status, 404, "no linking while tournaments are off");
+    let session = server.post("/api/cash/sessions", json!({"name": "Cash only"}));
+    let sid = session["id"].as_i64().unwrap();
+    let (status, _) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}"),
+        Some(json!({"tournament_id": 1})),
+    );
+    assert_eq!(status, 404, "no linking via session edit either");
+    // Clearing a link stays allowed cleanup.
+    let (status, _) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}"),
+        Some(json!({"tournament_id": null})),
+    );
+    assert_eq!(status, 200);
+}

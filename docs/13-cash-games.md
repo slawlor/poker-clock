@@ -117,7 +117,75 @@ once. It is never automatic and cannot be recorded twice.
 Settle-up follows its source module: cash settle-up exists
 exactly while the cash module is enabled, tournament settle-up
 (see [Tournaments](05-tournaments.md#settle-up)) while
-tournaments are. There is no separate switch.
+tournaments are, and combined settle-up (see
+[Mixed nights](#mixed-nights)) while both are. There is no
+separate switch.
+
+## Mixed nights
+
+A cash session can be **linked to a tournament** for a mixed
+night: the tournament runs, busted players flow into the cash
+game, and the night settles once. Mixed nights need both the
+cash and tournaments modules enabled; with either off, the
+mixed-night controls disappear and their API routes return 404
+(the link itself is kept, and returns when both are back on).
+
+Link from either side:
+
+- In the tournament **control room**, the **Mixed night — cash
+  game** card opens a new linked session (name, stakes, buy-in
+  range, seats) or links an existing unlinked session.
+- On a cash session, the **Mixed night** section links an
+  existing tournament, or shows the linked one with a shortcut
+  back to its control room.
+
+A session links to at most one tournament: linking one that is
+already linked elsewhere is refused until you unlink it there,
+so a combined checklist never silently changes which tournament
+it settles. **Unlink** removes only the link — the session, its
+ledger and any combined checklist stay, and relinking brings
+the checklist (paid marks included) back.
+
+### Seating busted players
+
+While a linked session is open, the control room lists busted
+players with a **Seat in cash** button: one tap takes the next
+free seat (or joins the waitlist when the table is full) and
+prompts for the buy-in, which records in the same step. A
+buy-in outside the session range asks for confirmation first,
+exactly like recording one on the cash page; leave the prompt
+blank to seat without buying in. Waitlisted players buy in when
+admitted, so a buy-in entered for a waitlist spot is reported
+back unrecorded rather than silently dropped. Once the
+tournament is finished the winner can take a cash seat the same
+way.
+
+### Combined nets and settle-up
+
+Both the control room card and the cash session show **combined
+nets**: tournament net (`payout + bounties − paid in`) plus cash
+net (`out + adjustments − in`) per player, over everyone who
+played either side. Before the tournament is finalized the
+tournament side is provisional — bounties won so far minus money
+paid in, with no payouts awarded and no value on chips still in
+play — and the table says so.
+
+**Combined settle up** appears once the tournament is finalized
+(the cash session may still be open; its nets then carry the
+usual still-open warning). It is the same panel as
+[Settle up](#settle-up) — fewest transfers or host-is-bank, a
+saved paid checklist, payment handles, recap, optional credit
+recording — fed with the combined nets, so one set of transfers
+squares the whole night. The combined checklist is separate
+from the cash-only and tournament-only checklists: generating
+one never touches the others, and the residual (promo slice,
+cash adjustments, chips still on the table) is shown and can be
+host-absorbed exactly as in the single-source panels.
+
+The link and combined checklists travel in **All data** exports
+while both modules are enabled, and merge by content on import;
+with either module disabled, imports skip mixed checklists with
+a note in the report.
 
 ## Data files
 

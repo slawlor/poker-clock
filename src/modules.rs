@@ -67,6 +67,13 @@ impl Modules {
         self.casting && self.tournaments
     }
 
+    /// Mixed nights (a cash session linked to a tournament, with
+    /// combined nets/settle-up) are not a module of their own:
+    /// they exist exactly while both cash and tournaments are on.
+    pub fn mixed_effective(&self) -> bool {
+        self.cash && self.tournaments
+    }
+
     /// Dependency warnings for the config/startup banner: a module
     /// switched on whose prerequisite is off is served as off, and
     /// the operator should hear about it rather than guess.
@@ -94,6 +101,11 @@ impl Modules {
     /// route-to-module map; the guard middleware 404s when it
     /// returns false.
     pub fn path_enabled(&self, path: &str) -> bool {
+        // Mixed-night routes need both source modules; checked
+        // first so neither single-module prefix can claim them.
+        if is_mixed_path(path) {
+            return self.mixed_effective();
+        }
         if is_credit_path(path) {
             return self.credit;
         }
@@ -121,6 +133,10 @@ pub struct ModuleOverrides {
     pub credit: Option<bool>,
     pub seasons: Option<bool>,
     pub casting: Option<bool>,
+}
+
+fn is_mixed_path(path: &str) -> bool {
+    path == "/api/mixed" || path.starts_with("/api/mixed/")
 }
 
 fn is_credit_path(path: &str) -> bool {
@@ -233,6 +249,11 @@ mod tests {
             "/api/cash/sessions/3/settle.txt",
             "/api/tournaments/3/settle",
             "/api/tournaments/3/settle/generate",
+            // Mixed nights need cash AND tournaments.
+            "/api/mixed/tournaments/3",
+            "/api/mixed/tournaments/3/link",
+            "/api/mixed/cash-sessions/3/combined",
+            "/api/mixed/cash-sessions/3/settle",
             "/admin/credit",
             "/api/credit",
             "/api/credit/players/1",
@@ -275,6 +296,8 @@ mod tests {
         };
         assert!(cash_only.path_enabled("/api/cash/sessions/3/settle"));
         assert!(!cash_only.path_enabled("/api/tournaments/3/settle"));
+        assert!(!cash_only.path_enabled("/api/mixed/cash-sessions/3/combined"));
+        assert!(!cash_only.mixed_effective());
         let tournaments_only = Modules {
             tournaments: true,
             cash: false,
@@ -282,6 +305,11 @@ mod tests {
         };
         assert!(tournaments_only.path_enabled("/api/tournaments/3/settle"));
         assert!(!tournaments_only.path_enabled("/api/cash/sessions/3/settle"));
+        assert!(!tournaments_only.path_enabled("/api/mixed/tournaments/3/link"));
+        assert!(!tournaments_only.mixed_effective());
+        let both = Modules::default();
+        assert!(both.mixed_effective());
+        assert!(both.path_enabled("/api/mixed/cash-sessions/3/settle"));
         let credit_only = Modules {
             tournaments: false,
             credit: true,

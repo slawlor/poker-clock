@@ -190,6 +190,39 @@
     </div>
     <div id="seating"></div>
   </section>
+
+  <section class="card" id="mixed-card" hidden>
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Mixed night — cash game</h2>
+      <button class="small" onclick="loadMixed()">Refresh</button>
+    </div>
+    <p class="muted">Link a cash session to this tournament: busted
+      players take a cash seat in one tap, and the night can settle
+      once on combined tournament + cash nets.</p>
+    <div id="mixed-body" class="muted">Loading…</div>
+    <h3>Open linked cash session</h3>
+    <div class="form-grid">
+      <div class="field"><label for="mixed-new-name">Name (blank = tournament name + cash)</label>
+        <input id="mixed-new-name" maxlength="200"></div>
+      <div class="field"><label for="mixed-new-stakes">Stakes label</label>
+        <input id="mixed-new-stakes" maxlength="50" placeholder="1/2 NLHE"></div>
+      <div class="field"><label for="mixed-new-min">Min buy-in ($, blank = none)</label>
+        <input id="mixed-new-min" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="mixed-new-max">Max buy-in ($, blank = none)</label>
+        <input id="mixed-new-max" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="mixed-new-seats">Seats</label>
+        <input id="mixed-new-seats" type="number" min="2" max="20" value="9"></div>
+    </div>
+    <button class="primary" onclick="openLinkedCash()">Open linked session</button>
+    <div id="mixed-link-row" hidden>
+      <h3>Link existing session</h3>
+      <div class="row">
+        <select id="mixed-link-select" style="flex:2;min-width:180px"></select>
+        <button onclick="linkExistingCash()">Link session</button>
+      </div>
+    </div>
+  </section>
+
   <section class="card">
     <div class="row" style="justify-content:space-between">
       <h2 style="margin:0">Players</h2>
@@ -810,6 +843,7 @@ function render() {
   if (t.status === "finished") {
     initSettlePanel("tournament", `/api/tournaments/${id}`);
   }
+  maybeLoadMixed(t);
   document.getElementById("cancel-btn").style.display = live ? "" : "none";
 
   document.getElementById("s-left").textContent = t.players_remaining + " / " + t.unique_players;
@@ -967,6 +1001,163 @@ function connect() {
   ws.onerror = () => { try { ws.close(); } catch (_) {} };
 }
 connect();
+
+
+// Mixed night: linked cash session(s), one-tap seating for
+// busted players, combined nets and combined settle-up. Only
+// while both cash and tournaments are enabled (features.mixed);
+// the server 404s /api/mixed/… otherwise.
+let mixedData = null;
+let mixedKey = "";
+function maybeLoadMixed(t) {
+  const key = t.status + "|" +
+    t.players.filter(p => !p.alive).map(p => p.player_id).join(",");
+  if (key === mixedKey) return;
+  mixedKey = key;
+  loadMixed().catch(() => {});
+}
+async function loadMixed() {
+  const features = await loadFeatures();
+  const card = document.getElementById("mixed-card");
+  if (!features.mixed) { card.hidden = true; return; }
+  card.hidden = false;
+  mixedData = await api(`/api/mixed/tournaments/${id}`);
+  renderMixed();
+}
+function renderMixed() {
+  const d = mixedData;
+  if (!d || !state) return;
+  const busted = state.players.filter(p => !p.alive);
+  const finished = state.status === "finished";
+  document.getElementById("mixed-body").innerHTML =
+    d.linked_sessions.length === 0
+      ? "<p>No cash session linked yet. Open one below, or link an existing session.</p>"
+      : d.linked_sessions.map(session => `
+        <div style="margin-bottom:1.2rem">
+          <div class="row" style="justify-content:space-between">
+            <b>${esc(session.name)}</b>
+            <span class="row">
+              <span class="muted">${esc(session.status)} · ${session.seated_count}/${session.seats} seated${session.waitlist_count ? ` (+${session.waitlist_count} waiting)` : ""}</span>
+              <a class="btn small" href="/admin/cash?session=${session.id}">Open cash page</a>
+              <button class="small" onclick="unlinkCash(${session.id}, ${esc(JSON.stringify(session.name))})">Unlink</button>
+            </span>
+          </div>
+          ${session.status === "open" ? `
+          <h3>Busted players</h3>
+          ${busted.length === 0 ? "<p class=\"muted\">Nobody has busted yet.</p>"
+            : `<table>${busted.map(p => `<tr>
+                <td>${esc(p.name)}${p.finish_position ? ` <span class="muted">(${ordinal(p.finish_position)})</span>` : ""}</td>
+                <td class="num">${session.player_ids.includes(p.player_id)
+                  ? '<span class="muted">in the cash game</span>'
+                  : `<button class="small primary" onclick="seatInCash(${session.id}, ${p.player_id}, ${esc(JSON.stringify(p.name))})">${d.linked_sessions.length > 1 ? "Seat in " + esc(session.name) : "Seat in cash"}</button>`}</td>
+              </tr>`).join("")}</table>`}` : ""}
+          <h3>Combined nets</h3>
+          <div id="mixed-combined-${session.id}" class="muted" style="overflow:auto">Loading…</div>
+          ${finished
+            ? `<h3>Combined settle up</h3><div id="mixed${session.id}-settle"></div>`
+            : `<p class="muted">Combined settle-up unlocks when the tournament is finalized.</p>`}
+        </div>`).join("");
+  const linkRow = document.getElementById("mixed-link-row");
+  linkRow.hidden = d.available_sessions.length === 0;
+  document.getElementById("mixed-link-select").innerHTML =
+    d.available_sessions.map(session =>
+      `<option value="${session.id}">${esc(session.name)} (${esc(session.status)})</option>`).join("");
+  for (const session of d.linked_sessions) {
+    loadCombined(session.id);
+    if (finished) {
+      initSettlePanel("mixed" + session.id,
+        `/api/mixed/cash-sessions/${session.id}`);
+    }
+  }
+}
+async function loadCombined(sessionId) {
+  const box = document.getElementById("mixed-combined-" + sessionId);
+  if (!box) return;
+  try {
+    const d = await api(`/api/mixed/cash-sessions/${sessionId}/combined`);
+    box.innerHTML =
+      (d.warnings.length
+        ? `<p class="muted">${d.warnings.map(w => esc(w)).join("<br>")}</p>` : "") +
+      combinedNetsHTML(d.players);
+  } catch (e) {
+    box.innerHTML = `<span class="error">${esc(e.message)}</span>`;
+  }
+}
+async function openLinkedCash() {
+  clearErr();
+  const dollars = elId => {
+    const v = document.getElementById(elId).value.trim();
+    return v === "" ? 0 : dollarsToCents(v);
+  };
+  try {
+    const session = await post(`/api/mixed/tournaments/${id}/cash-sessions`, {
+      name: document.getElementById("mixed-new-name").value.trim(),
+      stakes_label: document.getElementById("mixed-new-stakes").value.trim(),
+      min_buyin_cents: dollars("mixed-new-min"),
+      max_buyin_cents: dollars("mixed-new-max"),
+      seats: parseInt(document.getElementById("mixed-new-seats").value) || 9,
+    });
+    document.getElementById("mixed-new-name").value = "";
+    showUndo("Linked cash session \"" + session.name + "\" opened", null);
+    await loadMixed();
+  } catch (e) { err(e); }
+}
+async function linkExistingCash() {
+  clearErr();
+  try {
+    await post(`/api/mixed/tournaments/${id}/link`, {
+      cash_session_id: parseInt(document.getElementById("mixed-link-select").value),
+    });
+    await loadMixed();
+  } catch (e) { err(e); }
+}
+async function unlinkCash(sessionId, name) {
+  if (!confirm("Unlink \"" + name + "\" from this tournament? The session, its ledger and any combined checklist stay; only the link goes.")) return;
+  clearErr();
+  try {
+    await post(`/api/mixed/tournaments/${id}/unlink`, { cash_session_id: sessionId });
+    delete settlePanels["mixed" + sessionId];
+    await loadMixed();
+  } catch (e) { err(e); }
+}
+async function seatInCash(sessionId, playerId, name, confirmWarnings, buyinCents) {
+  const session = mixedData?.linked_sessions.find(s => s.id === sessionId);
+  let buyin = buyinCents;
+  if (buyin === undefined) {
+    const entered = prompt(
+      `Buy-in for ${name} in ${session ? session.name : "the cash game"} ($, blank = seat only):`,
+      session && session.min_buyin_cents ? centsToDollars(session.min_buyin_cents) : "");
+    if (entered === null) return;
+    buyin = entered.trim() === "" ? null : dollarsToCents(entered);
+    if (buyin !== null && !(buyin > 0)) { err(new Error("Enter a positive buy-in, or leave it blank.")); return; }
+  }
+  clearErr();
+  try {
+    const res = await fetch(
+      `/api/mixed/tournaments/${id}/cash-sessions/${sessionId}/seat-busted`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          player_id: playerId, buyin_cents: buyin,
+          confirm: !!confirmWarnings,
+        }),
+      });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.requires_confirmation) {
+      if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
+        return seatInCash(sessionId, playerId, name, true, buyin);
+      }
+      return;
+    }
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    showUndo(name + (data.seat_status === "seated"
+      ? " seated in cash (seat " + data.seat_no + ")"
+      : " on the cash waitlist (#" + data.waitlist_pos + ")") +
+      (data.buyin_recorded ? " · buy-in " + money(data.buyin_cents) : "") +
+      (data.note ? " · " + data.note : ""), null);
+    await loadMixed();
+  } catch (e) { err(e); }
+}
 
 // Host credit for entered players (admin-only endpoint; balances are
 // never part of the public tournament state or clock feed).

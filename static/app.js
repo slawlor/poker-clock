@@ -588,6 +588,27 @@ function settlePanelHTML(prefix) {
     readonly hidden rows="10" style="width:100%"></textarea>`;
 }
 
+
+// Combined mixed-night nets table, shared by the control room,
+// the cash page and the combined settle panel. Rows carry
+// tournament_net_cents / cash_net_cents plus the combined net as
+// combined_net_cents (combined endpoint) or net_cents (settle
+// view). Pure; unit-tested in tests/frontend/settle.test.mjs.
+function combinedNetsHTML(rows) {
+  if (!rows || rows.length === 0) return "No players yet.";
+  const cell = cents =>
+    `<td class="num ${cents > 0 ? "pos" : cents < 0 ? "neg" : ""}">${money(cents)}</td>`;
+  return `<table><tr><th>Player</th><th class="num">Tournament</th>` +
+    `<th class="num">Cash</th><th class="num">Combined</th></tr>` +
+    rows.map(n => `<tr><td><b>${esc(n.name)}</b></td>` +
+      cell(n.tournament_net_cents || 0) +
+      cell(n.cash_net_cents || 0) +
+      `<td class="num ${(n.combined_net_cents ?? n.net_cents) > 0 ? "pos"
+        : (n.combined_net_cents ?? n.net_cents) < 0 ? "neg" : ""}">` +
+      `<b>${money(n.combined_net_cents ?? n.net_cents)}</b></td></tr>`).join("") +
+    "</table>";
+}
+
 // Mount (or refresh) the panel in #<prefix>-settle. Re-mounting
 // for the same source keeps the host/mode choices and just
 // reloads, so page refreshes show a stale checklist as stale.
@@ -645,12 +666,16 @@ function settleRender(prefix, d) {
   }
   settleEl(prefix, "warnings").innerHTML =
     (d.warnings || []).map(w => esc(w)).join("<br>");
-  settleEl(prefix, "nets").innerHTML = d.nets.length === 0
-    ? "No players yet."
-    : `<table><tr><th>Player</th><th class="num">Net</th></tr>` +
-      d.nets.map(n => `<tr><td><b>${esc(n.name)}</b></td>
-        <td class="num ${n.net_cents > 0 ? "pos" : n.net_cents < 0 ? "neg" : ""}">${money(n.net_cents)}</td></tr>`)
-        .join("") + "</table>";
+  // Mixed-night nets carry the tournament/cash split; show it.
+  settleEl(prefix, "nets").innerHTML =
+    d.nets.some(n => n.tournament_net_cents != null)
+      ? combinedNetsHTML(d.nets)
+      : d.nets.length === 0
+        ? "No players yet."
+        : `<table><tr><th>Player</th><th class="num">Net</th></tr>` +
+          d.nets.map(n => `<tr><td><b>${esc(n.name)}</b></td>
+            <td class="num ${n.net_cents > 0 ? "pos" : n.net_cents < 0 ? "neg" : ""}">${money(n.net_cents)}</td></tr>`)
+            .join("") + "</table>";
   const residual = d.residual_cents && !d.absorb_residual && d.mode !== "host_bank"
     ? `<p>Residual ${money(d.residual_cents)} is not owed between players
        (money that left or entered the pool).</p>` : "";
