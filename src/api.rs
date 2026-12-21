@@ -4,6 +4,7 @@
 
 pub mod branding;
 pub mod cash;
+pub mod cast;
 pub mod credit;
 mod desk;
 pub mod mixed;

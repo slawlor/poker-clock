@@ -159,8 +159,9 @@ fn is_seasons_path(path: &str) -> bool {
 }
 
 fn is_casting_path(path: &str) -> bool {
-    // Casting routes land with the casting phase; the mapping is
-    // reserved here so the flag already gates them.
+    // The cast picker API. The /tv kiosk page itself gates with
+    // tournaments (below): it is a clock picker, useful on any TV
+    // browser even with casting switched off.
     path == "/admin/cast" || path == "/api/cast" || path.starts_with("/api/cast/")
 }
 

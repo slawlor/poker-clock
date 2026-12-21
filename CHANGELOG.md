@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Casting + TV kiosk.** The casting module is live: the
+  tournament control room and Admin home discover Chromecast /
+  Google TV devices on the LAN (mDNS `_googlecast._tcp`) and cast
+  the clock — or the new `/tv` kiosk picker — to them via the
+  third-party DashCast receiver, with re-casting closing and
+  relaunching the receiver for a reliable reload. The TV is given
+  the plain-HTTP TV listener address when there is one (HTTPS with
+  a self-signed certificate usually fails inside DashCast; the
+  manual's casting section explains the mixed-content, reload and
+  third-party-receiver caveats). `/tv` is a big-type,
+  remote-friendly picker of live/scheduled tournaments with a QR
+  code to itself (`GET /api/qr.svg`, local paths only), and works
+  with casting switched off. Casting is on by default, needs
+  tournaments, and `--no-casting` 404s `/api/cast/…` and hides the
+  picker cards. No new dependency: CASTV2 is spoken directly on
+  the existing rustls+ring stack (the `rust_cast` crate pulls in
+  aws-lc-rs and sets no timeouts). Real-device behaviour needs a
+  Chromecast on the LAN to verify end to end.
+
 - **Mixed nights.** A cash session can link to a tournament
   (from the control room's new Mixed night card, or from the
   session itself): busted players take a cash seat — or a

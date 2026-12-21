@@ -1588,6 +1588,121 @@ fn modules_seasons_and_casting_off_independently() {
 }
 
 #[test]
+fn casting_devices_tv_kiosk_and_qr() {
+    // Casting is on by default. Discovery must answer gracefully
+    // with no devices on the network (CI, multicast blocked): a
+    // 200 with an empty list, never an error or a hang. On a LAN
+    // with real devices the list is simply non-empty, so assert
+    // the shape rather than emptiness.
+    let server = Server::start(None);
+    assert_eq!(server.get("/api/features")["casting"], true);
+    let found = server.get("/api/cast/devices");
+    let devices = found["devices"].as_array().expect("devices array");
+    for device in devices {
+        assert!(device["id"].is_string(), "{device}");
+        assert!(device["name"].is_string(), "{device}");
+        assert!(device["host"].is_string(), "{device}");
+        assert!(device["port"].is_number(), "{device}");
+    }
+    assert!(found["current"].is_null(), "{found}");
+    // Second call is served from the short-lived cache.
+    let cached = server.get("/api/cast/devices");
+    assert_eq!(cached["cached"], true, "{cached}");
+
+    // Start validation happens before any device contact: unknown
+    // tournament, missing device, and ambiguous targets are 4xx,
+    // and an undiscovered device id is a 404 (ids resolve against
+    // discovery only — never client-supplied addresses). The
+    // undiscovered-id case browses once more, so it is the slow
+    // one; it must still answer, not hang.
+    let (status, _) = server.json(
+        "POST",
+        "/api/cast/start",
+        Some(json!({ "device": "x", "tournament_id": 99999 })),
+    );
+    assert_eq!(status, 404, "unknown tournament");
+    let (status, _) = server.json(
+        "POST",
+        "/api/cast/start",
+        Some(json!({ "tournament_id": 1 })),
+    );
+    assert_eq!(status, 400, "missing device");
+    let (status, _) = server.json(
+        "POST",
+        "/api/cast/start",
+        Some(json!({ "device": "x", "tournament_id": 1, "tv": true })),
+    );
+    assert_eq!(status, 400, "ambiguous target");
+    let (status, body) = server.json(
+        "POST",
+        "/api/cast/start",
+        Some(json!({ "device": "no-such-device", "tv": true })),
+    );
+    assert_eq!(status, 404, "undiscovered device: {body}");
+
+    // Stop with nothing casting is a successful no-op.
+    let (status, body) = server.json("POST", "/api/cast/stop", Some(json!({})));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ok"], true);
+    assert!(body["current"].is_null());
+
+    // /tv kiosk page and its QR code.
+    let (status, _, body) = server.raw("GET", "/tv", None, "text/html");
+    assert_eq!(status, 200);
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("/api/qr.svg"), "tv page shows its QR");
+    assert!(html.contains("/api/dashboard"), "tv page lists tournaments");
+    let (status, headers, body) = server.raw(
+        "GET",
+        "/api/qr.svg?path=/tv&scheme=http",
+        None,
+        "image/svg+xml",
+    );
+    assert_eq!(status, 200);
+    assert!(
+        headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("image/svg+xml")),
+        "{headers:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("<svg"),
+        "QR body is SVG"
+    );
+    // The QR endpoint only encodes local paths.
+    for path in [
+        "/api/qr.svg?path=https://example.com/",
+        "/api/qr.svg?path=//example.com/",
+        "/api/qr.svg?path=/tv&scheme=ftp",
+    ] {
+        let (status, _, _) = server.raw("GET", path, None, "image/svg+xml");
+        assert_eq!(status, 400, "GET {path}");
+    }
+
+    // Casting off: cast API 404s, /tv and QR (tournaments/core)
+    // keep working.
+    let server = Server::start_args(None, &["--no-casting"]);
+    assert_eq!(server.get("/api/features")["casting"], false);
+    let (status, _, _) = server.raw("GET", "/api/cast/devices", None, "application/json");
+    assert_eq!(status, 404, "cast devices with casting off");
+    let (status, _) = server.json("POST", "/api/cast/start", Some(json!({})));
+    assert_eq!(status, 404, "cast start with casting off");
+    let (status, _) = server.json("POST", "/api/cast/stop", Some(json!({})));
+    assert_eq!(status, 404, "cast stop with casting off");
+    let (status, _, _) = server.raw("GET", "/tv", None, "text/html");
+    assert_eq!(status, 200, "/tv needs tournaments, not casting");
+    let (status, _, _) = server.raw("GET", "/api/qr.svg?path=/tv", None, "image/svg+xml");
+    assert_eq!(status, 200, "QR is core");
+
+    // Tournaments off takes /tv with it (casting already off).
+    let server = Server::start_args(None, &["--no-tournaments"]);
+    let (status, _, _) = server.raw("GET", "/tv", None, "text/html");
+    assert_eq!(status, 404, "/tv with tournaments off");
+    let (status, _, _) = server.raw("GET", "/api/cast/devices", None, "application/json");
+    assert_eq!(status, 404, "cast devices with tournaments off");
+}
+
+#[test]
 fn cash_session_lifecycle_waitlist_and_balancing() {
     // Cash is on by default.
     let server = Server::start(None);
@@ -2507,6 +2622,11 @@ fn http_listener_is_public_only_unless_http_admin() {
     assert_eq!(status, 403, "no admin pages over HTTP");
     let (status, _, _) = http_request(http_port, "GET", "/api/data/export", None, Some(&cookie));
     assert_eq!(status, 403, "no admin export over HTTP");
+    let (status, _, _) = http_request(http_port, "GET", "/api/cast/devices", None, Some(&cookie));
+    assert_eq!(status, 403, "no cast discovery over HTTP");
+    // The /tv kiosk is public TV furniture and stays reachable.
+    let (status, _) = http_get(http_port, "/tv");
+    assert_eq!(status, 200, "/tv picker on HTTP listener");
     // The same cookie still works where it belongs: HTTPS.
     let (status, _, _) = https_request(
         server.https_port,

@@ -1,0 +1,325 @@
+//! Admin casting API + the public QR SVG endpoint.
+//!
+//! `GET /api/cast/devices`, `POST /api/cast/start` and
+//! `POST /api/cast/stop` live under `/api/cast/…`, which the
+//! module guard 404s unless casting (and therefore tournaments)
+//! is enabled; they sit in the admin router, so PIN + CSRF apply
+//! like every other mutation. The protocol work is in
+//! `crate::cast`; handlers here validate, resolve device ids
+//! against discovery (never client-supplied addresses), and run
+//! the blocking network work on `spawn_blocking`.
+//!
+//! `GET /api/qr.svg?path=/tv` is public and core (not gated by
+//! the casting module): the /tv kiosk shows a QR to itself, and
+//! later seat-lookup QRs reuse it. It only ever encodes a local
+//! path on this server's own host — no arbitrary URLs.
+
+use super::*;
+use crate::cast::{self, CastDeviceInfo, CurrentCast};
+
+fn device_view(device: &CastDeviceInfo) -> Value {
+    json!({
+        "id": device.id,
+        "name": device.name,
+        "model": device.model,
+        "host": device.host.to_string(),
+        "port": device.port,
+        "video": device.video,
+    })
+}
+
+fn current_view(current: &Option<CurrentCast>) -> Value {
+    match current {
+        Some(current) => json!({
+            "device_id": current.device_id,
+            "device_name": current.device_name,
+            "tournament_id": current.tournament_id,
+            "url": current.url,
+            "started_at": current.started_at,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// Discover (or reuse the short-lived cache) and remember the
+/// result so start/stop can resolve ids against it.
+async fn devices(state: &AppState, refresh: bool) -> Result<Vec<CastDeviceInfo>, ApiError> {
+    if !refresh {
+        if let Some(cached) = state.cast.cached_devices() {
+            return Ok(cached);
+        }
+    }
+    let found = tokio::task::spawn_blocking(|| cast::discover(cast::BROWSE_WINDOW))
+        .await
+        .map_err(|err| internal(anyhow::anyhow!("cast discovery task failed: {err}")))?;
+    state.cast.store_devices(found.clone());
+    Ok(found)
+}
+
+/// GET /api/cast/devices — picker data. An empty list is a normal
+/// answer (no devices, multicast blocked, CI), never an error.
+pub async fn list_devices(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let refresh = matches!(query.get("refresh").map(String::as_str), Some("1" | "true"));
+    let cached = !refresh && state.cast.cached_devices().is_some();
+    let found = devices(&state, refresh).await?;
+    Ok(Json(json!({
+        "devices": found.iter().map(device_view).collect::<Vec<_>>(),
+        "current": current_view(&state.cast.current()),
+        "cached": cached,
+    })))
+}
+
+async fn resolve_device(state: &AppState, id: &str) -> Result<CastDeviceInfo, ApiError> {
+    if let Some(device) = state.cast.device_by_id(id) {
+        return Ok(device);
+    }
+    // Not in the last browse (stale picker, restarted server):
+    // browse once more before giving up.
+    let found = devices(state, true).await?;
+    found.into_iter().find(|d| d.id == id).ok_or_else(|| {
+        not_found(
+            "That Cast device was not found on the network. \
+             Check it is powered on and on the same network, then refresh the list.",
+        )
+    })
+}
+
+fn body_device_id(body: &Value) -> Result<String, ApiError> {
+    let id = body
+        .get("device")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| bad("Choose a Cast device first."))?;
+    check_len(id, 200, "Device id")?;
+    Ok(id.to_string())
+}
+
+/// POST /api/cast/start {device, tournament_id} or {device, tv:true}
+/// — launch DashCast on the device and point it at the clock (or
+/// the /tv kiosk). Re-casting closes and relaunches the receiver
+/// session (see cast::start_cast).
+pub async fn start(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let device_id = body_device_id(&body)?;
+    let tournament_id = body.get("tournament_id").and_then(Value::as_i64);
+    let want_tv = body.get("tv").and_then(Value::as_bool).unwrap_or(false);
+    let path = match (tournament_id, want_tv) {
+        (Some(id), false) => {
+            let conn = state.lock_db();
+            if db::get_tournament(&conn, id).map_err(internal)?.is_none() {
+                return Err(not_found("Tournament not found"));
+            }
+            format!("/clock/{id}")
+        }
+        (None, true) => "/tv".to_string(),
+        _ => return Err(bad("Give exactly one of tournament_id or tv:true.")),
+    };
+    let device = resolve_device(&state, &device_id).await?;
+    if device.video == Some(false) {
+        return Err(bad(format!(
+            "{} is an audio-only device (no video output), so it cannot show the clock. \
+             Pick a Chromecast or Google TV.",
+            device.name
+        )));
+    }
+    let origin = state.cast.origin().ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Casting is not ready yet (server origin unknown); try again in a moment.".to_string(),
+        )
+    })?;
+    let url = cast::clock_url(origin, device.host, &path, db::now_secs())
+        .map_err(|err| bad(format!("{err:#}")))?;
+    let target = device.clone();
+    let cast_url = url.clone();
+    tokio::task::spawn_blocking(move || cast::start_cast(&target, &cast_url))
+        .await
+        .map_err(|err| internal(anyhow::anyhow!("cast task failed: {err}")))?
+        .map_err(|err| {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Could not cast to {}: {err:#}. Check the device is awake, \
+                     on the same network, and not already in use by another app.",
+                    device.name
+                ),
+            )
+        })?;
+    let current = CurrentCast {
+        device_id: device.id.clone(),
+        device_name: device.name.clone(),
+        host: device.host,
+        port: device.port,
+        tournament_id,
+        url: url.clone(),
+        started_at: db::now_secs(),
+    };
+    state.cast.set_current(Some(current.clone()));
+    Ok(Json(json!({
+        "ok": true,
+        "device": device_view(&device),
+        "url": url,
+        "current": current_view(&Some(current)),
+    })))
+}
+
+/// POST /api/cast/stop {device?} — stop DashCast on the given
+/// device, or on whatever this server last cast to. Stopping
+/// when nothing is casting (or the device is gone) is a success
+/// with a note: the desired end state already holds.
+pub async fn stop(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let (host, port, device_id) = match body.get("device").and_then(Value::as_str) {
+        Some(id) if !id.trim().is_empty() => {
+            check_len(id.trim(), 200, "Device id")?;
+            // The current target is known even if it has since
+            // vanished from discovery (that is when stop matters).
+            match state
+                .cast
+                .current()
+                .filter(|current| current.device_id == id.trim())
+            {
+                Some(current) => (current.host, current.port, Some(current.device_id)),
+                None => {
+                    let device = resolve_device(&state, id.trim()).await?;
+                    (device.host, device.port, Some(device.id))
+                }
+            }
+        }
+        _ => match state.cast.current() {
+            Some(current) => (current.host, current.port, Some(current.device_id)),
+            None => {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "note": "Nothing is casting from this server.",
+                    "current": Value::Null,
+                })));
+            }
+        },
+    };
+    let note = tokio::task::spawn_blocking(move || cast::stop_cast(host, port))
+        .await
+        .map_err(|err| internal(anyhow::anyhow!("cast task failed: {err}")))?
+        .map_err(|err| {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!("Could not stop casting: {err:#}"),
+            )
+        })?;
+    if state
+        .cast
+        .current()
+        .is_some_and(|current| Some(&current.device_id) == device_id.as_ref())
+    {
+        state.cast.set_current(None);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "note": note,
+        "current": current_view(&state.cast.current()),
+    })))
+}
+
+/// A QR target must be a local path: absolute, no authority
+/// (`//host`), no backslashes or controls, bounded length. The
+/// endpoint therefore cannot mint QRs for arbitrary sites.
+fn valid_qr_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && path.len() <= 200
+        && !path
+            .chars()
+            .any(|c| c == '\\' || c.is_control() || c == ' ')
+}
+
+/// Host header values we are willing to echo into a QR code:
+/// hostnames, IPv4, bracketed IPv6, optional port. Anything else
+/// (spaces, slashes, userinfo tricks) is refused.
+fn valid_host_header(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '_'))
+}
+
+/// GET /api/qr.svg?path=/tv[&scheme=http|https] — QR code (SVG)
+/// for a local path on this host, as the requesting screen sees
+/// it. The /tv kiosk passes its own scheme so the QR matches the
+/// listener the TV used; without it, HTTPS wins when TLS is on.
+pub async fn qr_svg(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let path = query.get("path").map(String::as_str).unwrap_or("/tv");
+    if !valid_qr_path(path) {
+        return Err(bad("path must be a local path like /tv"));
+    }
+    let scheme = match query.get("scheme").map(String::as_str) {
+        Some("http") => "http",
+        Some("https") => "https",
+        Some(_) => return Err(bad("scheme must be http or https")),
+        None if state.tls.is_some() => "https",
+        None => "http",
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .filter(|host| valid_host_header(host))
+        .ok_or_else(|| bad("missing or invalid Host header"))?;
+    let url = format!("{scheme}://{host}{path}");
+    let code = qrcode::QrCode::new(url.as_bytes())
+        .map_err(|err| bad(format!("could not encode QR code: {err}")))?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(240, 240)
+        .dark_color(qrcode::render::svg::Color("#111111"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        svg,
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_path_validation() {
+        assert!(valid_qr_path("/tv"));
+        assert!(valid_qr_path("/clock/3"));
+        assert!(valid_qr_path("/seat/3?x=1"));
+        assert!(!valid_qr_path("https://example.com/"));
+        assert!(!valid_qr_path("//example.com/"));
+        assert!(!valid_qr_path("/\\example.com"));
+        assert!(!valid_qr_path("/tv page"));
+        assert!(!valid_qr_path(""));
+        assert!(!valid_qr_path(&format!("/{}", "a".repeat(250))));
+    }
+
+    #[test]
+    fn host_header_validation() {
+        assert!(valid_host_header("192.168.1.10:3001"));
+        assert!(valid_host_header("pokerclock.local:3000"));
+        assert!(valid_host_header("[::1]:3000"));
+        assert!(!valid_host_header("evil.com@192.168.1.10"));
+        assert!(!valid_host_header("a b"));
+        assert!(!valid_host_header("a/b"));
+        assert!(!valid_host_header(""));
+    }
+}

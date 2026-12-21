@@ -31,7 +31,7 @@ vm.runInContext(readFileSync(appJs, "utf8"), sandbox, { filename: "app.js" });
 const {
   esc, money, chips, mmss, hms, blindsText, dollarsToCents, centsToDollars,
   durationText, seatText, registrationText, pathId, playerCSV, parseCSV,
-  eventSoundMode, eventSoundPlan,
+  eventSoundMode, eventSoundPlan, castDeviceLabel, castCurrentText,
 } = sandbox;
 
 test("esc escapes HTML metacharacters", () => {
@@ -233,4 +233,24 @@ test("eventSoundPlan applies mode channels and screen master gates", () => {
   // Paused level advance: tone suppressed, voice still speaks.
   assert.deepEqual(plan("level_change", { ...both, toneAllowed: false }),
     { mode: "tone_voice", customId: null, tone: false, custom: false, voice: true });
+});
+
+test("cast picker labels", () => {
+  assert.equal(
+    castDeviceLabel({ name: "Living Room TV", model: "Chromecast", video: true }),
+    "Living Room TV (Chromecast)");
+  assert.equal(
+    castDeviceLabel({ name: "Chromecast", model: "Chromecast", video: true }),
+    "Chromecast");
+  assert.equal(
+    castDeviceLabel({ name: "Kitchen", model: "Google Home Mini", video: false }),
+    "Kitchen (Google Home Mini) — audio only");
+  assert.equal(castDeviceLabel({ name: "Den", model: null, video: null }), "Den");
+  assert.equal(castCurrentText(null), "Not casting.");
+  assert.equal(
+    castCurrentText({ device_name: "Living Room TV", tournament_id: 3 }),
+    "Casting the clock to Living Room TV.");
+  assert.equal(
+    castCurrentText({ device_name: "Living Room TV", tournament_id: null }),
+    "Casting the TV picker to Living Room TV.");
 });

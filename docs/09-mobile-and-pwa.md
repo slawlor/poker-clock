@@ -303,8 +303,11 @@ Put the clock on the big screen and drive it from your phone:
    server-authoritative and auto-reconnecting, so a Wi-Fi hiccup
    heals itself.
 
-Chromecast has no browser: cast a browser tab showing the clock
-from a computer instead, or open the HTTP URL in a Google TV /
+Chromecast has no browser: use the **Cast to TV** card in the
+control room or Admin home instead (it launches the DashCast
+receiver on the device — see
+[Casting](06-running-the-clock.md#casting-to-a-chromecast-or-google-tv)),
+or open the HTTP URL — or the `/tv` picker — in a Google TV /
 Fire TV browser.
 
 The plain-HTTP TV port is public/read-only, so a TV can never be

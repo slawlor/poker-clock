@@ -205,6 +205,10 @@ pub struct AppState {
     /// second connection to it so bulk work does not hold the global
     /// DB mutex (WAL readers keep running). None = in-memory/tests.
     pub db_path: Option<String>,
+    /// Casting state: discovered devices, current target, server
+    /// origin for TV URLs (see cast.rs). In-memory only.
+    #[builder(default)]
+    pub cast: Arc<crate::cast::CastState>,
     /// Global in-flight request budget (see main's request guard).
     #[builder(default = Arc::new(tokio::sync::Semaphore::new(128)))]
     pub request_semaphore: Arc<tokio::sync::Semaphore>,

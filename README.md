@@ -580,8 +580,10 @@ your own risk (see the security note below).
   HTTP on `--http-port` (default 3001; `0` disables it). TV browsers
   (Fire TV Silk, Google TV) can't click through self-signed warnings
   with a remote, so they never see one. Chromecast has no browser:
-  cast a browser tab showing the clock, or open the HTTP URL in a
-  Google TV / Fire TV browser. WebSocket updates work on both sides,
+  use the **Cast to TV** card in the control room or Admin home
+  (DashCast receiver; see the manual's Running the clock chapter),
+  or open the HTTP URL — or the `/tv` picker — in a Google TV /
+  Fire TV browser. WebSocket updates work on both sides,
   and everyone must be on the same Wi-Fi.
 
 **Trusting the certificate (once per phone/tablet).** Until a device
@@ -969,6 +971,10 @@ POST   /api/sounds?name=Air%20horn     upload sound (raw audio body, admin)
 GET    /api/sounds/:id                 sound audio (ETag/range, public for clocks)
 DELETE /api/sounds/:id                 delete + unassign everywhere (admin)
 GET    /api/features                   module switches {tournaments,cash,credit,seasons,casting}
+GET    /api/cast/devices               admin Cast device discovery (404 unless casting module)
+POST   /api/cast/start                 {device, tournament_id|tv} launch DashCast on a device (admin)
+POST   /api/cast/stop                  {device?} stop DashCast (admin)
+GET    /api/qr.svg?path=/tv            QR code (SVG) for a local path on this host
 GET    /api/credit                     admin credit overview + policy (404 unless --credit)
 PUT    /api/credit/settings            admin credit policy
 GET    /api/credit/players/:id         admin account + history
