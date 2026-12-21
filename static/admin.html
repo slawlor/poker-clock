@@ -50,6 +50,12 @@
       <h2 style="margin-top:0"><a href="/admin/cash">Cash games</a></h2>
       <p class="muted">Cash sessions: seats and a waitlist, buy-ins, top-ups, cash-outs by chip count, per-player nets and a balancing check before you close.</p>
     </section>
+    <section class="card" id="cast-card" style="display:none">
+      <h2 style="margin-top:0">Cast to TV</h2>
+      <p class="muted">Send a tournament clock — or the <a href="/tv">/tv picker</a> —
+        to a Chromecast or Google TV on this network.</p>
+      <div id="cast-picker" class="muted">Loading…</div>
+    </section>
     <section class="card" id="credit-card" style="display:none">
       <h2 style="margin-top:0"><a href="/admin/credit">Host credit</a></h2>
       <p class="muted">Player bank: deposits, withdrawals, borrowing and repayments, credit limits, debt ageing and interest, and plain-text statements / payment notices.</p>
@@ -163,6 +169,11 @@ loadFeatures().then(d => {
     }
   }
   if (!d.seasons) document.getElementById("seasons-card").style.display = "none";
+  if (d.casting) {
+    document.getElementById("cast-card").style.display = "";
+    renderCastPicker(document.getElementById("cast-picker"), {})
+      .catch(e => showError(document.getElementById("cast-picker"), e));
+  }
 });
 
 api("/api/tls").then(d => {

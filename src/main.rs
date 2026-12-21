@@ -6,6 +6,7 @@
 mod api;
 mod auth;
 mod cash;
+mod cast;
 mod config;
 mod credit;
 mod db;
@@ -1218,6 +1219,8 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     // Public routes: clock/dashboard/standings and read-only API.
     let public = Router::new()
         .route("/", get(pages::index))
+        .route("/tv", get(pages::tv))
+        .route("/api/qr.svg", get(api::cast::qr_svg))
         .route("/clock/{id}", get(pages::clock))
         .route("/tournaments/{id}/structure", get(pages::structure_sheet))
         .route("/profiles/{id}/structure", get(pages::structure_sheet))
@@ -1511,6 +1514,12 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             "/api/tournaments/{id}/settle.txt",
             get(api::settle::tournament_recap),
         )
+        // Casting: device discovery + DashCast launch/stop. Under
+        // /api/cast/, so the module guard 404s it unless casting
+        // (and tournaments) are enabled.
+        .route("/api/cast/devices", get(api::cast::list_devices))
+        .route("/api/cast/start", post(api::cast::start))
+        .route("/api/cast/stop", post(api::cast::stop))
         // Mixed nights: a cash session linked to a tournament.
         // Every route lives under /api/mixed/, which the module
         // guard 404s unless BOTH cash and tournaments are on.
@@ -1577,12 +1586,19 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             app_state.clone(),
             request_guard,
         ))
-        .with_state(app_state);
+        .with_state(app_state.clone());
 
     if let Some(setup) = tls_setup {
         let listener = bind_main(&settings, &run, loaded.port_explicit)?;
         let addr = listener.local_addr()?;
         let port = addr.port();
+        // Casting origin: HTTPS until/unless the plain-HTTP TV
+        // listener binds below (DashCast prefers HTTP; see cast.rs).
+        app_state.cast.set_origin(cast::ServerOrigin {
+            https: true,
+            bind: settings.bind,
+            port,
+        });
         println!("poker-clock listening on https://{addr}  (db: {db_path})");
         print_config_banner(&loaded);
         tracing::info!(
@@ -1631,6 +1647,12 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                 Ok(http_listener) => {
                     let http_addr = http_listener.local_addr()?;
                     http_bound_port = Some(http_addr.port());
+                    // The TV listener is what DashCast should load.
+                    app_state.cast.set_origin(cast::ServerOrigin {
+                        https: false,
+                        bind: settings.bind,
+                        port: http_addr.port(),
+                    });
                     if settings.http_admin {
                         tracing::info!(
                             "  also serving plain HTTP on http://{http_addr} (TV displays + admin)"
@@ -1730,6 +1752,11 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::from_std(std_listener)?;
         let addr = listener.local_addr()?;
         let port = addr.port();
+        app_state.cast.set_origin(cast::ServerOrigin {
+            https: false,
+            bind: settings.bind,
+            port,
+        });
         println!("poker-clock listening on http://{addr}  (db: {db_path})");
         print_config_banner(&loaded);
         tracing::info!(

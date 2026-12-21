@@ -417,7 +417,10 @@ pub async fn http_public_only_guard(
     let mutation = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
         && path.starts_with("/api/");
     let admin_get = path == "/api/data/export"
-        || (path.starts_with("/api/tournaments/") && path.ends_with("/desk"));
+        || (path.starts_with("/api/tournaments/") && path.ends_with("/desk"))
+        // Cast discovery names the LAN's TVs and their addresses;
+        // admin-only even though it is a GET.
+        || path.starts_with("/api/cast/");
     if admin_path || mutation || admin_get {
         return (
             StatusCode::FORBIDDEN,

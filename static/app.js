@@ -827,3 +827,108 @@ async function settleCopyRecap(prefix) {
     ? "Recap copied."
     : "Automatic copy is unavailable. Use Copy on the selected text below.";
 }
+
+// ---------------------------------------------------------------------------
+// Cast picker (DashCast to a Chromecast / Google TV), shared by the
+// tournament control room (fixed tournament) and Admin home (pick a
+// tournament, or the /tv kiosk). The server discovers devices and
+// does the casting; this only renders the choices and status.
+// ---------------------------------------------------------------------------
+
+function castDeviceLabel(device) {
+  let label = device.name;
+  if (device.model && device.model !== device.name) label += " (" + device.model + ")";
+  if (device.video === false) label += " — audio only";
+  return label;
+}
+
+function castCurrentText(current) {
+  if (!current) return "Not casting.";
+  const what = current.tournament_id ? "the clock" : "the TV picker";
+  return `Casting ${what} to ${current.device_name}.`;
+}
+
+// Render into `el`. opts.tournamentId fixes the target (control
+// room); without it a tournament select is shown (Admin home).
+// Caller hides the whole card when the casting module is off.
+async function renderCastPicker(el, opts = {}) {
+  const uid = "cast-" + Math.random().toString(36).slice(2, 8);
+  el.innerHTML = `
+    <p class="muted" id="${uid}-current" style="margin-top:0">Looking for Cast devices…</p>
+    <div class="row" style="flex-wrap:wrap">
+      ${opts.tournamentId ? "" : `<select id="${uid}-tournament" style="flex:2;min-width:180px" aria-label="Tournament to cast"></select>`}
+      <select id="${uid}-device" style="flex:2;min-width:180px" aria-label="Cast device"></select>
+      <button class="small" id="${uid}-refresh">Refresh devices</button>
+      <button class="primary" id="${uid}-start">Cast to TV</button>
+      <button id="${uid}-stop">Stop casting</button>
+    </div>
+    <p class="muted" id="${uid}-note" style="margin-bottom:0"></p>
+    <p class="error" id="${uid}-error"></p>`;
+  const $ = (suffix) => document.getElementById(uid + suffix);
+  const note = (text) => { $( "-note").textContent = text || ""; };
+  const fail = (e) => { $("-error").textContent = e.message || String(e); };
+
+  async function loadTournaments() {
+    if (opts.tournamentId) return;
+    const d = await api("/api/tournaments");
+    const open = (d.tournaments || []).filter(t => t.status !== "finished");
+    $("-tournament").innerHTML =
+      open.map(t => `<option value="${t.id}">${esc(t.name)} (${esc(t.status)})</option>`).join("") +
+      `<option value="tv">TV picker (/tv) — choose on the TV</option>`;
+  }
+
+  async function loadDevices(refresh) {
+    $("-current").textContent = "Looking for Cast devices…";
+    const d = await api("/api/cast/devices" + (refresh ? "?refresh=1" : ""));
+    const devices = d.devices || [];
+    $("-device").innerHTML = devices.length
+      ? devices.map(dev =>
+          `<option value="${esc(dev.id)}"${dev.video === false ? " disabled" : ""}>${esc(castDeviceLabel(dev))}</option>`).join("")
+      : `<option value="">No Cast devices found</option>`;
+    $("-start").disabled = !devices.some(dev => dev.video !== false);
+    $("-current").textContent = castCurrentText(d.current);
+    if (!devices.length) {
+      note("No Chromecast or Google TV answered on this network. Check the TV " +
+        "is on, on the same network (not a guest network), and that multicast " +
+        "isn't blocked — then Refresh. You can always open /tv in the TV's own browser.");
+    } else if (!d.current) {
+      note("");
+    }
+    return d;
+  }
+
+  $("-refresh").onclick = () => { $("-error").textContent = ""; loadDevices(true).catch(fail); };
+  $("-start").onclick = async () => {
+    $("-error").textContent = "";
+    const device = $("-device").value;
+    if (!device) { fail(new Error("Choose a Cast device first.")); return; }
+    const body = { device };
+    if (opts.tournamentId) body.tournament_id = opts.tournamentId;
+    else if ($("-tournament").value === "tv") body.tv = true;
+    else body.tournament_id = parseInt($("-tournament").value, 10);
+    $("-start").disabled = true;
+    note("Casting… the TV may take a few seconds to load.");
+    try {
+      const d = await post("/api/cast/start", body);
+      $("-current").textContent = castCurrentText(d.current);
+      note("Sent " + d.url + " to the TV. If the screen stays blank, see " +
+        "Help → Running the clock → Casting troubleshooting.");
+    } catch (e) {
+      note("");
+      fail(e);
+    } finally {
+      $("-start").disabled = false;
+    }
+  };
+  $("-stop").onclick = async () => {
+    $("-error").textContent = "";
+    try {
+      const d = await post("/api/cast/stop", {});
+      $("-current").textContent = castCurrentText(d.current);
+      note(d.note || "");
+    } catch (e) { fail(e); }
+  };
+
+  await loadTournaments();
+  await loadDevices(false);
+}

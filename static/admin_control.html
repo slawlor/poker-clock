@@ -169,6 +169,14 @@
     <p class="muted" id="windows" style="margin-bottom:0"></p>
   </section>
 
+  <section class="card" id="cast-card" hidden>
+    <h2 style="margin-top:0">Cast to TV</h2>
+    <p class="muted">Send this tournament's clock to a Chromecast or Google TV
+      on this network (via the DashCast receiver). Re-casting reloads the
+      clock on the TV.</p>
+    <div id="cast-picker" class="muted">Loading…</div>
+  </section>
+
   <section class="card" id="register-card">
     <h2 style="margin-top:0">Register player</h2>
     <form id="register-form" class="row">
@@ -1002,6 +1010,14 @@ function connect() {
 }
 connect();
 
+// Cast picker: only while the casting module is enabled; the
+// server 404s /api/cast/… otherwise.
+loadFeatures().then(async (features) => {
+  if (!features.casting) return;
+  document.getElementById("cast-card").hidden = false;
+  await renderCastPicker(document.getElementById("cast-picker"),
+    { tournamentId: parseInt(id, 10) });
+}).catch(() => {});
 
 // Mixed night: linked cash session(s), one-tap seating for
 // busted players, combined nets and combined settle-up. Only

@@ -18,6 +18,8 @@ and your own custom clips. Setting the tournament up is covered in
 - [Custom event sounds](#custom-event-sounds)
 - [Chip counts on the players panel](#chip-counts-on-the-players-panel)
 - [Multiple screens](#multiple-screens)
+- [Casting to a Chromecast or Google TV](#casting-to-a-chromecast-or-google-tv)
+- [The /tv kiosk picker](#the-tv-kiosk-picker)
 - [Colour semantics](#colour-semantics)
 
 ## The clock screen
@@ -251,6 +253,67 @@ loses its connection (Wi-Fi hiccup, device sleep), it reconnects
 automatically and catches up; because the server owns the clock,
 the countdown is correct as soon as it is back. Appearance changes
 applied from the control room reach all connected screens at once.
+
+## Casting to a Chromecast or Google TV
+
+With the `casting` module enabled (the default; `--no-casting`
+turns it off), the tournament control room and the Admin home
+page have a **Cast to TV** card. Pick a Chromecast or Google TV
+discovered on the network and press **Cast to TV**: the server
+launches the DashCast receiver app on the device and points it
+at the tournament's clock page. **Stop casting** ends the
+receiver session. Casting again — same or different tournament —
+closes and relaunches the receiver, which is the reliable way to
+make the TV load the new page.
+
+Things to know:
+
+- **Same network.** Discovery uses mDNS (`_googlecast._tcp`), so
+  the server and the TV must be on the same LAN segment. Guest
+  Wi-Fi, client isolation, and multicast filtering all hide
+  devices; the picker then reports that no devices answered.
+  Audio-only devices (speakers) are listed but cannot be picked.
+- **A third-party receiver.** DashCast is not Google's or this
+  project's app; it is a small public receiver that displays a
+  web page full-screen. The server sends it only the clock URL
+  (a public page — never your PIN or session). If DashCast is
+  ever withdrawn or breaks, casting stops working and the
+  [/tv picker](#the-tv-kiosk-picker) in the TV's own browser is
+  the fallback.
+- **Which address the TV loads.** The server gives the TV its
+  LAN address, preferring the plain-HTTP TV listener
+  (`--http-port`, default 3001 with `--tls`). That is deliberate:
+  the DashCast receiver page itself is served over HTTPS, and
+  pointing it at an HTTPS page with a self-signed certificate
+  usually fails silently (mixed-content and certificate rules),
+  while plain HTTP on the LAN loads. The clock page is read-only
+  and public either way; admin stays on HTTPS. If you disabled
+  the HTTP listener (`http_port = 0`), casting falls back to the
+  HTTPS address and may not load — re-enable the TV port if the
+  screen stays blank. A server bound to loopback only
+  (`--bind 127.0.0.1`) cannot cast at all; the picker says so.
+- **Reload quirks.** DashCast does not always reload when sent a
+  new URL, which is why re-casting relaunches it. The URL also
+  carries a cache-buster. If the TV still shows an old page,
+  stop casting, wait a few seconds, and cast again; power-cycling
+  the Chromecast clears a stuck receiver.
+- **State is best-effort.** The server remembers what it last
+  cast in memory only. Restarting the server forgets it (the TV
+  keeps showing the clock); casting again or stopping from
+  another sender (phone, Chrome) still works. A device that
+  sleeps or drops off Wi-Fi ends the session on its own.
+
+## The /tv kiosk picker
+
+Open `/tv` in any TV or tablet browser for a big-type picker of
+the running and scheduled tournaments; choosing one opens its
+clock. It refreshes itself every 15 seconds, so a tournament
+created after the screen was opened appears without touching the
+TV, and it shows a QR code linking to itself so a phone or a
+second screen can open the same picker by scanning. The picker
+works whether or not casting is enabled (it only needs the
+tournaments module), and it is also a cast target: Admin home can
+cast the picker itself and let whoever holds the remote choose.
 
 ## Colour semantics
 

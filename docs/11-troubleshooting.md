@@ -240,9 +240,11 @@ self-signed warnings with a remote.
 **Fix:** point the TV at the plain-HTTP listener instead:
 `http://<host>:3001/clock/<tournament-id>` (default `--http-port`
 3001). That side is public/read-only — clock, dashboard, standings —
-which is all a TV needs. Chromecast has no browser: cast a browser tab
-showing the clock, or open the HTTP URL in a Google TV / Fire TV
-browser. If the TV port does not answer, check `--http-port` is not
+which is all a TV needs. Chromecast has no browser: use the
+**Cast to TV** card in the control room or Admin home (see
+[Casting](06-running-the-clock.md#casting-to-a-chromecast-or-google-tv)),
+or open the HTTP URL — or the `/tv` picker — in a Google TV /
+Fire TV browser. If the TV port does not answer, check `--http-port` is not
 `0` (disabled) and that the port is published through Docker/firewall
 if applicable.
 
