@@ -4189,8 +4189,10 @@ fn settle_up_cash_checklist_paid_marks_and_regenerate_confirm() {
     assert_eq!(balance(ben), 3000);
     assert_eq!(balance(ann), -3000);
 
-    // Host-is-bank is a separate checklist: everyone settles
-    // with Ann.
+    // Host-is-bank would be a different checklist for the same
+    // money: everyone settles with Ann, and the view surfaces
+    // the saved minimised checklist (with its recorded mark) as
+    // an overlapping sibling instead of hiding it.
     let view = server.get(&format!(
         "/api/cash/sessions/{sid}/settle?mode=host_bank&host_player_id={ann}"
     ));
@@ -4199,7 +4201,17 @@ fn settle_up_cash_checklist_paid_marks_and_regenerate_confirm() {
     assert!(transfers.iter().all(|t| t["to_player_id"] == ann));
     assert_eq!(
         view["generated"], false,
-        "separate from minimised checklist"
+        "host-bank checklist not saved yet"
+    );
+    assert_eq!(view["other_checklists"].as_array().unwrap().len(), 1);
+    assert_eq!(view["other_checklists"][0]["credit_recorded_count"], 1);
+    assert!(
+        view["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("Another checklist")),
+        "{view}"
     );
 
     // Text recap carries nets, transfers and payment instructions.
@@ -4216,7 +4228,10 @@ fn settle_up_cash_checklist_paid_marks_and_regenerate_confirm() {
         recap.contains("https://paypal.me/annpoker/60.00"),
         "{recap}"
     );
-    assert!(recap.contains("(paid)"), "Ben's paid mark shows: {recap}");
+    assert!(
+        recap.contains("(paid, in credit ledger)"),
+        "Ben's recorded mark shows: {recap}"
+    );
 
     // Export carries handles + checklists; import restores them
     // (paid marks included) and re-import dedupes.
@@ -4559,8 +4574,9 @@ fn mixed_night_combined_nets_and_settle() {
     assert_eq!(ann_net["tournament_net_cents"], 9500);
     assert_eq!(ann_net["cash_net_cents"], 0);
 
-    // Checklist + paid mark; the cash-only checklist for the same
-    // session stays separate and ungenerated.
+    // Checklist + paid mark; the cash-only view for the same
+    // session is ungenerated but surfaces the combined
+    // checklist as an overlapping sibling with its paid mark.
     let view = server.post(
         &format!("/api/mixed/cash-sessions/{sid}/settle/generate"),
         json!({}),
@@ -4571,7 +4587,10 @@ fn mixed_night_combined_nets_and_settle() {
         json!({"paid": true}),
     );
     let cash_view = server.get(&format!("/api/cash/sessions/{sid}/settle"));
-    assert_eq!(cash_view["generated"], false, "mixed checklist is separate");
+    assert_eq!(cash_view["generated"], false, "cash checklist not saved");
+    assert_eq!(cash_view["other_checklists"].as_array().unwrap().len(), 1);
+    assert_eq!(cash_view["other_checklists"][0]["source_kind"], "mixed");
+    assert_eq!(cash_view["other_checklists"][0]["paid_count"], 1);
     assert_eq!(cash_view["transfers"][0]["from_player_id"], ben);
     assert_eq!(cash_view["transfers"][0]["to_player_id"], cat);
     let (status, _, body) = server.raw(
@@ -4681,6 +4700,655 @@ fn mixed_night_gates_on_both_modules() {
         Some(json!({"tournament_id": null})),
     );
     assert_eq!(status, 200);
+}
+
+#[test]
+fn settle_parallel_checklists_replace_and_credit_reverses() {
+    // H1/H3: switching mode/host/absorb must not mint a parallel
+    // checklist that can be paid/recorded a second time, and
+    // regenerating after credit recording must reverse the
+    // ledger pair instead of duplicating it.
+    let server = Server::start_credit(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let (ann, ben, cat) = (players[0], players[1], players[2]);
+    let sid = server.post("/api/cash/sessions", json!({"name": "Friday cash"}))["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in [ann, ben, cat] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "buyin", "amount_cents": 10000}),
+        );
+    }
+    // Ann +80, Ben -30, Cat -50.
+    for (player_id, out) in [(ann, 18000), (ben, 7000), (cat, 5000)] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "cashout", "amount_cents": out}),
+        );
+    }
+    let balance = |player_id: i64| {
+        server.get("/api/credit")["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["player_id"] == player_id)
+            .unwrap()["balance_cents"]
+            .as_i64()
+            .unwrap()
+    };
+    let transfer_id = |view: &Value, from: i64| {
+        view["transfers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["from_player_id"] == from)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    let cat_transfer = transfer_id(&view, cat);
+    let ben_transfer = transfer_id(&view, ben);
+    server.post(
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{cat_transfer}/paid"),
+        json!({"paid": true}),
+    );
+    server.post(
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_transfer}/record-credit"),
+        json!({}),
+    );
+    assert_eq!(balance(ben), 3000);
+    assert_eq!(balance(ann), -3000);
+
+    // A recorded transfer cannot be unmarked as paid (L1).
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_transfer}/paid"),
+        Some(json!({"paid": false})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("credit ledger"),
+        "{v}"
+    );
+
+    // Switching to host-is-bank surfaces the saved checklist and
+    // generating over it needs confirmation naming the marks.
+    let view = server.get(&format!(
+        "/api/cash/sessions/{sid}/settle?mode=host_bank&host_player_id={ann}"
+    ));
+    assert_eq!(view["generated"], false);
+    assert_eq!(view["other_checklists"][0]["paid_count"], 2);
+    assert_eq!(view["other_checklists"][0]["credit_recorded_count"], 1);
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        Some(json!({"mode": "host_bank", "host_player_id": ann})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["requires_confirmation"], true);
+    assert!(
+        v["warnings"][0].as_str().unwrap().contains("replaces"),
+        "{v}"
+    );
+
+    // Confirmed: one checklist remains, identical transfers keep
+    // their paid/recorded state, and the ledger is not doubled.
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({"mode": "host_bank", "host_player_id": ann, "confirm": true}),
+    );
+    assert_eq!(view["generated"], true);
+    assert_eq!(
+        view["paid_count"], 2,
+        "identical transfers keep marks: {view}"
+    );
+    assert!(view["other_checklists"].as_array().unwrap().is_empty());
+    let ben_now = transfer_id(&view, ben);
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_now}/record-credit"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "carried recording cannot record again");
+    assert_eq!(balance(ben), 3000, "no duplicate ledger pair");
+    assert_eq!(balance(ann), -3000);
+    let archive = server.get("/api/data/export?scope=all");
+    assert_eq!(archive["settlements"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        archive["settlement_checklists"].as_array().unwrap().len(),
+        1
+    );
+
+    // Change the ledger so the recorded transfer is no longer
+    // in the set: Ann +100, Ben -40, Cat -60. Marking from the
+    // stale checklist is refused; regenerating warns that the
+    // ledger entries reverse, and confirming backs them out.
+    let detail = server.get(&format!("/api/cash/sessions/{sid}"));
+    let entry_id = |player_id: i64, kind: &str| {
+        detail["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["player_id"] == player_id && e["kind"] == kind)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    for (entry, amount) in [
+        (entry_id(ann, "cashout"), 20000),
+        (entry_id(ben, "cashout"), 6000),
+        (entry_id(cat, "cashout"), 4000),
+    ] {
+        let (status, _) = server.json(
+            "PATCH",
+            &format!("/api/cash/sessions/{sid}/entries/{entry}"),
+            Some(json!({"amount_cents": amount})),
+        );
+        assert_eq!(status, 200);
+    }
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_now}/paid"),
+        Some(json!({"paid": true})),
+    );
+    assert_eq!(status, 409, "stale checklist cannot be marked: {v}");
+    assert!(v["error"].as_str().unwrap().contains("stale"), "{v}");
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        Some(json!({"mode": "host_bank", "host_player_id": ann})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert!(
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("reverses their credit-ledger")),
+        "warning names the ledger reversal: {v}"
+    );
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({"mode": "host_bank", "host_player_id": ann, "confirm": true}),
+    );
+    assert_eq!(view["paid_count"], 0);
+    assert_eq!(balance(ben), 0, "recorded pair reversed, not duplicated");
+    assert_eq!(balance(ann), 0);
+
+    // Recording the new Ben transfer lands exactly once.
+    let ben_new = transfer_id(&view, ben);
+    server.post(
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_new}/record-credit"),
+        json!({}),
+    );
+    assert_eq!(balance(ben), 4000);
+    assert_eq!(balance(ann), -4000);
+}
+
+#[test]
+fn mixed_aggregate_counts_tournament_once_and_cross_kind_replaces() {
+    // H2/M2: two linked sessions aggregate into one combined
+    // checklist (tournament net once), cross-kind generation
+    // replaces with confirmation, and a session cannot be
+    // relinked straight to another tournament via PATCH.
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
+    let (ann, ben, cat, dan) = (players[0], players[1], players[2], players[3]);
+    let tid = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "Friday mixed", "promo_cents": 0, "bounty_cents": 0}),
+    )["tournament"]["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in [ann, ben, cat] {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    server.clock(tid, json!({"action": "start"}));
+    server.bust(tid, cat, ann);
+    server.bust(tid, ben, ann);
+    server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    // Tournament nets: Ann +95, Ben +5, Cat -100.
+
+    let open_linked = |name: &str| {
+        server.post(
+            &format!("/api/mixed/tournaments/{tid}/cash-sessions"),
+            json!({"name": name, "seats": 9}),
+        )["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let cash_entry = |sid: i64, player_id: i64, kind: &str, amount: i64| {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": kind, "amount_cents": amount}),
+        );
+    };
+    let seat = |sid: i64, player_id: i64| {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+    };
+    // Session 1: Cat +50, Ben -50. Session 2: Ann -100, Dan +100.
+    let sid1 = open_linked("Table one");
+    for player_id in [ben, cat] {
+        seat(sid1, player_id);
+        cash_entry(sid1, player_id, "buyin", 10000);
+    }
+    cash_entry(sid1, cat, "cashout", 15000);
+    cash_entry(sid1, ben, "cashout", 5000);
+    let sid2 = open_linked("Table two");
+    for player_id in [ann, dan] {
+        seat(sid2, player_id);
+        cash_entry(sid2, player_id, "buyin", 10000);
+    }
+    cash_entry(sid2, dan, "cashout", 20000);
+    cash_entry(sid2, ann, "cashout", 1);
+    // Ann's cash net is -9999 with a 1-cent cashout; adjust Dan
+    // down by the same cent so the night sums to zero.
+    cash_entry(sid2, dan, "adjustment", -1);
+
+    // Combined figures are identical from either session and
+    // count the tournament once: Ann -4.99, Ben -45, Cat -50,
+    // Dan +99.99.
+    let combined1 = server.get(&format!("/api/mixed/cash-sessions/{sid1}/combined"));
+    let combined2 = server.get(&format!("/api/mixed/cash-sessions/{sid2}/combined"));
+    assert_eq!(combined1["players"], combined2["players"]);
+    assert_eq!(combined1["linked_sessions"].as_array().unwrap().len(), 2);
+    let net_of = |view: &Value, player_id: i64| {
+        view["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["player_id"] == player_id)
+            .unwrap()["combined_net_cents"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(net_of(&combined1, ann), -499);
+    assert_eq!(net_of(&combined1, ben), -4500);
+    assert_eq!(net_of(&combined1, cat), -5000);
+    assert_eq!(net_of(&combined1, dan), 9999);
+    assert!(
+        combined1["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("counted once")),
+        "{combined1}"
+    );
+
+    // Generate via session 1, mark one paid; session 2's panel
+    // shows the same checklist with the same transfer ids.
+    let view = server.post(
+        &format!("/api/mixed/cash-sessions/{sid1}/settle/generate"),
+        json!({}),
+    );
+    assert_eq!(view["checklist_source_id"], tid);
+    assert_eq!(view["cash_session_ids"].as_array().unwrap().len(), 2);
+    let first = view["transfers"][0]["id"].as_i64().unwrap();
+    server.post(
+        &format!("/api/mixed/cash-sessions/{sid1}/settle/transfers/{first}/paid"),
+        json!({"paid": true}),
+    );
+    let view2 = server.get(&format!("/api/mixed/cash-sessions/{sid2}/settle"));
+    assert_eq!(view2["generated"], true);
+    assert_eq!(view2["paid_count"], 1);
+    assert_eq!(view2["transfers"][0]["id"], first);
+
+    // Cross-kind: cash-only generation over the paid combined
+    // checklist needs confirmation; the tournament-only view
+    // surfaces the combined sibling too.
+    let cash_view = server.get(&format!("/api/cash/sessions/{sid1}/settle"));
+    assert_eq!(cash_view["other_checklists"][0]["source_kind"], "mixed");
+    assert_eq!(cash_view["other_checklists"][0]["paid_count"], 1);
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid1}/settle/generate"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert!(
+        v["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("combined mixed-night checklist"),
+        "{v}"
+    );
+    let tournament_view = server.get(&format!("/api/tournaments/{tid}/settle"));
+    assert_eq!(
+        tournament_view["other_checklists"][0]["source_kind"],
+        "mixed"
+    );
+
+    // Confirming the tournament-only checklist replaces the
+    // combined one; cash-only and tournament-only remain
+    // disjoint (neither surfaces the other).
+    server.post(
+        &format!("/api/tournaments/{tid}/settle/generate"),
+        json!({"confirm": true}),
+    );
+    let mixed_view = server.get(&format!("/api/mixed/cash-sessions/{sid1}/settle"));
+    assert_eq!(mixed_view["generated"], false);
+    assert_eq!(
+        mixed_view["other_checklists"][0]["source_kind"],
+        "tournament"
+    );
+    let cash_view = server.get(&format!("/api/cash/sessions/{sid1}/settle"));
+    assert!(
+        cash_view["other_checklists"].as_array().unwrap().is_empty(),
+        "cash-only and tournament-only are disjoint: {cash_view}"
+    );
+
+    // PATCH cannot move a linked session straight to another
+    // tournament; unlink first, then relink. The combined
+    // checklist stays with its tournament throughout.
+    server.post(
+        &format!("/api/mixed/cash-sessions/{sid1}/settle/generate"),
+        json!({"confirm": true}),
+    );
+    let tid2 = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "Saturday"}),
+    )["tournament"]["id"]
+        .as_i64()
+        .unwrap();
+    let (status, v) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid1}"),
+        Some(json!({"tournament_id": tid2})),
+    );
+    assert_eq!(status, 409, "PATCH relink side door closed: {v}");
+    let (status, _) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid1}"),
+        Some(json!({"tournament_id": null})),
+    );
+    assert_eq!(status, 200);
+    // The combined checklist survives on the tournament, now
+    // stale because session 1 no longer aggregates into it.
+    let mixed_view = server.get(&format!("/api/mixed/cash-sessions/{sid2}/settle"));
+    assert_eq!(mixed_view["generated"], true);
+    assert_eq!(mixed_view["stale"], true);
+    let (status, _) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid1}"),
+        Some(json!({"tournament_id": tid2})),
+    );
+    assert_eq!(status, 200);
+    // Session 1 now belongs to an unfinished tournament: its
+    // combined settle refuses on finalize, and never resurrects
+    // the first tournament's checklist.
+    let (status, _) = server.json(
+        "GET",
+        &format!("/api/mixed/cash-sessions/{sid1}/settle"),
+        None,
+    );
+    assert_eq!(status, 409);
+}
+
+#[test]
+fn settle_empty_checklist_marker_delete_orphans() {
+    // M15/L8: an empty checklist is generated (and goes stale),
+    // travels in exports, and deleting its source deletes it.
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+
+    // Tournament checklist does not orphan on tournament delete.
+    let tid = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "Delete me", "promo_cents": 0, "bounty_cents": 0}),
+    )["tournament"]["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in [ann, ben] {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    server.clock(tid, json!({"action": "start"}));
+    server.bust(tid, ben, ann);
+    server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    server.post(
+        &format!("/api/tournaments/{tid}/settle/generate"),
+        json!({}),
+    );
+    let (status, _) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 200);
+    let archive = server.get("/api/data/export?scope=all");
+    // Empty sections are omitted from the file entirely.
+    assert!(archive.get("settlements").is_none(), "{archive}");
+    assert!(archive.get("settlement_checklists").is_none(), "{archive}");
+
+    // Everyone square: generating persists a marker with zero
+    // transfers, distinguishable from never-generated.
+    let sid = server.post("/api/cash/sessions", json!({"name": "Square"}))["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in [ann, ben] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "buyin", "amount_cents": 10000}),
+        );
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "cashout", "amount_cents": 10000}),
+        );
+    }
+    let view = server.get(&format!("/api/cash/sessions/{sid}/settle"));
+    assert_eq!(view["generated"], false);
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    assert_eq!(
+        view["generated"], true,
+        "empty checklist is generated: {view}"
+    );
+    assert_eq!(view["stale"], false);
+    assert!(view["transfers"].as_array().unwrap().is_empty());
+    assert!(view["generated_at"].is_number());
+
+    // The marker travels in exports and lands on import.
+    let archive = server.get("/api/data/export?scope=all");
+    assert_eq!(
+        archive["settlement_checklists"].as_array().unwrap().len(),
+        1
+    );
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    let imported_sid = dest.get("/api/cash/sessions")["sessions"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let view = dest.get(&format!("/api/cash/sessions/{imported_sid}/settle"));
+    assert_eq!(view["generated"], true, "empty marker imported: {view}");
+
+    // Nets move: the saved empty checklist is now stale.
+    for (player_id, amount) in [(ann, 1000), (ben, -1000)] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "adjustment", "amount_cents": amount}),
+        );
+    }
+    let view = server.get(&format!("/api/cash/sessions/{sid}/settle"));
+    assert_eq!(view["generated"], true);
+    assert_eq!(view["stale"], true, "empty checklist goes stale: {view}");
+    assert_eq!(view["transfers"].as_array().unwrap().len(), 1);
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    assert_eq!(view["stale"], false);
+
+    // Deleting a session deletes its checklist marker too.
+    let empty_sid = server.post("/api/cash/sessions", json!({"name": "Empty"}))["id"]
+        .as_i64()
+        .unwrap();
+    server.post(
+        &format!("/api/cash/sessions/{empty_sid}/settle/generate"),
+        json!({}),
+    );
+    let (status, _) = server.json("DELETE", &format!("/api/cash/sessions/{empty_sid}"), None);
+    assert_eq!(status, 200);
+    let archive = server.get("/api/data/export?scope=all");
+    assert_eq!(
+        archive["settlement_checklists"].as_array().unwrap().len(),
+        1,
+        "only the surviving session's checklist remains: {archive}"
+    );
+}
+
+#[test]
+fn record_credit_caps_and_credit_limit_policy() {
+    // Part 3 M2: record-credit obeys the ledger amount cap and
+    // the credit-limit policy (warn confirms, block refuses).
+    let server = Server::start_credit(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan", "Eve"]);
+    let (ann, ben, cat, dan, eve) = (players[0], players[1], players[2], players[3], players[4]);
+    const MAX: i64 = 10_000_000_000;
+
+    // A transfer above the ledger cap (aggregated from capped
+    // entries) cannot be recorded.
+    let sid = server.post("/api/cash/sessions", json!({"name": "Whales"}))["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in [dan, eve] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+    }
+    for _ in 0..2 {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": dan, "kind": "buyin", "amount_cents": MAX}),
+        );
+    }
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": eve, "kind": "buyin", "amount_cents": MAX}),
+    );
+    for _ in 0..3 {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": eve, "kind": "cashout", "amount_cents": MAX}),
+        );
+    }
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    assert_eq!(view["transfers"][0]["amount_cents"], 2 * MAX);
+    let whale = view["transfers"][0]["id"].as_i64().unwrap();
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{whale}/record-credit"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("maximum entry"),
+        "{v}"
+    );
+
+    // Credit-limit policy on the recipient withdrawal side.
+    let sid = server.post("/api/cash/sessions", json!({"name": "Small"}))["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in [ann, ben, cat] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "buyin", "amount_cents": 10000}),
+        );
+    }
+    for (player_id, out) in [(ann, 18000), (ben, 7000), (cat, 5000)] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "cashout", "amount_cents": out}),
+        );
+    }
+    let view = server.post(
+        &format!("/api/cash/sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    let transfer_id = |from: i64| {
+        view["transfers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["from_player_id"] == from)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let (status, v) = server.json(
+        "PUT",
+        "/api/credit/settings",
+        Some(json!({"credit_limit_mode": "warn", "default_credit_limit_cents": 1000})),
+    );
+    assert_eq!(status, 200, "{v}");
+    // Ben -> Ann $30 takes Ann $30 into debt, over the $10
+    // limit: warn mode confirms first.
+    let ben_transfer = transfer_id(ben);
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_transfer}/record-credit"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["requires_confirmation"], true);
+    assert!(
+        v["warnings"][0].as_str().unwrap().contains("credit limit"),
+        "{v}"
+    );
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{ben_transfer}/record-credit"),
+        Some(json!({"confirm": true})),
+    );
+    assert_eq!(status, 200);
+    // Block mode refuses the next one outright.
+    let (status, v) = server.json(
+        "PUT",
+        "/api/credit/settings",
+        Some(json!({"credit_limit_mode": "block", "default_credit_limit_cents": 1000})),
+    );
+    assert_eq!(status, 200, "{v}");
+    let cat_transfer = transfer_id(cat);
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/settle/transfers/{cat_transfer}/record-credit"),
+        Some(json!({"confirm": true})),
+    );
+    assert_eq!(status, 400, "block mode refuses even confirmed: {v}");
+    assert!(v["error"].as_str().unwrap().contains("credit limit"), "{v}");
 }
 
 #[test]

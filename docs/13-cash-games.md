@@ -142,22 +142,38 @@ The **Settle up** panel on a session turns the ledger into
 who-pays-whom transfers from each player's net
 (`out + adjustments − in`):
 
-- **Fewest transfers** pairs the biggest losers with the biggest
-  winners until everyone is square — the shortest list that
-  settles the night.
+- **Fewest transfers** finds the shortest list that settles
+  the night: exact partition into zero-sum groups for up to 18
+  players with a nonzero net (so 30 + 30 → 60 beats greedy
+  pairing), exact-match/subset shortcuts plus greedy pairing
+  for larger fields.
 - **Host is the bank** settles every player with the host alone:
   winners are paid by the host, losers pay the host. Pick the
   host from the roster; they need not have played.
 - **Save paid checklist** persists the transfers so you can tick
-  them off as money moves; the marks survive reloads. If the
-  ledger changes afterwards the panel flags the checklist as
-  stale, and regenerating asks for confirmation before it clears
-  any paid marks — they are never wiped silently.
+  them off as money moves; the marks survive reloads. There is
+  only ever **one active checklist per night**: saving a
+  different one — another mode, host or absorb setting, or the
+  combined mixed-night checklist instead of the cash-only or
+  tournament-only one — replaces the old one, asking for
+  confirmation first whenever paid or credit-recorded marks
+  would be replaced. Identical transfers keep their marks, and
+  a panel whose checklist would be replaced says so, with the
+  other checklist's paid/recorded counts, instead of hiding it.
+  Cash-only and tournament-only checklists settle disjoint
+  pools and may coexist; the combined checklist replaces both.
+  If the ledger changes afterwards the panel flags the
+  checklist as stale, and transfers cannot be marked paid or
+  recorded from a stale checklist until it is regenerated. An
+  empty checklist (everyone square) is saved too, and goes
+  stale the same way if nets later move.
 - If the nets do not sum to zero (chips still on the table, a
   net-changing adjustment), the unmatched remainder shows as the
-  **residual** instead of being invented or hidden. Tick **Host
-  absorbs the residual** to fold it into the host's net, or use
-  host-is-bank, where the host absorbs it by construction.
+  **residual** instead of being invented or hidden — in every
+  mode. Tick **Host absorbs the residual** to fold it into the
+  host's net (the panel and recap state the amount and the
+  host's adjusted net), or use host-is-bank, where the residual
+  stays with the host as bank and is stated the same way.
 
 Payment handles recorded on the roster (Admin → Players,
 admin-only like email) ride along: a PayPal.Me handle becomes an
@@ -200,11 +216,17 @@ Link from either side:
   back to its control room.
 
 A session links to at most one tournament: linking one that is
-already linked elsewhere is refused until you unlink it there,
-so a combined checklist never silently changes which tournament
-it settles. **Unlink** removes only the link — the session, its
-ledger and any combined checklist stay, and relinking brings
-the checklist (paid marks included) back.
+already linked elsewhere is refused until you unlink it there
+(including via the session edit form), so a combined checklist
+never silently changes which tournament it settles. Several
+sessions may link to the same tournament (two cash tables):
+combined nets aggregate all of them with the tournament
+counted once, and there is one combined checklist for the
+night, whichever session you open it from. **Unlink** removes
+only the link — the session and its ledger stay, and the
+combined checklist stays with the tournament (going stale if
+the session contributed nets, until regenerated over the
+remaining sessions).
 
 ### Seating busted players
 
@@ -223,9 +245,11 @@ way.
 ### Combined nets and settle-up
 
 Both the control room card and the cash session show **combined
-nets**: tournament net (`payout + bounties − paid in`) plus cash
-net (`out + adjustments − in`) per player, over everyone who
-played either side. Before the tournament is finalized the
+nets**: tournament net (`payout + bounties − paid in`, counted
+once) plus cash net (`out + adjustments − in`, summed over
+every linked session) per player, over everyone who played
+any side. The control room shows one combined panel for the
+night, not one per session. Before the tournament is finalized the
 tournament side is provisional — bounties won so far minus money
 paid in, with no payouts awarded and no value on chips still in
 play — and the table says so.
@@ -236,11 +260,14 @@ usual still-open warning). It is the same panel as
 [Settle up](#settle-up) — fewest transfers or host-is-bank, a
 saved paid checklist, payment handles, recap, optional credit
 recording — fed with the combined nets, so one set of transfers
-squares the whole night. The combined checklist is separate
-from the cash-only and tournament-only checklists: generating
-one never touches the others, and the residual (promo/house-fee slices,
-cash adjustments, chips still on the table) is shown and can be
-host-absorbed exactly as in the single-source panels.
+squares the whole night. The combined checklist overlaps the
+cash-only and tournament-only checklists — they settle the
+same money — so generating any of them replaces the others
+(with confirmation when marks exist), and each panel surfaces
+the others' paid/recorded state. The residual (promo/house-fee
+slices, cash adjustments, chips still on the table) is shown
+and can be host-absorbed exactly as in the single-source
+panels.
 
 The link and combined checklists travel in **All data** exports
 while both modules are enabled, and merge by content on import;
@@ -253,9 +280,12 @@ Cash sessions, seats and entries travel in **All data** exports
 while the module is enabled, and merge by content on import —
 re-importing the same file never doubles the ledger. While the
 module is disabled, exports omit cash data and imports skip it with
-a note in the report. Settle-up checklists (paid marks included)
-travel with their session or tournament whenever the source and
-its players are in the file, and merge by content the same way;
+a note in the report. Settle-up checklists (paid marks and
+empty-checklist markers included) travel with their session or
+tournament whenever the source and its players are in the file
+(a combined checklist needs its tournament and a linked
+session in the file, so it travels in **All data** exports),
+and merge by content the same way;
 payment handles travel with the roster. Both are private,
 admin-only data — treat export files accordingly. See
 [Data, backups and restore](10-data-and-backups.md).

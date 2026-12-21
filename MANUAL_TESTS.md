@@ -40,26 +40,43 @@ the same LAN.
 
 - [ ] Known example (e.g. nets +50 / −30 / −20) produces the minimised
       transfers you expect, in both minimised and host-is-bank modes.
+      Debtors 30/30/40 vs creditors 60/40 takes 3 transfers, not 4.
 - [ ] Non-zero residual (promo/house slice, chips on table) is shown, not
-      hidden; host-absorb option works.
+      hidden, in every mode; host-absorb and host-bank state what the
+      host takes on, in the panel and the recap.
 - [ ] Generate checklist, mark transfers paid, regenerate unchanged: paid
       marks survive. Change a net and regenerate: confirmation before any
-      paid mark is dropped.
+      paid mark is dropped, and marking from the stale checklist is refused.
+- [ ] Switch mode/host/absorb after marking paid: the panel surfaces the
+      saved checklist's marks, saving asks to replace it, and identical
+      transfers keep their marks. The same debt cannot be paid twice.
+- [ ] Everyone square: saving an empty checklist shows as saved, and it
+      goes stale when a later entry creates a transfer.
 - [ ] Payment handles (Admin → Players): PayPal.Me link carries the amount;
       Interac shows instruction text. Handles never appear on public pages.
 - [ ] Text recap copies (including over plain HTTP), email draft and
       download all carry the same transfers.
-- [ ] With credit on: "Record in credit ledger" posts once, never twice.
+- [ ] With credit on: "Record in credit ledger" posts once, never twice,
+      cannot be unmarked as paid, and obeys the credit limit (warn
+      confirms, block refuses). Regenerating over a recorded transfer
+      that changed reverses its ledger entries instead of duplicating.
 
 ## Mixed night
 
 - [ ] Link a cash session to a tournament from the control room; combined
-      nets table matches tournament net + cash net per player.
+      nets table matches tournament net + cash net per player. Link a
+      second session: combined nets aggregate both sessions with the
+      tournament counted once, one combined panel/checklist for the night.
 - [ ] Bust a player and seat them in cash in one tap (buy-in prompt;
       waitlist if full). Winner can take a seat after finalize.
-- [ ] Combined settle-up unlocks only after finalize; cash-only and
-      tournament-only checklists still exist independently.
-- [ ] Unlink and relink: session, ledger and checklist survive.
+- [ ] Combined settle-up unlocks only after finalize. Generating the
+      combined checklist replaces cash-only/tournament-only ones (and
+      vice versa) with confirmation when marks exist; each panel
+      surfaces the others' paid/recorded state.
+- [ ] Unlink and relink: session and ledger survive; the combined
+      checklist stays with the tournament (stale until regenerated).
+      Editing a linked session cannot move it straight to another
+      tournament — unlink first.
 
 ## Casting
 
