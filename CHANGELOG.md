@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Cash edges and extras (Dec 21 audit fixes).** Closing a cash
+  session with players still seated or chips counted on the
+  table now asks for confirmation specifically — naming who is
+  seated and the residual settle-up would carry — even when the
+  count balances, because an aggregate count never allocates
+  stacks to per-player cash-outs; the balancing card states
+  settle-ready (or not, with the residual), and closing marks
+  seated/waitlisted players left at the close time. The buy-in
+  range confirmation can no longer be walked around: a top-up
+  above the maximum, repeated buy-ins that first take a
+  player's total in past the maximum, and editing an entry
+  past the range all ask the same way, a cash-out larger than
+  everything on the table warns, and waitlist-only players can
+  neither cash out nor be adjusted. Reopening a closed session
+  banks the closed gap so elapsed and seated time (detail,
+  history, season, CSV) exclude it, ends any legacy
+  still-seated rows at the old close, clears the stale close
+  count/discrepancy, and starts with nobody seated. Ledger
+  edits keep the first-recorded amount and last edit time
+  (shown in the ledger and its CSV; a stale expected amount
+  conflicts instead of silently overwriting), hourly rates
+  need 15 minutes seated before they show, server CSVs carry
+  a UTF-8 BOM and the summary counts voided entries separately,
+  a seat number plus the waitlist flag is refused as
+  contradictory, inactive players cannot be seated or put new
+  money in (cashing out still works), and the small blind
+  cannot exceed the big blind. Closed-gap seconds and the
+  edit audit trail travel in exports; older files and
+  databases upgrade in place.
+
 - **Module gating, HTTP listener and config (Dec 21 audit
   fixes).** With seasons off, the New Tournament form works
   again (the season picker is only fetched/shown when seasons

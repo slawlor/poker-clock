@@ -557,6 +557,11 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             -- balancing discrepancy it produced; NULL until closed.
             counted_chips_cents INTEGER,
             close_discrepancy_cents INTEGER,
+            -- Accumulated seconds spent closed before a reopen;
+            -- subtracted from elapsed so the closed gap (e.g.
+            -- overnight, reopened to fix the ledger) never
+            -- accrues as session/seated time.
+            closed_gap_secs INTEGER NOT NULL DEFAULT 0,
             notes TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS cash_seats (
@@ -583,7 +588,12 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             chips INTEGER,
             note TEXT NOT NULL DEFAULT '',
             voided_at INTEGER,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            -- Edit audit trail: when the entry was last edited
+            -- and the amount it was first recorded with (NULL
+            -- until the first edit). Totals use amount_cents.
+            edited_at INTEGER,
+            original_amount_cents INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_cash_seats_session
             ON cash_seats(session_id, status, waitlist_pos, seat_no);
@@ -595,6 +605,10 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         )?;
         // Sessions opened before the season link existed.
         add_column_if_missing(conn, "cash_sessions", "season_id")?;
+        // Closed-gap accounting and the entry edit audit trail.
+        add_column_if_missing(conn, "cash_sessions", "closed_gap_secs")?;
+        add_column_if_missing(conn, "cash_entries", "edited_at")?;
+        add_column_if_missing(conn, "cash_entries", "original_amount_cents")?;
     }
     Ok(())
 }
@@ -623,10 +637,15 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
             "INTEGER NOT NULL DEFAULT -1"
         } else if matches!(
             column,
-            "tournament_id" | "credit_repayment_txn_id" | "credit_withdrawal_txn_id"
+            "tournament_id"
+                | "credit_repayment_txn_id"
+                | "credit_withdrawal_txn_id"
+                | "edited_at"
+                | "original_amount_cents"
         ) {
-            // Nullable settle-up identity / credit-ledger links:
-            // NULL = not a mixed checklist / not recorded.
+            // Nullable settle-up identity / credit-ledger links
+            // (NULL = not a mixed checklist / not recorded) and
+            // the cash entry edit audit trail (NULL = unedited).
             "INTEGER"
         } else {
             "INTEGER NOT NULL DEFAULT 0"
@@ -2184,6 +2203,56 @@ mod tests {
             })
             .unwrap();
         assert_eq!(headers, 3, "backfill is idempotent");
+    }
+
+    #[test]
+    fn cash_gap_and_edit_audit_columns_migrate_onto_old_tables() {
+        // Cash tables from before closed-gap accounting and the
+        // entry edit audit trail: gap defaults to 0, edit fields
+        // start NULL (unedited), existing rows survive.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cash_sessions (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL,
+                 opened_at INTEGER NOT NULL
+             );
+             INSERT INTO cash_sessions(name, opened_at) VALUES ('Friday', 1);
+             CREATE TABLE cash_entries (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id INTEGER NOT NULL,
+                 player_id INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 amount_cents INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             INSERT INTO cash_entries(session_id, player_id, kind, amount_cents, created_at)
+             VALUES (1, 1, 'buyin', 10000, 2);",
+        )
+        .unwrap();
+        migrate(&conn, crate::modules::Modules::default()).unwrap();
+        let gap: i64 = conn
+            .query_row(
+                "SELECT closed_gap_secs FROM cash_sessions WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gap, 0, "old session has no closed gap");
+        let (edited_at, original): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT edited_at, original_amount_cents FROM cash_entries WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (edited_at, original),
+            (None, None),
+            "old entry reads unedited"
+        );
+        // Idempotent on a second start.
+        migrate(&conn, crate::modules::Modules::default()).unwrap();
     }
 
     #[test]

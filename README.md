@@ -107,11 +107,18 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
   money exactly in every mode. Finalize refuses to run unless finish
   positions are exactly 1st..last and payouts add up to the pool.
 - **Cash games**: cash sessions with seats and a waitlist, buy-ins
-  (with a confirm-past-the-range warning), top-ups, cash-outs by
-  counted chip value, signed adjustments, per-player in/out/net,
-  money on table and a balancing chip count before closing.
-  Entries are editable and voidable, never deleted. Admin-only,
-  on by default (`--no-cash` turns it off).
+  (with a confirm-past-the-range warning that top-ups, repeated
+  buy-ins and edits cannot walk around, and a warning on
+  cash-outs larger than everything on the table), top-ups,
+  cash-outs by counted chip value, signed adjustments,
+  per-player in/out/net, money on table and a balancing chip
+  count before closing. Closing with players still seated or
+  chips counted on the table confirms specifically (the session
+  is not settle-ready until everyone cashes out individually)
+  and marks everyone left; reopening excludes the closed gap
+  from elapsed/seated time. Entries are editable (original
+  amount kept as an audit trail) and voidable, never deleted.
+  Admin-only, on by default (`--no-cash` turns it off).
 - **Settle-up**: cash sessions and finished tournaments get a
   who-pays-whom panel — fewest-transfers minimisation or
   host-is-bank, one saved paid checklist per night (saving a
@@ -1017,7 +1024,7 @@ POST   /api/cash/sessions/:id/seats    {player_id, seat_no?, waitlist?}
 POST   /api/cash/sessions/:id/seats/:seat/admit
 DELETE /api/cash/sessions/:id/seats/:seat  mark left
 POST   /api/cash/sessions/:id/entries  {player_id, kind, amount_cents, chips?, note?, confirm?}
-PATCH  /api/cash/sessions/:id/entries/:entry
+PATCH  /api/cash/sessions/:id/entries/:entry  {amount_cents?, chips?, note?, confirm?, expected_amount_cents?}
 POST   /api/cash/sessions/:id/entries/:entry/void
 POST   /api/cash/sessions/:id/close    {counted_chips_cents?, confirm?}
 POST   /api/cash/sessions/:id/reopen

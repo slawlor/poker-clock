@@ -18,20 +18,30 @@ interface as trusted.)
 ## Opening a session
 
 **Admin → Cash games → New session.** Give it a name, an optional
-stakes label ("1/2 NLHE"), blinds, an optional buy-in range and the
-number of seats (2–20, default 9). A buy-in outside the stated range
-is not blocked — the page asks you to confirm it, so a deliberate
+stakes label ("1/2 NLHE"), blinds (the small blind cannot exceed
+the big blind), an optional buy-in range and the number of seats
+(2–20, default 9). Money in outside the stated range is not
+blocked — the page asks you to confirm it, so a deliberate
 exception (a short stack, a straddle fund) still records cleanly.
+The confirmation covers the obvious walk-arounds too: a top-up
+above the maximum, repeated buy-ins that first take a player's
+total in past the maximum, and editing an entry past the range
+all ask the same way. (Top-ups below the minimum do not ask —
+topping a short stack up to the cap is normal.)
 While the seasons module is enabled you can also attach the session
 to a **season** (see [Seasons](#seasons) below); the link can be
 changed later under **Session settings**, including after closing.
 
 ## Seats and the waitlist
 
-Add players from the roster. A player takes the next free seat (or a
-specific one), and when the table is full — or you tick the waitlist
-box — they join the waitlist in arrival order. **Admit** seats the
-player when a chair opens; **Remove** marks them as having left.
+Add players from the roster (inactive players cannot be seated or
+put new money in; reactivate them first — but someone deactivated
+mid-session can still cash out). A player takes the next free seat
+(or a specific one), and when the table is full — or you tick the
+waitlist box — they join the waitlist in arrival order; a seat
+number and the waitlist box together are refused as contradictory.
+**Admit** seats the player when a chair opens; **Remove** marks
+them as having left.
 Removing never deletes anything: their seat row and ledger entries
 stay as the night's history, and a player who left can be added
 again later (as a fresh row) if they come back.
@@ -42,17 +52,29 @@ Every money movement is an entry:
 
 - **Buy-in** — first money in. Must be within the session's range,
   or confirmed past the warning.
-- **Top-up** — additional money in while seated.
+- **Top-up** — additional money in while seated. A top-up above
+  the maximum buy-in, or one that first takes the player's total
+  in past the maximum, asks for confirmation like a buy-in does.
 - **Cash out** — the counted cash value of the chips a player
   leaves with; the optional chip count is stored alongside for
   reference. Cash-outs are allowed for seated players and for
-  players who already left (record the count when you get it).
+  players who already left (record the count when you get it) —
+  but not for someone who only waitlisted and left. A cash-out
+  larger than everything on the table (bought in minus already
+  cashed out) asks for confirmation: no stack can be worth more
+  than all the chips in play, so it is usually a missing buy-in
+  or a typo.
 - **Adjustment** — a signed correction to a player's net that does
   not move chips (covering someone's pizza, forgiving a short
   stack). Adjustments count toward net but are excluded from the
-  balancing check, because no chips changed hands.
+  balancing check, because no chips changed hands. Like cash-outs,
+  they need a player who actually took part (held a seat or has a
+  counting entry), not a waitlist-only name.
 
 Entries can be **edited** (amount, chip count, note) and **voided**.
+An amount edit re-checks the warnings above, and the ledger keeps
+an audit trail: the first-recorded amount and the last edit time
+show next to the entry (and in the ledger CSV).
 Voiding stamps the entry and keeps it visible in the ledger, struck
 through — it stops counting everywhere, but the audit trail stays.
 Entries are never hard-deleted, so a session with any entries cannot
@@ -67,14 +89,18 @@ the cash value of the chips that should still be in play.
 ## Timers, seated time and hourly rate
 
 The session list and detail page show a live **elapsed** timer
-(opened → now, freezing at the close time once closed; there is no
-pause — it is wall clock). Each player also accrues **seated time**:
-the sum of the stints they actually held a seat, so leaving and
-coming back adds both stints, waitlist time does not count, and a
-player still seated when the session closes stops accruing at the
-close. **Hourly** is net per seated hour, shown live while the
-session runs; it is display-only, and a player with no seated time
-recorded shows a dash rather than a made-up rate.
+(opened → now, freezing at the close time once closed). There is
+no pause, but time spent closed does not count: reopening a
+session closed overnight to fix the ledger excludes the closed
+gap from elapsed time, and closing marks seated/waitlisted
+players left at the close time so their seated time stops there
+too — re-seat players if play resumes after a reopen. Each player
+accrues **seated time**: the sum of the stints they actually held
+a seat, so leaving and coming back adds both stints and waitlist
+time does not count. **Hourly** is net per seated hour, shown live
+while the session runs; it is display-only, and a player with
+under 15 minutes seated shows a dash rather than a wildly
+extrapolated rate.
 
 ## Player cash history
 
@@ -96,13 +122,17 @@ spreadsheet-ready files (admin-only, like the session):
 
 - The ledger file has one row per entry — id, `created_at_unix`
   (Unix seconds), player, kind, amount as a plain decimal, chip
-  count, note, and voided flag/time. Buy-in/top-up/cash-out amounts
-  are positive magnitudes whose direction is the kind; adjustments
-  are signed. Voided rows are included and flagged, so the file
-  explains the totals like the ledger page does.
+  count, note, voided flag/time, and the edit audit trail
+  (`edited_at_unix`, `original_amount`). Buy-in/top-up/cash-out
+  amounts are positive magnitudes whose direction is the kind;
+  adjustments are signed. Voided rows are included and flagged,
+  so the file explains the totals like the ledger page does.
 - The summary file has one row per player — seat status, in, out,
-  adjustments, net, seated hours (and exact seated seconds), hourly
-  rate (blank at zero seated time) and entry count.
+  adjustments, net, seated hours (and exact seated seconds),
+  hourly rate (blank under 15 minutes seated), counting entry
+  count and voided entry count as separate columns.
+- Both files start with a UTF-8 BOM so Excel on Windows reads
+  accented names correctly (as do the tournament/season CSVs).
 
 ## Seasons
 
@@ -130,11 +160,22 @@ the money on table:
 
 **Close session** with a discrepancy asks for explicit confirmation
 and records both the count and the discrepancy on the closed
-session, so the difference stays visible afterwards. Closing with
-everyone cashed out and nothing on the table needs no confirmation.
-A closed session refuses seat and entry changes; **Reopen** unlocks
-it (the last close count is kept until the next close). A closed
-session's name, notes and tournament link can still be edited.
+session, so the difference stays visible afterwards. Closing also
+asks — specifically, naming who is still seated and the residual
+settle-up would carry — whenever players are still seated or a
+positive chip count is entered, even when the count balances
+exactly: an aggregate count does not allocate stacks to players,
+so the session is not **settle-ready** (the balancing card says
+so, with the residual) until everyone has cashed out
+individually. Closing marks seated and waitlisted players left at
+the close time; a closed session never lists anyone as still
+seated. Closing with everyone cashed out and nothing on the table
+needs no confirmation. A closed session refuses seat and entry
+changes; **Reopen** unlocks it to fix the ledger, clears the
+previous close's count/discrepancy (balancing never presents it
+as current), excludes the closed gap from elapsed/seated time,
+and starts with nobody seated. A closed session's name, notes and
+tournament link can still be edited.
 
 ## Settle up
 
@@ -277,7 +318,9 @@ a note in the report.
 ## Data files
 
 Cash sessions, seats and entries travel in **All data** exports
-while the module is enabled, and merge by content on import —
+while the module is enabled (closed-gap seconds and the entry
+edit audit trail included; older files without them import as
+never-reopened/unedited), and merge by content on import —
 re-importing the same file never doubles the ledger. While the
 module is disabled, exports omit cash data and imports skip it with
 a note in the report. Settle-up checklists (paid marks and

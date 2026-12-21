@@ -82,11 +82,19 @@ pub fn discrepancy_cents(totals: &Totals, counted_chips_cents: i64) -> i64 {
         .saturating_sub(totals.in_cents)
 }
 
-/// Wall-clock length of a session: opened -> closed, or -> `now`
-/// while still open. Never negative (a clock moved backwards, or
-/// crafted import timestamps, read as zero rather than wrapping).
-pub fn elapsed_secs(opened_at: i64, closed_at: Option<i64>, now: i64) -> i64 {
-    closed_at.unwrap_or(now).saturating_sub(opened_at).max(0)
+/// Active length of a session: opened -> closed, or -> `now`
+/// while still open, minus `closed_gap_secs` — the accumulated
+/// time the session spent closed before being reopened, so a
+/// session closed overnight and reopened to fix the ledger does
+/// not accrue the gap. Never negative (a clock moved backwards,
+/// or crafted import timestamps, read as zero rather than
+/// wrapping).
+pub fn elapsed_secs(opened_at: i64, closed_at: Option<i64>, now: i64, closed_gap_secs: i64) -> i64 {
+    closed_at
+        .unwrap_or(now)
+        .saturating_sub(opened_at)
+        .saturating_sub(closed_gap_secs.max(0))
+        .max(0)
 }
 
 /// One seated stint: joined -> left, or -> `end_cap` while still
@@ -111,12 +119,17 @@ pub fn seated_secs(stints: impl IntoIterator<Item = (i64, Option<i64>)>, end_cap
     })
 }
 
+/// Minimum seated time before an hourly rate is shown. Below
+/// this the annualised-looking figure is noise (+$100 over a
+/// 10-second stint is not $36,000/h in any useful sense).
+pub const HOURLY_MIN_SEATED_SECS: i64 = 15 * 60;
+
 /// Net per seated hour, in cents, rounded to the nearest cent
-/// (halves away from zero). Display-only: `None` when no seated
-/// time is recorded, so a zero-duration session shows no rate
-/// instead of dividing by zero or inventing one.
+/// (halves away from zero). Display-only: `None` under
+/// [`HOURLY_MIN_SEATED_SECS`] of seated time, so a brief stint
+/// shows no rate instead of a wildly extrapolated one.
 pub fn hourly_cents(net_cents: i64, seated_secs: i64) -> Option<i64> {
-    if seated_secs <= 0 {
+    if seated_secs < HOURLY_MIN_SEATED_SECS {
         return None;
     }
     let scaled = i128::from(net_cents) * 3600;
@@ -199,14 +212,38 @@ mod tests {
 
     #[test]
     fn session_elapsed_open_closed_and_backwards_clock() {
-        assert_eq!(elapsed_secs(1_000, None, 4_600), 3_600, "open: to now");
+        assert_eq!(elapsed_secs(1_000, None, 4_600, 0), 3_600, "open: to now");
         assert_eq!(
-            elapsed_secs(1_000, Some(2_800), 99_999),
+            elapsed_secs(1_000, Some(2_800), 99_999, 0),
             1_800,
             "closed: stops at close, now is irrelevant"
         );
-        assert_eq!(elapsed_secs(1_000, Some(500), 2_000), 0, "never negative");
-        assert_eq!(elapsed_secs(1_000, None, 500), 0);
+        assert_eq!(
+            elapsed_secs(1_000, Some(500), 2_000, 0),
+            0,
+            "never negative"
+        );
+        assert_eq!(elapsed_secs(1_000, None, 500, 0), 0);
+        // Reopened after an overnight close: the closed gap is
+        // subtracted, whether the session is open again (to now)
+        // or closed a second time. A gap larger than the span
+        // (crafted data) clamps at zero, never negative.
+        assert_eq!(
+            elapsed_secs(0, None, 100_000, 86_400),
+            13_600,
+            "open again: gap excluded"
+        );
+        assert_eq!(
+            elapsed_secs(0, Some(100_000), 999_999, 86_400),
+            13_600,
+            "closed again: gap excluded"
+        );
+        assert_eq!(elapsed_secs(0, Some(100), 0, 86_400), 0);
+        assert_eq!(
+            elapsed_secs(0, None, 3_600, -5),
+            3_600,
+            "negative gap ignored"
+        );
     }
 
     #[test]
@@ -236,6 +273,15 @@ mod tests {
         assert_eq!(hourly_cents(1, 10_800), Some(0), "0.33c/h rounds to 0");
         assert_eq!(hourly_cents(10_000, 0), None, "no seated time, no rate");
         assert_eq!(hourly_cents(10_000, -5), None);
+        // Minimum-duration floor: a 10-second +$100 stint is not
+        // $36,000/h; the rate appears at exactly 15 minutes.
+        assert_eq!(hourly_cents(10_000, 10), None);
+        assert_eq!(hourly_cents(10_000, HOURLY_MIN_SEATED_SECS - 1), None);
+        assert_eq!(
+            hourly_cents(10_000, HOURLY_MIN_SEATED_SECS),
+            Some(40_000),
+            "$100 in 15m is $400/h"
+        );
         assert_eq!(hourly_cents(0, 3_600), Some(0), "break-even is a rate");
     }
 

@@ -32,15 +32,28 @@ the same LAN.
 - [ ] Open a session with stakes and a buy-in range; seat players, add one
       to the waitlist, admit them when a seat frees.
 - [ ] Buy-in, top-up and cash-out by chip count; an out-of-range buy-in
-      asks for confirmation before recording.
-- [ ] Edit a ledger entry; totals and nets follow.
+      asks for confirmation before recording — as do a top-up above
+      the max, a repeat buy-in taking total-in past the max, an edit
+      past the range, and a cash-out larger than the money on table.
+- [ ] Edit a ledger entry; totals and nets follow, and the ledger
+      shows the original amount it was first recorded with.
 - [ ] Close with chips unaccounted for: balancing warning shows the
-      mismatch and closing requires acknowledging it.
+      mismatch and closing requires acknowledging it. Close with
+      players still seated / a balancing chip count: the warning
+      names them and the settle-up residual, the balancing card
+      said "not settle-ready", and after closing nobody lists as
+      seated. Everyone cashed out individually: settle-ready, no
+      confirmation needed.
+- [ ] Reopen a closed session: previous chip count gone from
+      balancing, nobody seated, elapsed/seated time does not jump
+      by the time spent closed.
 - [ ] Session timer ticks while open and freezes at close; seated time
-      excludes waitlist time; hourly rate looks sane (blank at zero time).
+      excludes waitlist time; hourly rate looks sane (blank under
+      15 minutes seated).
 - [ ] Player page (admin) shows cash history; public view does not.
 - [ ] Link the session to a season; season page shows cash nets to admin
-      only. CSV export opens cleanly in a spreadsheet.
+      only. CSV exports open cleanly in a spreadsheet (accented
+      names intact); summary voided-entry count is its own column.
 
 ## Settle-up
 

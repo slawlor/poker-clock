@@ -91,7 +91,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
           <input id="add-seat" type="number" min="1" max="20"></div>
       </div>
       <div class="check">
-        <input type="checkbox" id="add-waitlist">
+        <input type="checkbox" id="add-waitlist" onchange="el('add-seat').disabled = this.checked">
         <label for="add-waitlist">Waitlist even if a seat is free</label>
       </div>
       <button class="primary" onclick="addSeat()">Add</button>
@@ -164,6 +164,7 @@ const el = id => document.getElementById(id);
 let selected = null;
 let detail = null;
 let editingEntry = null;
+let editingAmountCents = null;
 let roster = [];
 
 function fail(e) { showError(el("error"), e); }
@@ -199,7 +200,7 @@ async function load() {
       sessions.sessions.map(s => `<tr>
         <td><b>${esc(s.name)}</b>${s.stakes_label ? ` <span class="muted">${esc(s.stakes_label)}</span>` : ""}${mixedEnabled && s.tournament_id ? ' <span class="badge">mixed night</span>' : ""}</td>
         <td>${esc(s.status)}</td>
-        <td class="num"><span data-elapsed-opened="${s.opened_at}" data-elapsed-closed="${s.closed_at ?? ""}">${cashDurationText(s.elapsed_secs)}</span></td>
+        <td class="num"><span data-elapsed-opened="${s.opened_at}" data-elapsed-closed="${s.closed_at ?? ""}" data-elapsed-gap="${s.closed_gap_secs || 0}">${cashDurationText(s.elapsed_secs)}</span></td>
         <td class="num">${s.seated_count}/${s.seats}${s.waitlist_count ? ` (+${s.waitlist_count} waiting)` : ""}</td>
         <td class="num">${money(s.totals.in_cents)}</td>
         <td class="num">${money(s.totals.out_cents)}</td>
@@ -231,7 +232,9 @@ function tickTimers() {
     const opened = Number(elm.dataset.elapsedOpened);
     const closed = elm.dataset.elapsedClosed === ""
       ? null : Number(elm.dataset.elapsedClosed);
-    elm.textContent = cashDurationText((closed ?? now) - opened);
+    // Closed gaps (reopened sessions) never accrue.
+    const gap = Number(elm.dataset.elapsedGap || 0);
+    elm.textContent = cashDurationText((closed ?? now) - opened - gap);
   });
   document.querySelectorAll("[data-seated-base]").forEach(elm => {
     const secs = Number(elm.dataset.seatedBase) +
@@ -243,7 +246,9 @@ function tickTimers() {
     const secs = Number(elm.dataset.seatedBase) +
       (elm.dataset.seatedLive === "1"
         ? Math.max(0, now - Number(elm.dataset.fetchedAt)) : 0);
-    elm.textContent = secs > 0
+    // Same 15-minute floor as the server: no extrapolated
+    // rate for a brief stint.
+    elm.textContent = secs >= 900
       ? money(Math.round(Number(elm.dataset.hourlyNet) * 3600 / secs)) + "/h"
       : "—";
   });
@@ -314,7 +319,7 @@ function renderDetail(d) {
   el("summary-csv").href = `/api/cash/sessions/${d.id}/summary.csv`;
   const fetchedAt = Date.now() / 1000;
   el("detail-totals").innerHTML =
-    `<span class="chip">${d.status === "open" ? "Elapsed" : "Duration"} <b><span data-elapsed-opened="${d.opened_at}" data-elapsed-closed="${d.closed_at ?? ""}">${cashDurationText(d.elapsed_secs)}</span></b></span>` +
+    `<span class="chip">${d.status === "open" ? "Elapsed" : "Duration"} <b><span data-elapsed-opened="${d.opened_at}" data-elapsed-closed="${d.closed_at ?? ""}" data-elapsed-gap="${d.closed_gap_secs || 0}">${cashDurationText(d.elapsed_secs)}</span></b></span>` +
     `<span class="chip">Bought in <b>${money(d.totals.in_cents)}</b></span>` +
     `<span class="chip">Cashed out <b>${money(d.totals.out_cents)}</b></span>` +
     `<span class="chip">Money on table <b>${money(d.totals.money_on_table_cents)}</b></span>` +
@@ -392,7 +397,7 @@ function renderDetail(d) {
         <td>${kindLabel(e.kind)}${e.voided_at ? " (voided)" : ""}</td>
         <td class="num">${money(e.amount_cents)}</td>
         <td class="num">${e.chips == null ? "—" : chips(e.chips)}</td>
-        <td>${esc(e.note)}</td>
+        <td>${esc(e.note)}${e.edited_at ? ` <span class="muted">(edited ${whenText(e.edited_at)}, was ${money(e.original_amount_cents)})</span>` : ""}</td>
         <td>${open && !e.voided_at
           ? `<button class="small" onclick="editEntry(${e.id})">Edit</button>
              <button class="small" onclick="voidEntry(${e.id})">Void</button>` : ""}</td>
@@ -413,17 +418,27 @@ function renderDetail(d) {
 
 function renderBalancing(b) {
   const expected = `Chips on the table should be worth ${money(b.expected_chips_cents)}.`;
+  let text;
   if (b.discrepancy_cents == null) {
-    el("balancing-text").textContent =
-      expected + " Count the chips and check, or close once everyone has cashed out.";
+    text = expected + " Count the chips and check, or close once everyone has cashed out.";
   } else if (b.balanced) {
-    el("balancing-text").innerHTML =
-      `${expected} Counted ${money(b.counted_chips_cents ?? 0)} — <b class="pos">balances</b>.`;
+    text = `${expected} Counted ${money(b.counted_chips_cents ?? 0)} — <b class="pos">balances</b>.`;
   } else {
-    el("balancing-text").innerHTML =
-      `${expected} Counted ${money(b.counted_chips_cents ?? 0)} — ` +
+    text = `${expected} Counted ${money(b.counted_chips_cents ?? 0)} — ` +
       `<b class="neg">${money(Math.abs(b.discrepancy_cents))} ${b.discrepancy_cents < 0 ? "short" : "over"}</b>.`;
   }
+  // Balancing the aggregate count is not settle-ready: stacks
+  // still on the table are not allocated to per-player
+  // cash-outs, so settle-up carries them as the residual.
+  if (b.settle_ready) {
+    text += ` <b class="pos">Settle-ready</b> — everyone has cashed out individually.`;
+  } else if (b.seated_count > 0 || b.expected_chips_cents !== 0) {
+    text += ` <b class="neg">Not settle-ready</b> — ` +
+      `${b.seated_count} still seated, ${money(b.expected_chips_cents)} on the table ` +
+      `not allocated to per-player cash-outs (settle-up residual ${money(b.residual_cents)}). ` +
+      `Record each player's cash-out before closing, or confirm the residual at close.`;
+  }
+  el("balancing-text").innerHTML = text;
 }
 
 async function refresh() {
@@ -433,13 +448,17 @@ async function refresh() {
 async function addSeat() {
   el("error").textContent = "";
   try {
+    const waitlist = el("add-waitlist").checked;
     const seat = el("add-seat").value.trim();
     await post(`/api/cash/sessions/${selected}/seats`, {
       player_id: parseInt(el("add-player").value),
-      seat_no: seat === "" ? null : parseInt(seat),
-      waitlist: el("add-waitlist").checked,
+      // Seat number and forced waitlist contradict each other;
+      // the ticked waitlist box wins and the seat box is cleared.
+      seat_no: waitlist || seat === "" ? null : parseInt(seat),
+      waitlist,
     });
     el("add-seat").value = "";
+    el("add-seat").disabled = false;
     el("add-waitlist").checked = false;
     await refresh();
   } catch (e) { fail(e); }
@@ -473,6 +492,7 @@ function editEntry(entryId) {
   const entry = detail.entries.find(e => e.id === entryId);
   if (!entry) return;
   editingEntry = entryId;
+  editingAmountCents = entry.amount_cents;
   el("entry-title").textContent = `Edit ${kindLabel(entry.kind).toLowerCase()} — ${entry.name}`;
   el("entry-player").value = entry.player_id;
   el("entry-player").disabled = true;
@@ -488,6 +508,7 @@ function editEntry(entryId) {
 
 function cancelEdit() {
   editingEntry = null;
+  editingAmountCents = null;
   el("entry-title").textContent = "Record entry";
   el("entry-player").disabled = false;
   el("entry-kind").disabled = false;
@@ -506,27 +527,26 @@ async function saveEntry(confirmWarnings) {
     note: el("entry-note").value.trim(),
     confirm: !!confirmWarnings,
   };
+  if (editingEntry) body.expected_amount_cents = editingAmountCents;
   try {
-    if (editingEntry) {
-      await api(`/api/cash/sessions/${selected}/entries/${editingEntry}`, {
-        method: "PATCH", body: JSON.stringify(body),
-      });
-      cancelEdit();
-    } else {
-      const res = await fetch(`/api/cash/sessions/${selected}/entries`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 409 && data.requires_confirmation) {
-        if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
-          return saveEntry(true);
-        }
-        return;
+    // Edits get the same confirmation flow as new entries: an
+    // edit cannot walk around the range/cash-out warnings.
+    const res = await fetch(editingEntry
+      ? `/api/cash/sessions/${selected}/entries/${editingEntry}`
+      : `/api/cash/sessions/${selected}/entries`, {
+      method: editingEntry ? "PATCH" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.requires_confirmation) {
+      if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
+        return saveEntry(true);
       }
-      if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+      return;
     }
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    if (editingEntry) cancelEdit();
     el("entry-amount").value = "";
     el("entry-chips").value = "";
     el("entry-note").value = "";
@@ -578,6 +598,10 @@ async function closeSession(confirmWarnings) {
 }
 
 async function reopenSession() {
+  if (!confirm("Reopen this session to fix the ledger? Nobody will be seated " +
+      "(re-seat players if play resumes), the time spent closed will not " +
+      "count toward elapsed or seated time, and the previous chip count " +
+      "is cleared.")) return;
   el("error").textContent = "";
   try {
     await post(`/api/cash/sessions/${selected}/reopen`, {});
