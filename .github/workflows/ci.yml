@@ -35,7 +35,7 @@ concurrency:
 #   RUST_TOOLCHAIN / Cargo.toml rust-version, NFPM_VERSION + hashes,
 #   CARGO_WIX_VERSION, cargo-audit version, cosign-release +
 #   COSIGN_SHA256, node version, fedora digest, runner labels
-#   (ubuntu-24.04 / macos-15 pinned; windows-latest floats because
+#   (ubuntu-24.04 / macos-15 / macos-15-intel pinned; windows-latest floats because
 #   the .msi build needs the WiX v3 preinstalled on that image).
 env:
   RUST_TOOLCHAIN: '1.100.0'
@@ -309,8 +309,9 @@ jobs:
             runner: ubuntu-24.04
             binary: target/debug/poker-clock
             smoke: bash .github/test-service-linux.sh target/debug/poker-clock
+          # Reserve scarce Apple Silicon runners for the native arm64 build.
           - name: macos launchd
-            runner: macos-15
+            runner: macos-15-intel
             binary: target/debug/poker-clock
             smoke: bash .github/test-service-macos.sh target/debug/poker-clock
           - name: windows service
@@ -464,6 +465,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build optimized executable
         run: cargo build --release --locked
+      - name: Verify native macOS architecture and version
+        if: runner.os == 'macOS'
+        run: |
+          binary=target/release/poker-clock
+          test "macos-$(lipo -archs "$binary")" = "${{ matrix.platform }}"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "$("$binary" --version)" = "poker-clock $version"
       - name: Package executable, README and license
         shell: bash
         run: |
@@ -555,7 +563,9 @@ jobs:
     name: Package macos-universal (.pkg)
     if: github.event_name != 'schedule'
     needs: binaries
-    runs-on: macos-15
+    # lipo can assemble both slices on either host. The installer test
+    # verifies both architectures and runs the Intel slice here.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

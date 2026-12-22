@@ -2139,7 +2139,7 @@ fn install_launchd(
         return Ok(());
     }
     // Reinstall = unload the old registration, load the new one.
-    let _ = run_command("launchctl", &["bootout".into(), target.clone()]);
+    launchd_bootout(&target)?;
     let bootstrap = run_command(
         "launchctl",
         &[
@@ -2181,6 +2181,28 @@ fn install_launchd(
          Network); mDNS/Bonjour and LAN access need it granted"
     );
     Ok(())
+}
+
+/// A successful bootout can return while the job is still SIGTERMed.
+/// Wait for launchd to release the label before bootstrap, status or purge.
+fn launchd_bootout(target: &str) -> anyhow::Result<bool> {
+    use std::time::{Duration, Instant};
+    let out =
+        run_command("launchctl", &["bootout".into(), target.into()]).map_err(anyhow::Error::msg)?;
+    if !out.success {
+        if launchd_loaded(target) {
+            anyhow::bail!("launchctl bootout {target} failed: {}", out.stderr);
+        }
+        return Ok(false);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while launchd_loaded(target) {
+        if Instant::now() >= deadline {
+            anyhow::bail!("timed out waiting for launchd to unload {target}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(true)
 }
 
 fn launchd_loaded(target: &str) -> bool {
@@ -2328,9 +2350,7 @@ pub fn stop(system: bool, user: bool) -> anyhow::Result<()> {
             require_registration(&layout, "stop")?;
             let domain = launchctl_domain(layout.scope, current_uid()?);
             let target = format!("{domain}/{LAUNCHD_LABEL}");
-            let out = run_command("launchctl", &["bootout".into(), target])
-                .map_err(anyhow::Error::msg)?;
-            if out.success {
+            if launchd_bootout(&target)? {
                 println!(
                     "stopped {LAUNCHD_LABEL} ({}); it will load again at {} \
                      while the plist is installed",
@@ -2597,7 +2617,7 @@ fn uninstall_unix(layout: &Layout, purge: bool) -> anyhow::Result<()> {
             _ => {
                 let domain = launchctl_domain(layout.scope, current_uid()?);
                 let target = format!("{domain}/{LAUNCHD_LABEL}");
-                let _ = run_command("launchctl", &["bootout".into(), target.clone()]);
+                launchd_bootout(&target)?;
                 launchd_loaded(&target)
             }
         };
