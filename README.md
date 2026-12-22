@@ -6,7 +6,7 @@
 Poker Clock is a home game manager for poker night, written in Rust as
 a single self-contained binary. It runs the tournament clock (buy-ins /
 rebuys / re-entries / add-ons / bounties and payouts), cash games with
-seats and a waitlist, settle-up (who pays whom, with a paid checklist),
+seats and a waitlist, cash payouts and optional deferred payments,
 season-long points standings, and casting the clock to a TV — plus an
 optional host credit ledger, off by default. Everything lives in one
 SQLite file, served as a web UI you can put on the TV and drive from
@@ -709,6 +709,16 @@ Platform reality, roughly:
 
 ## Data & backups
 
+### Import from another system
+
+Use **Admin → Import & export → Import from another system** to load
+players, tournament templates, seasons or opening credit and ledger history.
+Read the [migration guide](docs/10-data-and-backups.md#import-from-another-system)
+for examples. The server hosts Swagger UI at `/admin/bootstrap/` and a
+machine-readable [OpenAPI definition](src/api/bootstrap.openapi.json) at
+`/api/data/bootstrap/openapi.json`. Preview first and keep the same source
+IDs for safe retries.
+
 ### Portable imports and exports
 
 Open **Admin → Import & export** (`/admin/data`). Choose **All data** for a
@@ -975,6 +985,8 @@ POST   /api/tournaments/:id/clock      {action: start|pause|resume|next_level|
                                         hand_for_hand_on|hand_for_hand_off|
                                         next_hand|finish|cancel, level?, seconds?}
 GET    /api/data/export?scope=all      admin JSON download
+GET    /api/data/bootstrap/openapi.json  admin starter import schema and examples
+POST   /api/data/bootstrap?apply=false   admin starter preview (true to save)
 POST   /api/data/import?apply=false    admin JSON preview (true to save;
                                         changed_as_copy=true imports changed
                                         tournaments as copies)
@@ -1038,6 +1050,8 @@ POST   /api/cash/sessions/:id/settle/generate  {mode?, host_player_id?, absorb_r
 POST   /api/cash/sessions/:id/settle/transfers/:tid/paid  {paid}
 POST   /api/cash/sessions/:id/settle/transfers/:tid/record-credit  {confirm?}
 GET    /api/cash/sessions/:id/settle.txt  admin text recap
+GET    /api/tournaments/:id/payouts    admin cash payouts (finished only)
+PUT    /api/tournaments/:id/payouts    {player_id, prize_paid, bounty_paid_cents, revision}
 GET    /api/tournaments/:id/settle     admin settle-up preview (finished only)
 POST   /api/tournaments/:id/settle/generate
 POST   /api/tournaments/:id/settle/transfers/:tid/paid  {paid}

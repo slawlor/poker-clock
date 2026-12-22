@@ -6460,3 +6460,112 @@ fn gross_cash_payouts_track_partial_bounties_and_exclude_net_payments() {
     assert_eq!(s.get(&path)["net_started"], true);
     assert_eq!(change(mark(true, 0, 3)).0, 409);
 }
+
+const STARTER: &str = "/api/data/bootstrap";
+const LOAD: &str = "/api/data/bootstrap?apply=true";
+const SPEC: &str = "/api/data/bootstrap/openapi.json";
+
+#[test]
+fn starter_openapi_examples_support_independent_loads_and_safe_retries() {
+    let s = Server::start_credit(None);
+    let spec = s.get(SPEC);
+    assert_eq!(spec["openapi"], "3.0.3");
+    let examples =
+        &spec["paths"][STARTER]["post"]["requestBody"]["content"]["application/json"]["examples"];
+    let mut setup = examples["setup"]["value"].clone();
+    setup["seasons"] = json!([{"external_id":"s1","name":"Imported season","best_n_results":4}]);
+    let preview = s.post(STARTER, setup.clone());
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["records"]["profiles"]["added"], 1);
+    assert_eq!(s.get("/api/players")["players"], json!([]));
+    let mut template = json!({"version":1,"source":"legacy-club"});
+    template["profiles"] = setup["profiles"].take();
+    setup.as_object_mut().unwrap().remove("profiles");
+    let profile = s.post(LOAD, template.clone())["records"]["profiles"]["ids"]["plo-01"].clone();
+    let result = s.get(&format!("/api/profiles/{profile}"));
+    assert_eq!(result["profile"]["levels"][2]["is_break"], true, "{result}");
+    assert_eq!(result["profile"]["levels"][0]["duration_secs"], 1200);
+    assert_eq!(s.post(LOAD, template)["records"]["profiles"]["matched"], 1);
+    assert_eq!(
+        s.post(LOAD, setup.clone())["records"]["seasons"]["added"],
+        1
+    );
+    let history = examples["credit"]["value"].clone();
+    assert_eq!(
+        s.post(STARTER, history.clone())["credit_changes_cents"]["1"],
+        -2500
+    );
+    assert_eq!(s.get("/api/credit/players/1")["balance_cents"], 0);
+    assert_eq!(
+        s.post(LOAD, history.clone())["records"]["credit"]["added"],
+        1
+    );
+    assert_eq!(s.post(LOAD, history)["records"]["credit"]["matched"], 1);
+    assert_eq!(s.get("/api/credit/players/1")["balance_cents"], -2500);
+    setup["players"][0]["name"] = json!("Different");
+    assert_eq!(s.json("POST", LOAD, Some(setup)).0, 409);
+}
+
+#[test]
+fn starter_rolls_back_invalid_or_conflicting_history() {
+    let s = Server::start_credit(None);
+    let data = json!({"source":"old","version":1,
+        "players":[{"external_id":"abc","name":"Ann"}],
+        "credit":[{"external_id":"t1","player_ref":"abc","kind":"borrow","created_at":1700000000,"amount_cents":-10000},
+                  {"external_id":"t2","player_ref":"abc","kind":"repayment","created_at":1700000001,"amount_cents":6000}]});
+    for (key, value) in [
+        ("player_ref", json!("unknown")),
+        ("amount_cents", json!(-6000)),
+        ("external_id", json!("t1")),
+        ("created_at", json!(500)),
+        ("typo", json!("unknown")),
+    ] {
+        let mut invalid = data.clone();
+        invalid["credit"][1][key] = value;
+        let (code, msg) = s.json("POST", LOAD, Some(invalid));
+        assert_eq!(code, 400, "{msg}");
+        assert!(msg["error"].as_str().unwrap().contains("credit[1]"));
+        assert_eq!(s.get("/api/players")["players"], json!([]));
+    }
+    s.post(LOAD, data.clone());
+    assert_eq!(s.get("/api/credit/players/1")["balance_cents"], -4000);
+    let mut opening = json!({"source":"old","version":1,"credit":[{"external_id":"t3","player_id":1,"amount_cents":2000,"kind":"opening_balance","created_at":1700000002}]});
+    assert_eq!(s.json("POST", LOAD, Some(opening.clone())).0, 409);
+    let ben = s.add_players(&["Ben"])[0];
+    opening["credit"][0]["player_id"] = json!(ben);
+    s.post(LOAD, opening);
+    assert_eq!(
+        s.get(&format!("/api/credit/players/{ben}"))["balance_cents"],
+        2000
+    );
+    let no_credit = Server::start(None);
+    assert_eq!(no_credit.json("POST", LOAD, Some(data)).0, 400);
+    assert_eq!(no_credit.get("/api/players")["players"], json!([]));
+}
+
+#[test]
+fn starter_ui_is_local_and_admin_only() {
+    let locked = Server::start(Some("1234"));
+    assert_eq!(
+        locked.raw("GET", "/admin/bootstrap/", None, "text/html").0,
+        303
+    );
+    assert_eq!(locked.raw("GET", SPEC, None, "application/json").0, 401);
+    assert_eq!(
+        locked.raw("POST", LOAD, Some(b"{}"), "application/json").0,
+        401
+    );
+    let s = Server::start(None);
+    for path in [
+        "/admin/bootstrap/",
+        "/admin/bootstrap/swagger-ui-bundle.js",
+        "/admin/bootstrap/swagger-initializer.js",
+    ] {
+        let (status, _, content) = s.raw("GET", path, None, "*/*");
+        assert_eq!(status, 200);
+        if path.ends_with("initializer.js") {
+            let js = String::from_utf8(content).unwrap();
+            assert!(js.contains(SPEC) && !js.contains("petstore"));
+        }
+    }
+}

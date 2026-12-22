@@ -799,7 +799,7 @@ async fn request_guard(
             .into_response();
     };
     let budget = match request.uri().path() {
-        "/api/data/import" => std::time::Duration::from_secs(300),
+        "/api/data/import" | "/api/data/bootstrap" => std::time::Duration::from_secs(300),
         "/api/data/export" => std::time::Duration::from_secs(120),
         _ => std::time::Duration::from_secs(60),
     };
@@ -1388,6 +1388,13 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
 
     // Admin pages: redirect to /admin/login without a session.
     let admin_pages = Router::new()
+        .merge(
+            utoipa_swagger_ui::SwaggerUi::new("/admin/bootstrap").config(
+                utoipa_swagger_ui::Config::new(["/api/data/bootstrap/openapi.json"])
+                    .validator_url("")
+                    .query_config_enabled(false),
+            ),
+        )
         .route("/admin", get(pages::admin_home))
         .route("/admin/data", get(pages::admin_data))
         .route("/admin/players", get(pages::admin_players))
@@ -1418,6 +1425,15 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     // 401 JSON without a session.
     let admin_api = Router::new()
         .route("/api/data/export", get(api::transfer::export))
+        .route(
+            "/api/data/bootstrap/openapi.json",
+            get(api::bootstrap::openapi),
+        )
+        .route(
+            "/api/data/bootstrap",
+            post(api::bootstrap::import)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route(
             "/api/data/import",
             post(api::transfer::import)

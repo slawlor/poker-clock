@@ -18,6 +18,7 @@ volumes, database upgrades, and deleting your data.
 - [Back up the whole bundle](#back-up-the-whole-bundle)
 - [Restore a bundle](#restore-a-bundle)
 - [JSON export](#json-export)
+- [Import from another system](#import-from-another-system)
 - [JSON import](#json-import)
 - [CSV downloads and the structure sheet](#csv-downloads-and-the-structure-sheet)
 - [Moving to a new machine](#moving-to-a-new-machine)
@@ -156,6 +157,111 @@ from the imported results, never carried as numbers.
 Scripting it: `GET /api/data/export?scope=all` (admin) downloads
 the file; append `&id=123` for a single record in a category, or
 use `scope=season&id=123` for a full season with its tournaments.
+
+## Import from another system
+
+Use **Admin → Import & export → Import from another system** for a
+partial migration. Choose **Download example JSON**, adapt the file, then
+select **Preview starter data**. Review additions, matches and amounts
+before selecting **Import starter data**. Each request can contain up to
+16 MiB of JSON. The import is atomic. A rejected row leaves the entire
+database unchanged.
+
+**For an agent or conversion script**, fetch `GET /api/data/bootstrap/openapi.json`
+from the target installation. The OpenAPI 3 document includes field types,
+limits and sample requests. Open `/admin/bootstrap/` for a local Swagger UI
+with **Try it out**. Both use the normal admin session. When a PIN is
+configured, sign in on the same host. Keep the session cookie private.
+
+Use a stable `source` for the old system and a stable string `external_id`
+for each record within its section. Include only the sections you need.
+This example creates one player, a season and a tournament template.
+Blind amounts are chips, monetary values are integer cents and durations
+are seconds. Each row in `levels` is played in file order.
+
+```json
+{
+  "version": 1,
+  "source": "legacy-club",
+  "players": [{"external_id": "p-17", "name": "Example Player"}],
+  "seasons": [{"external_id": "s-1", "name": "Winter series", "best_n_results": 8}],
+  "profiles": [{
+    "external_id": "plo-01",
+    "name": "Winter PLO",
+    "game": "PLO",
+    "buyin_cents": 10000,
+    "starting_stack": 20000,
+    "registration_until_level": 2,
+    "levels": [
+      {"small_blind": 100, "big_blind": 100, "ante": 0, "duration_secs": 1200},
+      {"small_blind": 200, "big_blind": 200, "ante": 0, "duration_secs": 1200},
+      {"is_break": true, "duration_secs": 300}
+    ]
+  }]
+}
+```
+
+Use `POST /api/data/bootstrap` with `Content-Type: application/json`.
+Preview is the default. Review the returned counts and
+`credit_changes_cents`, then submit the same bytes with `?apply=true`.
+The IDs in preview are provisional. Use the applied response's
+`records.players.ids` for local IDs. A script can also use `player_ref`
+to refer to a player imported in the same batch or previously under
+the same source.
+
+```sh
+curl --fail-with-body -b cookies.txt --json @starter.json "$BASE/api/data/bootstrap"
+curl --fail-with-body -b cookies.txt --json @starter.json "$BASE/api/data/bootstrap?apply=true"
+```
+
+Set `BASE` to the server origin. Supply an authenticated cookie file
+when using a PIN. Omit `-b cookies.txt` for a server without a PIN.
+
+### Credit migration
+
+Enable credit before loading ledger rows. Load each player's history
+into an empty account in a single request, oldest first. Use Unix seconds
+for `created_at`. A positive amount is money held for the player. A
+negative amount is money owed to the host. For example, the following
+file carries forward a $25 debt for the player above.
+
+```json
+{
+  "version": 1,
+  "source": "legacy-club",
+  "credit": [{
+    "external_id": "balance-17",
+    "player_ref": "p-17",
+    "kind": "opening_balance",
+    "amount_cents": -2500,
+    "created_at": 1735689600
+  }]
+}
+```
+
+- Use `player_id` instead of `player_ref` for an existing local account.
+  Names are never used to route money.
+- An opening balance becomes a signed adjustment. If importing later
+  history, begin with the balance immediately before the first transaction.
+  Including a closing balance as well would count the same money twice.
+- Use positive amounts for `deposit` and `repayment`, negative amounts
+  for `withdrawal`, `borrow` and `interest`, and either sign for `adjustment`.
+  Historical dates affect interest accrual. Check the credit policy first.
+- Paid tournament entries and redeemed cash chips need no credit rows.
+
+### Retries and conflicts
+
+Identical source keys and contents match on retry. Reusing a key with
+different contents, colliding with an existing name or trying to seed
+a nonempty credit account returns a conflict. Review the local record
+before correcting it in Admin. Validation errors identify the section
+and zero-based row index. Disabled sections must be omitted or enabled.
+
+Source mappings live in the target SQLite database and travel in a
+database backup. Portable JSON exports carry the records without those
+migration keys. Keep the original source files and applied ID mappings.
+Use the regular import below for tournament history and full Poker Clock
+archives.
 
 ## JSON import
 

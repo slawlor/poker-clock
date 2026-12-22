@@ -249,6 +249,16 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             created_at INTEGER NOT NULL
         );
 
+        -- Stable legacy keys for partial loads, scoped by source and entity.
+        CREATE TABLE IF NOT EXISTS bootstrap_keys (
+            source TEXT NOT NULL,
+            section TEXT NOT NULL,
+            external_id TEXT NOT NULL,
+            local_id INTEGER NOT NULL,
+            digest BLOB NOT NULL,
+            PRIMARY KEY(source,section,external_id)
+        );
+
         CREATE TABLE IF NOT EXISTS results (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,

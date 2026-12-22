@@ -1062,6 +1062,7 @@ struct Report {
     settlements: Counts,
     credit_changes: Vec<Value>,
     credit_links: usize,
+    payout_updates: usize,
     credit_warnings: Vec<String>,
     legacy_bounties: Vec<Value>,
     paused: usize,
@@ -2513,7 +2514,8 @@ fn merge_tournaments(
                     let updated=tx.execute("UPDATE results SET prize_paid=?1,bounty_paid_cents=?2,cash_paid_revision=?3
                         WHERE tournament_id=?4 AND player_id=?5 AND cash_paid_revision<?3",
                         params![mark.prize_paid,mark.bounty_paid_cents,mark.cash_paid_revision,candidate,player])?;
-                    if updated>0 {
+                    if updated > 0 {
+                        report.payout_updates += 1;
                         report.notes.push(format!("Updated cash payout for player {player} in “{}”.",t.name));
                     } else if tx.query_row("SELECT prize_paid!=?1 OR bounty_paid_cents!=?2 FROM results WHERE tournament_id=?3 AND player_id=?4",
                         params![mark.prize_paid,mark.bounty_paid_cents,candidate,player],|r|r.get::<_,bool>(0))? {
@@ -4215,6 +4217,40 @@ pub async fn import(
     {
         return Err(bad("Upload a JSON file"));
     }
+    let apply = mode.apply;
+    let modules = state.modules;
+    let report = run_import(&state, apply, move || {
+        let data: Archive = serde_json::from_slice(&body)
+            .map_err(|e| bad(format!("Invalid Poker Clock file: {e}")))?;
+        let validated = validate_archive(&data, modules)?;
+        Ok(
+            move |conn: &Connection, cancelled: &std::sync::atomic::AtomicBool| {
+                import_validated(conn, data, &mode, validated, modules, cancelled)
+            },
+        )
+    })
+    .await?;
+    if apply {
+        for id in &report.added_tournament_ids {
+            state.broadcast(*id);
+        }
+        if report.branding || report.sounds.added > 0 {
+            state.broadcast_watched();
+        }
+    }
+    Ok(Json(json!(report)))
+}
+
+/// Shared by portable archives and the partial legacy loader.
+pub(super) async fn run_import<T, F>(
+    state: &AppState,
+    apply: bool,
+    prepare: impl FnOnce() -> Result<F, ApiError> + Send + 'static,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection, &std::sync::atomic::AtomicBool) -> Result<T, ApiError>,
+{
     // Parse + validate on the blocking pool, before any lock:
     // - preview merges into a scratch VACUUM INTO snapshot, so the
     //   real database only sees a reader and clock writes are never
@@ -4253,22 +4289,15 @@ pub async fn import(
         done: false,
     };
     let job_state = state.clone();
-    let apply = mode.apply;
-
-    let modules = state.modules;
-    let report = tokio::task::spawn_blocking(move || -> Result<Report, ApiError> {
-        let data: Archive = serde_json::from_slice(&body)
-            .map_err(|e| bad(format!("Invalid Poker Clock file: {e}")))?;
-        let validated = validate_archive(&data, modules)?;
+    let report = tokio::task::spawn_blocking(move || -> Result<T, ApiError> {
+        let merge = prepare()?;
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(conflict(
                 "import was cancelled before it was applied; nothing was imported",
             ));
         }
-        let merge =
-            |conn: &Connection| import_validated(conn, data, &mode, validated, modules, &cancelled);
         if apply {
-            return merge(&job_state.lock_db());
+            return merge(&job_state.lock_db(), &cancelled);
         }
         let (conn, _scratch) = match &job_state.db_path {
             Some(path) => {
@@ -4279,20 +4308,12 @@ pub async fn import(
             }
             None => preview_scratch(&job_state.lock_db(), &std::env::temp_dir())?,
         };
-        merge(&conn)
+        merge(&conn, &cancelled)
     })
     .await
     .map_err(|e| internal(e.into()))??;
     cancel_guard.done = true;
-    if apply {
-        for id in &report.added_tournament_ids {
-            state.broadcast(*id);
-        }
-        if report.branding || report.sounds.added > 0 {
-            state.broadcast_watched();
-        }
-    }
-    Ok(Json(json!(report)))
+    Ok(report)
 }
 
 #[cfg(test)]
