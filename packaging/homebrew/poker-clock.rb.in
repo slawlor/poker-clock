@@ -2,7 +2,7 @@
 class PokerClock < Formula
   desc "Poker tournament clock: players, seasons, points, bounties, web UI"
   homepage "https://github.com/slawlor/poker-clock"
-  version "0.7.0"
+  version "0.8.0"
   license "MIT"
 
   on_macos do
