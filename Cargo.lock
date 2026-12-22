@@ -1290,6 +1290,8 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "hyper",
+ "hyper-util",
  "if-addrs 0.16.0",
  "libc",
  "mdns-sd",

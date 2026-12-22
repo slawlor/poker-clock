@@ -1875,8 +1875,10 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                 handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
             });
         }
-        // axum-server 0.9: from_tcp_rustls is fallible (socket options).
-        let served = axum_server::from_tcp_rustls(listener, setup.config)?
+        let acceptor =
+            axum_server::tls_rustls::RustlsAcceptor::new(setup.config).acceptor(tls::RedirectHttp);
+        let served = axum_server::from_tcp(listener)?
+            .acceptor(acceptor)
             .handle(handle)
             .serve(https_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await;

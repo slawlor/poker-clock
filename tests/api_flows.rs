@@ -3384,6 +3384,29 @@ fn tls_self_signed_dual_publish_and_persistence() {
         32,
         "SHA-256 fingerprint"
     );
+    let port = server.https_port;
+    let (status, headers, _) = http_request(port, "GET", "/clock/5?view=a%20b&sound=1", None, None);
+    assert_eq!(status, 307);
+    assert_eq!(
+        headers["location"],
+        format!("https://127.0.0.1:{port}/clock/5?view=a%20b&sound=1")
+    );
+    let host = format!("pokerclock.local:{port}");
+    let (status, headers, _) = Server::try_raw_headers(
+        port,
+        None,
+        "HEAD",
+        "/admin",
+        None,
+        "text/html",
+        &[("Host", &host)],
+    )
+    .unwrap();
+    assert_eq!(status, 307);
+    assert_eq!(headers["location"], format!("https://{host}/admin"));
+    let (status, headers, _) = http_request(port, "POST", "/api/players", None, None);
+    assert_eq!(status, 400);
+    assert!(!headers.contains_key("location"));
     assert!(dir.join("cert.pem").exists());
     assert!(dir.join("key.pem").exists());
     #[cfg(unix)]

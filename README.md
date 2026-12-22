@@ -594,6 +594,11 @@ your own risk (see the security note below).
 
 - **Phones/tablets (installable app):** `https://<host>:3000` —
   HTTPS is what unlocks the install prompt and offline shell.
+  If you open `http://pokerclock.local:3000/clock/5` on the TLS port,
+  the browser redirects to HTTPS with the same path and query. Use
+  HTTPS directly for sensitive links and API writes. The initial HTTP
+  request travels in clear text, and the server rejects HTTP writes
+  on this port.
 - **TV displays:** `http://<host>:3001/clock/<tournament-id>` — plain
   HTTP on `--http-port` (default 3001; `0` disables it). TV browsers
   (Fire TV Silk, Google TV) can't click through self-signed warnings

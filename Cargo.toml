@@ -8,6 +8,8 @@ description = "Poker tournament clock with players, seasons, points, bounties, r
 license = "MIT"
 
 [dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 # 0.41+ fixes RUSTSEC-2026-0459 (bundled SQLite), but

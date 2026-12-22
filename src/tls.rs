@@ -33,6 +33,81 @@ use std::path::{Path, PathBuf};
 
 use crate::state::AppState;
 
+/// Detect plain HTTP before rustls reads the ClientHello. The plaintext
+/// connection has a single-purpose service with no access to app routes.
+#[derive(Clone, Copy)]
+pub struct RedirectHttp;
+
+impl<S: Send + 'static> axum_server::accept::Accept<tokio::net::TcpStream, S> for RedirectHttp {
+    type Stream = tokio::net::TcpStream;
+    type Service = S;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<(Self::Stream, S)>> + Send>,
+    >;
+
+    fn accept(&self, stream: Self::Stream, service: S) -> Self::Future {
+        Box::pin(async move {
+            // Bound the entire plaintext exchange, including slow or incomplete headers.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut first = [0];
+                if stream.peek(&mut first).await? == 0 || !first[0].is_ascii_uppercase() {
+                    return Ok((stream, service));
+                }
+                let port = stream.local_addr()?.port();
+                let redirect = hyper::service::service_fn(move |req| async move {
+                    Ok::<_, std::convert::Infallible>(https_redirect(req, port))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .max_buf_size(16384)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), redirect)
+                    .await;
+                // End the accept chain here. Only TLS reaches the application.
+                Err(std::io::ErrorKind::ConnectionAborted.into())
+            })
+            .await?
+        })
+    }
+}
+
+fn https_redirect<B>(req: axum::http::Request<B>, port: u16) -> Response {
+    use axum::http::{uri::Authority, Method};
+    // Never invite a client to replay a cleartext write.
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return (StatusCode::BAD_REQUEST, "Use HTTPS for this request").into_response();
+    }
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let Some(host) = hosts
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<Authority>().ok())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let name = host.host();
+    if hosts.next().is_some()
+        || host.as_str().contains('@')
+        || name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
+        || req.uri().authority().is_some()
+        || !req.uri().path().starts_with('/')
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let port = host.port_u16().unwrap_or(port);
+    let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        [
+            (header::LOCATION, format!("https://{name}:{port}{path}")),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+    )
+        .into_response()
+}
+
 /// Public TLS details shared with the admin UI. Contains no key material.
 #[derive(Clone, Default)]
 pub struct TlsInfo {
