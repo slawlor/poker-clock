@@ -34,6 +34,26 @@
 use super::*;
 use crate::cash::{self, EntryAmounts, Totals};
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct CashPlayer {
+    pub player_id: i64,
+    pub name: String,
+    pub nickname: String,
+    pub active: bool,
+    pub seat_status: Option<String>,
+    pub seat_no: Option<i64>,
+    pub waitlist_pos: Option<i64>,
+    pub in_cents: i64,
+    pub out_cents: i64,
+    pub adjustment_cents: i64,
+    pub net_cents: i64,
+    pub entry_count: usize,
+    pub voided_entry_count: usize,
+    pub seated_secs: i64,
+    pub hourly_cents: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CashSessionRow {
     pub portable_id: String,
@@ -478,7 +498,7 @@ pub(crate) fn detail_view(
             .or_default()
             .push((seat.joined_at, seat.left_at));
     }
-    let player_views: Vec<Value> = player_ids
+    let player_views: Vec<CashPlayer> = player_ids
         .iter()
         .map(|id| {
             let t = rollup.get(id).copied().unwrap_or_default();
@@ -487,23 +507,26 @@ pub(crate) fn detail_view(
                 .get(id)
                 .map(|rows| cash::seated_secs(rows.iter().copied(), end_cap))
                 .unwrap_or(0);
-            json!({
-                "player_id": id,
-                "name": player_name(*id),
-                "nickname": players.get(id).map(|p| p.nickname.clone()).unwrap_or_default(),
-                "active": players.get(id).map(|p| p.active).unwrap_or(false),
-                "seat_status": seat.map(|s| s.status.clone()),
-                "seat_no": seat.and_then(|s| s.seat_no),
-                "waitlist_pos": seat.and_then(|s| s.waitlist_pos),
-                "in_cents": t.in_cents,
-                "out_cents": t.out_cents,
-                "adjustment_cents": t.adjustment_cents,
-                "net_cents": t.net_cents(),
-                "entry_count": entry_counts.get(id).copied().unwrap_or(0),
-                "voided_entry_count": voided_counts.get(id).copied().unwrap_or(0),
-                "seated_secs": seated_secs,
-                "hourly_cents": cash::hourly_cents(t.net_cents(), seated_secs),
-            })
+            CashPlayer {
+                player_id: *id,
+                name: player_name(*id),
+                nickname: players
+                    .get(id)
+                    .map(|p| p.nickname.clone())
+                    .unwrap_or_default(),
+                active: players.get(id).map(|p| p.active).unwrap_or(false),
+                seat_status: seat.map(|s| s.status.clone()),
+                seat_no: seat.and_then(|s| s.seat_no),
+                waitlist_pos: seat.and_then(|s| s.waitlist_pos),
+                in_cents: t.in_cents,
+                out_cents: t.out_cents,
+                adjustment_cents: t.adjustment_cents,
+                net_cents: t.net_cents(),
+                entry_count: entry_counts.get(id).copied().unwrap_or(0),
+                voided_entry_count: voided_counts.get(id).copied().unwrap_or(0),
+                seated_secs,
+                hourly_cents: cash::hourly_cents(t.net_cents(), seated_secs),
+            }
         })
         .collect();
 

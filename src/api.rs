@@ -99,21 +99,32 @@ fn check_len(value: &str, max: usize, what: &str) -> Result<(), ApiError> {
 
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct Features {
+    pub tournaments: bool,
+    pub cash: bool,
+    pub credit: bool,
+    pub seasons: bool,
+    pub casting: bool,
+    pub mixed: bool,
+}
+
 /// GET /api/features — module switches for the frontend (same
 /// pattern as /api/tls). Public booleans only, no data. Seasons
 /// and casting report their effective state (off when tournaments
 /// are off), matching what the guard serves.
 pub async fn features(State(state): State<AppState>) -> ApiResult {
     let m = state.modules;
-    Ok(Json(json!({
-        "tournaments": m.tournaments,
-        "cash": m.cash,
-        "credit": m.credit,
-        "seasons": m.seasons_effective(),
-        "casting": m.casting_effective(),
+    Ok(Json(json!(Features {
+        tournaments: m.tournaments,
+        cash: m.cash,
+        credit: m.credit,
+        seasons: m.seasons_effective(),
+        casting: m.casting_effective(),
         // Not a module: mixed nights exist while both cash and
         // tournaments are on (see modules.rs).
-        "mixed": m.mixed_effective(),
+        mixed: m.mixed_effective(),
     })))
 }
 
@@ -1392,36 +1403,29 @@ pub fn results_csv(conn: &Connection, tournament_id: i64) -> anyhow::Result<Opti
     if db::get_tournament(conn, tournament_id)?.is_none() {
         return Ok(None);
     }
-    let players = state::player_rows(conn, tournament_id)?;
-    let mut rows: Vec<&Value> = players.iter().collect();
+    let mut rows = state::player_rows(conn, tournament_id)?;
     rows.sort_by(|a, b| {
-        let finish = |p: &Value| p["finish_position"].as_i64().unwrap_or(i64::MAX);
-        finish(a).cmp(&finish(b)).then_with(|| {
-            a["name"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(b["name"].as_str().unwrap_or(""))
-        })
+        a.finish_position
+            .unwrap_or(i64::MAX)
+            .cmp(&b.finish_position.unwrap_or(i64::MAX))
+            .then_with(|| a.name.cmp(&b.name))
     });
     let mut out =
         String::from("finish,player,entries,spent,prize,bounties_won,bounty_amount,points,net\n");
     for p in rows {
-        let spent = p["spent_cents"].as_i64().unwrap_or(0);
-        let prize = p["payout_cents"].as_i64().unwrap_or(0);
-        let bounty = p["bounty_cents"].as_i64().unwrap_or(0);
+        let spent = p.spent_cents;
+        let prize = p.payout_cents;
+        let bounty = p.bounty_cents;
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{},{}\n",
-            p["finish_position"]
-                .as_i64()
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
-            csv_field(p["name"].as_str().unwrap_or("")),
-            p["entries"].as_i64().unwrap_or(0),
+            p.finish_position.map(|n| n.to_string()).unwrap_or_default(),
+            csv_field(&p.name),
+            p.entries,
             csv_money(spent),
             csv_money(prize),
-            p["bounties_won"].as_i64().unwrap_or(0),
+            p.bounties_won,
             csv_money(bounty),
-            p["points"].as_f64().unwrap_or(0.0),
+            p.points,
             csv_money(prize.saturating_add(bounty).saturating_sub(spent)),
         ));
     }
@@ -3142,14 +3146,14 @@ pub async fn set_chip_counts(
 /// not part of the split.
 fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiError> {
     let players = state::player_rows(conn, t.id).map_err(internal)?;
-    let alive: Vec<&Value> = players.iter().filter(|p| p["alive"] == true).collect();
+    let alive: Vec<&state::Participant> = players.iter().filter(|p| p.alive).collect();
     if alive.len() < 2 {
         return Err(conflict("a deal needs at least two players still in"));
     }
     let missing: Vec<&str> = alive
         .iter()
-        .filter(|p| p["chip_count"].as_i64().unwrap_or(0) <= 0)
-        .map(|p| p["name"].as_str().unwrap_or("?"))
+        .filter(|p| p.chip_count <= 0)
+        .map(|p| p.name.as_str())
         .collect();
     if !missing.is_empty() {
         return Err(conflict(format!(
@@ -3157,10 +3161,7 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
             missing.join(", ")
         )));
     }
-    let stacks: Vec<i64> = alive
-        .iter()
-        .map(|p| p["chip_count"].as_i64().unwrap_or(0))
-        .collect();
+    let stacks: Vec<i64> = alive.iter().map(|p| p.chip_count).collect();
     let agg = state::aggregates(conn, t.id).map_err(internal)?;
     let prize_pool = money::pools(
         agg.total_amount_cents,
@@ -3207,8 +3208,8 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
         .enumerate()
         .map(|(i, p)| {
             json!({
-                "player_id": p["player_id"],
-                "name": p["name"],
+                "player_id": p.player_id,
+                "name": p.name,
                 "chips": stacks[i],
                 "icm_cents": icm_rounded[i],
                 "chip_chop_cents": chop_rounded[i],

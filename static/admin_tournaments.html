@@ -40,36 +40,34 @@
 <script src="/static/app.js"></script>
 <script src="/static/structure.js"></script>
 <script>
+// Generated from ui/pages/admin_tournaments.ts by npm run build.
 document.getElementById("nav").innerHTML = nav("Tournaments");
-
 async function loadForm() {
-  // Seasons are a module: with them off /api/seasons 404s, so
-  // only fetch (and show) the season picker when enabled —
-  // otherwise the whole form failed to populate.
-  const features = await loadFeatures();
-  const [profiles, seasons] = await Promise.all([
-    api("/api/profiles"),
-    features.seasons ? api("/api/seasons") : Promise.resolve({ seasons: [] }),
-  ]);
-  document.getElementById("f-profile").innerHTML = profiles.profiles.map(p =>
-    `<option value="${p.id}">${esc(p.name)} — ${money(p.buyin_cents)} ${esc(p.game)}</option>`).join("");
-  const selector = document.getElementById("f-profile");
-  selector.onchange = () => loadStructure(profiles.profiles[selector.selectedIndex]);
-  if (selector.selectedIndex >= 0) selector.onchange();
-  if (features.seasons) {
-    document.getElementById("season-field").hidden = false;
-    document.getElementById("f-season").innerHTML =
-      `<option value="">No season</option>` + seasons.seasons.map(s =>
-        `<option value="${s.id}">${esc(s.name)}</option>`).join("");
-  }
-  document.getElementById("f-date").value = new Date().toISOString().slice(0, 10);
+    // Seasons are a module: with them off /api/seasons 404s, so
+    // only fetch (and show) the season picker when enabled —
+    // otherwise the whole form failed to populate.
+    const features = await loadFeatures();
+    const [profiles, seasons] = await Promise.all([
+        api("/api/profiles"),
+        features.seasons ? api("/api/seasons") : Promise.resolve({ seasons: [] }),
+    ]);
+    document.getElementById("f-profile").innerHTML = profiles.profiles.map(p => `<option value="${p.id}">${esc(p.name)} — ${money(p.buyin_cents)} ${esc(p.game)}</option>`).join("");
+    const selector = document.getElementById("f-profile");
+    selector.onchange = () => loadStructure(profiles.profiles[selector.selectedIndex]);
+    if (selector.selectedIndex >= 0)
+        selector.dispatchEvent(new Event("change"));
+    if (features.seasons) {
+        document.getElementById("season-field").hidden = false;
+        document.getElementById("f-season").innerHTML =
+            `<option value="">No season</option>` + seasons.seasons.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+    }
+    document.getElementById("f-date").value = new Date().toISOString().slice(0, 10);
 }
-
 async function load() {
-  const d = await api("/api/tournaments");
-  document.getElementById("list").innerHTML = d.tournaments.length === 0
-    ? "No tournaments yet."
-    : `<table>
+    const d = await api("/api/tournaments");
+    document.getElementById("list").innerHTML = d.tournaments.length === 0
+        ? "No tournaments yet."
+        : `<table>
         <tr><th>Tournament</th><th>Date</th><th>Status</th><th class="num">Entries</th><th class="num">Left</th><th></th><th></th><th></th></tr>
         ${d.tournaments.map(t => `<tr>
           <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a>
@@ -85,36 +83,46 @@ async function load() {
         </tr>`).join("")}
       </table>`;
 }
-
 async function duplicate(id, name) {
-  if (!confirm("Copy tournament \"" + name + "\"? Settings and structure are copied; entries and results are not. The fresh copy opens in the control room.")) return;
-  try {
-    const d = await post("/api/tournaments/" + id + "/duplicate");
-    location.href = "/admin/tournaments/" + d.tournament.id;
-  } catch (e) { alert(e.message); }
+    if (!confirm("Copy tournament \"" + name + "\"? Settings and structure are copied; entries and results are not. The fresh copy opens in the control room."))
+        return;
+    try {
+        const d = await post("/api/tournaments/" + id + "/duplicate");
+        location.href = "/admin/tournaments/" + d.tournament.id;
+    }
+    catch (e) {
+        alert(errorMessage(e));
+    }
 }
 async function remove(id) {
-  if (!confirm("Delete this tournament and all its entries/results?")) return;
-  try { await del("/api/tournaments/" + id); await load(); }
-  catch (e) { alert(e.message); }
+    if (!confirm("Delete this tournament and all its entries/results?"))
+        return;
+    try {
+        await del("/api/tournaments/" + id);
+        await load();
+    }
+    catch (e) {
+        alert(errorMessage(e));
+    }
 }
-
 document.getElementById("form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const seasonVal = document.getElementById("f-season").value;
-  const body = {
-    ...structureValues(),
-    profile_id: parseInt(document.getElementById("f-profile").value),
-    season_id: seasonVal ? parseInt(seasonVal) : null,
-    name: document.getElementById("f-name").value,
-    scheduled_at: document.getElementById("f-date").value,
-  };
-  try {
-    const d = await post("/api/tournaments", body);
-    location.href = "/admin/tournaments/" + d.tournament.id;
-  } catch (e) { showError(document.getElementById("error"), e); }
+    ev.preventDefault();
+    const seasonVal = document.getElementById("f-season").value;
+    const body = {
+        ...structureValues(),
+        profile_id: parseInt(document.getElementById("f-profile").value),
+        season_id: seasonVal ? parseInt(seasonVal) : null,
+        name: document.getElementById("f-name").value,
+        scheduled_at: document.getElementById("f-date").value,
+    };
+    try {
+        const d = await post("/api/tournaments", body);
+        location.href = "/admin/tournaments/" + d.tournament.id;
+    }
+    catch (e) {
+        showError(document.getElementById("error"), e);
+    }
 });
-
 // Separate catches: a form failure must not overwrite the
 // tournament list (or vice versa) depending on race order.
 loadForm().catch(e => showError(document.getElementById("error"), e));

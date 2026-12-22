@@ -108,11 +108,12 @@ jobs:
         with:
           node-version: '24.24.0'
           package-manager-cache: false
-      # No npm dependencies: node:test + vm compile checks only
-      # (see tests/frontend/). Covers static/*.js and every inline
-      # <script> block, plus unit tests for the pure helpers.
+      - name: Install pinned TypeScript compiler
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Type-check the UI and verify embedded assets
+        run: npm run check
       - name: Syntax-check and unit-test the frontend
-        run: node --test tests/frontend/*.test.mjs
+        run: npm test
 
   docs:
     # The manual under docs/ cross-links chapters and heading

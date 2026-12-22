@@ -34,3 +34,4 @@
 
 # Internal audit reports (not part of the public repo)
 /audit-*.md
+/node_modules/

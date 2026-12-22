@@ -36,25 +36,24 @@
 </main>
 <script src="/static/app.js"></script>
 <script>
+// Generated from ui/pages/season.ts by npm run build.
 document.getElementById("nav").innerHTML = nav("Seasons");
 const id = pathId();
 document.getElementById("standings-csv").href = "/api/seasons/" + id + "/standings.csv";
-
 api("/api/seasons/" + id + "/standings").then(d => {
-  const s = d.season;
-  document.title = s.name + " standings — Poker Clock";
-  document.getElementById("title").textContent = s.name;
-  document.getElementById("subtitle").textContent =
-    (s.starts_on || "") + (s.ends_on ? " → " + s.ends_on : "") +
-    (s.best_n_results ? " · best " + s.best_n_results + " results count" : " · all results count");
-
-  // The cash net column exists only when the API served cash
-  // data (admin caller, cash module on); points/rank are
-  // tournament-only either way.
-  const showCash = d.standings.some(r => r.cash_net_cents != null);
-  document.getElementById("standings").innerHTML = d.standings.length === 0
-    ? "No finished tournaments in this season yet."
-    : `<table>
+    const s = d.season;
+    document.title = s.name + " standings — Poker Clock";
+    document.getElementById("title").textContent = s.name;
+    document.getElementById("subtitle").textContent =
+        (s.starts_on || "") + (s.ends_on ? " → " + s.ends_on : "") +
+            (s.best_n_results ? " · best " + s.best_n_results + " results count" : " · all results count");
+    // The cash net column exists only when the API served cash
+    // data (admin caller, cash module on); points/rank are
+    // tournament-only either way.
+    const showCash = d.standings.some(r => r.cash_net_cents != null);
+    document.getElementById("standings").innerHTML = d.standings.length === 0
+        ? "No finished tournaments in this season yet."
+        : `<table>
         <tr><th>#</th><th>Player</th><th class="num">Points</th><th class="num">Events</th>
             <th class="num">Wins</th><th class="num">Top 3</th><th class="num">Cashes</th>
             <th class="num">Buy-ins</th><th class="num">Won</th><th class="num">Net</th>
@@ -73,10 +72,9 @@ api("/api/seasons/" + id + "/standings").then(d => {
           ${showCash ? `<td class="num ${(r.cash_net_cents || 0) >= 0 ? "pos" : "neg"}">${money(r.cash_net_cents || 0)}</td>` : ""}
         </tr>`).join("")}
       </table>`;
-
-  document.getElementById("tournaments").innerHTML = d.tournaments.length === 0
-    ? "No tournaments in this season yet."
-    : `<table>
+    document.getElementById("tournaments").innerHTML = d.tournaments.length === 0
+        ? "No tournaments in this season yet."
+        : `<table>
         <tr><th>Tournament</th><th>Date</th><th>Status</th><th></th></tr>
         ${d.tournaments.map(t => `<tr>
           <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a> <span class="muted">${esc(t.game)}</span></td>
@@ -85,10 +83,10 @@ api("/api/seasons/" + id + "/standings").then(d => {
           <td class="num"><a href="/clock/${t.id}">clock</a></td>
         </tr>`).join("")}
       </table>`;
-  if (d.cash && d.cash.sessions.length > 0) {
-    document.getElementById("cash-card").hidden = false;
-    document.getElementById("cash").innerHTML =
-      `<table>
+    if (d.cash && d.cash.sessions.length > 0) {
+        document.getElementById("cash-card").hidden = false;
+        document.getElementById("cash").innerHTML =
+            `<table>
         <tr><th>Session</th><th>Status</th><th class="num">Duration</th>
             <th class="num">Players</th><th class="num">In</th>
             <th class="num">Out</th><th class="num">On table</th></tr>
@@ -103,8 +101,8 @@ api("/api/seasons/" + id + "/standings").then(d => {
           <td class="num">${money(s.totals.money_on_table_cents)}</td>
         </tr>`).join("")}
       </table>` +
-      (d.cash.players.length === 0 ? "" :
-      `<h3>Cash net by player</h3><div data-search="players">
+                (d.cash.players.length === 0 ? "" :
+                    `<h3>Cash net by player</h3><div data-search="players">
        <table>
         <tr><th>Player</th><th class="num">Sessions</th><th class="num">Seated</th>
             <th class="num">Cash net</th><th class="num">Hourly</th></tr>
@@ -116,10 +114,10 @@ api("/api/seasons/" + id + "/standings").then(d => {
           <td class="num">${hourlyText(p.hourly_cents)}</td>
         </tr>`).join("")}
       </table></div>`);
-    initSearch(document.getElementById("cash"));
-  }
+        initSearch(document.getElementById("cash"));
+    }
 }).catch(e => {
-  document.querySelector("main").innerHTML = `<p class="error">${esc(e.message)}</p>`;
+    document.querySelector("main").innerHTML = `<p class="error">${esc(e.message)}</p>`;
 });
 </script>
 </body>

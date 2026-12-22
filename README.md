@@ -1058,7 +1058,9 @@ Single Rust binary ([axum](https://github.com/tokio-rs/axum) + tokio,
 - `src/auth.rs` — admin PIN sessions, CSRF and HTTP-admin guards
 - `src/api.rs` — JSON API, standings
 - `src/pages.rs` — embedded HTML pages + clock WebSocket
-- `static/` — pages/CSS/JS, embedded at compile time via `include_str!`
+- `ui/` — TypeScript page scripts, shared UI helpers and service worker
+- `src/bindings.rs` — generates shared TypeScript declarations from Rust with `ts-rs`
+- `static/` — HTML, CSS and compiled scripts embedded via `include_str!`
 
 The clock is server-authoritative: level end times are stored as Unix
 timestamps, screens render the countdown locally from the server's clock,
@@ -1071,9 +1073,33 @@ and a background task advances levels and broadcasts state every second
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo build
-cargo test
-node --test tests/frontend/*.test.mjs
+cargo test --locked
 ```
+
+### Editing the UI
+
+Normal Cargo and Docker builds use the checked-in assets. For UI development,
+use Node 24 and run `npm ci --ignore-scripts` once. Edit page logic in
+`ui/pages/`, shared scripts in `ui/`, and HTML markup and CSS in `static/`.
+The build replaces each page's inline script and writes the shared JavaScript
+files. Rebuild the binary to embed the changes.
+
+Define shared request and response types in Rust. Derive
+`#[cfg_attr(test, derive(ts_rs::TS))]` on the wire types and add new types
+to the list in `src/bindings.rs`. Use the generated types directly in the UI.
+Keep browser-specific declarations in `ui/models.d.ts`.
+
+```sh
+npm run bindings  # after changing Rust contracts
+npm run build     # type-check and refresh browser assets and DOM declarations
+npm run check     # verify the checked-in assets without writing files
+npm test
+cargo build --locked
+```
+
+Commit the generated files alongside their sources. The Rust tests compare
+`ui/backend.d.ts` with the Rust declarations. The frontend CI job checks
+the generated assets and tests the scripts the browser receives.
 
 `cargo test` runs the unit tests plus the API flow tests in
 `tests/api_flows.rs`, which spawn the real binary on an ephemeral port

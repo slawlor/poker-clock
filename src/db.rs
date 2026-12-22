@@ -730,6 +730,7 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
 // Row types
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Player {
     pub id: i64,
@@ -747,6 +748,7 @@ pub struct Player {
     pub created_at: i64,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Level {
     #[serde(default)]
@@ -766,6 +768,7 @@ pub struct Level {
 /// they surrender-and-re-enter. Recorded per surrender entry
 /// (`entries.surrendered_bounty_cents`) so pool displays and finalize
 /// conserve money exactly in every mode.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SurrenderBounty {
@@ -799,6 +802,7 @@ pub const SOUND_EVENTS: [&str; 11] = [
 
 /// Per-event custom sound assignments: sound-library IDs, or None
 /// for the built-in tone / voice behaviour.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SoundAssignments {
@@ -877,6 +881,7 @@ impl SoundAssignments {
 /// Legacy global custom-sound/voice setting. It is accepted when
 /// reading older databases, API requests and exports, then migrated
 /// to per-event [`EventSoundMode`] values; it is never serialized.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SoundVoiceMode {
@@ -891,6 +896,7 @@ pub enum SoundVoiceMode {
 /// How one clock event sounds. The per-screen Sound and Voice
 /// buttons remain master gates: tone/custom need Sound enabled on
 /// that screen, voice needs Voice enabled.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EventSoundMode {
@@ -918,6 +924,7 @@ impl EventSoundMode {
 }
 
 /// Per-event sound modes, keyed like [`SoundAssignments`].
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SoundModes {
@@ -1003,8 +1010,8 @@ impl SoundModes {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, from = "OptionsWire")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
 pub struct Options {
     pub progressive: bool,
     pub mystery: bool,
@@ -1097,6 +1104,13 @@ struct OptionsWire {
     seat_qr_enabled: bool,
 }
 
+// Keep the legacy input adapter separate from the serialized schema.
+impl<'de> Deserialize<'de> for Options {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        OptionsWire::deserialize(deserializer).map(Self::from)
+    }
+}
+
 impl From<OptionsWire> for Options {
     fn from(wire: OptionsWire) -> Self {
         let sound_modes = wire.sound_modes.unwrap_or_else(|| {
@@ -1172,6 +1186,7 @@ impl Default for Options {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Denomination {
     pub value: i64,
@@ -1181,6 +1196,7 @@ pub struct Denomination {
 }
 
 /// Settings shared by profiles and tournament snapshots.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 #[builder(on(_, default))]
 pub struct Settings {
@@ -1228,6 +1244,7 @@ impl Default for Settings {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub id: i64,
@@ -1238,6 +1255,7 @@ pub struct Profile {
     pub levels: Vec<Level>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Season {
     pub id: i64,
@@ -1248,6 +1266,7 @@ pub struct Season {
     pub best_n_results: i64,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tournament {
     pub id: i64,

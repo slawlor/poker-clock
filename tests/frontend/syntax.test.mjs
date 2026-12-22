@@ -1,7 +1,6 @@
 // Syntax-check every script the server ships: the standalone files in
 // static/ plus each inline <script> block in the HTML pages. Compiling
-// with vm.Script is the node --check equivalent and needs no npm
-// dependencies, so CI gains no new supply chain for a lint step.
+// with vm.Script checks classic-script syntax after TypeScript compilation.
 // Behavioural coverage for the pure helpers lives in app.test.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";

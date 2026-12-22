@@ -1,0 +1,13 @@
+{
+  "name": "poker-clock-ui",
+  "private": true,
+  "scripts": {
+    "bindings": "cargo test --locked --bin poker-clock bindings::generate -- --ignored",
+    "build": "node ui/build.mjs",
+    "check": "node ui/build.mjs --check",
+    "test": "node --test tests/frontend/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
+}

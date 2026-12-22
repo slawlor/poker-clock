@@ -669,6 +669,29 @@ fn money_text(cents: i64) -> String {
 // Options, checklist identity and overlap
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct PaymentDetails<'a> {
+    pub method: &'a str,
+    pub handle: &'a str,
+    pub paypal_url: Option<String>,
+    pub instruction: Option<String>,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct SettlementTransfer<'a> {
+    pub id: Option<i64>,
+    pub from_player_id: i64,
+    pub from_name: String,
+    pub to_player_id: i64,
+    pub to_name: String,
+    pub amount_cents: i64,
+    pub paid_at: Option<i64>,
+    pub credit_recorded_at: Option<i64>,
+    pub payment: PaymentDetails<'a>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Options {
     mode: String,
@@ -1018,6 +1041,33 @@ fn sibling_warnings(others: &[Value]) -> Vec<String> {
 // View
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct SettlementView<'a> {
+    source_kind: &'a str,
+    source_id: i64,
+    checklist_source_id: i64,
+    tournament_id: Option<i64>,
+    cash_session_ids: &'a [i64],
+    source_name: &'a str,
+    mode: &'a str,
+    host_player_id: Option<i64>,
+    absorb_residual: bool,
+    residual_cents: i64,
+    raw_residual_cents: i64,
+    warnings: Vec<String>,
+    nets: Vec<Value>,
+    transfers: Vec<SettlementTransfer<'a>>,
+    generated: bool,
+    generated_at: Option<i64>,
+    stale: bool,
+    paid_count: usize,
+    persisted_paid_count: usize,
+    other_checklists: Vec<Value>,
+    credit_enabled: bool,
+    roster: Vec<Value>,
+}
+
 fn settle_view(
     conn: &Connection,
     credit_enabled: bool,
@@ -1068,23 +1118,27 @@ fn settle_view(
         let (method, handle) = recipient
             .map(|p| (p.payment_method.as_str(), p.payment_handle.as_str()))
             .unwrap_or(("", ""));
-        transfer_views.push(json!({
-            "id": row.map(|r| r.id),
-            "from_player_id": transfer.from_player_id,
-            "from_name": name_of(transfer.from_player_id),
-            "to_player_id": transfer.to_player_id,
-            "to_name": name_of(transfer.to_player_id),
-            "amount_cents": transfer.amount_cents,
-            "paid_at": row.and_then(|r| r.paid_at),
-            "credit_recorded_at": row.and_then(|r| r.credit_recorded_at),
-            "payment": {
-                "method": method,
-                "handle": handle,
-                "paypal_url": settle::paypal_me_url(method, handle, transfer.amount_cents),
-                "instruction": settle::payment_instruction(
-                    method, handle, &name_of(transfer.to_player_id), transfer.amount_cents),
+        transfer_views.push(SettlementTransfer {
+            id: row.map(|r| r.id),
+            from_player_id: transfer.from_player_id,
+            from_name: name_of(transfer.from_player_id),
+            to_player_id: transfer.to_player_id,
+            to_name: name_of(transfer.to_player_id),
+            amount_cents: transfer.amount_cents,
+            paid_at: row.and_then(|r| r.paid_at),
+            credit_recorded_at: row.and_then(|r| r.credit_recorded_at),
+            payment: PaymentDetails {
+                method,
+                handle,
+                paypal_url: settle::paypal_me_url(method, handle, transfer.amount_cents),
+                instruction: settle::payment_instruction(
+                    method,
+                    handle,
+                    &name_of(transfer.to_player_id),
+                    transfer.amount_cents,
+                ),
             },
-        }));
+        });
     }
     let mut proposed_keys: Vec<_> = settlement.transfers.iter().map(transfer_key).collect();
     let mut persisted_keys: Vec<_> = persisted.iter().map(|r| row_key(r)).collect();
@@ -1141,34 +1195,34 @@ fn settle_view(
         .map(|p| json!({"id": p.id, "name": p.name, "active": p.active}))
         .collect();
     roster.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    Ok(json!({
-        "source_kind": source.kind,
-        "source_id": source.id,
-        "checklist_source_id": source.checklist_id,
-        "tournament_id": source.tournament_id,
-        "cash_session_ids": source.cash_session_ids,
-        "source_name": source.name,
-        "mode": options.mode,
-        "host_player_id": options.host_player_id,
-        "absorb_residual": options.absorb_residual,
-        "residual_cents": settlement.residual_cents,
+    Ok(json!(SettlementView {
+        source_kind: source.kind,
+        source_id: source.id,
+        checklist_source_id: source.checklist_id,
+        tournament_id: source.tournament_id,
+        cash_session_ids: &source.cash_session_ids,
+        source_name: &source.name,
+        mode: &options.mode,
+        host_player_id: options.host_player_id,
+        absorb_residual: options.absorb_residual,
+        residual_cents: settlement.residual_cents,
         // The residual before absorb/host-bank handling, and
         // what the host takes on in those modes: absorbing
         // adjusts the host's net by -raw_residual; as bank the
         // host keeps -raw_residual when it is negative (money
         // left the pool) and covers raw_residual when positive.
-        "raw_residual_cents": raw_residual_cents,
-        "warnings": warnings,
-        "nets": net_views,
-        "transfers": transfer_views,
-        "generated": generated,
-        "generated_at": header.map(|h| h.generated_at),
-        "stale": stale,
-        "paid_count": matched_paid,
-        "persisted_paid_count": persisted.iter().filter(|r| r.paid_at.is_some()).count(),
-        "other_checklists": others,
-        "credit_enabled": credit_enabled,
-        "roster": roster,
+        raw_residual_cents,
+        warnings,
+        nets: net_views,
+        transfers: transfer_views,
+        generated,
+        generated_at: header.map(|h| h.generated_at),
+        stale,
+        paid_count: matched_paid,
+        persisted_paid_count: persisted.iter().filter(|r| r.paid_at.is_some()).count(),
+        other_checklists: others,
+        credit_enabled,
+        roster,
     }))
 }
 

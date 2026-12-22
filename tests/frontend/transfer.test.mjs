@@ -63,3 +63,22 @@ test("service worker only removes outdated Poker Clock caches", async () => {
   await done;
   assert.deepEqual(removed,["poker-clock-shell-v1","poker-clock-shell-v2","poker-clock-shell-v3","poker-clock-shell-v4"]);
 });
+
+test("offline shell cache misses resolve to a network error response", async () => {
+  let onFetch;
+  const self = {
+    location: { origin: "https://clock.test" },
+    addEventListener(name, fn) { if (name === "fetch") onFetch = fn; },
+  };
+  vm.runInNewContext(read("sw.js"), {
+    self, URL, Response,
+    caches: { open: async () => ({ match: async () => undefined }) },
+    fetch: async () => { throw Error("offline"); },
+  });
+  let result;
+  onFetch({
+    request: { url: self.location.origin + "/static/app.js", method: "GET", mode: "cors" },
+    respondWith(promise) { result = promise; },
+  });
+  assert.equal((await result).type, "error");
+});
