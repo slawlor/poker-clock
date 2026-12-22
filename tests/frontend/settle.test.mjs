@@ -67,3 +67,12 @@ test("combinedNetsHTML shows tournament, cash and combined nets", () => {
   assert.ok(html.includes("<b>$15</b>"), "settle-view net_cents works too");
   assert.equal(combinedNetsHTML([]), "No players yet.");
 });
+
+test("cash payout list shows gross amounts and defers to existing net payments", () => {
+  const players = [{name:"<Ann>",prize_cents:30000,bounty_cents:5000,bounty_paid_cents:2500,due_cents:32500}];
+  const html = sandbox.cashPayoutHTML({players});
+  assert.ok(html.includes("Mark $325 paid"));
+  assert.ok(html.includes("Bounties paid $25 of $50"));
+  assert.ok(html.includes("&lt;Ann&gt;"));
+  assert.ok(!sandbox.cashPayoutHTML({players,net_started:true}).includes("payCash("));
+});

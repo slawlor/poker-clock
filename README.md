@@ -6,7 +6,7 @@
 Poker Clock is a home game manager for poker night, written in Rust as
 a single self-contained binary. It runs the tournament clock (buy-ins /
 rebuys / re-entries / add-ons / bounties and payouts), cash games with
-seats and a waitlist, settle-up (who pays whom, with a paid checklist),
+seats and a waitlist, cash payouts and optional deferred payments,
 season-long points standings, and casting the clock to a TV — plus an
 optional host credit ledger, off by default. Everything lives in one
 SQLite file, served as a web UI you can put on the TV and drive from
@@ -112,34 +112,29 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
   cash-outs larger than everything on the table), top-ups,
   cash-outs by counted chip value, signed adjustments,
   per-player in/out/net, money on table and a balancing chip
-  count before closing. Closing with players still seated or
-  chips counted on the table confirms specifically (the session
-  is not settle-ready until everyone cashes out individually)
-  and marks everyone left; reopening excludes the closed gap
-  from elapsed/seated time. Entries are editable (original
-  amount kept as an audit trail) and voidable, never deleted.
+  count before closing. Record each player's chip redemption with
+  **Cash out**. The closing count checks the table balance. If anyone
+  is still seated or chips remain, the host must confirm the close.
+  Reopening excludes the closed gap from elapsed and seated time.
+  Edits retain the original amount and voids preserve the entry.
   Admin-only, on by default (`--no-cash` turns it off).
-- **Settle-up**: cash sessions and finished tournaments get a
-  who-pays-whom panel — fewest-transfers minimisation or
-  host-is-bank, one saved paid checklist per night (saving a
-  different mode/host/absorb setting, or the combined
-  mixed-night checklist, replaces the old one and confirms
-  before replacing paid/recorded marks), an explicit residual
-  for money
-  that left the pool (promo/house-fee slices, adjustments) that the host can
-  absorb, PayPal.Me amount links and Interac e-Transfer
-  instructions from admin-only roster payment handles, a
-  copy/email/download text recap, and an optional
-  record-in-credit-ledger action per transfer. Gates per source
-  module; checklists and handles travel in exports.
+- **Cash payouts** are the default for finished tournaments. If you
+  collected $100 at entry and a player wins $300, hand them $300.
+  The $200 profit belongs in the results. Record any bounties already
+  paid, then mark the remaining cash paid in the control room.
+- **Deferred payments** are optional. If your group waits until the
+  end to exchange money, choose a fewest-transfers or host-as-bank
+  checklist. Both calculate net results. Skip these transfers for
+  money already exchanged. See [cash games and mixed nights](docs/13-cash-games.md#settle-up).
 - **Feature modules**: major features switch per deployment —
   `tournaments` (clock, profiles, seating), `cash` (cash-game
   sessions), `credit` (host credit ledger), `seasons` (points,
   standings) and `casting` (clock to a TV). Everything is on by
   default except credit. A disabled module's pages and API routes
   return 404, its nav links and admin cards are hidden, exports
-  omit its data and imports skip its sections with a note;
-  existing data is kept, so re-enabling restores it. Seasons and
+  omit its data and archive imports skip its sections with a note.
+  Starter imports reject disabled sections. Re-enabling a module
+  restores access to existing data. Seasons and
   casting need tournaments (switching either on without it warns
   at startup and serves it as off); cash and credit stand alone,
   so `--no-tournaments` gives a cash-only deployment (player
@@ -570,9 +565,10 @@ works exactly as before). iOS home-screen adds work over HTTP, just
 without the offline shell. For the full install experience on the LAN,
 run the server with `--tls` (next section).
 
-The clock display also holds a screen wake lock where the browser
-supports it, so a tablet or TV stick showing the clock doesn't go to
-sleep mid-level.
+The clock requests a screen wake lock where supported, usually over
+HTTPS or on localhost. Casting also keeps a sender connection open.
+The TV can still enforce its own sleep timer. See
+[TV troubleshooting](docs/11-troubleshooting.md#the-tv-goes-to-sleep).
 
 ### HTTPS on your LAN (for PWA install)
 
@@ -709,6 +705,19 @@ Platform reality, roughly:
 
 ## Data & backups
 
+### Import from another system
+
+Use **Admin → Import & export → Import from another system** to load
+players, tournament templates, seasons or opening credit and ledger history.
+Read the [migration guide](docs/10-data-and-backups.md#import-from-another-system)
+for examples. Find the import under **Data** in the [REST API](#api)
+or use the focused Swagger UI at `/admin/bootstrap/` and its
+machine-readable [OpenAPI definition](src/api/bootstrap.openapi.json) at
+`/api/data/bootstrap/openapi.json`. Preview first and keep the same source
+IDs for safe retries. Send one or more sections (`players`, `profiles`,
+`seasons`, `credit`) in a file up to 16 MiB. Load each player's credit
+history into an empty account in a single batch.
+
 ### Portable imports and exports
 
 Open **Admin → Import & export** (`/admin/data`). Choose **All data** for a
@@ -727,16 +736,12 @@ preview merges into a scratch copy of the database, so it never blocks
 the clock. **Import records** validates again and saves the batch
 atomically. File IDs are remapped to local IDs. Matching player details
 (excluding creation time), templates and seasons are reused. Different
-details create separate records. A tournament with the same name,
-scheduled date and creation timestamp *and* identical contents is
-skipped as already imported; if its contents have changed, the preview
-reports it as a conflict and you can choose to import it as a separate
-copy (the existing tournament is never overwritten). Imported money
-must reconcile: entry amounts must match the tournament settings, and
-a finished tournament's positions, payouts, bounties and points must
-add up to its pools and formulas. Running clocks arrive paused with
-the time left at export. Imports are additive and limited to 64 MiB
-per request.
+details create separate records. A matching tournament can receive
+newer cash payment marks without creating a copy. Review conflicts
+before importing a changed tournament separately. Running clocks
+arrive paused with their remaining time preserved. The limit for
+Poker Clock JSON archives is 64 MiB. See the
+[archive merge rules](docs/10-data-and-backups.md#json-import).
 
 ### CSV downloads and printable structure sheet
 
@@ -859,7 +864,9 @@ Re-entry and rebuy windows are independent.
   Click **Sound off** on the TV to enable tones for level changes and
   warnings at 60 seconds, 10 seconds and each of the final five seconds.
   Sound is local to each screen. When casting, select **Sound on TV**
-  and **Voice on TV** before pressing **Cast to TV**.
+  for a startup chime and event sounds. Select **Voice on TV** separately
+  for speech, then press **Cast to TV**. If the TV says **Voice unavailable**,
+  tones and clips can still play. See the [TV checks](docs/11-troubleshooting.md#sounds-or-voice-announcements-are-silent).
 - **Voice announcements**: click **Voice off** on a clock screen to have
   the browser speak level changes ("Level 8. Blinds 600, 1200. Ante
   1200."), breaks, registration/re-entry closing, the bubble, in the
@@ -943,121 +950,22 @@ Re-entry and rebuy windows are independent.
 4. Heads-up ends → **Finalize**: winner is assigned 1st, payouts/bounties/
    points are computed and locked, season standings update.
    Chopping early? Set finish positions manually (✎) first, then finalize.
+5. Open [Cash payouts](docs/05-tournaments.md#cash-payouts). Record
+   bounties already handed out, pay each remaining amount, and check
+   that **Remaining to pay** reaches zero.
 
 ## API
 
-JSON API under `/api/` mirrors the UI; the admin pages use it via `fetch`.
-Mutating calls need the admin cookie when `ADMIN_PIN` is set, and
-browser mutations whose `Origin`/`Referer` host does not match the
-request host are refused with 403 (CSRF guard; non-browser clients
-that send neither header are unaffected). Player `email`/`notes`
-fields are only included for admin callers when a PIN is set.
+Open **Admin → REST API** (`/admin/api/`) for the built-in Swagger UI.
+Download `GET /api/openapi.json` from the same server for the OpenAPI
+3.0.3 contract. The UI, scripts and admin screens use the same endpoints.
+**Try it out** runs against the current database, including writes.
 
-```
-GET    /api/dashboard
-GET    /api/players[?all=1]            POST /api/players
-GET    /api/players/:id                PUT  /api/players/:id
-DELETE /api/players/:id                GET  /api/players/:id/stats
-GET    /api/profiles                   POST /api/profiles
-GET    /api/profiles/:id               PUT  /api/profiles/:id
-DELETE /api/profiles/:id               POST /api/profiles/:id/duplicate
-GET    /api/seasons                    POST /api/seasons
-PUT    /api/seasons/:id                DELETE /api/seasons/:id
-GET    /api/seasons/:id/standings
-GET    /api/seasons/:id/standings.csv  standings spreadsheet download
-GET    /api/tournaments                POST /api/tournaments
-GET    /api/tournaments/:id            DELETE /api/tournaments/:id
-POST   /api/tournaments/:id/duplicate  fresh copy, no entries/results
-GET    /api/tournaments/:id/state
-GET    /api/tournaments/:id/results.csv  results spreadsheet download
-POST   /api/tournaments/:id/clock      {action: start|pause|resume|next_level|
-                                        prev_level|set_level|adjust_seconds|
-                                        hand_for_hand_on|hand_for_hand_off|
-                                        next_hand|finish|cancel, level?, seconds?}
-GET    /api/data/export?scope=all      admin JSON download
-POST   /api/data/import?apply=false    admin JSON preview (true to save;
-                                        changed_as_copy=true imports changed
-                                        tournaments as copies)
-GET    /api/tournaments/:id/desk       admin check-in and waitlist
-POST   /api/tournaments/:id/desk       {action: checkin|wait|remove|draw|appearance|edit_level, ...}
-POST   /api/tournaments/:id/register   {player_id} or {name} (quick-add)
-POST   /api/tournaments/:id/entries    {player_id, kind: rebuy|reentry|surrender|addon}
-POST   /api/tournaments/:id/bust       {player_id, eliminated_by_player_id?}
-POST   /api/tournaments/:id/undo_bust
-POST   /api/tournaments/:id/set_finish {player_id, position}
-POST   /api/tournaments/:id/finalize
-POST   /api/tournaments/:id/chip_counts {counts: [{player_id, chips}]}
-GET    /api/tournaments/:id/deal       ICM / chip-chop / even proposal
-POST   /api/tournaments/:id/deal/apply {method: icm|chip_chop|even}
-POST   /api/structure/generate         {starting_stack, entries, ...} → levels
-GET    /api/branding                   logo status
-GET    /api/branding/logo              logo image (ETag/cache headers)
-POST   /api/branding/logo              upload logo (raw image body, admin)
-DELETE /api/branding/logo              remove logo (admin)
-GET    /api/sounds                     sound library list (admin)
-POST   /api/sounds?name=Air%20horn     upload sound (raw audio body, admin)
-GET    /api/sounds/:id                 sound audio (ETag/range, public for clocks)
-DELETE /api/sounds/:id                 delete + unassign everywhere (admin)
-GET    /api/features                   module switches {tournaments,cash,credit,seasons,casting,mixed}
-GET    /api/cast/devices               admin Cast device discovery (404 unless casting + tournaments)
-POST   /api/cast/start                 {device, tournament_id|tv, sound?, voice?} launch DashCast (admin, optional booleans)
-POST   /api/cast/stop                  {device?} stop DashCast (admin)
-GET    /api/qr.svg?path=/tv            QR code (SVG) for a local path on this host
-GET    /api/tournaments/:id/seats      public seat lookup (entered players, table/seat)
-GET    /api/credit                     admin credit overview + policy (404 unless --credit)
-PUT    /api/credit/settings            admin credit policy
-GET    /api/credit/players/:id         admin account + history
-PUT    /api/credit/players/:id/account admin credit limit
-POST   /api/credit/players/:id/transactions  {kind, amount_cents, note?,
-                                        created_at?, tournament_id?, confirm?}
-POST   /api/credit/players/:id/transactions/:txn/void  offsetting entry
-POST   /api/credit/players/:id/post-interest  post accrued interest
-GET    /api/credit/players/:id/statement.txt  admin statement download
-GET    /api/credit/statements.txt      admin all statements, combined
-POST   /api/credit/players/:id/import-statement  {text, tz_offset_minutes}
-GET    /api/tournaments/:id/credit     admin entered players' balances
-GET    /api/cash/sessions              admin cash sessions (404 unless cash module)
-POST   /api/cash/sessions              {name, stakes_label?, blinds?, buy-in range?, seats?}
-GET    /api/cash/sessions/:id          admin session detail + balancing
-PATCH  /api/cash/sessions/:id          edit session settings
-DELETE /api/cash/sessions/:id          delete an empty session
-POST   /api/cash/sessions/:id/seats    {player_id, seat_no?, waitlist?}
-POST   /api/cash/sessions/:id/seats/:seat/admit
-DELETE /api/cash/sessions/:id/seats/:seat  mark left
-POST   /api/cash/sessions/:id/entries  {player_id, kind, amount_cents, chips?, note?, confirm?}
-PATCH  /api/cash/sessions/:id/entries/:entry  {amount_cents?, chips?, note?, confirm?, expected_amount_cents?}
-POST   /api/cash/sessions/:id/entries/:entry/void
-POST   /api/cash/sessions/:id/close    {counted_chips_cents?, confirm?}
-POST   /api/cash/sessions/:id/reopen
-GET    /api/cash/players/stats         admin per-player cash history summaries
-GET    /api/cash/sessions/:id/entries.csv  admin ledger CSV download
-GET    /api/cash/sessions/:id/summary.csv  admin per-player summary CSV
-GET    /api/cash/sessions/:id/settle   admin settle-up preview
-                                        (?mode=host_bank&host_player_id=&absorb_residual=1)
-POST   /api/cash/sessions/:id/settle/generate  {mode?, host_player_id?, absorb_residual?, confirm?}
-POST   /api/cash/sessions/:id/settle/transfers/:tid/paid  {paid}
-POST   /api/cash/sessions/:id/settle/transfers/:tid/record-credit  {confirm?}
-GET    /api/cash/sessions/:id/settle.txt  admin text recap
-GET    /api/tournaments/:id/settle     admin settle-up preview (finished only)
-POST   /api/tournaments/:id/settle/generate
-POST   /api/tournaments/:id/settle/transfers/:tid/paid  {paid}
-POST   /api/tournaments/:id/settle/transfers/:tid/record-credit  {confirm?}
-GET    /api/tournaments/:id/settle.txt admin text recap
-GET    /api/mixed/tournaments/:id      admin mixed-night overview (linked + linkable sessions)
-POST   /api/mixed/tournaments/:id/cash-sessions  open a cash session linked to the tournament
-POST   /api/mixed/tournaments/:id/link    {cash_session_id} link an existing session
-POST   /api/mixed/tournaments/:id/unlink  {cash_session_id} unlink (session/ledger kept)
-POST   /api/mixed/tournaments/:id/cash-sessions/:sid/seat-busted  seat a busted player in cash
-GET    /api/mixed/cash-sessions/:id/combined  admin combined nets (tournament + all linked sessions)
-GET    /api/mixed/cash-sessions/:id/settle    admin combined settle-up preview
-POST   /api/mixed/cash-sessions/:id/settle/generate  {mode?, host_player_id?, absorb_residual?, confirm?}
-POST   /api/mixed/cash-sessions/:id/settle/transfers/:tid/paid  {paid}
-POST   /api/mixed/cash-sessions/:id/settle/transfers/:tid/record-credit  {confirm?}
-GET    /api/mixed/cash-sessions/:id/settle.txt  admin text recap
-WS     /ws/tournaments/:id             full state JSON on connect + every change
-POST   /admin/login                    {pin}
-POST   /admin/logout                   clear the session cookie
-```
+See the [REST API guide](docs/10-data-and-backups.md#rest-api-and-swagger-ui)
+for a sign-in example, client setup and error handling. For a partial
+migration, start with [starter data](docs/10-data-and-backups.md#import-from-another-system).
+The live WebSocket feed at `/ws/tournaments/<id>` sends full clock state
+on connection and after changes.
 
 Export scopes are `all`, `players`, `profiles`, `seasons` and `tournaments`.
 Append `&id=123` for a single record in a category. Use `scope=season&id=123`

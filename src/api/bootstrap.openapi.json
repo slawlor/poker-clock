@@ -1,0 +1,729 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Poker Clock · Starter data",
+    "version": "1.0.0",
+    "description": "Use the same host as your signed-in admin page. This endpoint does not restore live games or replace existing records."
+  },
+  "paths": {
+    "/api/data/bootstrap": {
+      "post": {
+        "summary": "Preview or apply a partial migration",
+        "description": "Omit unrelated sections. Start with apply=false, review record counts, ID mappings and signed ledger changes, then repeat with apply=true. Preview IDs are provisional. Atomic and insert-only. An identical retry is a no-op. Changed keys and ambiguous existing names are conflicts. Requires an admin session when a PIN is configured.",
+        "parameters": [
+          {
+            "name": "apply",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Batch"
+              },
+              "examples": {
+                "setup": {
+                  "value": {
+                    "version": 1,
+                    "source": "legacy-club",
+                    "players": [
+                      {
+                        "external_id": "p-17",
+                        "name": "Example Player",
+                        "nickname": "Ace"
+                      }
+                    ],
+                    "profiles": [
+                      {
+                        "external_id": "plo-01",
+                        "name": "Friday PLO · legacy",
+                        "game": "PLO",
+                        "buyin_cents": 10000,
+                        "starting_stack": 20000,
+                        "registration_until_level": 2,
+                        "levels": [
+                          {
+                            "small_blind": 100,
+                            "big_blind": 100,
+                            "ante": 0,
+                            "duration_secs": 1200
+                          },
+                          {
+                            "small_blind": 200,
+                            "big_blind": 200,
+                            "ante": 0,
+                            "duration_secs": 1200
+                          },
+                          {
+                            "is_break": true,
+                            "duration_secs": 300
+                          },
+                          {
+                            "small_blind": 400,
+                            "big_blind": 400,
+                            "ante": 0,
+                            "duration_secs": 1200
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "credit": {
+                  "value": {
+                    "version": 1,
+                    "source": "legacy-club",
+                    "credit": [
+                      {
+                        "external_id": "balance-17",
+                        "player_ref": "p-17",
+                        "kind": "opening_balance",
+                        "amount_cents": -2500,
+                        "created_at": 1735689600
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview or applied records",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Report"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation or disabled module"
+          },
+          "401": {
+            "description": "Admin login required"
+          },
+          "403": {
+            "description": "Origin or listener rejected"
+          },
+          "409": {
+            "description": "Conflicting data or occupied ledger"
+          },
+          "413": {
+            "description": "Batch exceeds 16 MiB"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "players": {
+        "type": "object",
+        "properties": {
+          "external_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1
+          },
+          "nickname": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "email": {
+            "type": "string",
+            "maxLength": 320
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 5000
+          },
+          "payment_method": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "payment_handle": {
+            "type": "string",
+            "maxLength": 320
+          },
+          "active": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "external_id",
+          "name"
+        ]
+      },
+      "seasons": {
+        "type": "object",
+        "properties": {
+          "external_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1
+          },
+          "starts_on": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "ends_on": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "best_n_results": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "points_formula": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "external_id",
+          "name"
+        ]
+      },
+      "Level": {
+        "type": "object",
+        "properties": {
+          "small_blind": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "big_blind": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "ante": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "duration_secs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 604800
+          },
+          "is_break": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "duration_secs"
+        ],
+        "description": "Provide big_blind for every play row. For a break set is_break to true. File order determines level numbers."
+      },
+      "Options": {
+        "type": "object",
+        "properties": {
+          "progressive": {
+            "type": "boolean"
+          },
+          "mystery": {
+            "type": "boolean"
+          },
+          "hide_finish": {
+            "type": "boolean"
+          },
+          "voice_announcements": {
+            "type": "boolean"
+          },
+          "panels_enabled": {
+            "type": "boolean"
+          },
+          "seat_qr_enabled": {
+            "type": "boolean"
+          },
+          "brand": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "theme": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "accent": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "background": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "countdown": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "locale": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "time_zone": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "time_format": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "surrender_bounty": {
+            "type": "string",
+            "enum": [
+              "prize_pool",
+              "winner",
+              "removed"
+            ]
+          },
+          "mystery_prizes_cents": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000000000
+            },
+            "maxItems": 10000
+          },
+          "seats_per_table": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000000
+          },
+          "layout": {
+            "type": "string",
+            "enum": [
+              "hero",
+              "broadcast"
+            ]
+          },
+          "voice_rate": {
+            "type": "number"
+          },
+          "panel_interval_secs": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 120
+          },
+          "chips": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000000000
+                },
+                "color": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "remove_after": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000000000
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "value",
+                "color",
+                "remove_after"
+              ]
+            },
+            "maxItems": 100
+          },
+          "sound_modes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": [
+                "off",
+                "tone",
+                "voice",
+                "tone_voice",
+                "custom",
+                "custom_voice"
+              ]
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "profiles": {
+        "type": "object",
+        "properties": {
+          "external_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 5000
+          },
+          "buyin_cents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000000
+          },
+          "bounty_cents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000000
+          },
+          "promo_cents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000000
+          },
+          "house_fee_cents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000000
+          },
+          "rebuy_cost_cents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000000
+          },
+          "reentry_cost_cents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000000
+          },
+          "addon_cost_cents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000000000
+          },
+          "starting_stack": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "rebuy_chips": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "reentry_chips": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "addon_chips": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "rebuy_max": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "reentry_max": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "rebuy_until_level": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "reentry_until_level": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "rebuy_enabled": {
+            "type": "boolean"
+          },
+          "reentry_enabled": {
+            "type": "boolean"
+          },
+          "addon_enabled": {
+            "type": "boolean"
+          },
+          "registration_until_level": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 200
+          },
+          "game": {
+            "type": "string",
+            "maxLength": 50
+          },
+          "levels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Level"
+            },
+            "maxItems": 200
+          },
+          "options": {
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Options"
+              }
+            ]
+          },
+          "points_formula": {
+            "type": "object"
+          },
+          "payout_structure": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "external_id",
+          "name",
+          "levels",
+          "buyin_cents",
+          "starting_stack"
+        ],
+        "description": "Tournament templates. Money is integer cents. Starting stacks and blinds are chips. Omitted optional rules use normal tournament defaults."
+      },
+      "credit": {
+        "type": "object",
+        "properties": {
+          "external_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "player_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Player external_id in this source, from this batch or an earlier batch."
+          },
+          "player_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Existing Poker Clock player ID instead of player_ref."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "opening_balance",
+              "deposit",
+              "withdrawal",
+              "borrow",
+              "repayment",
+              "adjustment",
+              "interest"
+            ]
+          },
+          "amount_cents": {
+            "type": "integer",
+            "minimum": -10000000000,
+            "maximum": 10000000000,
+            "description": "Signed cents. Positive = held for the player, negative = owed to the host. Deposits and repayments positive, borrowing, interest and withdrawals negative."
+          },
+          "created_at": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4102444800,
+            "description": "Unix seconds, not in the future."
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 5000
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "external_id",
+          "amount_cents",
+          "created_at",
+          "kind"
+        ],
+        "oneOf": [
+          {
+            "required": [
+              "player_ref"
+            ]
+          },
+          {
+            "required": [
+              "player_id"
+            ]
+          }
+        ],
+        "description": "Empty credit accounts only. Submit each player’s complete history in one request, oldest first. Use an opening balance or ledger history without double counting."
+      },
+      "Batch": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Stable name for the originating system. Keys are unique within a source and section."
+          },
+          "players": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/players"
+            },
+            "maxItems": 100000
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/profiles"
+            },
+            "maxItems": 1000
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/seasons"
+            },
+            "maxItems": 1000
+          },
+          "credit": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/credit"
+            },
+            "maxItems": 100000
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "version",
+          "source"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "players"
+            ],
+            "properties": {
+              "players": {
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "profiles"
+            ],
+            "properties": {
+              "profiles": {
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "seasons"
+            ],
+            "properties": {
+              "seasons": {
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "credit"
+            ],
+            "properties": {
+              "credit": {
+                "minItems": 1
+              }
+            }
+          }
+        ]
+      },
+      "Report": {
+        "type": "object",
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "records": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "added": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000000000
+                },
+                "matched": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000000000
+                },
+                "ids": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000000000
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "credit_changes_cents": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    }
+  }
+}

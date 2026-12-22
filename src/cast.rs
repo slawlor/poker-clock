@@ -136,6 +136,7 @@ struct CastInner {
     devices: Vec<CastDeviceInfo>,
     devices_at: Option<Instant>,
     current: Option<CurrentCast>,
+    connection: Option<CastConnection>,
     origin: Option<ServerOrigin>,
 }
 
@@ -162,8 +163,18 @@ impl CastState {
         lock(&self.inner).current.clone()
     }
 
-    pub fn set_current(&self, current: Option<CurrentCast>) {
-        lock(&self.inner).current = current;
+    pub fn started(&self, current: CurrentCast, connection: CastConnection) {
+        let mut inner = lock(&self.inner);
+        inner.current = Some(current);
+        inner.connection = Some(connection);
+    }
+
+    pub fn stopped(&self, device_id: Option<&str>) {
+        let mut inner = lock(&self.inner);
+        if inner.current.as_ref().map(|c| c.device_id.as_str()) == device_id {
+            inner.connection = None;
+            inner.current = None;
+        }
     }
 
     /// Cached devices when fresh enough, else `None` (browse).
@@ -425,12 +436,22 @@ fn connect_message() -> Value {
     })
 }
 
+/// Dropping the active target interrupts the heartbeat worker immediately.
+/// Closing this socket never sends STOP to another receiver application.
+pub struct CastConnection(TcpStream);
+
+impl Drop for CastConnection {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 /// Launch DashCast on `device` and point it at `url`. A DashCast
 /// session already running is stopped first (close + relaunch):
 /// re-sending LOAD to a live receiver is the known flaky path —
 /// it can keep showing the previous page — while a fresh launch
 /// reliably loads. Blocking; call from `spawn_blocking`.
-pub fn start_cast(device: &CastDeviceInfo, url: &str) -> Result<()> {
+pub fn start_cast(device: &CastDeviceInfo, url: &str) -> Result<CastConnection> {
     let mut session = CastSession::connect(device.host, device.port)
         .with_context(|| format!("connecting to {} ({})", device.name, device.host))?;
     session
@@ -480,13 +501,21 @@ pub fn start_cast(device: &CastDeviceInfo, url: &str) -> Result<()> {
     session
         .send(DASHCAST_NAMESPACE, &transport_id, &load_url_message(url))
         .context("sending the clock URL to DashCast")?;
-    // Give the receiver a beat to act on LOAD before the socket
-    // closes; dropping the connection immediately can race it.
-    std::thread::sleep(Duration::from_millis(300));
-    Ok(())
+    // Remain a connected sender for receivers that idle after the last
+    // sender disconnects. This socket is independent of the clock WebSocket.
+    let connection = CastConnection(session.stream.sock.try_clone()?);
+    std::thread::Builder::new()
+        .name("cast-heartbeat".into())
+        .spawn(move || {
+            if let Err(err) = session.keep_alive(&transport_id) {
+                tracing::debug!("Cast sender disconnected: {err:#}");
+            }
+            let _ = session.stream.sock.shutdown(std::net::Shutdown::Both);
+        })?;
+    Ok(connection)
 }
 
-/// Stop DashCast on the device at `host:port`. A device that is
+/// Stop DashCast on/// Stop DashCast on the device at `host:port`. A device that is
 /// unreachable or not running DashCast is already in the desired
 /// state, so those are successes with a note, not errors.
 pub fn stop_cast(host: IpAddr, port: u16) -> Result<String> {
@@ -801,6 +830,43 @@ impl CastSession {
         decode_message(&body)
     }
 
+    fn keep_alive(&mut self, transport: &str) -> Result<()> {
+        let mut next_ping = Instant::now();
+        let mut last_reply = Instant::now();
+        loop {
+            if last_reply.elapsed() >= Duration::from_secs(30) {
+                return Err(anyhow!("Cast heartbeat timed out"));
+            }
+            if Instant::now() >= next_ping {
+                self.send(NS_HEARTBEAT, RECEIVER_ID, &json!({"type":"PING"}))?;
+                next_ping = Instant::now() + Duration::from_secs(5);
+            }
+            let message = match self.receive() {
+                Ok(message) => message,
+                Err(err) if is_timeout(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            let Ok(payload) = serde_json::from_str::<Value>(&message.payload) else {
+                continue;
+            };
+            match (message.namespace.as_str(), payload["type"].as_str()) {
+                (NS_HEARTBEAT, Some("PING")) => {
+                    last_reply = Instant::now();
+                    self.send(NS_HEARTBEAT, RECEIVER_ID, &json!({"type":"PONG"}))?;
+                }
+                (NS_HEARTBEAT, Some("PONG")) => last_reply = Instant::now(),
+                (NS_CONNECTION, Some("CLOSE")) => return Ok(()),
+                (NS_RECEIVER, Some("RECEIVER_STATUS"))
+                    if find_dashcast(&payload).and_then(|app| app["transportId"].as_str())
+                        != Some(transport) =>
+                {
+                    return Ok(())
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Read messages until `deadline`, answering heartbeat PINGs,
     /// and return the first receiver-namespace payload `accept`
     /// approves. LAUNCH_ERROR is surfaced immediately.
@@ -946,16 +1012,43 @@ mod tests {
                     tcp.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
                     tcp.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
                     let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
-                    let _ = tls.complete_io(&mut tcp);
+                    if !matches {
+                        let _ = tls.complete_io(&mut tcp);
+                        return;
+                    }
+                    let mut stream = rustls::StreamOwned::new(tls, tcp);
+                    // Verify the sender initiates heartbeats, responds in kind
+                    // and exits when the receiver closes the channel.
+                    for (expected, ns, reply) in [
+                        ("PING", NS_HEARTBEAT, "PING"),
+                        ("PONG", NS_CONNECTION, "CLOSE"),
+                    ] {
+                        let mut header = [0; 4];
+                        stream.read_exact(&mut header).unwrap();
+                        let mut body = vec![0; u32::from_be_bytes(header) as usize];
+                        stream.read_exact(&mut body).unwrap();
+                        let message = decode_message(&body).unwrap();
+                        assert_eq!(message.namespace, NS_HEARTBEAT);
+                        assert_eq!(message.payload, json!({"type":expected}).to_string());
+                        stream
+                            .write_all(&encode_message(&CastMessage {
+                                source: RECEIVER_ID.into(),
+                                destination: SENDER_ID.into(),
+                                namespace: ns.into(),
+                                payload: json!({"type":reply}).to_string(),
+                            }))
+                            .unwrap();
+                        stream.flush().unwrap();
+                    }
                 });
                 let result = CastSession::connect(addr.ip(), addr.port());
-                server.join().unwrap();
                 if matches {
-                    result.unwrap();
+                    result.unwrap().keep_alive("test").unwrap();
                 } else {
                     let err = result.err().expect("mismatched key accepted");
                     assert!(format!("{err:#}").contains("BadSignature"), "{err:#}");
                 }
+                server.join().unwrap();
             }
         }
     }

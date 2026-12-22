@@ -6416,3 +6416,224 @@ fn cash_payment_corrections_survive_stale_import_and_regeneration() {
     );
     check(&s, true);
 }
+
+#[test]
+fn gross_cash_payouts_track_partial_bounties_and_exclude_net_payments() {
+    let s = Server::start_credit(None);
+    let players = s.add_players(&["A", "B", "C"]);
+    let id = s.start_tournament("NLHE $100 Bounty", &players, None);
+    let path = format!("/api/tournaments/{id}/payouts");
+    assert_eq!(s.json("GET", &path, None).0, 409);
+    s.bust(id, 3, 1);
+    s.bust(id, 2, 1);
+    s.post(&format!("/api/tournaments/{id}/finalize"), json!({}));
+    let initial = s.get(&path);
+    let winner = &initial["players"][0];
+    let due = cents(&winner["prize_cents"]) + cents(&winner["bounty_cents"]);
+    assert_eq!(winner["due_cents"], due);
+    let stale = s.get(ARCHIVE);
+    let mark = |paid, amount, revision| json!({"player_id":1,"prize_paid":paid,"bounty_paid_cents":amount,"revision":revision});
+    let change = |data| s.json("PUT", &path, Some(data));
+    let (status, new) = change(mark(false, 2500, 0));
+    assert_eq!(status, 200, "{new}");
+    assert_eq!(new["players"][0]["due_cents"], due - 2500);
+    assert_eq!(change(mark(false, 0, 0)).0, 409);
+    assert_eq!(change(mark(false, 999999, 1)).0, 409);
+    let fresh = s.get(ARCHIVE);
+    s.post(APPLY, stale.clone());
+    assert_eq!(s.get(&path), new);
+    let d = Server::start_credit(None);
+    d.post(APPLY, stale);
+    d.post(APPLY, fresh);
+    assert_eq!(d.get(&path), new);
+    let generate = format!("/api/tournaments/{id}/settle/generate");
+    assert_eq!(s.json("POST", &generate, Some(json!({}))).0, 409);
+    let (_, paid) = change(mark(true, cents(&winner["bounty_cents"]), 1));
+    assert_eq!(paid["players"][0]["due_cents"], 0);
+    assert_eq!(s.get("/api/credit/players/1")["transactions"], json!([]));
+    assert_eq!(change(mark(false, 0, 2)).0, 200);
+    let transfer = s.post(&generate, json!({}))["transfers"][0]["id"].clone();
+    s.post(
+        &format!("/api/tournaments/{id}/settle/transfers/{transfer}/paid"),
+        json!({"paid":true}),
+    );
+    assert_eq!(s.get(&path)["net_started"], true);
+    assert_eq!(change(mark(true, 0, 3)).0, 409);
+}
+
+const STARTER: &str = "/api/data/bootstrap";
+const LOAD: &str = "/api/data/bootstrap?apply=true";
+const SPEC: &str = "/api/data/bootstrap/openapi.json";
+
+#[test]
+fn starter_openapi_examples_support_independent_loads_and_safe_retries() {
+    let s = Server::start_credit(None);
+    let spec = s.get(SPEC);
+    assert_eq!(spec["openapi"], "3.0.3");
+    let examples =
+        &spec["paths"][STARTER]["post"]["requestBody"]["content"]["application/json"]["examples"];
+    let mut setup = examples["setup"]["value"].clone();
+    setup["seasons"] = json!([{"external_id":"s1","name":"Imported season","best_n_results":4}]);
+    let preview = s.post(STARTER, setup.clone());
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["records"]["profiles"]["added"], 1);
+    assert_eq!(s.get("/api/players")["players"], json!([]));
+    let mut template = json!({"version":1,"source":"legacy-club"});
+    template["profiles"] = setup["profiles"].take();
+    setup.as_object_mut().unwrap().remove("profiles");
+    let profile = s.post(LOAD, template.clone())["records"]["profiles"]["ids"]["plo-01"].clone();
+    let result = s.get(&format!("/api/profiles/{profile}"));
+    assert_eq!(result["profile"]["levels"][2]["is_break"], true, "{result}");
+    assert_eq!(result["profile"]["levels"][0]["duration_secs"], 1200);
+    assert_eq!(s.post(LOAD, template)["records"]["profiles"]["matched"], 1);
+    assert_eq!(
+        s.post(LOAD, setup.clone())["records"]["seasons"]["added"],
+        1
+    );
+    let history = examples["credit"]["value"].clone();
+    assert_eq!(
+        s.post(STARTER, history.clone())["credit_changes_cents"]["1"],
+        -2500
+    );
+    assert_eq!(s.get("/api/credit/players/1")["balance_cents"], 0);
+    assert_eq!(
+        s.post(LOAD, history.clone())["records"]["credit"]["added"],
+        1
+    );
+    assert_eq!(s.post(LOAD, history)["records"]["credit"]["matched"], 1);
+    assert_eq!(s.get("/api/credit/players/1")["balance_cents"], -2500);
+    setup["players"][0]["name"] = json!("Different");
+    assert_eq!(s.json("POST", LOAD, Some(setup)).0, 409);
+}
+
+#[test]
+fn starter_rolls_back_invalid_or_conflicting_history() {
+    let s = Server::start_credit(None);
+    let data = json!({"source":"old","version":1,
+        "players":[{"external_id":"abc","name":"Ann"}],
+        "credit":[{"external_id":"t1","player_ref":"abc","kind":"borrow","created_at":1700000000,"amount_cents":-10000},
+                  {"external_id":"t2","player_ref":"abc","kind":"repayment","created_at":1700000001,"amount_cents":6000}]});
+    for (key, value) in [
+        ("player_ref", json!("unknown")),
+        ("amount_cents", json!(-6000)),
+        ("external_id", json!("t1")),
+        ("created_at", json!(500)),
+        ("typo", json!("unknown")),
+    ] {
+        let mut invalid = data.clone();
+        invalid["credit"][1][key] = value;
+        let (code, msg) = s.json("POST", LOAD, Some(invalid));
+        assert_eq!(code, 400, "{msg}");
+        assert!(msg["error"].as_str().unwrap().contains("credit[1]"));
+        assert_eq!(s.get("/api/players")["players"], json!([]));
+    }
+    s.post(LOAD, data.clone());
+    assert_eq!(s.get("/api/credit/players/1")["balance_cents"], -4000);
+    let mut opening = json!({"source":"old","version":1,"credit":[{"external_id":"t3","player_id":1,"amount_cents":2000,"kind":"opening_balance","created_at":1700000002}]});
+    assert_eq!(s.json("POST", LOAD, Some(opening.clone())).0, 409);
+    let ben = s.add_players(&["Ben"])[0];
+    opening["credit"][0]["player_id"] = json!(ben);
+    s.post(LOAD, opening);
+    assert_eq!(
+        s.get(&format!("/api/credit/players/{ben}"))["balance_cents"],
+        2000
+    );
+    let no_credit = Server::start(None);
+    assert_eq!(no_credit.json("POST", LOAD, Some(data)).0, 400);
+    assert_eq!(no_credit.get("/api/players")["players"], json!([]));
+}
+
+#[test]
+fn starter_ui_is_local_and_admin_only() {
+    let locked = Server::start(Some("1234"));
+    assert_eq!(
+        locked.raw("GET", "/admin/bootstrap/", None, "text/html").0,
+        303
+    );
+    assert_eq!(locked.raw("GET", SPEC, None, "application/json").0, 401);
+    assert_eq!(
+        locked.raw("POST", LOAD, Some(b"{}"), "application/json").0,
+        401
+    );
+    let s = Server::start(None);
+    for path in [
+        "/admin/bootstrap/",
+        "/admin/bootstrap/swagger-ui-bundle.js",
+        "/admin/bootstrap/swagger-initializer.js",
+    ] {
+        let (status, _, content) = s.raw("GET", path, None, "*/*");
+        assert_eq!(status, 200);
+        if path.ends_with("initializer.js") {
+            let js = String::from_utf8(content).unwrap();
+            assert!(js.contains(SPEC) && !js.contains("petstore"));
+        }
+    }
+}
+
+#[test]
+fn swagger_uses_admin_session_and_live_rest_examples() {
+    let mut s = Server::start_credit(Some("4242"));
+    let path = "/api/openapi.json";
+    assert_eq!(s.raw("GET", path, None, "application/json").0, 401);
+    for page in ["/admin/api/", "/admin/api/swagger-ui-bundle.js"] {
+        assert_eq!(s.raw("GET", page, None, "text/html").0, 303);
+    }
+    let (status, headers, _) = s.raw(
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    s.cookie = Some(headers["set-cookie"].split(';').next().unwrap().to_owned());
+    let (status, _, js) = s.raw("GET", "/admin/api/swagger-initializer.js", None, "*/*");
+    assert_eq!(status, 200);
+    let js = String::from_utf8(js).unwrap();
+    assert!(js.contains(path) && !js.contains("petstore"));
+    let doc = s.get(path);
+    assert_eq!(
+        doc["components"]["securitySchemes"]["admin"]["name"],
+        "admin_session"
+    );
+    assert_eq!(doc["security"], json!([{"admin":[]}]));
+    assert_eq!(
+        doc["paths"][STARTER]["post"]["requestBody"],
+        s.get(SPEC)["paths"][STARTER]["post"]["requestBody"]
+    );
+    let example = |path: &str| {
+        let schema =
+            &doc["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"];
+        let pointer = schema["$ref"].as_str().unwrap().strip_prefix('#').unwrap();
+        doc.pointer(pointer).unwrap()["example"].clone()
+    };
+    for path in [
+        "/api/players",
+        "/api/seasons",
+        "/api/structure/plan",
+        "/api/structure/generate",
+        "/api/cash/sessions",
+    ] {
+        s.post(path, example(path));
+    }
+    let profile = s.post("/api/profiles", example("/api/profiles"));
+    let mut event = example("/api/tournaments");
+    event["profile_id"] = profile["profile"]["id"].clone();
+    let id = s.post("/api/tournaments", event)["tournament"]["id"]
+        .as_i64()
+        .unwrap();
+    for action in ["register", "desk"] {
+        let state = s.post(
+            &format!("/api/tournaments/{id}/{action}"),
+            example(&format!("/api/tournaments/{{id}}/{action}")),
+        );
+        assert_eq!(state["players_remaining"], 1);
+    }
+    assert_eq!(s.state(id)["options"]["hide_finish"], true);
+    let account = s.post(
+        "/api/credit/players/1/transactions",
+        example("/api/credit/players/{id}/transactions"),
+    );
+    assert_eq!(account["balance_cents"], -2500);
+    s.post("/admin/logout", json!({}));
+    assert_eq!(s.raw("GET", path, None, "application/json").0, 401);
+}

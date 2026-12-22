@@ -156,7 +156,7 @@ pub async fn start(
         .map_err(|err| bad(format!("{err:#}")))?;
     let target = device.clone();
     let cast_url = url.clone();
-    tokio::task::spawn_blocking(move || cast::start_cast(&target, &cast_url))
+    let connection = tokio::task::spawn_blocking(move || cast::start_cast(&target, &cast_url))
         .await
         .map_err(|err| internal(anyhow::anyhow!("cast task failed: {err}")))?
         .map_err(|err| {
@@ -180,7 +180,7 @@ pub async fn start(
         url: url.clone(),
         started_at: db::now_secs(),
     };
-    state.cast.set_current(Some(current.clone()));
+    state.cast.started(current.clone(), connection);
     Ok(Json(json!({
         "ok": true,
         "device": device_view(&device),
@@ -234,13 +234,7 @@ pub async fn stop(
                 format!("Could not stop casting: {err:#}"),
             )
         })?;
-    if state
-        .cast
-        .current()
-        .is_some_and(|current| Some(&current.device_id) == device_id.as_ref())
-    {
-        state.cast.set_current(None);
-    }
+    state.cast.stopped(device_id.as_deref());
     Ok(Json(json!({
         "ok": true,
         "note": note,

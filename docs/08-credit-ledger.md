@@ -318,6 +318,12 @@ established format, and statement import expects it.)
 
 ## Import an existing statement
 
+Moving from a spreadsheet or a different app? Use
+[credit migration](10-data-and-backups.md#credit-migration) to load a
+signed opening balance or transaction history into an empty account.
+A positive balance is money held for a player, a negative balance is
+money the player owes. Leave out buy-ins already paid in cash.
+
 If you kept statements in this same text format before using the
 ledger — your own earlier statements, for example — you can seed a
 player's account from one:

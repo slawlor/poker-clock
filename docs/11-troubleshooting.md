@@ -395,26 +395,38 @@ is server-authoritative and persisted, so a tournament in progress
 resumes correctly after a server restart — reloading a screen never
 loses time.
 
+### The clock runs off the TV screen
+
+Cast again after updating so the receiver loads the new layout. In a
+browser, reset zoom to 100% and enter full screen. For HDMI input,
+check the TV's picture size and try **Just Scan** or the equivalent
+setting that disables overscan.
+
+If only the [seat QR code](06-running-the-clock.md#seat-lookup-qr-code)
+is clipped, toggle **Seat-lookup QR** in the control room. You can
+leave it off and still share the seat link from the dashboard.
+
+### The TV goes to sleep
+
+Keep the server running and the clock visible. After a restart, cast
+again to reconnect the receiver. Check the TV's sleep timer, automatic
+power-off and energy saving settings. For a browser display, try
+trusted HTTPS to allow a [screen wake lock](09-mobile-and-pwa.md#keeping-screens-awake).
+
 ### Sounds or voice announcements are silent
 
-Sound and voice start off unless requested for that screen. When casting,
-select **Sound on TV** and **Voice on TV** before starting the cast.
-Browser autoplay rules may still require a click. A *Voice only* event is
-silent on a screen with Sound on but Voice off, and a custom clip
-needs Sound on.
+1. Select **Sound on TV** and cast again. Listen for a short startup
+   chime. **Voice on TV** is separate. **Voice unavailable** means the
+   TV cannot speak announcements. It can still play tones.
+2. If there is no chime, check the volume and mute controls. Select
+   **Enable sound** with the remote if prompted. In a regular browser
+   tap **Sound** on that screen. If the receiver shows **Audio unavailable**
+   or cannot accept input, try the TV browser or a second screen.
+3. If the chime plays, check **Event sounds** for the specific event.
+   Choose a mode with a tone or custom clip. *Voice only* stays silent
+   on a receiver without speech support, and *Off* is silent everywhere.
 
-**Fix:**
-
-1. On the silent screen, tap **Sound** and/or **Voice** to turn them
-   on, after the page has loaded.
-2. Check the device volume and that the browser tab is not muted.
-3. Check the tournament's **Event sounds** modes — an event set to
-   *Off* stays silent everywhere. A custom clip that fails to decode
-   falls back to the tone, so total silence points at the gates, not
-   the clip.
-
-See [Running the clock](06-running-the-clock.md) for event sound
-settings.
+See [Casting to a Chromecast or Google TV](06-running-the-clock.md#casting-to-a-chromecast-or-google-tv).
 
 ## Update banner
 
@@ -440,6 +452,18 @@ single unauthenticated HTTPS GET with no identifiers or usage data.
 
 ## Import is rejected
 
+### Starter data from another system
+
+Check the [starter format](10-data-and-backups.md#import-from-another-system)
+and keep the same source and external IDs on retries. A message such
+as `players[0]` points to the first player. For a 400, check field types
+and enabled modules. For a 409, check for an existing name, a changed
+record under the same key or a credit account that already has entries.
+Review the local record before changing the file. A 413 means the batch
+exceeds 16 MiB. Split by player, keeping each player's ledger together.
+
+### Poker Clock archives
+
 Imports are previewed first (**Preview import**) and saved atomically
 (**Import records**); a rejected import changes nothing. Common
 reasons:
@@ -451,9 +475,9 @@ reasons:
   of editing the JSON.
 - **Tournament conflict.** A tournament with the same name, scheduled
   date and creation timestamp but changed contents is reported as a
-  conflict; the existing tournament is never overwritten. Choose to
-  import it as a separate copy if that is what you want. An identical
-  tournament is skipped as already imported.
+  conflict. Import a separate copy only if you want a second event.
+  Matching tournaments can receive newer cash payout marks without
+  creating a copy. Check the [import preview](10-data-and-backups.md#json-import).
 - **File too large.** Imports are limited to 64 MiB per request. Split
   the export (for example per season) or trim custom sounds, which
   travel in all-data exports.

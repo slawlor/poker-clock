@@ -2,12 +2,15 @@
 //! Mutating/admin routes are gated by the auth middleware in main
 //! (see auth.rs); handlers here assume the caller is authorized.
 
+pub mod bootstrap;
 pub mod branding;
 pub mod cash;
 pub mod cast;
 pub mod credit;
 mod desk;
 pub mod mixed;
+pub mod openapi;
+pub mod payouts;
 pub mod settle;
 pub mod sounds;
 pub mod transfer;
@@ -348,24 +351,20 @@ fn validate_player_fields(
     )
 }
 
-pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
-    let (name, nickname, email, notes, payment_method, payment_handle, active) =
-        player_fields(&body);
-    validate_player_fields(
-        &name,
-        &nickname,
-        &email,
-        &notes,
-        &payment_method,
-        &payment_handle,
-    )?;
-    let conn = state.lock_db();
+fn insert_player(conn: &Connection, body: &Value) -> Result<i64, ApiError> {
+    let (name, nickname, email, notes, method, handle, active) = player_fields(body);
+    validate_player_fields(&name, &nickname, &email, &notes, &method, &handle)?;
     conn.execute(
-        "INSERT INTO players (name, nickname, email, notes, payment_method, payment_handle, active, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![name, nickname, email, notes, payment_method, payment_handle, active as i64, db::now_secs()],
-    )
-    .map_err(|e| internal(e.into()))?;
-    let id = conn.last_insert_rowid();
+        "INSERT INTO players (name,nickname,email,notes,payment_method,payment_handle,active,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![name,nickname,email,notes,method,handle,active,db::now_secs()],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub async fn create_player(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
+    let conn = state.lock_db();
+    let id = insert_player(&conn, &body)?;
     let player = db::get_player(&conn, id).map_err(internal)?;
     drop(conn);
     state.broadcast_watched();

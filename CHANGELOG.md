@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Import starter data from another system with a versioned JSON format,
+  preview, stable source IDs, local Swagger UI and an OpenAPI definition.
+  Players, profiles, seasons and credit history can be loaded separately.
+- Cash payouts are the default at tournament close. Track already-paid
+  bounties separately and opt into net transfers only for deferred payments.
+- Wide clock displays place seat lookup beside the timer. Casting keeps
+  the sender connected and tries TV media playback independently of speech.
+
 - Cash imports preserve table identity across renames, recognize waitlist
   admissions and historical chairs, and reject unresolved buy-ins.
   A remote close requires matching seats and ledger activity.

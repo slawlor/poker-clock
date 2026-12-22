@@ -46,9 +46,9 @@ shows:
 The clock is server-authoritative: the server owns the level end
 times, and each screen renders the countdown from them. Screens
 stay in sync over WebSocket and reconnect automatically (see
-[Multiple screens](#multiple-screens)). Where the browser supports
-it, the display holds a screen wake lock so a tablet or TV stick
-does not go to sleep mid-level. Putting the clock on phones and
+[Multiple screens](#multiple-screens)). Where supported, the visible
+clock requests a screen wake lock. A TV's own power settings can still
+put it to sleep. Putting the clock on phones and
 tablets as an installed app is covered in
 [Mobile and PWA](09-mobile-and-pwa.md).
 
@@ -269,6 +269,9 @@ make the TV load the new page.
 Select **Sound on TV** for tones and custom clips and **Voice on TV**
 for speech before pressing **Cast to TV**. The choices apply only to
 that display, including when you choose a tournament through the TV picker.
+With sound selected, the clock plays a short chime on load. It tries the
+TV media player first and falls back to Web Audio. **Voice unavailable**
+means the TV cannot speak announcements. Tones are independent.
 Cast again to change the options. If the receiver blocks autoplay, use
 the remote to select **Enable sound** or **Enable voice**. Some receivers
 lack speech synthesis or remote input. In that case open the clock in
@@ -305,6 +308,10 @@ Things to know:
   carries a cache-buster. If the TV still shows an old page,
   stop casting, wait a few seconds, and cast again; power-cycling
   the Chromecast clears a stuck receiver.
+- **TV sleep.** The server keeps the current Cast connection alive with
+  heartbeats. On supported secure connections the clock also requests a
+  screen wake lock. LAN HTTP typically lacks wake locks. Check the TV's
+  sleep timer and automatic power-off settings if the TV still sleeps.
 - **State is best-effort.** The server remembers what it last
   cast in memory only. Restarting the server forgets it (the TV
   keeps showing the clock); casting again or stopping from
@@ -334,6 +341,11 @@ PIN, nothing to install, and the page refreshes itself as tables
 balance after busts and re-entries. Only entered players are
 listed; check-ins who have not bought in yet do not appear, and
 busted players show as out with their finish position.
+
+On screens wider than 900 CSS pixels the QR code sits below the side
+panel, leaving the countdown its own space. Narrow screens show the
+code below the clock. See [TV sizing](11-troubleshooting.md#the-clock-runs-off-the-tv-screen)
+if the picture is clipped.
 
 The code is on by default. Switch it off per profile/tournament
 with **Seat-lookup QR code** under **Tables, chip colours and

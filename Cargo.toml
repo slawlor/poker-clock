@@ -63,6 +63,7 @@ ureq = { version = "3", default-features = false, features = [
 # getopts or serde. Raw HTML in the markdown is escaped by our
 # event transform, never passed through.
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+utoipa-swagger-ui = { version = "10.0.2", default-features = false, features = ["axum", "vendored"] }
 
 [dev-dependencies]
 yasna = "0.6"

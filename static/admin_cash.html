@@ -128,8 +128,10 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
       <div id="mixed-body" class="muted">Loading…</div>
     </div>
 
-    <h2>Settle up</h2>
-    <div id="cash-settle"></div>
+    <details>
+      <summary>Optional · Settle deferred payments</summary>
+      <div id="cash-settle"></div>
+    </details>
     <h2>Ledger</h2>
     <div id="entries" class="muted" style="overflow:auto">—</div>
 
@@ -431,11 +433,11 @@ function renderBalancing(b) {
   // still on the table are not allocated to per-player
   // cash-outs, so settle-up carries them as the residual.
   if (b.settle_ready) {
-    text += ` <b class="pos">Settle-ready</b> — everyone has cashed out individually.`;
+    text += ` <b class="pos">Cashed out</b> — everyone has cashed out individually.`;
   } else if (b.seated_count > 0 || b.expected_chips_cents !== 0) {
-    text += ` <b class="neg">Not settle-ready</b> — ` +
+    text += ` <b class="neg">Cash-outs pending</b> — ` +
       `${b.seated_count} still seated, ${money(b.expected_chips_cents)} on the table ` +
-      `not allocated to per-player cash-outs (settle-up residual ${money(b.residual_cents)}). ` +
+      `not allocated to per-player cash-outs. ` +
       `Record each player's cash-out before closing, or confirm the residual at close.`;
   }
   el("balancing-text").innerHTML = text;
@@ -647,9 +649,7 @@ async function renderMixed(d) {
   if (!d.tournament_id) {
     delete settlePanels.mixed;
     body.innerHTML = `
-      <p>Not linked to a tournament. Link one to settle the night
-        on combined tournament + cash nets, or open a linked
-        session from the tournament's control room.</p>
+      <p>Link a tournament to seat busted players here. Tournament prizes remain separate.</p>
       <div class="row">
         <select id="mixed-link-tournament" style="flex:2;min-width:180px"></select>
         <button onclick="linkTournament()">Link tournament</button>
@@ -676,12 +676,12 @@ async function renderMixed(d) {
           <button class="small" onclick="unlinkTournament(${combined.tournament_id})">Unlink</button>
         </span>
       </div>
-      ${combined.warnings.length
+      <details><summary>Optional · Deferred payments across both games</summary>\n      ${combined.warnings.length
         ? `<p class="muted">${combined.warnings.map(w => esc(w)).join("<br>")}</p>` : ""}
       <div style="overflow:auto">${combinedNetsHTML(combined.players)}</div>
       ${combined.tournament_final
         ? `<h3>Combined settle up</h3><div id="mixed-settle"></div>`
-        : `<p class="muted">Combined settle-up unlocks when the tournament is finalized; the nets above are provisional until then.</p>`}`;
+        : `<p class="muted">Combined settle-up unlocks when the tournament is finalized; the nets above are provisional until then.</p>`}</details>`;
     if (combined.tournament_final) {
       initSettlePanel("mixed", `/api/mixed/cash-sessions/${d.id}`);
     } else {

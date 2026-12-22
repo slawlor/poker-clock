@@ -75,6 +75,23 @@
       </details>
     </section>
   </div>
+  <section class="card" id="bootstrap">
+    <h2>Import from another system</h2>
+    <p>Bring in just the players, tournament templates, seasons or credit history you need.
+      Use stable source IDs so you can safely retry the same file.</p>
+    <div class="row">
+      <a class="btn" href="/admin/bootstrap/">Explore in Swagger UI</a>
+      <a href="/api/data/bootstrap/openapi.json" download="poker-clock-bootstrap.openapi.json">OpenAPI definition</a>
+      <button id="starter-sample">Download example JSON</button>
+    </div>
+    <p class="muted">Credit history requires an empty account. Positive balances are held for players. Negative balances are owed to the host.</p>
+    <label for="starter-file">Starter JSON · up to 16 MiB</label>
+    <input type="file" id="starter-file" accept=".json,application/json">
+    <button id="starter-preview" disabled>Preview starter data</button>
+    <div id="starter-report" aria-live="polite"></div>
+    <p id="starter-error" class="error" role="alert"></p>
+    <button class="primary" id="starter-apply" hidden>Import starter data</button>
+  </section>
 </main>
 <script src="/static/app.js"></script>
 <script>
@@ -149,6 +166,47 @@ el("download").onclick = async () => {
 };
 
 
+let starter = null;
+const starterPath = "/api/data/bootstrap";
+el("starter-sample").onclick = async () => {
+  try {
+    const spec = await api(starterPath + "/openapi.json");
+    const examples = spec.paths[starterPath].post.requestBody.content["application/json"].examples;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(examples.setup.value,null,2)], {type:"application/json"}));
+    link.download = "poker-clock-starter.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href),10000);
+  } catch(e) { showError(el("starter-error"),e); }
+};
+el("starter-file").onchange = () => {
+  starter = null;
+  el("starter-apply").hidden = true;
+  el("starter-preview").disabled = !el("starter-file").files.length;
+  el("starter-report").textContent = el("starter-error").textContent = "";
+};
+async function loadStarter(apply) {
+  const file = el("starter-file");
+  if (apply && !starter) return;
+  file.disabled = el("starter-preview").disabled = true;
+  el("starter-apply").hidden = true;
+  el("starter-report").textContent = el("starter-error").textContent = "";
+  try {
+    if (file.files[0].size > 16*1024*1024) throw new Error("Starter files are limited to 16 MiB.");
+    if (!apply) starter = await file.files[0].text();
+    const d = await api(starterPath + "?apply=" + apply, {method:"POST",body:starter});
+    const records = Object.entries(d.records);
+    el("starter-report").innerHTML = `<h3>${apply ? "Imported" : "Preview"} · ${esc(d.source)}</h3>` +
+      records.map(([name,r]) => `<p>${esc(name)} · ${r.added} new · ${r.matched} already imported</p>`).join("") +
+      Object.entries(d.credit_changes_cents).map(([pid,n]) =>
+        `<p>Player #${esc(pid)} · ${money(Math.abs(n))} ${n < 0 ? "owed to host" : "held for player"}</p>`).join("");
+    el("starter-apply").hidden = apply || !records.some(([,r]) => r.added);
+  } catch(e) { showError(el("starter-error"),e); }
+  finally { file.disabled = el("starter-preview").disabled = false; }
+}
+el("starter-preview").onclick = () => loadStarter(false);
+el("starter-apply").onclick = () => loadStarter(true);
+
 let pending = null;
 function resetPreview() {
   pending = null;
@@ -165,7 +223,7 @@ el("file").onchange = resetPreview;
 function showReport(report, {apply, copy, replace}) {
   const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds",credit_transactions:"Credit transactions",cash_sessions:"Cash sessions",cash_seats:"Cash seats",cash_entries:"Cash entries",settlements:"Settle-up transfers"};
   const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
-  const importable = added || report.branding || report.credit_links;
+  const importable = added || report.branding || report.credit_links || report.payout_updates;
   el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>
     <table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th><th class="num">Skipped</th></tr>
     ${Object.entries(categories).map(([key,title])=>`<tr><td>${title}</td><td class="num">${report[key].added}</td><td class="num">${report[key].matched}</td><td class="num">${report[key].skipped || 0}</td></tr>`).join("")}</table>

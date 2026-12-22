@@ -157,6 +157,10 @@ neither — cash figures are admin-only.
 
 ## Player CSV import and export
 
+For a migration that includes payment details, seasons or old player IDs,
+use [starter JSON](10-data-and-backups.md#import-from-another-system).
+Keep the old IDs to link later credit imports to the right players.
+
 The roster moves in and out as CSV from **Admin → Import & export**
 (the Data page), which also offers a blank CSV to start from. The
 format is UTF-8 with a header row:

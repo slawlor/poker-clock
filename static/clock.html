@@ -230,6 +230,28 @@
   .fade { animation: fade 0.45s ease; }
   @keyframes fade { from { opacity: 0; transform: translateY(6px); } }
 
+  /* On TVs the QR shares the rail with the scrolling panel. Reserve the
+     bottom strip even when the optional banner is absent. */
+  @media (min-width: 901px) {
+    .wrap { height: 100vh; grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto auto minmax(0, 1fr) auto; }
+    .bottom, .ticker { grid-row: 4; }
+    .mid { grid-row: 3; grid-template-columns: minmax(0, 1fr) clamp(270px, 26vw, 380px);
+      grid-template-rows: minmax(0, 1fr) auto; row-gap: 0; }
+    .main { grid-row: 1 / 3; min-width: 0; min-height: 0; }
+    .side, #seat-qr { grid-column: 2; min-width: 0; }
+    #seat-qr { gap: .7rem; padding: .6rem; }
+    #seat-qr span { font-size: clamp(.85rem, 1.5vh, 1.1rem); }
+    #seat-qr b { font-size: clamp(1rem, 2vh, 1.4rem); }
+    .blinds-row { font-size: min(5.6vw, 8.6vh, 4.6rem); }
+  }
+  @media (min-width: 901px) and (max-height: 800px) {
+    html { font-size: min(16px, 2.15vh); }
+    .blinds-row { margin-top: 1vh; }
+    #milestones, #chip-info { margin-top: .5vh; }
+    .banner { font-size: 3.2vh; }
+  }
+
   /* ---------- bottom strip (hero) ---------- */
   .bottom { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1rem; align-self: start; }
   @media (max-width: 900px) { .bottom { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); } }
@@ -265,7 +287,7 @@
   @media (max-height: 800px) {
     .stat { padding: 0.45rem; }
     .next { margin-top: 0.5rem; }
-    .countdown { font-size: min(20vw, 24vh); }
+    .countdown { font-size: min(20vw, 22vh); }
   }
   @media (prefers-reduced-motion: reduce) {
     .ticker-track, .live-dot i, .fade { animation: none !important; }
@@ -334,11 +356,6 @@
       <div class="statusline" id="statusline"></div>
       <div id="milestones"></div>
       <div id="chip-info"></div>
-      <div id="seat-qr" style="display:none">
-        <img id="seat-qr-img" alt="QR code linking to seat lookup">
-        <div><b>Find your seat</b>
-          <span>Scan, type your name, get your table and seat.</span></div>
-      </div>
     </div>
     <aside class="side" id="side">
       <div class="panel-dots" id="panel-dots" style="display:none"></div>
@@ -367,6 +384,11 @@
         <div id="info-rows"></div>
       </section>
     </aside>
+      <div id="seat-qr" style="display:none">
+        <img id="seat-qr-img" alt="QR code linking to seat lookup">
+        <div><b>Find your seat</b>
+          <span>Scan, type your name, get your table and seat.</span></div>
+      </div>
   </div>
 
   <div class="bottom">
@@ -679,22 +701,73 @@ function updatePanels(t) {
 // The lock is released by the OS whenever the page is hidden, so
 // re-acquire on return. On by default — there is no per-tournament
 // setting for it, since a sleeping clock is never what the host wants.
-let wakeLock = null;
+let wakeLock = null, wakePending = false, wakeRetry;
 async function keepAwake() {
-  if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+  if (!navigator.wakeLock || document.visibilityState !== "visible" || wakePending || wakeLock) return;
+  wakePending = true;
   try {
     wakeLock = await navigator.wakeLock.request("screen");
-  } catch (_) { /* denied or unsupported: carry on */ }
+    wakeLock.addEventListener("release", () => {
+      wakeLock = null;
+      retryWakeLock();
+    }, {once:true});
+  } catch (_) { retryWakeLock(); }
+  finally { wakePending = false; }
 }
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") keepAwake();
-});
+function retryWakeLock() {
+  if (document.visibilityState !== "visible") return;
+  clearTimeout(wakeRetry);
+  wakeRetry = setTimeout(keepAwake, 30000);
+}
+document.addEventListener("visibilitychange", keepAwake);
+addEventListener("pageshow", keepAwake);
 keepAwake();
 
 // Per-display audio. A receiver may require a gesture before playback.
 let audio, sound = false, previousSeconds;
+let mediaTone = null;
+// Some TV receivers support HTML media playback but leave the Web Audio
+// context suspended. Use one reusable player with short mono PCM clips.
+const toneClips = new Map();
+function toneClip(hz, length) {
+  const key = hz + "/" + length;
+  if (toneClips.has(key)) return toneClips.get(key);
+  const rate = 16000, samples = Math.round(rate * length);
+  const bytes = new Uint8Array(44 + samples), view = new DataView(bytes.buffer);
+  function tag(offset, text) {
+    for (let i = 0; i < text.length; i++) bytes[offset+i] = text.charCodeAt(i);
+  }
+  tag(0, "RIFF"); tag(8, "WAVEfmt "); tag(36, "data");
+  view.setUint32(4, samples + 36, true);
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  view.setUint32(40, samples, true);
+  for (let i = 0; i < samples; i++) {
+    bytes[44+i] = Math.round(128 + 36 * Math.exp(-5*i/samples) * Math.sin(2*Math.PI*hz*i/rate));
+  }
+  const url = URL.createObjectURL(new Blob([bytes], {type:"audio/wav"}));
+  toneClips.set(key, url);
+  return url;
+}
 function tone(hz, length) {
-  if (!sound || !audio) return;
+  if (!sound) return;
+  if (mediaTone) {
+    const player = mediaTone;
+    player.src = toneClip(hz, length);
+    player.play().catch(e => {
+      if (mediaTone !== player || e.name === "AbortError") return;
+      sound = false;
+      mediaTone = null;
+      soundButtons().forEach(b => b.textContent = "Enable sound");
+    });
+    return;
+  }
+  if (!audio) return;
   const oscillator = audio.createOscillator(), gain = audio.createGain();
   oscillator.frequency.value = hz;
   oscillator.connect(gain).connect(audio.destination);
@@ -785,7 +858,10 @@ function voiceButtons() {
 }
 function toggleSound() {
   if (!sound) return enableSound(true);
+  ++soundAttempt;
   sound = false;
+  mediaTone?.pause();
+  mediaTone = null;
   soundButtons().forEach(b => b.textContent = "Sound off");
   for (const player of playingCustom.values()) player.pause();
   playingCustom.clear();
@@ -793,21 +869,39 @@ function toggleSound() {
 let soundAttempt = 0;
 async function enableSound(preview) {
   const attempt = ++soundAttempt;
-  try {
-    audio ??= new AudioContext();
-    // resume() can stay pending indefinitely until a user gesture.
-    soundButtons().forEach(b => b.textContent = "Enable sound");
-    await audio.resume();
-    if (attempt !== soundAttempt || audio.state !== "running") return;
-    sound = true;
-    soundButtons().forEach(b => b.textContent = "Sound on");
-    preloadCustomSounds();
-    if (preview) fireEvent("level_change", { toneSpec: [660, .3], speech: "" });
-  } catch (e) {
-    if (attempt === soundAttempt) soundButtons().forEach(b => {
-      b.textContent = e.name === "NotAllowedError" ? "Enable sound" : "Audio unavailable";
-    });
+  soundButtons().forEach(b => b.textContent = "Enable sound");
+  // A short confirmation chime also checks that a receiver actually
+  // accepts media playback. Fall back to Web Audio on unsupported TVs.
+  if (!preview && typeof Audio === "function") {
+    const player = new Audio();
+    try {
+      player.src = toneClip(660, .3);
+      await player.play();
+      if (attempt !== soundAttempt) { player.pause(); return; }
+      mediaTone = player;
+    } catch (_) {
+      if (attempt !== soundAttempt) return;
+    }
   }
+  if (!mediaTone) {
+    try {
+      const Context = window.AudioContext || window.webkitAudioContext;
+      audio ??= new Context();
+      // resume() can stay pending indefinitely until a user gesture.
+      await audio.resume();
+      if (attempt !== soundAttempt || audio.state !== "running") return;
+    } catch (e) {
+      if (attempt === soundAttempt) soundButtons().forEach(b => {
+        b.textContent = e.name === "NotAllowedError" ? "Enable sound" : "Audio unavailable";
+      });
+      return;
+    }
+  }
+  sound = true;
+  soundButtons().forEach(b => b.textContent = "Sound on");
+  preloadCustomSounds();
+  if (preview) fireEvent("level_change", { toneSpec: [660, .3], speech: "" });
+  else if (!mediaTone) tone(660, .3);
 }
 // Speech synthesis is independent of tones and custom clips.
 let voice = false, voiceError = false, eventPrev = null;
@@ -1051,7 +1145,6 @@ addEventListener("keydown", (ev) => {
     else document.documentElement.requestFullscreen?.();
   }
 });
-navigator.wakeLock?.request("screen").catch(() => {});
 
 let ws = null;
 let reconnectMs = 1000;
