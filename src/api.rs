@@ -1352,6 +1352,14 @@ pub(crate) fn csv_money(cents: i64) -> String {
 }
 
 pub(crate) fn csv_response(filename: String, body: String) -> Response {
+    // UTF-8 BOM, like the client-side player CSV: without it
+    // Excel on Windows guesses a legacy codepage and mangles
+    // accented player names/notes.
+    let body = if body.starts_with('\u{feff}') {
+        body
+    } else {
+        format!("\u{feff}{body}")
+    };
     (
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),

@@ -11,16 +11,25 @@
 //! not effectively enabled (seasons need tournaments).
 //!
 //! Durations are derived, never stored: session elapsed is
-//! opened -> closed/now, per-player seated time sums the seat
-//! stints that actually held a seat (waitlist time excluded),
-//! and the hourly rate is net per seated hour (display-only,
-//! absent at zero seated time). See src/cash.rs.
+//! opened -> closed/now minus the accumulated closed gap
+//! (reopening a session closed overnight does not accrue the
+//! gap; closing marks seated/waitlisted players left at the
+//! close time, so their stints stop there too), per-player
+//! seated time sums the seat stints that actually held a seat
+//! (waitlist time excluded), and the hourly rate is net per
+//! seated hour (display-only, absent under 15 minutes seated).
+//! See src/cash.rs.
 //!
-//! A session is seats + a ledger. Entries are editable and
-//! voidable but never hard-deleted, so the history always explains
-//! the totals; per-player in/out/net, money on the table and the
-//! balancing discrepancy are derived from the entries on every
-//! read (src/cash.rs), never stored.
+//! A session is seats + a ledger. Entries are editable (the
+//! first-recorded amount and last edit time are kept as an
+//! audit trail) and voidable but never hard-deleted, so the
+//! history always explains the totals; per-player in/out/net,
+//! money on the table and the balancing discrepancy are
+//! derived from the entries on every read (src/cash.rs), never
+//! stored. Closing with players still seated or chips counted
+//! on the table needs explicit confirmation: those stacks are
+//! not allocated to per-player cash-outs, so the session is
+//! not settle-ready and settle-up carries the residual.
 
 use super::*;
 use crate::cash::{self, EntryAmounts, Totals};
@@ -42,6 +51,7 @@ pub struct CashSessionRow {
     pub closed_at: Option<i64>,
     pub counted_chips_cents: Option<i64>,
     pub close_discrepancy_cents: Option<i64>,
+    pub closed_gap_secs: i64,
     pub notes: String,
 }
 
@@ -68,16 +78,18 @@ pub struct CashEntryRow {
     pub note: String,
     pub voided_at: Option<i64>,
     pub created_at: i64,
+    pub edited_at: Option<i64>,
+    pub original_amount_cents: Option<i64>,
 }
 
 const SESSION_COLS: &str = "id, name, stakes_label, small_blind_cents, \
     big_blind_cents, min_buyin_cents, max_buyin_cents, seats, status, \
     tournament_id, opened_at, closed_at, counted_chips_cents, \
-    close_discrepancy_cents, notes, season_id";
+    close_discrepancy_cents, notes, season_id, closed_gap_secs";
 const SEAT_COLS: &str =
     "id, session_id, player_id, seat_no, waitlist_pos, status, joined_at, left_at";
 const ENTRY_COLS: &str = "id, session_id, player_id, kind, amount_cents, \
-    chips, note, voided_at, created_at";
+    chips, note, voided_at, created_at, edited_at, original_amount_cents";
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashSessionRow> {
     Ok(CashSessionRow {
@@ -97,6 +109,7 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashSessionRow> {
         close_discrepancy_cents: r.get(13)?,
         notes: r.get(14)?,
         season_id: r.get(15)?,
+        closed_gap_secs: r.get(16)?,
     })
 }
 
@@ -124,6 +137,8 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashEntryRow> {
         note: r.get(6)?,
         voided_at: r.get(7)?,
         created_at: r.get(8)?,
+        edited_at: r.get(9)?,
+        original_amount_cents: r.get(10)?,
     })
 }
 
@@ -205,8 +220,8 @@ pub fn insert_session_row(
         "INSERT INTO cash_sessions(name, stakes_label, small_blind_cents, \
          big_blind_cents, min_buyin_cents, max_buyin_cents, seats, status, \
          tournament_id, opened_at, closed_at, counted_chips_cents, \
-         close_discrepancy_cents, notes, season_id) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+         close_discrepancy_cents, notes, season_id, closed_gap_secs) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
         params![
             row.name,
             row.stakes_label,
@@ -223,6 +238,7 @@ pub fn insert_session_row(
             row.close_discrepancy_cents,
             row.notes,
             season_id,
+            row.closed_gap_secs,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -258,7 +274,8 @@ pub fn insert_entry_row(
 ) -> Result<i64, ApiError> {
     conn.execute(
         "INSERT INTO cash_entries(session_id, player_id, kind, amount_cents, \
-         chips, note, voided_at, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+         chips, note, voided_at, created_at, edited_at, original_amount_cents) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![
             session_id,
             player_id,
@@ -268,6 +285,8 @@ pub fn insert_entry_row(
             row.note,
             row.voided_at,
             row.created_at,
+            row.edited_at,
+            row.original_amount_cents,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -310,13 +329,15 @@ pub(crate) fn session_view(session: &CashSessionRow) -> Value {
         "season_id": session.season_id,
         "opened_at": session.opened_at,
         "closed_at": session.closed_at,
-        // Wall-clock length at read time; the page ticks it live
-        // from opened_at while the session is open.
+        // Active length at read time (closed gaps excluded);
+        // the page ticks it live from opened_at while open.
         "elapsed_secs": cash::elapsed_secs(
             session.opened_at,
             session.closed_at,
             db::now_secs(),
+            session.closed_gap_secs,
         ),
+        "closed_gap_secs": session.closed_gap_secs,
         "counted_chips_cents": session.counted_chips_cents,
         "close_discrepancy_cents": session.close_discrepancy_cents,
         "notes": session.notes,
@@ -399,13 +420,20 @@ pub(crate) fn detail_view(
     // Per-player roll-up over everyone who sat, waited, left or has
     // ledger entries. The latest seat row decides the status shown.
     let mut rollup: HashMap<i64, Totals> = HashMap::new();
+    // Counting entries only; voided rows are tallied apart so a
+    // summary count never silently includes them.
     let mut entry_counts: HashMap<i64, usize> = HashMap::new();
+    let mut voided_counts: HashMap<i64, usize> = HashMap::new();
     for entry in &entries {
         rollup
             .entry(entry.player_id)
             .or_default()
             .add(entry_amounts(entry));
-        *entry_counts.entry(entry.player_id).or_default() += 1;
+        if entry.voided_at.is_some() {
+            *voided_counts.entry(entry.player_id).or_default() += 1;
+        } else {
+            *entry_counts.entry(entry.player_id).or_default() += 1;
+        }
     }
     let mut latest_seat: HashMap<i64, &CashSeatRow> = HashMap::new();
     for seat in &seats {
@@ -455,16 +483,33 @@ pub(crate) fn detail_view(
                 "adjustment_cents": t.adjustment_cents,
                 "net_cents": t.net_cents(),
                 "entry_count": entry_counts.get(id).copied().unwrap_or(0),
+                "voided_entry_count": voided_counts.get(id).copied().unwrap_or(0),
                 "seated_secs": seated_secs,
                 "hourly_cents": cash::hourly_cents(t.net_cents(), seated_secs),
             })
         })
         .collect();
 
-    let counted = counted_override.or(session.counted_chips_cents);
-    let discrepancy = counted
-        .map(|c| cash::discrepancy_cents(&totals, c))
-        .or(session.close_discrepancy_cents);
+    let counted = counted_override.or(if session.status == "closed" {
+        session.counted_chips_cents
+    } else {
+        None
+    });
+    let discrepancy =
+        counted
+            .map(|c| cash::discrepancy_cents(&totals, c))
+            .or(if session.status == "closed" {
+                session.close_discrepancy_cents
+            } else {
+                None
+            });
+    // Settle-ready means every stack is allocated to a
+    // per-player cash-out: nobody still seated and no money
+    // left on the table. Otherwise the unallocated stacks are
+    // part of the settle-up residual (sum of nets), however
+    // well the aggregate chip count balances.
+    let residual_cents = totals.net_cents();
+    let settle_ready = seated.is_empty() && totals.money_on_table_cents() == 0;
     let mut view = session_view(session);
     view["seats_list"] = json!(seated.iter().map(|s| seat_view(s)).collect::<Vec<_>>());
     view["waitlist"] = json!(waitlist.iter().map(|s| seat_view(s)).collect::<Vec<_>>());
@@ -480,6 +525,8 @@ pub(crate) fn detail_view(
             "note": e.note,
             "voided_at": e.voided_at,
             "created_at": e.created_at,
+            "edited_at": e.edited_at,
+            "original_amount_cents": e.original_amount_cents,
         }))
         .collect::<Vec<_>>());
     view["players"] = json!(player_views);
@@ -489,6 +536,10 @@ pub(crate) fn detail_view(
         "expected_chips_cents": totals.money_on_table_cents(),
         "discrepancy_cents": discrepancy,
         "balanced": discrepancy.map(|d| d == 0),
+        "seated_count": seated.len(),
+        "waitlist_count": waitlist.len(),
+        "residual_cents": residual_cents,
+        "settle_ready": settle_ready,
     });
     Ok(view)
 }
@@ -573,6 +624,17 @@ pub(crate) fn session_fields(
     {
         return Err(bad("Minimum buy-in cannot exceed the maximum buy-in"));
     }
+    // Small blind above the big blind is a typo, not a game.
+    // Only checked when the caller is setting blinds, so a
+    // name-only patch of a legacy/imported row with inverted
+    // blinds is not trapped by data it is not touching.
+    if (body.get("small_blind_cents").is_some() || body.get("big_blind_cents").is_some())
+        && row.small_blind_cents > 0
+        && row.big_blind_cents > 0
+        && row.small_blind_cents > row.big_blind_cents
+    {
+        return Err(bad("Small blind cannot exceed the big blind"));
+    }
     row.seats = body_i64(body, "seats", base.seats)?;
     if !(2..=limits::MAX_CASH_SEATS).contains(&row.seats) {
         return Err(bad(format!(
@@ -651,6 +713,7 @@ pub(crate) fn create_session_row(
         closed_at: None,
         counted_chips_cents: None,
         close_discrepancy_cents: None,
+        closed_gap_secs: 0,
         notes: String::new(),
     };
     // A blank name means "use the default" when there is one
@@ -851,6 +914,23 @@ pub(crate) fn ensure_player(conn: &Connection, player_id: i64) -> Result<db::Pla
         .ok_or_else(|| not_found("Player not found"))
 }
 
+/// Like `ensure_player`, but a deactivated player cannot take a
+/// seat or put new money in. Settling up for someone deactivated
+/// mid-session (cash-out, adjustment, edit, void) stays allowed
+/// through the plain check, so nobody is trapped in the ledger.
+pub(crate) fn ensure_active_player(
+    conn: &Connection,
+    player_id: i64,
+) -> Result<db::Player, ApiError> {
+    let player = ensure_player(conn, player_id)?;
+    if !player.active {
+        return Err(bad(
+            "That player is inactive; reactivate them before seating them or recording money in",
+        ));
+    }
+    Ok(player)
+}
+
 /// Seat a player, or waitlist them when the table is full (or when
 /// `waitlist: true` forces it). An explicit `seat_no` must be free.
 pub async fn add_seat(
@@ -864,7 +944,7 @@ pub async fn add_seat(
     let player_id = body["player_id"]
         .as_i64()
         .ok_or_else(|| bad("Choose a player"))?;
-    ensure_player(&conn, player_id)?;
+    ensure_active_player(&conn, player_id)?;
     let seats = load_seats(&conn, id)?;
     if seats
         .iter()
@@ -873,6 +953,12 @@ pub async fn add_seat(
         return Err(conflict("That player is already seated or on the waitlist"));
     }
     let force_waitlist = body["waitlist"].as_bool() == Some(true);
+    // An explicit seat and a forced waitlist spot contradict
+    // each other; refuse instead of silently ignoring one (the
+    // cash page can send both when the seat box is left filled).
+    if force_waitlist && matches!(body.get("seat_no"), Some(v) if !v.is_null()) {
+        return Err(bad("Choose either a seat number or the waitlist, not both"));
+    }
     let (status, seat_no, waitlist_pos) = match body.get("seat_no") {
         Some(v) if !v.is_null() => {
             let seat_no = v.as_i64().ok_or_else(|| bad("Invalid seat"))?;
@@ -1010,11 +1096,77 @@ fn body_chips(body: &Value, default: Option<i64>) -> Result<Option<i64>, ApiErro
     }
 }
 
-/// Record a buy-in / top-up / cash-out / adjustment. Buy-ins
-/// outside the session's stated min/max ask for confirmation
+/// Confirmation warnings for recording (or editing to) an entry
+/// amount. The buy-in range is not a per-entry formality that a
+/// top-up, a repeated buy-in or an edit can walk around:
+///
+/// - a buy-in below the minimum or above the maximum warns
+///   (the original rule);
+/// - a top-up above the maximum warns (top-ups below the
+///   minimum are normal — topping a short stack up to the cap
+///   — and do not);
+/// - money in that first takes the player's cumulative in past
+///   the maximum warns, so repeated at-cap buy-ins ask once at
+///   the crossing instead of never (later rebuys past an
+///   already-confirmed crossing do not nag every time; a
+///   single entry above the cap still always asks);
+/// - a cash-out above everything on the table warns: no stack
+///   can be worth more than all the chips in play
+///   (`money_on_table_excluding_this` is the table total before
+///   this cash-out counts).
+///
+/// `cumulative_in_before` is the player's counting in-total
+/// excluding this entry's (new) amount. Adjustments never warn:
+/// they are explicit net corrections, not chip movements.
+pub(crate) fn entry_warnings(
+    session: &CashSessionRow,
+    kind: &str,
+    amount: i64,
+    cumulative_in_before: i64,
+    money_on_table_excluding_this: i64,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let label = match kind {
+        "buyin" => "Buy-in",
+        "topup" => "Top-up",
+        _ => "",
+    };
+    if kind == "buyin" && session.min_buyin_cents > 0 && amount < session.min_buyin_cents {
+        warnings.push(format!(
+            "Buy-in of {} cents is below the session minimum of {} cents.",
+            amount, session.min_buyin_cents
+        ));
+    }
+    if matches!(kind, "buyin" | "topup") && session.max_buyin_cents > 0 {
+        if amount > session.max_buyin_cents {
+            warnings.push(format!(
+                "{label} of {amount} cents is above the session maximum of {} cents.",
+                session.max_buyin_cents
+            ));
+        } else if cumulative_in_before <= session.max_buyin_cents
+            && cumulative_in_before.saturating_add(amount) > session.max_buyin_cents
+        {
+            warnings.push(format!(
+                "This takes the player's total in to {} cents, above the session maximum buy-in of {} cents.",
+                cumulative_in_before.saturating_add(amount),
+                session.max_buyin_cents
+            ));
+        }
+    }
+    if kind == "cashout" && amount > money_on_table_excluding_this {
+        warnings.push(format!(
+            "Cash-out of {amount} cents is more than the {} cents on the table (bought in minus already cashed out) — no stack can be worth more than all the chips in play. Check for a missing buy-in or a typo.",
+            money_on_table_excluding_this
+        ));
+    }
+    warnings
+}
+
+/// Record a buy-in / top-up / cash-out / adjustment. Amounts
+/// that bend the session's rules ask for confirmation
 /// (409 + `requires_confirmation`, retry with `confirm: true`)
 /// rather than refusing outright — home games bend their own
-/// rules, but not by accident.
+/// rules, but not by accident. See `entry_warnings`.
 pub async fn create_entry(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -1026,12 +1178,18 @@ pub async fn create_entry(
     let player_id = body["player_id"]
         .as_i64()
         .ok_or_else(|| bad("Choose a player"))?;
-    ensure_player(&conn, player_id)?;
     let kind = body["kind"]
         .as_str()
         .filter(|k| cash::KINDS.contains(k))
         .ok_or_else(|| bad("Kind must be buyin, topup, cashout or adjustment"))?
         .to_string();
+    // New money in needs an active player; cashing out or
+    // adjusting someone deactivated mid-session stays allowed.
+    if matches!(kind.as_str(), "buyin" | "topup") {
+        ensure_active_player(&conn, player_id)?;
+    } else {
+        ensure_player(&conn, player_id)?;
+    }
     let amount = body["amount_cents"]
         .as_i64()
         .ok_or_else(|| bad("Enter an amount"))?;
@@ -1040,41 +1198,43 @@ pub async fn create_entry(
     let note = body_str(&body, "note", "")?;
     check_len(&note, limits::MAX_NOTES_CHARS, "Note")?;
 
-    // The player must belong to the session: buy-ins/top-ups need a
-    // seat, a cash-out can be recorded after leaving, adjustments
-    // can correct anyone who took part.
+    // The player must belong to the session: buy-ins/top-ups need
+    // a seat, a cash-out can be recorded after leaving,
+    // adjustments can correct anyone who took part. Taking part
+    // means holding a seat at some point or already having a
+    // counting entry — merely waitlisting and leaving is not
+    // playing, so it earns neither a cash-out nor an adjustment.
     let seats = load_seats(&conn, id)?;
     let mine: Vec<&CashSeatRow> = seats.iter().filter(|s| s.player_id == player_id).collect();
     let seated = mine.iter().any(|s| s.status == "seated");
-    let took_part = mine.iter().any(|s| s.status != "waitlist");
+    let entries = load_entries(&conn, id)?;
+    let took_part = mine.iter().any(|s| is_seated_stint(s))
+        || entries
+            .iter()
+            .any(|e| e.player_id == player_id && e.voided_at.is_none());
     match kind.as_str() {
         "buyin" | "topup" if !seated => {
             return Err(bad("Seat the player before recording a buy-in or top-up"));
         }
-        "cashout" if !took_part => {
+        "cashout" | "adjustment" if !took_part => {
             return Err(bad("That player has not played in this session"));
-        }
-        "adjustment" if mine.is_empty() => {
-            return Err(bad("That player is not part of this session"));
         }
         _ => {}
     }
 
-    let mut warnings = Vec::new();
-    if kind == "buyin" {
-        if session.min_buyin_cents > 0 && amount < session.min_buyin_cents {
-            warnings.push(format!(
-                "Buy-in of {} cents is below the session minimum of {} cents.",
-                amount, session.min_buyin_cents
-            ));
-        }
-        if session.max_buyin_cents > 0 && amount > session.max_buyin_cents {
-            warnings.push(format!(
-                "Buy-in of {} cents is above the session maximum of {} cents.",
-                amount, session.max_buyin_cents
-            ));
-        }
-    }
+    let player_totals = cash::totals(
+        entries
+            .iter()
+            .filter(|e| e.player_id == player_id)
+            .map(entry_amounts),
+    );
+    let warnings = entry_warnings(
+        &session,
+        &kind,
+        amount,
+        player_totals.in_cents,
+        session_totals(&entries).money_on_table_cents(),
+    );
     if !warnings.is_empty() && body["confirm"].as_bool() != Some(true) {
         return Ok(warning_response(warnings));
     }
@@ -1091,6 +1251,8 @@ pub async fn create_entry(
             note,
             voided_at: None,
             created_at: db::now_secs(),
+            edited_at: None,
+            original_amount_cents: None,
         },
         id,
         player_id,
@@ -1114,12 +1276,20 @@ fn ensure_entry(
 }
 
 /// Edit an entry's amount, chip count or note. Totals recompute
-/// from the ledger on the next read, so an edit is the whole fix.
+/// from the ledger on the next read, so an edit is the whole
+/// fix — but it is not a side door around the range/cash-out
+/// warnings (an amount change re-checks them, with the same
+/// confirm flow), and it leaves an audit trail: the
+/// first-recorded amount is kept in `original_amount_cents`
+/// and `edited_at` stamps the last change. A caller that sends
+/// `expected_amount_cents` (the amount it saw when it opened
+/// the edit) gets a 409 instead of silently overwriting a
+/// concurrent editor's change.
 pub async fn update_entry(
     State(state): State<AppState>,
     Path((id, entry_id)): Path<(i64, i64)>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> Result<Response, ApiError> {
     let conn = state.lock_db();
     let session = ensure_session(&conn, id)?;
     ensure_open(&session)?;
@@ -1129,16 +1299,77 @@ pub async fn update_entry(
             "A voided entry cannot be edited; record a new entry instead",
         ));
     }
+    if let Some(expected) = body.get("expected_amount_cents") {
+        let expected = expected
+            .as_i64()
+            .ok_or_else(|| bad("expected_amount_cents must be a whole number"))?;
+        if expected != entry.amount_cents {
+            return Err(conflict(
+                "This entry was changed since you opened it; reload before editing",
+            ));
+        }
+    }
     let amount = body_i64(&body, "amount_cents", entry.amount_cents)?;
     check_entry_amount(&entry.kind, amount)?;
     let chips = body_chips(&body, entry.chips)?;
     let note = body_str(&body, "note", &entry.note)?;
     check_len(&note, limits::MAX_NOTES_CHARS, "Note")?;
+
+    if amount != entry.amount_cents {
+        let entries = load_entries(&conn, id)?;
+        let player_in = cash::totals(
+            entries
+                .iter()
+                .filter(|e| e.player_id == entry.player_id)
+                .map(entry_amounts),
+        )
+        .in_cents;
+        let cumulative_in_before = if matches!(entry.kind.as_str(), "buyin" | "topup") {
+            player_in.saturating_sub(entry.amount_cents)
+        } else {
+            player_in
+        };
+        let money_on_table_excluding_this = session_totals(&entries)
+            .money_on_table_cents()
+            .saturating_add(if entry.kind == "cashout" {
+                entry.amount_cents
+            } else {
+                0
+            });
+        let warnings = entry_warnings(
+            &session,
+            &entry.kind,
+            amount,
+            cumulative_in_before,
+            money_on_table_excluding_this,
+        );
+        if !warnings.is_empty() && body["confirm"].as_bool() != Some(true) {
+            return Ok(warning_response(warnings));
+        }
+    }
+
+    let changed = amount != entry.amount_cents || chips != entry.chips || note != entry.note;
+    let (edited_at, original_amount_cents) = if changed {
+        (
+            Some(db::now_secs()),
+            Some(entry.original_amount_cents.unwrap_or(entry.amount_cents)),
+        )
+    } else {
+        (entry.edited_at, entry.original_amount_cents)
+    };
     conn.execute(
-        "UPDATE cash_entries SET amount_cents=?1, chips=?2, note=?3 WHERE id=?4",
-        params![amount, chips, note, entry_id],
+        "UPDATE cash_entries SET amount_cents=?1, chips=?2, note=?3, \
+         edited_at=?4, original_amount_cents=?5 WHERE id=?6",
+        params![
+            amount,
+            chips,
+            note,
+            edited_at,
+            original_amount_cents,
+            entry_id
+        ],
     )?;
-    Ok(Json(detail_view(&conn, &session, None)?))
+    Ok(Json(detail_view(&conn, &session, None)?).into_response())
 }
 
 /// Void an entry: it stops counting everywhere, but the row stays
@@ -1171,18 +1402,31 @@ pub async fn void_entry(
     Ok(Json(detail_view(&conn, &session, None)?))
 }
 
-/// Close the session. The host may pass the counted value of the
-/// chips still on the table; the balancing discrepancy is
-/// `(out + counted) − in` (a missing count counts as zero chips
-/// left). A nonzero discrepancy needs `confirm: true` — the first
-/// attempt returns 409 with the numbers, like the credit ledger's
-/// warnings — and the count + discrepancy are stored for audit.
+/// Close the session. The host may pass the counted value of
+/// the chips still on the table; the balancing discrepancy is
+/// `(out + counted) - in` (a missing count counts as zero
+/// chips left). Confirmation (`confirm: true`, first attempt
+/// 409 with the numbers) is needed when:
+///
+/// - the discrepancy is nonzero, or
+/// - players are still seated, or a positive chip count is
+///   entered: those stacks were never allocated to per-player
+///   cash-outs, so even a perfectly balancing count leaves
+///   settle-up holding the residual (sum of nets) for nobody
+///   in particular — the session is not settle-ready until
+///   everyone has cashed out individually.
+///
+/// Closing marks seated and waitlisted players left at the
+/// close time (seat numbers kept as history), so a closed
+/// session never lists anyone as still seated and seated time
+/// stops at the close. The count + discrepancy are stored for
+/// audit until a reopen clears them.
 pub async fn close_session(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    let conn = state.lock_db();
+    let mut conn = state.lock_db();
     let session = ensure_session(&conn, id)?;
     if session.status != "open" {
         return Err(conflict("This cash session is already closed"));
@@ -1197,8 +1441,16 @@ pub async fn close_session(
     };
     let totals = session_totals(&load_entries(&conn, id)?);
     let discrepancy = cash::discrepancy_cents(&totals, counted.unwrap_or(0));
-    if discrepancy != 0 && body["confirm"].as_bool() != Some(true) {
-        let warning = if counted.is_some() {
+    let seats = load_seats(&conn, id)?;
+    let seated: Vec<&CashSeatRow> = seats.iter().filter(|s| s.status == "seated").collect();
+    let waitlisted = seats.iter().filter(|s| s.status == "waitlist").count();
+    // Sum of per-player nets: what settle-up cannot match to
+    // another player while stacks stay unallocated.
+    let residual_cents = totals.net_cents();
+
+    let mut warnings = Vec::new();
+    if discrepancy != 0 {
+        warnings.push(if counted.is_some() {
             format!(
                 "The chip count does not balance: {} cents {} (bought in {}, \
                  cashed out {}, counted {}).",
@@ -1217,41 +1469,135 @@ pub async fn close_session(
                 totals.in_cents,
                 totals.out_cents
             )
+        });
+    }
+    if !seated.is_empty() || counted.is_some_and(|c| c > 0) {
+        let names: Vec<String> = {
+            let players: HashMap<i64, String> = db::list_players(&conn, true)
+                .map_err(internal)?
+                .into_iter()
+                .map(|p| (p.id, p.name))
+                .collect();
+            seated
+                .iter()
+                .map(|s| {
+                    players
+                        .get(&s.player_id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Player {}", s.player_id))
+                })
+                .collect()
         };
+        let who = if names.is_empty() {
+            "Nobody is seated, but".to_string()
+        } else {
+            format!(
+                "{} still seated ({}), and",
+                if names.len() == 1 {
+                    "1 player is".to_string()
+                } else {
+                    format!("{} players are", names.len())
+                },
+                names.join(", ")
+            )
+        };
+        let unallocated = counted.unwrap_or_else(|| totals.money_on_table_cents().max(0));
+        let marks_left = if waitlisted > 0 {
+            "seated and waitlisted"
+        } else {
+            "seated"
+        };
+        if unallocated == 0 && residual_cents == 0 {
+            // Everyone has cashed out; only the seat state is
+            // at stake, so say exactly that.
+            warnings.push(format!(
+                "{who} no money is left on the table. Confirming closes the \
+                 session and marks {marks_left} players left at the close time."
+            ));
+        } else {
+            warnings.push(format!(
+                "{who} {unallocated} cents of counted chips / money on the \
+                 table has not been allocated to per-player cash-outs. \
+                 Closing now leaves settle-up with a {residual_cents} cent \
+                 residual that nobody in particular owes or is owed (the \
+                 host would have to absorb it); record each player's \
+                 cash-out first for a settle-ready close. Confirming marks \
+                 {marks_left} players left at the close time."
+            ));
+        }
+    }
+    if !warnings.is_empty() && body["confirm"].as_bool() != Some(true) {
         return Ok((
             StatusCode::CONFLICT,
             Json(json!({
-                "error": "The session does not balance",
-                "warnings": [warning],
+                "error": warnings.join(" "),
+                "warnings": warnings,
                 "requires_confirmation": true,
                 "discrepancy_cents": discrepancy,
                 "money_on_table_cents": totals.money_on_table_cents(),
+                "counted_chips_cents": counted,
+                "seated_count": seated.len(),
+                "waitlist_count": waitlisted,
+                "residual_cents": residual_cents,
+                "settle_ready": false,
             })),
         )
             .into_response());
     }
-    conn.execute(
+    let closed_at = db::now_secs();
+    let tx = conn.transaction()?;
+    tx.execute(
         "UPDATE cash_sessions SET status='closed', closed_at=?1, \
          counted_chips_cents=?2, close_discrepancy_cents=?3 WHERE id=?4",
-        params![db::now_secs(), counted, discrepancy, id],
+        params![closed_at, counted, discrepancy, id],
     )?;
+    // Nobody stays "seated" (or waitlisted) in a closed
+    // session: stints end at the close, seat numbers stay as
+    // history, and a later reopen does not resume them.
+    tx.execute(
+        "UPDATE cash_seats SET status='left', waitlist_pos=NULL, left_at=?1 \
+         WHERE session_id=?2 AND status IN ('seated', 'waitlist')",
+        params![closed_at, id],
+    )?;
+    tx.commit()?;
     let session = ensure_session(&conn, id)?;
     Ok(Json(detail_view(&conn, &session, None)?).into_response())
 }
 
-/// Reopen a closed session to fix the ledger. The stored count and
-/// discrepancy stay as the record of the last close until the next
-/// close overwrites them.
+/// Reopen a closed session to fix the ledger. The closed gap
+/// is banked into `closed_gap_secs` so elapsed time excludes
+/// it, any seat rows still marked seated/waitlisted (legacy or
+/// imported sessions closed before close marked them left) are
+/// ended at the old close time so seated time excludes the
+/// gap too, and the stored count/discrepancy are cleared so
+/// the balancing card never presents the previous close as
+/// current. Players who want to play on are re-seated as new
+/// stints; the reopened session starts with nobody seated.
 pub async fn reopen_session(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
-    let conn = state.lock_db();
+    let mut conn = state.lock_db();
     let session = ensure_session(&conn, id)?;
     if session.status == "open" {
         return Err(conflict("This cash session is already open"));
     }
-    conn.execute(
-        "UPDATE cash_sessions SET status='open', closed_at=NULL WHERE id=?1",
-        params![id],
+    let now = db::now_secs();
+    let gap = session
+        .closed_at
+        .map(|closed_at| now.saturating_sub(closed_at).max(0))
+        .unwrap_or(0);
+    let left_at = session.closed_at.unwrap_or(now);
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE cash_seats SET status='left', waitlist_pos=NULL, left_at=?1 \
+         WHERE session_id=?2 AND status IN ('seated', 'waitlist')",
+        params![left_at, id],
     )?;
+    tx.execute(
+        "UPDATE cash_sessions SET status='open', closed_at=NULL, \
+         counted_chips_cents=NULL, close_discrepancy_cents=NULL, \
+         closed_gap_secs=closed_gap_secs+?1 WHERE id=?2",
+        params![gap, id],
+    )?;
+    tx.commit()?;
     let session = ensure_session(&conn, id)?;
     Ok(Json(detail_view(&conn, &session, None)?))
 }
@@ -1530,9 +1876,10 @@ fn csv_filename(session: &CashSessionRow, suffix: &str) -> String {
 /// Session ledger as CSV (admin-only, cash module). Amounts are
 /// plain decimals; buy-in/top-up/cash-out are positive magnitudes
 /// whose direction is the kind, adjustments are signed — the
-/// stored convention. Voided rows are included and flagged, so
-/// the file explains the totals like the ledger page does.
-/// Timestamps are Unix seconds.
+/// stored convention. Voided rows are included and flagged, and
+/// edited rows carry their first-recorded amount, so the file
+/// explains the totals like the ledger page does. Timestamps
+/// are Unix seconds.
 pub async fn entries_csv(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -1541,12 +1888,13 @@ pub async fn entries_csv(
     let session = ensure_session(&conn, id)?;
     let detail = detail_view(&conn, &session, None)?;
     let mut out = String::from(
-        "entry_id,created_at_unix,player,kind,amount,chips,note,voided,voided_at_unix\n",
+        "entry_id,created_at_unix,player,kind,amount,chips,note,voided,voided_at_unix,\
+         edited_at_unix,original_amount\n",
     );
     if let Some(entries) = detail["entries"].as_array() {
         for e in entries {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{}\n",
                 e["id"].as_i64().unwrap_or(0),
                 e["created_at"].as_i64().unwrap_or(0),
                 csv_field(e["name"].as_str().unwrap_or("")),
@@ -1566,6 +1914,14 @@ pub async fn entries_csv(
                     .as_i64()
                     .map(|t| t.to_string())
                     .unwrap_or_default(),
+                e["edited_at"]
+                    .as_i64()
+                    .map(|t| t.to_string())
+                    .unwrap_or_default(),
+                e["original_amount_cents"]
+                    .as_i64()
+                    .map(csv_money)
+                    .unwrap_or_default(),
             ));
         }
     }
@@ -1574,7 +1930,8 @@ pub async fn entries_csv(
 
 /// Per-player session summary as CSV (admin-only, cash module):
 /// in/out/adjustments/net, seated time and hourly rate (blank
-/// when no seated time is recorded).
+/// under 15 minutes seated), counting entry count and voided
+/// entry count as separate columns.
 pub async fn summary_csv(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -1583,13 +1940,14 @@ pub async fn summary_csv(
     let session = ensure_session(&conn, id)?;
     let detail = detail_view(&conn, &session, None)?;
     let mut out = String::from(
-        "player,seat_status,in,out,adjustments,net,seated_hours,seated_secs,hourly,entries\n",
+        "player,seat_status,in,out,adjustments,net,seated_hours,seated_secs,hourly,\
+         entries,voided_entries\n",
     );
     if let Some(players) = detail["players"].as_array() {
         for p in players {
             let seated_secs = p["seated_secs"].as_i64().unwrap_or(0);
             out.push_str(&format!(
-                "{},{},{},{},{},{},{:.2},{},{},{}\n",
+                "{},{},{},{},{},{},{:.2},{},{},{},{}\n",
                 csv_field(p["name"].as_str().unwrap_or("")),
                 csv_field(p["seat_status"].as_str().unwrap_or("")),
                 csv_money(p["in_cents"].as_i64().unwrap_or(0)),
@@ -1603,6 +1961,7 @@ pub async fn summary_csv(
                     .map(csv_money)
                     .unwrap_or_default(),
                 p["entry_count"].as_i64().unwrap_or(0),
+                p["voided_entry_count"].as_i64().unwrap_or(0),
             ));
         }
     }

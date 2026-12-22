@@ -146,6 +146,10 @@ struct CashSessionExport {
     counted_chips_cents: Option<i64>,
     #[serde(default)]
     close_discrepancy_cents: Option<i64>,
+    /// Accumulated closed-gap seconds (reopen accounting).
+    /// Absent in older files = never reopened.
+    #[serde(default)]
+    closed_gap_secs: i64,
     #[serde(default)]
     notes: String,
 }
@@ -185,6 +189,11 @@ struct CashEntryExport {
     #[serde(default)]
     voided_at: Option<i64>,
     created_at: i64,
+    /// Edit audit trail; absent in older files = unedited.
+    #[serde(default)]
+    edited_at: Option<i64>,
+    #[serde(default)]
+    original_amount_cents: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -548,6 +557,7 @@ fn archive_snapshot(
                     closed_at: s.closed_at,
                     counted_chips_cents: s.counted_chips_cents,
                     close_discrepancy_cents: s.close_discrepancy_cents,
+                    closed_gap_secs: s.closed_gap_secs,
                     notes: s.notes,
                 })
                 .collect(),
@@ -576,6 +586,8 @@ fn archive_snapshot(
                     note: e.note,
                     voided_at: e.voided_at,
                     created_at: e.created_at,
+                    edited_at: e.edited_at,
+                    original_amount_cents: e.original_amount_cents,
                 })
                 .collect(),
         });
@@ -1250,6 +1262,7 @@ fn validate_archive(
                     || session.close_discrepancy_cents.is_some_and(|v| {
                         !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS).contains(&v)
                     })
+                    || !(0..=limits::MAX_TIMESTAMP).contains(&session.closed_gap_secs)
                     || session
                         .tournament_id
                         .is_some_and(|id| !tournament_ids.contains(&id))
@@ -1318,6 +1331,16 @@ fn validate_archive(
                         .is_some_and(|c| !(0..=limits::MAX_CHIPS).contains(&c))
                     || !limits::timestamp_ok(entry.created_at)
                     || entry.voided_at.is_some_and(|t| !limits::timestamp_ok(t))
+                    // Edit audit trail travels as a pair, and the
+                    // original amount obeys the kind's sign rule
+                    // like the current amount does.
+                    || entry.edited_at.is_some() != entry.original_amount_cents.is_some()
+                    || entry.edited_at.is_some_and(|t| !limits::timestamp_ok(t))
+                    || entry.original_amount_cents.is_some_and(|v| {
+                        !crate::cash::sign_ok(&entry.kind, v)
+                            || !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS)
+                                .contains(&v)
+                    })
                 {
                     return Err(bad("Invalid cash entry in file"));
                 }
@@ -2485,6 +2508,7 @@ fn session_key(
     closed_at: Option<i64>,
     counted_chips_cents: Option<i64>,
     close_discrepancy_cents: Option<i64>,
+    closed_gap_secs: i64,
     notes: &str,
 ) -> String {
     // JSON array string: unambiguous for arbitrary names/notes,
@@ -2502,6 +2526,7 @@ fn session_key(
         closed_at,
         counted_chips_cents,
         close_discrepancy_cents,
+        closed_gap_secs,
         notes
     ])
     .to_string()
@@ -2540,6 +2565,7 @@ fn merge_cash(
                 local.closed_at,
                 local.counted_chips_cents,
                 local.close_discrepancy_cents,
+                local.closed_gap_secs,
                 &local.notes,
             ))
             .or_default()
@@ -2560,6 +2586,7 @@ fn merge_cash(
             session.closed_at,
             session.counted_chips_cents,
             session.close_discrepancy_cents,
+            session.closed_gap_secs,
             &session.notes,
         );
         if let Some(local_id) = local_sessions.get_mut(&key).and_then(VecDeque::pop_front) {
@@ -2614,6 +2641,7 @@ fn merge_cash(
             closed_at: session.closed_at,
             counted_chips_cents: session.counted_chips_cents,
             close_discrepancy_cents: session.close_discrepancy_cents,
+            closed_gap_secs: session.closed_gap_secs,
             notes: session.notes.clone(),
         };
         // An unresolved/conflicting tournament/season stays
@@ -2724,6 +2752,8 @@ fn merge_cash(
                 local.note.clone(),
                 local.voided_at,
                 local.created_at,
+                local.edited_at,
+                local.original_amount_cents,
             ))
             .or_default()
             .push_back(local.id);
@@ -2740,6 +2770,8 @@ fn merge_cash(
             entry.note.clone(),
             entry.voided_at,
             entry.created_at,
+            entry.edited_at,
+            entry.original_amount_cents,
         );
         if entry_keys
             .get_mut(&key)
@@ -2759,6 +2791,8 @@ fn merge_cash(
             note: entry.note.clone(),
             voided_at: entry.voided_at,
             created_at: entry.created_at,
+            edited_at: entry.edited_at,
+            original_amount_cents: entry.original_amount_cents,
         };
         super::cash::insert_entry_row(tx, &row, session_id, player_id)?;
         report.cash_entries.added += 1;

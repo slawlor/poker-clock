@@ -220,7 +220,7 @@ pub async fn seat_busted(
     let player_id = body["player_id"]
         .as_i64()
         .ok_or_else(|| bad("Choose a player"))?;
-    super::cash::ensure_player(&conn, player_id)?;
+    super::cash::ensure_active_player(&conn, player_id)?;
     // Entered and out of the tournament — or entered at all once
     // it has finished, so the winner can take a cash seat too.
     let alive: Option<i64> = conn
@@ -265,19 +265,9 @@ pub async fn seat_busted(
         super::cash::free_seat(&seats, session.seats)
     };
     if let (Some(amount), Some(_)) = (buyin, free) {
-        let mut warnings = Vec::new();
-        if session.min_buyin_cents > 0 && amount < session.min_buyin_cents {
-            warnings.push(format!(
-                "Buy-in of {} cents is below the session minimum of {} cents.",
-                amount, session.min_buyin_cents
-            ));
-        }
-        if session.max_buyin_cents > 0 && amount > session.max_buyin_cents {
-            warnings.push(format!(
-                "Buy-in of {} cents is above the session maximum of {} cents.",
-                amount, session.max_buyin_cents
-            ));
-        }
+        // Same warnings as recording the buy-in on the cash
+        // page; a first buy-in has no cumulative-in yet.
+        let warnings = super::cash::entry_warnings(&session, "buyin", amount, 0, 0);
         if !warnings.is_empty() && body["confirm"].as_bool() != Some(true) {
             return Ok(warning_response(warnings));
         }
@@ -320,6 +310,8 @@ pub async fn seat_busted(
                 note: String::new(),
                 voided_at: None,
                 created_at: db::now_secs(),
+                edited_at: None,
+                original_amount_cents: None,
             },
             session_id,
             player_id,

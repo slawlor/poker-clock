@@ -475,7 +475,7 @@ fn standard_bounty_tournament_lifecycle() {
     let mut lines = csv.lines();
     assert_eq!(
         lines.next().unwrap(),
-        "finish,player,entries,spent,prize,bounties_won,bounty_amount,points,net"
+        "\u{feff}finish,player,entries,spent,prize,bounties_won,bounty_amount,points,net"
     );
     assert_eq!(
         lines.next().unwrap(),
@@ -1857,6 +1857,15 @@ fn cash_session_lifecycle_waitlist_and_balancing() {
     );
     assert_eq!(status, 200, "{d}");
     assert_eq!(d["totals"]["in_cents"], 34000);
+    // The edit leaves an audit trail: first-recorded amount kept.
+    let edited = d["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == cat_buyin)
+        .unwrap();
+    assert_eq!(edited["original_amount_cents"], 10000);
+    assert!(edited["edited_at"].as_i64().unwrap() > 0);
     let adj = d["entries"]
         .as_array()
         .unwrap()
@@ -1927,14 +1936,32 @@ fn cash_session_lifecycle_waitlist_and_balancing() {
         .unwrap();
     assert_eq!(cat_row["net_cents"], 2000);
 
-    // Balanced close needs no confirmation; closed sessions refuse
-    // entries until reopened.
+    // Balanced but Ann and Cat are still seated (Dan waitlisted):
+    // closing asks specifically, then marks everyone left.
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/close"),
+        Some(json!({"counted_chips_cents": 0})),
+    );
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["requires_confirmation"], true);
+    assert_eq!(v["seated_count"], 2);
+    assert!(v["warnings"].to_string().contains("Ann"), "{v}");
     let d = server.post(
         &format!("/api/cash/sessions/{sid}/close"),
-        json!({"counted_chips_cents": 0}),
+        json!({"counted_chips_cents": 0, "confirm": true}),
     );
     assert_eq!(d["status"], "closed");
     assert_eq!(d["close_discrepancy_cents"], 0);
+    assert_eq!(
+        d["seats_list"].as_array().unwrap().len(),
+        0,
+        "nobody seated in a closed session"
+    );
+    assert_eq!(d["waitlist"].as_array().unwrap().len(), 0);
+    assert_eq!(d["balancing"]["settle_ready"], true);
+    let listed = server.get("/api/cash/sessions");
+    assert_eq!(listed["sessions"][0]["seated_count"], 0);
     let (status, _) = server.json(
         "POST",
         &format!("/api/cash/sessions/{sid}/entries"),
@@ -1947,6 +1974,13 @@ fn cash_session_lifecycle_waitlist_and_balancing() {
     let d = server.post(&format!("/api/cash/sessions/{sid}/reopen"), json!({}));
     assert_eq!(d["status"], "open");
     assert!(d["closed_at"].is_null());
+    // Reopen clears the previous close's count/discrepancy so
+    // balancing never presents it as current, and nobody's
+    // seat resumes.
+    assert!(d["counted_chips_cents"].is_null(), "{d}");
+    assert!(d["balancing"]["counted_chips_cents"].is_null());
+    assert!(d["balancing"]["discrepancy_cents"].is_null());
+    assert_eq!(d["seats_list"].as_array().unwrap().len(), 0);
 
     // Transfer: cash travels in all-data exports and dedupes on
     // re-import.
@@ -1972,6 +2006,431 @@ fn cash_session_lifecycle_waitlist_and_balancing() {
     assert_eq!(status, 200, "{report}");
     assert_eq!(report["cash_sessions"]["added"], 0, "re-import dedupes");
     assert_eq!(report["cash_entries"]["added"], 0, "re-import dedupes");
+}
+
+#[test]
+fn cash_edges_range_cashout_close_and_reopen() {
+    // Dec 21 audit part1 M7/M8 + L2/L3/L4, part2 M3 + L10/L11/L12.
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan", "Eve"]);
+    let (ann, ben, cat, dan, eve) = (players[0], players[1], players[2], players[3], players[4]);
+
+    // L4: small blind above big blind is refused at create and patch.
+    let (status, _) = server.json(
+        "POST",
+        "/api/cash/sessions",
+        Some(json!({"name": "Bad blinds", "small_blind_cents": 200, "big_blind_cents": 100})),
+    );
+    assert_eq!(status, 400, "SB > BB refused");
+
+    let session = server.post(
+        "/api/cash/sessions",
+        json!({
+            "name": "Edges cash", "small_blind_cents": 100, "big_blind_cents": 200,
+            "min_buyin_cents": 5000, "max_buyin_cents": 30000, "seats": 2,
+        }),
+    );
+    let sid = session["id"].as_i64().unwrap();
+    let (status, _) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}"),
+        Some(json!({"small_blind_cents": 300})),
+    );
+    assert_eq!(status, 400, "patching SB above BB refused");
+
+    // L4: seat_no + waitlist together contradict; inactive cannot seat.
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/seats"),
+        Some(json!({"player_id": ann, "seat_no": 1, "waitlist": true})),
+    );
+    assert_eq!(status, 400, "seat_no + waitlist refused");
+    let (status, _) = server.json("DELETE", &format!("/api/players/{eve}"), None);
+    assert_eq!(status, 200, "deactivate Eve");
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/seats"),
+        Some(json!({"player_id": eve})),
+    );
+    assert_eq!(status, 400, "inactive player cannot be seated");
+
+    server.post(
+        &format!("/api/cash/sessions/{sid}/seats"),
+        json!({"player_id": ann}),
+    );
+    server.post(
+        &format!("/api/cash/sessions/{sid}/seats"),
+        json!({"player_id": ben}),
+    );
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/seats"),
+        json!({"player_id": cat}),
+    );
+    let cat_seat = d["waitlist"][0]["id"].as_i64().unwrap();
+
+    // M8/L11: waitlist-only Cat can neither cash out nor be adjusted,
+    // even after leaving the waitlist.
+    for kind in ["cashout", "adjustment"] {
+        let (status, _) = server.json(
+            "POST",
+            &format!("/api/cash/sessions/{sid}/entries"),
+            Some(json!({"player_id": cat, "kind": kind, "amount_cents": 1000})),
+        );
+        assert_eq!(status, 400, "waitlist-only {kind} refused");
+    }
+    let (status, _) = server.json(
+        "DELETE",
+        &format!("/api/cash/sessions/{sid}/seats/{cat_seat}"),
+        None,
+    );
+    assert_eq!(status, 200);
+    for kind in ["cashout", "adjustment"] {
+        let (status, _) = server.json(
+            "POST",
+            &format!("/api/cash/sessions/{sid}/entries"),
+            Some(json!({"player_id": cat, "kind": kind, "amount_cents": 1000})),
+        );
+        assert_eq!(status, 400, "waitlist-then-left {kind} refused");
+    }
+
+    // M8: at-cap buy-in is fine; a huge top-up asks; a repeated
+    // at-cap buy-in asks at the cumulative crossing; a small
+    // top-up below the minimum does not ask.
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ann, "kind": "buyin", "amount_cents": 30000}),
+    );
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/entries"),
+        Some(json!({"player_id": ann, "kind": "topup", "amount_cents": 1000000})),
+    );
+    assert_eq!(status, 409, "top-up above max asks: {v}");
+    assert_eq!(v["requires_confirmation"], true);
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/entries"),
+        Some(json!({"player_id": ann, "kind": "buyin", "amount_cents": 30000})),
+    );
+    assert_eq!(
+        status, 409,
+        "repeated buy-in crossing cumulative max asks: {v}"
+    );
+    assert!(v["warnings"].to_string().contains("total in"), "{v}");
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ben, "kind": "buyin", "amount_cents": 10000}),
+    );
+    // Ben top-up 1000 (< min 5000, cumulative 11000 <= max): no warning.
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": ben, "kind": "topup", "amount_cents": 1000}),
+    );
+
+    // M8: cash-out beyond everything on the table (41000) asks.
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/entries"),
+        Some(json!({"player_id": ann, "kind": "cashout", "amount_cents": 1000000})),
+    );
+    assert_eq!(status, 409, "implausible cash-out asks: {v}");
+    assert!(v["warnings"].to_string().contains("on the table"), "{v}");
+
+    // M8 + L2: editing a buy-in past the max asks; confirming
+    // records it and keeps the original amount. A stale
+    // expected amount is a conflict, not a silent overwrite.
+    let d = server.get(&format!("/api/cash/sessions/{sid}"));
+    let ben_buyin = d["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["player_id"] == ben && e["kind"] == "buyin")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (status, v) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}/entries/{ben_buyin}"),
+        Some(json!({"amount_cents": 1000000, "expected_amount_cents": 10000})),
+    );
+    assert_eq!(status, 409, "edit past max asks: {v}");
+    assert_eq!(v["requires_confirmation"], true);
+    let (status, d) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}/entries/{ben_buyin}"),
+        Some(json!({"amount_cents": 12000, "expected_amount_cents": 9999})),
+    );
+    assert_eq!(status, 409, "stale expected amount conflicts: {d}");
+    let (status, d) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}/entries/{ben_buyin}"),
+        Some(json!({"amount_cents": 12000, "expected_amount_cents": 10000})),
+    );
+    assert_eq!(status, 200, "{d}");
+    let edited = d["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == ben_buyin)
+        .unwrap()
+        .clone();
+    assert_eq!(edited["original_amount_cents"], 10000);
+    assert!(edited["edited_at"].as_i64().unwrap() > 0);
+    // Second edit keeps the first-recorded original.
+    let (status, d) = server.json(
+        "PATCH",
+        &format!("/api/cash/sessions/{sid}/entries/{ben_buyin}"),
+        Some(json!({"amount_cents": 13000, "expected_amount_cents": 12000})),
+    );
+    assert_eq!(status, 200, "{d}");
+    let edited = d["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == ben_buyin)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        edited["original_amount_cents"], 10000,
+        "original survives re-edit"
+    );
+
+    // Inactive mid-session: Dan seats, buys in, is deactivated;
+    // new money in is refused but cashing out still works.
+    let d = server.get(&format!("/api/cash/sessions/{sid}"));
+    let ben_seat = d["seats_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["player_id"] == ben)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    server.json(
+        "DELETE",
+        &format!("/api/cash/sessions/{sid}/seats/{ben_seat}"),
+        None,
+    );
+    server.post(
+        &format!("/api/cash/sessions/{sid}/seats"),
+        json!({"player_id": dan}),
+    );
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": dan, "kind": "buyin", "amount_cents": 10000}),
+    );
+    server.json("DELETE", &format!("/api/players/{dan}"), None);
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/entries"),
+        Some(json!({"player_id": dan, "kind": "topup", "amount_cents": 1000})),
+    );
+    assert_eq!(status, 400, "inactive player cannot put money in");
+    // Totals now: in 30000+13000+1000+10000 = 54000, out 0.
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries"),
+        json!({"player_id": dan, "kind": "cashout", "amount_cents": 10000}),
+    );
+
+    // M7: counted chips balance the aggregate (44000 on table)
+    // but Ann is still seated and stacks are unallocated:
+    // close asks specifically, naming the residual, and the
+    // detail view says not settle-ready.
+    let d = server.get(&format!(
+        "/api/cash/sessions/{sid}?counted_chips_cents=44000"
+    ));
+    assert_eq!(d["balancing"]["balanced"], true);
+    assert_eq!(d["balancing"]["settle_ready"], false);
+    assert_eq!(d["balancing"]["residual_cents"], -44000);
+    assert_eq!(d["balancing"]["seated_count"], 2);
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/cash/sessions/{sid}/close"),
+        Some(json!({"counted_chips_cents": 44000})),
+    );
+    assert_eq!(
+        status, 409,
+        "balanced counted close with seated players asks: {v}"
+    );
+    assert_eq!(v["discrepancy_cents"], 0);
+    assert_eq!(v["residual_cents"], -44000);
+    assert_eq!(v["settle_ready"], false);
+    assert!(v["warnings"].to_string().contains("Ann"), "{v}");
+    assert!(v["warnings"].to_string().contains("residual"), "{v}");
+    let d = server.post(
+        &format!("/api/cash/sessions/{sid}/close"),
+        json!({"counted_chips_cents": 44000, "confirm": true}),
+    );
+    assert_eq!(d["status"], "closed");
+    assert_eq!(d["seats_list"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        d["balancing"]["settle_ready"], false,
+        "counted stacks stay unallocated"
+    );
+
+    // L3 + part2 M3: reopen clears the stale count, seats stay
+    // left, and elapsed excludes the closed gap. The gap here
+    // is sub-second, so assert the accounting fields and that
+    // elapsed does not jump; the overnight arithmetic itself is
+    // unit-tested in src/cash.rs and via import below.
+    let closed_elapsed = d["elapsed_secs"].as_i64().unwrap();
+    let d = server.post(&format!("/api/cash/sessions/{sid}/reopen"), json!({}));
+    assert_eq!(d["status"], "open");
+    assert!(d["counted_chips_cents"].is_null());
+    assert!(d["balancing"]["discrepancy_cents"].is_null());
+    assert_eq!(d["seats_list"].as_array().unwrap().len(), 0);
+    assert!(
+        d["elapsed_secs"].as_i64().unwrap() <= closed_elapsed + 2,
+        "{d}"
+    );
+
+    // L12: summary CSV counts voided entries separately; both
+    // CSVs carry a BOM. Void Ben's top-up first (reopen first
+    // is already done above).
+    let d = server.get(&format!("/api/cash/sessions/{sid}"));
+    let ben_topup = d["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["player_id"] == ben && e["kind"] == "topup")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    server.post(
+        &format!("/api/cash/sessions/{sid}/entries/{ben_topup}/void"),
+        json!({}),
+    );
+    let d = server.get(&format!("/api/cash/sessions/{sid}"));
+    let ben_row = player(&d, ben);
+    assert_eq!(ben_row["entry_count"], 1, "counting entries only");
+    assert_eq!(ben_row["voided_entry_count"], 1);
+    let (status, _, body) = server.raw(
+        "GET",
+        &format!("/api/cash/sessions/{sid}/summary.csv"),
+        None,
+        "text/csv",
+    );
+    assert_eq!(status, 200);
+    let summary = String::from_utf8(body).unwrap();
+    assert!(summary.starts_with('\u{feff}'), "BOM: {summary:?}");
+    assert!(summary.contains("entries,voided_entries"), "{summary}");
+    assert!(
+        summary
+            .lines()
+            .any(|l| l.starts_with("Ben,") && l.ends_with(",1,1")),
+        "Ben 1 counting + 1 voided: {summary}"
+    );
+    let (status, _, body) = server.raw(
+        "GET",
+        &format!("/api/cash/sessions/{sid}/entries.csv"),
+        None,
+        "text/csv",
+    );
+    assert_eq!(status, 200);
+    let ledger = String::from_utf8(body).unwrap();
+    assert!(ledger.starts_with('\u{feff}'), "BOM: {ledger:?}");
+    assert!(
+        ledger.contains("edited_at_unix,original_amount"),
+        "{ledger}"
+    );
+    assert!(
+        ledger.contains(",100.00"),
+        "original amount in ledger CSV: {ledger}"
+    );
+
+    // Part2 M3 via import: a legacy closed session with a player
+    // still marked seated, reopened a day later in wall-clock
+    // terms, must not accrue the gap. Import with known times:
+    // opened t, closed t+3600, Ann seated from t. Reopening now
+    // banks ~now-(t+3600) as closed gap; elapsed stays ~3600
+    // and Ann's seated time stays 3600, not years.
+    let (status, _, body) = server.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let mut archive: Value = serde_json::from_slice(&body).unwrap();
+    let t: i64 = 1_700_000_000;
+    archive["cash"] = json!({
+        "sessions": [
+            { "id": 71, "name": "Legacy closed", "seats": 9, "status": "closed",
+              "opened_at": t, "closed_at": t + 3_600,
+              "counted_chips_cents": 10000, "close_discrepancy_cents": 0 }
+        ],
+        "seats": [
+            { "id": 1, "session_id": 71, "player_id": ann, "seat_no": 1,
+              "status": "seated", "joined_at": t }
+        ],
+        "entries": [
+            { "id": 1, "session_id": 71, "player_id": ann, "kind": "buyin",
+              "amount_cents": 10000, "created_at": t + 60 }
+        ]
+    });
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    let sessions = dest.get("/api/cash/sessions");
+    let legacy_id = sessions["sessions"][0]["id"].as_i64().unwrap();
+    assert_eq!(sessions["sessions"][0]["elapsed_secs"], 3_600);
+    let d = dest.post(&format!("/api/cash/sessions/{legacy_id}/reopen"), json!({}));
+    assert_eq!(d["status"], "open");
+    assert!(
+        d["closed_gap_secs"].as_i64().unwrap() > 86_400,
+        "overnight-plus gap banked: {d}"
+    );
+    assert!(
+        (3_600..=3_602).contains(&d["elapsed_secs"].as_i64().unwrap()),
+        "elapsed excludes the closed gap: {d}"
+    );
+    assert_eq!(
+        d["seats_list"].as_array().unwrap().len(),
+        0,
+        "legacy seated row ended at old close"
+    );
+    let dest_players = dest.get("/api/players?all=1");
+    let dest_ann = dest_players["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Ann")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let ann_row = player(&d, dest_ann);
+    assert_eq!(
+        ann_row["seated_secs"], 3_600,
+        "seated time excludes the gap"
+    );
+    assert_eq!(ann_row["hourly_cents"], -10_000, "-$100 over 1h");
+    assert!(d["counted_chips_cents"].is_null(), "stale count cleared");
+    // Re-close and confirm elapsed/seated still exclude the gap,
+    // and the export carries closed_gap_secs + edit audit fields.
+    let d = dest.post(
+        &format!("/api/cash/sessions/{legacy_id}/close"),
+        json!({"counted_chips_cents": 10000, "confirm": true}),
+    );
+    assert_eq!(d["status"], "closed");
+    assert!(
+        (3_600..=3_605).contains(&d["elapsed_secs"].as_i64().unwrap()),
+        "{d}"
+    );
+    let (status, _, body) = dest.raw(
+        "GET",
+        "/api/data/export?scope=all",
+        None,
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    let archive: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        archive["cash"]["sessions"][0]["closed_gap_secs"]
+            .as_i64()
+            .unwrap()
+            > 86_400,
+        "closed gap travels in export: {archive}"
+    );
 }
 
 #[test]
@@ -2199,8 +2658,8 @@ fn cash_extras_stats_csv_season_link_and_gating() {
     );
     let entries_csv = String::from_utf8(body).unwrap();
     assert!(entries_csv.starts_with(
-        "entry_id,created_at_unix,player,kind,amount,chips,note,voided,voided_at_unix\n"
-    ));
+        "\u{feff}entry_id,created_at_unix,player,kind,amount,chips,note,voided,voided_at_unix,edited_at_unix,original_amount\n"
+    ), "{entries_csv:?}");
     assert!(entries_csv.contains(",Ann,buyin,100.00,"), "{entries_csv}");
     assert!(entries_csv.contains(",Ben,cashout,40.00,"), "{entries_csv}");
     assert_eq!(entries_csv.lines().count(), 5, "header + 4 entries");
@@ -2214,18 +2673,18 @@ fn cash_extras_stats_csv_season_link_and_gating() {
     assert_eq!(status, 200);
     let summary_csv = String::from_utf8(body).unwrap();
     assert!(summary_csv.starts_with(
-        "player,seat_status,in,out,adjustments,net,seated_hours,seated_secs,hourly,entries\n"
-    ));
+        "\u{feff}player,seat_status,in,out,adjustments,net,seated_hours,seated_secs,hourly,entries,voided_entries\n"
+    ), "{summary_csv:?}");
     assert!(
-        summary_csv.contains("Ann,seated,100.00,160.00,0.00,60.00,3.00,10800,20.00,2"),
+        summary_csv.contains("Ann,seated,100.00,160.00,0.00,60.00,3.00,10800,20.00,2,0"),
         "{summary_csv}"
     );
     assert!(
-        summary_csv.contains("Ben,left,100.00,40.00,0.00,-60.00,2.00,7200,-30.00,2"),
+        summary_csv.contains("Ben,left,100.00,40.00,0.00,-60.00,2.00,7200,-30.00,2,0"),
         "{summary_csv}"
     );
     assert!(
-        summary_csv.contains("Cat,left,0.00,0.00,0.00,0.00,0.00,0,,0"),
+        summary_csv.contains("Cat,left,0.00,0.00,0.00,0.00,0.00,0,,0,0"),
         "blank hourly at zero seated time: {summary_csv}"
     );
     let (status, _) = server.json("GET", "/api/cash/sessions/99999/entries.csv", None);
@@ -2246,6 +2705,11 @@ fn cash_extras_stats_csv_season_link_and_gating() {
     let live_detail = server.get(&format!("/api/cash/sessions/{live_id}"));
     let live_ann = player(&live_detail, ann);
     assert!(live_ann["seated_secs"].as_i64().unwrap() < 60);
+    assert_eq!(
+        live_ann["hourly_cents"],
+        Value::Null,
+        "no hourly rate under 15 minutes seated"
+    );
     // Unlink/relink by patch; a bogus season is a 404.
     let (status, patched) = server.json(
         "PATCH",
@@ -2467,7 +2931,7 @@ fn season_standings_best_n() {
     );
     assert_eq!(status, 200);
     let csv = String::from_utf8(body).unwrap();
-    assert!(csv.starts_with("rank,player,points,events,wins,top3,cashes,spent,won,net\n"));
+    assert!(csv.starts_with("\u{feff}rank,player,points,events,wins,top3,cashes,spent,won,net\n"));
     assert_eq!(csv.lines().count(), 4);
 }
 
@@ -4922,10 +5386,12 @@ fn settle_parallel_checklists_replace_and_credit_reverses() {
         (entry_id(ben, "cashout"), 6000),
         (entry_id(cat, "cashout"), 4000),
     ] {
+        // Intermediate edits temporarily cash out more than the
+        // table holds, so they confirm past that warning.
         let (status, _) = server.json(
             "PATCH",
             &format!("/api/cash/sessions/{sid}/entries/{entry}"),
-            Some(json!({"amount_cents": amount})),
+            Some(json!({"amount_cents": amount, "confirm": true})),
         );
         assert_eq!(status, 200);
     }
@@ -5030,7 +5496,12 @@ fn mixed_aggregate_counts_tournament_once_and_cross_kind_replaces() {
         cash_entry(sid2, player_id, "buyin", 10000);
     }
     cash_entry(sid2, dan, "cashout", 20000);
-    cash_entry(sid2, ann, "cashout", 1);
+    // Ann's 1-cent cash-out exceeds the (now empty) table, so it
+    // takes the confirmation path like any implausible cash-out.
+    server.post(
+        &format!("/api/cash/sessions/{sid2}/entries"),
+        json!({"player_id": ann, "kind": "cashout", "amount_cents": 1, "confirm": true}),
+    );
     // Ann's cash net is -9999 with a 1-cent cashout; adjust Dan
     // down by the same cent so the night sums to zero.
     cash_entry(sid2, dan, "adjustment", -1);
