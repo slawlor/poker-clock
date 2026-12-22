@@ -1,10 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { script } from "./assets.mjs";
 import vm from "node:vm";
-
-const script = name => readFileSync(new URL("../../static/" + name, import.meta.url), "utf8")
-  .split("<script>")[1].split("</script>")[0];
 
 async function clock(search, overrides = {}) {
   const nodes = {};
@@ -24,7 +21,7 @@ async function clock(search, overrides = {}) {
     ...overrides,
   };
   ctx.window = ctx;
-  vm.runInNewContext(script("clock.html"), ctx);
+  vm.runInNewContext(script("pages/clock"), ctx);
   await new Promise(resolve => setImmediate(resolve));
   return {ctx, el, flags:()=>vm.runInContext('Number(sound) + 2 * Number(voice)', ctx)};
 }
@@ -70,7 +67,7 @@ test("TV picker passes only enabled audio flags to the clock", () => {
     location:{search:"?voice=1&sound=1&cast=123&extra=abc"},
     api:()=>new Promise(()=>{}), setInterval() {},
   };
-  vm.runInNewContext(script("tv.html"),ctx);
+  vm.runInNewContext(script("pages/tv"),ctx);
   assert.match(ctx.tvItem({id:7},""), /href="\/clock\/7\?sound=1&amp;voice=1"/);
 });
 

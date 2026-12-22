@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Poker Clock — home game manager</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+  .hero-card { border-color: var(--accent); }
+  .hero-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; }
+  .hero-clock {
+    font-size: 3.4rem; font-weight: 800; line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+  .hero-actions { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 1rem; }
+  .hero-actions .btn { min-height: 52px; display: inline-flex; align-items: center; padding: 0.6rem 1.3rem; font-size: 1.02rem; }
+  .seat-qr { display: flex; gap: 0.9rem; align-items: center; margin-top: 1rem; flex-wrap: wrap; }
+  .seat-qr img { width: 112px; height: 112px; background: #fff; border-radius: 10px; padding: 6px; }
+  .seat-qr p { margin: 0; color: var(--muted); max-width: 26rem; }
+  .quick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 1rem; }
+  .quick-card {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 14px;
+    padding: 1rem; display: flex; flex-direction: column; gap: 0.45rem; color: var(--text);
+  }
+  .quick-card .q-name { font-size: 1.12rem; font-weight: 700; }
+  .quick-card .q-split { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .quick-card .q-split b { color: var(--accent); font-size: 1.15rem; }
+  .quick-card .q-meta { color: var(--muted); font-size: 0.92rem; font-variant-numeric: tabular-nums; }
+  .quick-card button { margin-top: auto; min-height: 48px; }
+  .tag {
+    display: inline-block; padding: 0.08rem 0.55rem; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted);
+    font-size: 0.78rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+  }
+  .drop {
+    border: 2px dashed var(--border); border-radius: 14px; padding: 1.2rem;
+    text-align: center; color: var(--muted); cursor: pointer;
+  }
+  .drop.over { border-color: var(--accent); color: var(--text); }
+  .preview-row { display: flex; gap: 0.7rem; flex-wrap: wrap; margin-top: 0.9rem; }
+  .preview-chip {
+    border: 1px solid var(--border); border-radius: 12px; padding: 0.6rem 0.8rem;
+    display: flex; align-items: center; gap: 0.6rem; background: var(--panel2);
+    font-size: 0.88rem; color: var(--muted);
+  }
+  .preview-chip img { height: 2rem; width: auto; max-width: 5rem; object-fit: contain; }
+  .preview-chip .logo-fallback { margin-right: 0; }
+  .preview-chip.print { background: #fff; color: #333; }
+</style>
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <p class="error" id="error"></p>
+  <div id="live"></div>
+
+  <section class="card" id="install-card" style="display:none">
+    <div class="hero-top">
+      <div>
+        <h2 style="margin-top:0">Install the app</h2>
+        <p class="muted" id="install-text" style="margin:0">Add Poker Clock — home game manager to
+          this device's home screen for a full-screen app window. The server
+          still runs on your network — this is just a nicer way in.</p>
+      </div>
+      <div class="hero-actions" style="margin-top:0">
+        <button id="install-button">Install app</button>
+        <button id="install-dismiss" aria-label="Dismiss install suggestion">Not now</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="cash-card" hidden>
+    <h2 style="margin-top:0">Cash games</h2>
+    <div id="cash-summary" data-search="sessions" class="muted">Loading…</div>
+    <div class="hero-actions">
+      <a class="btn primary" href="/admin/cash">Cash sessions</a>
+      <a class="btn" href="/admin/players">Players</a>
+    </div>
+  </section>
+
+  <section class="card" id="quick-card">
+    <h2 style="margin-top:0">Quick start</h2>
+    <div id="quick" data-search="profiles" class="muted">Loading…</div>
+  </section>
+
+  <div class="grid">
+    <section class="card" id="upcoming-card">
+      <h2 style="margin-top:0">Upcoming</h2>
+      <div id="upcoming" data-search="tournaments" class="muted">Loading…</div>
+    </section>
+    <section class="card" id="standings-card">
+      <h2 style="margin-top:0" id="standings-title">Season standings</h2>
+      <div id="standings" data-search="players" data-search-column="2" class="muted">Loading…</div>
+    </section>
+  </div>
+
+  <section class="card" id="recent-card">
+    <h2 style="margin-top:0">Recent results</h2>
+    <div id="recent" class="muted">Loading…</div>
+  </section>
+
+  <section class="card" id="branding-card">
+    <h2 style="margin-top:0">Club branding</h2>
+    <p class="muted">One logo, every surface: TV clock, admin nav, printable
+      structure sheet and the browser favicon. PNG, JPEG, WebP or SVG, up to
+      2 MiB. Stored in the database, so it survives restarts and travels in
+      all-data exports.</p>
+    <div class="drop" id="logo-drop" tabindex="0" role="button"
+         aria-label="Upload club logo">
+      <span id="logo-drop-text">Drag a logo here, or click to choose a file</span>
+      <input type="file" id="logo-file" accept="image/png,image/jpeg,image/webp,image/svg+xml" hidden>
+    </div>
+    <div class="preview-row" id="logo-previews"></div>
+    <div class="row" style="margin-top:0.8rem">
+      <span class="muted" id="logo-status">Loading…</span>
+      <button class="danger small" id="logo-remove" onclick="removeLogo()" style="display:none">Remove logo</button>
+    </div>
+    <p class="error" id="logo-error"></p>
+  </section>
+</main>
+<script src="/static/app.js"></script>

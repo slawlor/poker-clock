@@ -1060,7 +1060,8 @@ Single Rust binary ([axum](https://github.com/tokio-rs/axum) + tokio,
 - `src/pages.rs` — embedded HTML pages + clock WebSocket
 - `ui/` — TypeScript page scripts, shared UI helpers and service worker
 - `src/bindings.rs` — generates shared TypeScript declarations from Rust with `ts-rs`
-- `static/` — HTML, CSS and compiled scripts embedded via `include_str!`
+- `static/` — page markup, CSS, icons and the web manifest
+- `ui/dist/` — compiled JavaScript embedded by Rust
 
 The clock is server-authoritative: level end times are stored as Unix
 timestamps, screens render the countdown locally from the server's clock,
@@ -1080,9 +1081,13 @@ cargo test --locked
 
 Normal Cargo and Docker builds use the checked-in assets. For UI development,
 use Node 24 and run `npm ci --ignore-scripts` once. Edit page logic in
-`ui/pages/`, shared scripts in `ui/`, and HTML markup and CSS in `static/`.
-The build replaces each page's inline script and writes the shared JavaScript
-files. Rebuild the binary to embed the changes.
+`ui/pages/`, shared scripts in `ui/`, markup in `static/pages/` and styles
+in `static/app.css`. Each HTML file pairs with a TypeScript file of the same
+name. For example, `static/pages/clock.html` pairs with `ui/pages/clock.ts`.
+
+The UI build writes compiled scripts to `ui/dist/`. The `page!` macro in
+`src/pages.rs` appends each page's script and closing body and HTML tags at
+compile time. Rebuild the binary to embed changes.
 
 Define shared request and response types in Rust. Derive
 `#[cfg_attr(test, derive(ts_rs::TS))]` on the wire types and add new types
@@ -1107,8 +1112,8 @@ with an in-memory database and drive full tournament lifecycles over
 HTTP (bounty/PKO/mystery flows, hand-for-hand, ICM deals, logo
 upload/export/import, structure generation, admin PIN, season
 standings), asserting pools, payouts and points at each step.
-The frontend tests syntax-check every script in `static/` and
-unit-test the pure helpers in `static/app.js`.
+The frontend tests syntax-check every compiled script in `ui/dist/` and
+exercise the shared helpers and page behavior.
 
 CI (`.github/workflows/ci.yml`) checks pushes and pull requests to
 `main`: unit/API/CLI/frontend tests, cargo audit, real service-manager

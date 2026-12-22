@@ -1,45 +1,3 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="manifest" href="/manifest.webmanifest">
-<meta name="theme-color" content="#0d1117">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Poker Clock">
-<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-<title>Tournaments — Poker Clock</title>
-<link rel="stylesheet" href="/static/app.css">
-</head>
-<body>
-<div id="nav"></div>
-<main>
-  <h1>Tournaments</h1>
-  <section class="card">
-    <h2 style="margin-top:0">New tournament</h2>
-    <form id="form">
-      <div class="form-grid">
-        <div class="field"><label>Profile *</label><select id="f-profile" data-search="profiles" required></select></div>
-        <div class="field" id="season-field" hidden><label>Season (optional)</label><select id="f-season" data-search="seasons"></select></div>
-        <div class="field"><label>Name (blank = profile name)</label><input id="f-name"></div>
-        <div class="field"><label>Date</label><input id="f-date" type="date"></div>
-      </div>
-      <p class="muted">Changes apply to this tournament only. Selecting another profile resets the settings below.</p>
-      <div id="structure-editor"></div>
-      <p class="error" id="error"></p>
-      <button class="primary" type="submit">Create tournament</button>
-    </form>
-  </section>
-  <section class="card">
-    <h2 style="margin-top:0">All tournaments</h2>
-    <div id="list" data-search="tournaments" class="muted">Loading…</div>
-  </section>
-</main>
-<script src="/static/app.js"></script>
-<script src="/static/structure.js"></script>
-<script>
 // Generated from ui/pages/admin_tournaments.ts by npm run build.
 document.getElementById("nav").innerHTML = nav("Tournaments");
 async function loadForm() {
@@ -127,6 +85,3 @@ document.getElementById("form").addEventListener("submit", async (ev) => {
 // tournament list (or vice versa) depending on race order.
 loadForm().catch(e => showError(document.getElementById("error"), e));
 load().catch(e => showError(document.getElementById("list"), e));
-</script>
-</body>
-</html>

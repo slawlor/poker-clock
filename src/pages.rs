@@ -6,22 +6,29 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 
+// Each page ends with its compiled script. Join the two at compile time
+// so a page and its script always arrive together, including offline.
 macro_rules! page {
     ($name:ident, $file:literal) => {
         pub async fn $name() -> Html<&'static str> {
-            Html(include_str!(concat!("../static/", $file)))
+            Html(concat!(
+                include_str!(concat!("../static/pages/", $file, ".html")),
+                "<script>\n",
+                include_str!(concat!("../ui/dist/pages/", $file, ".js")),
+                "</script>\n</body>\n</html>\n"
+            ))
         }
     };
 }
 
-page!(index, "index.html");
-page!(tv, "tv.html");
-page!(clock, "clock.html");
-page!(seat, "seat.html");
-page!(structure_sheet, "structure_sheet.html");
-page!(player, "player.html");
-page!(season, "season.html");
-page!(login, "login.html");
+page!(index, "index");
+page!(tv, "tv");
+page!(clock, "clock");
+page!(seat, "seat");
+page!(structure_sheet, "structure_sheet");
+page!(player, "player");
+page!(season, "season");
+page!(login, "login");
 
 pub async fn app_css() -> Response {
     (
@@ -34,7 +41,7 @@ pub async fn app_css() -> Response {
 pub async fn app_js() -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/app.js"),
+        include_str!("../ui/dist/app.js"),
     )
         .into_response()
 }
@@ -42,7 +49,7 @@ pub async fn app_js() -> Response {
 pub async fn structure_js() -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/structure.js"),
+        include_str!("../ui/dist/structure.js"),
     )
         .into_response()
 }
@@ -80,14 +87,12 @@ pub async fn service_worker() -> Response {
                 "/",
             ),
         ],
-        include_str!("../static/sw.js"),
+        include_str!("../ui/dist/sw.js"),
     )
         .into_response()
 }
 
-pub async fn offline() -> Html<&'static str> {
-    Html(include_str!("../static/offline.html"))
-}
+page!(offline, "offline");
 
 macro_rules! icon {
     ($name:ident, $file:literal) => {
@@ -109,27 +114,18 @@ icon!(icon_512, "icon-512.png");
 icon!(icon_maskable_512, "icon-maskable-512.png");
 icon!(apple_touch_icon, "apple-touch-icon.png");
 
-/// Admin pages. Access is gated by the require_admin_page middleware
-/// in main (redirect to /admin/login without a session).
-macro_rules! admin_page {
-    ($name:ident, $file:literal) => {
-        pub async fn $name() -> Response {
-            Html(include_str!(concat!("../static/", $file))).into_response()
-        }
-    };
-}
-
-admin_page!(admin_data, "admin_data.html");
-admin_page!(admin_home, "admin.html");
-admin_page!(admin_players, "admin_players.html");
-admin_page!(admin_profiles, "admin_profiles.html");
-admin_page!(admin_profile_edit, "admin_profile_edit.html");
-admin_page!(admin_seasons, "admin_seasons.html");
-admin_page!(admin_tournaments, "admin_tournaments.html");
-admin_page!(admin_control, "admin_control.html");
-admin_page!(admin_sounds, "admin_sounds.html");
-admin_page!(admin_credit, "admin_credit.html");
-admin_page!(admin_cash, "admin_cash.html");
+// require_admin_page in main gates admin pages before these handlers run.
+page!(admin_data, "admin_data");
+page!(admin_home, "admin");
+page!(admin_players, "admin_players");
+page!(admin_profiles, "admin_profiles");
+page!(admin_profile_edit, "admin_profile_edit");
+page!(admin_seasons, "admin_seasons");
+page!(admin_tournaments, "admin_tournaments");
+page!(admin_control, "admin_control");
+page!(admin_sounds, "admin_sounds");
+page!(admin_credit, "admin_credit");
+page!(admin_cash, "admin_cash");
 
 /// Live clock feed for concurrent screens. Sends full state on connect,
 /// then every broadcast update.

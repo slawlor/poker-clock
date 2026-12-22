@@ -1,51 +1,3 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="manifest" href="/manifest.webmanifest">
-<meta name="theme-color" content="#0d1117">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Poker Clock">
-<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-<title>Sounds — Poker Clock</title>
-<link rel="stylesheet" href="/static/app.css">
-</head>
-<body>
-<div id="nav"></div>
-<main>
-  <h1>Custom sounds</h1>
-  <p class="muted">Upload short audio clips, then choose them for clock
-    events (level change, break, bubble, winner…) in a profile or during
-    tournament setup under <b>Event sounds</b>, where each event can be
-    tone, voice, custom sound, a combination, or off. MP3, WAV, Ogg
-    or M4A, up to 5 MiB each. Stored in the database, so they survive
-    restarts and travel in exports.</p>
-  <section class="card">
-    <h2 style="margin-top:0">Upload a sound</h2>
-    <div class="form-grid">
-      <div class="field">
-        <label for="sound-file">Audio file</label>
-        <input type="file" id="sound-file" accept="audio/mpeg,audio/wav,audio/ogg,audio/mp4,.mp3,.wav,.ogg,.m4a">
-      </div>
-      <div class="field">
-        <label for="sound-name">Name</label>
-        <input id="sound-name" maxlength="100" placeholder="e.g. Air horn">
-      </div>
-    </div>
-    <button class="primary" onclick="uploadSound()">Upload sound</button>
-    <p class="error" id="sound-error"></p>
-  </section>
-  <section class="card">
-    <h2 style="margin-top:0">Library</h2>
-    <p class="muted" id="library-status">Loading…</p>
-    <div id="sound-list" data-search="sounds"></div>
-  </section>
-</main>
-<script src="/static/app.js"></script>
-<script>
 // Generated from ui/pages/admin_sounds.ts by npm run build.
 document.getElementById("nav").innerHTML = nav("Sounds");
 const el = document.getElementById.bind(document);
@@ -121,6 +73,3 @@ async function deleteSound(id, name) {
     }
 }
 loadSounds().catch(e => showError(el("library-status"), e));
-</script>
-</body>
-</html>

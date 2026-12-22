@@ -1,10 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { script as loadScript } from "./assets.mjs";
 import vm from "node:vm";
 
-const html = readFileSync(new URL("../../static/admin_credit.html", import.meta.url), "utf8");
-const script = html.split("<script>")[1].split("</script>")[0];
+const script = loadScript("pages/admin_credit");
 
 async function openCredit(clipboard, allowCopy) {
   const elements = {};

@@ -1,9 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { script } from "./assets.mjs";
 import vm from "node:vm";
-
-const read = name => readFileSync(new URL("../../static/" + name, import.meta.url), "utf8");
 
 test("import preview distinguishes policy consent from historical payout confirmation", async () => {
   const elements = {};
@@ -27,7 +25,7 @@ test("import preview distinguishes policy consent from historical payout confirm
     showError:(_,error)=>{throw error;},
     loadFeatures:async () => ({tournaments:true, seasons:true})
   };
-  vm.runInNewContext(read("admin_data.html").split("<script>")[1].split("</script>")[0], context);
+  vm.runInNewContext(script("pages/admin_data"), context);
   await el("inspect").onclick();
   assert.match(el("preview").innerHTML,/block.*warn/);
   assert.equal(el("apply").hidden, true);
@@ -54,7 +52,7 @@ test("import preview distinguishes policy consent from historical payout confirm
 test("service worker only removes outdated Poker Clock caches", async () => {
   const removed = [];
   let activate, done;
-  vm.runInNewContext(read("sw.js"), {
+  vm.runInNewContext(script("sw"), {
     self:{addEventListener(name,fn){if(name==="activate") activate=fn;},clients:{claim(){}}},
     caches:{keys:async()=>["another-app","poker-clock-shell-v1","poker-clock-shell-v2","poker-clock-shell-v3","poker-clock-shell-v4","poker-clock-shell-v5"],
             delete:name=>removed.push(name)}
@@ -70,7 +68,7 @@ test("offline shell cache misses resolve to a network error response", async () 
     location: { origin: "https://clock.test" },
     addEventListener(name, fn) { if (name === "fetch") onFetch = fn; },
   };
-  vm.runInNewContext(read("sw.js"), {
+  vm.runInNewContext(script("sw"), {
     self, URL, Response,
     caches: { open: async () => ({ match: async () => undefined }) },
     fetch: async () => { throw Error("offline"); },

@@ -1,12 +1,10 @@
-// Unit tests for the settle-up panel helpers in static/app.js.
+// Unit tests for the settle-up panel helpers in ui/app.ts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { script } from "./assets.mjs";
 import vm from "node:vm";
 
-const appJs = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "static", "app.js");
+const appJs = script("app");
 const sandbox = {
   console,
   document: {
@@ -25,7 +23,7 @@ sandbox.window = {
   navigator: sandbox.navigator,
 };
 vm.createContext(sandbox);
-vm.runInContext(readFileSync(appJs, "utf8"), sandbox, { filename: "app.js" });
+vm.runInContext(appJs, sandbox, { filename: "app.js" });
 
 const { settleParams, settlePanelHTML, combinedNetsHTML } = sandbox;
 

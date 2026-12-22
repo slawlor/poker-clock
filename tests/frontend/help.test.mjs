@@ -1,18 +1,16 @@
-// Unit tests for the pure helpers in static/help.js (built-in
+// Unit tests for the pure helpers in ui/help.ts (built-in
 // manual search/highlighting), loaded in a vm with no DOM: the
 // wiring IIFE must no-op without a search input.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { script } from "./assets.mjs";
 import vm from "node:vm";
 
-const helpJs = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "static", "help.js");
+const helpJs = script("help");
 const sandbox = { console };
 sandbox.window = sandbox;
 vm.createContext(sandbox);
-vm.runInContext(readFileSync(helpJs, "utf8"), sandbox, { filename: "help.js" });
+vm.runInContext(helpJs, sandbox, { filename: "help.js" });
 
 const { helpQueryTerms, highlightTerms } = sandbox;
 

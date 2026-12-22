@@ -7,6 +7,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY static ./static
+COPY ui/dist ./ui/dist
 # docs/ is embedded into the binary for the built-in /help manual.
 COPY docs/*.md ./docs/
 COPY docs/screenshots/*.png ./docs/screenshots/

@@ -1,14 +1,12 @@
-// Unit tests for the pure helpers in static/app.js, loaded in a vm
+// Unit tests for the pure helpers in ui/app.ts, loaded in a vm
 // context with just enough DOM stubbed for the file's top-level code
 // (favicon link, service-worker registration guard, install prompt).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { script } from "./assets.mjs";
 import vm from "node:vm";
 
-const appJs = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "static", "app.js");
+const appJs = script("app");
 const sandbox = {
   console,
   document: {
@@ -26,7 +24,7 @@ sandbox.window = {
   navigator: sandbox.navigator,
 };
 vm.createContext(sandbox);
-vm.runInContext(readFileSync(appJs, "utf8"), sandbox, { filename: "app.js" });
+vm.runInContext(appJs, sandbox, { filename: "app.js" });
 
 const {
   esc, money, chips, mmss, hms, blindsText, dollarsToCents, centsToDollars,
@@ -311,7 +309,7 @@ test("Cast picker sends the selected TV audio settings for either target", async
     ...sandbox,
     document: {...sandbox.document, getElementById:id => el(id.replace(/^cast-[^-]+-/, ""))},
   };
-  vm.runInNewContext(readFileSync(appJs, "utf8"),ctx);
+  vm.runInNewContext(appJs,ctx);
   ctx.api = async () => ({devices:[{id:"screen",name:"TV"}],tournaments:[]});
   let sent;
   ctx.post = async (url, body) => { sent = {url,...body}; return {url:"test"}; };
@@ -345,7 +343,7 @@ test("list search respects the ten-item cutoff and survives replacement rows", (
     })},
     MutationObserver: class { constructor(fn){ refresh=fn; } observe(){} }
   };
-  vm.runInNewContext(readFileSync(appJs, "utf8"),ctx);
+  vm.runInNewContext(appJs,ctx);
   const row = i => ({dataset:{searchKey:"Player " + i},querySelector:()=>null});
   let rows = Array.from({length:10},(_,i)=>row(i));
   const target = {dataset:{search:"players"}, before(node){bar=node;},querySelectorAll:()=>rows};
@@ -370,7 +368,7 @@ test("list search respects the ten-item cutoff and survives replacement rows", (
 test("a long select excludes empty and disabled choices and keeps the existing value", () => {
   let refresh, find;
   const ctx = {...sandbox,MutationObserver:class {constructor(fn){refresh=fn;} observe(){}}};
-  vm.runInNewContext(readFileSync(appJs,"utf8"),ctx);
+  vm.runInNewContext(appJs,ctx);
   const select = {
     tagName:"SELECT",dataset:{search:"players"},value:"4",after(button){find=button;},
     options:[{value:""},{value:"inactive",disabled:true},...Array.from({length:10},(_,i)=>({value:String(i)}))]
@@ -387,7 +385,7 @@ test("a long select excludes empty and disabled choices and keeps the existing v
 });
 
 test("regular eliminations skip attribution while bounty games ask who won", () => {
-  const control = readFileSync(join(dirname(appJs),"admin_control.html"),"utf8");
+  const control = script("pages/admin_control");
   const code = control.slice(control.indexOf("function openBust("),control.indexOf("function closeBust("));
   let recorded, opened=false;
   const list = {};

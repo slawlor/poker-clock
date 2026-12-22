@@ -1,71 +1,3 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="manifest" href="/manifest.webmanifest">
-<meta name="theme-color" content="#0d1117">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Poker Clock">
-<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-<title>Seasons — Poker Clock</title>
-<link rel="stylesheet" href="/static/app.css">
-</head>
-<body>
-<div id="nav"></div>
-<main>
-  <h1>Seasons</h1>
-  <section class="card">
-    <h2 style="margin-top:0" id="form-title">New season</h2>
-    <form id="form">
-      <input type="hidden" id="f-id">
-      <div class="form-grid">
-        <div class="field"><label>Name *</label><input id="f-name" required placeholder="2027 Season"></div>
-        <div class="field"><label>Starts</label><input id="f-starts" type="date"></div>
-        <div class="field"><label>Ends</label><input id="f-ends" type="date"></div>
-        <div class="field"><label>Best N results count (0 = all)</label><input id="f-bestn" type="number" min="0" value="0"></div>
-        <div class="field"><label>Points formula</label>
-          <select id="f-points-mode">
-            <option value="profile">Use each tournament profile's formula</option>
-            <option value="sqrt">Season formula: square root</option>
-            <option value="inverse">Season formula: inverse</option>
-            <option value="table">Season formula: fixed table</option>
-            <option value="linear">Season formula: linear</option>
-          </select>
-        </div>
-        <div class="field" id="points-part-wrap" style="display:none">
-          <label>Participation points</label><input id="f-points-part" type="number" step="0.5" value="1">
-        </div>
-        <div class="field" data-points="sqrt" style="display:none">
-          <label>Base</label><input id="f-points-base" type="number" value="10">
-        </div>
-        <div class="field" data-points="table" style="display:none">
-          <label>Points by place (comma separated)</label><input id="f-points-table" placeholder="100, 70, 50, 35, 25">
-        </div>
-        <div class="field" data-points="linear" style="display:none">
-          <label>First-place points</label><input id="f-points-first" type="number" value="50">
-        </div>
-        <div class="field" data-points="linear" style="display:none">
-          <label>Decay per place</label><input id="f-points-decay" type="number" value="5">
-        </div>
-      </div>
-      <p class="muted" style="margin-top:0">A season formula overrides the profile's formula for tournaments created in this season.</p>
-      <p class="error" id="error"></p>
-      <div class="row">
-        <button class="primary" type="submit" id="submit">Create season</button>
-        <button type="button" id="cancel" style="display:none">Cancel edit</button>
-      </div>
-    </form>
-  </section>
-  <section class="card">
-    <h2 style="margin-top:0">All seasons</h2>
-    <div id="list" data-search="seasons" class="muted">Loading…</div>
-  </section>
-</main>
-<script src="/static/app.js"></script>
-<script>
 // Generated from ui/pages/admin_seasons.ts by npm run build.
 document.getElementById("nav").innerHTML = nav("Seasons");
 let seasons = [];
@@ -185,6 +117,3 @@ document.getElementById("form").addEventListener("submit", async (ev) => {
     }
 });
 load().catch(e => showError(document.getElementById("list"), e));
-</script>
-</body>
-</html>

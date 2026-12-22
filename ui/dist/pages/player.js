@@ -1,35 +1,3 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="manifest" href="/manifest.webmanifest">
-<meta name="theme-color" content="#0d1117">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Poker Clock">
-<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-<title>Player — Poker Clock</title>
-<link rel="stylesheet" href="/static/app.css">
-</head>
-<body>
-<div id="nav"></div>
-<main>
-  <h1 id="title">Player</h1>
-  <section class="card" id="summary-card" hidden><div class="stat-row" id="summary">Loading…</div></section>
-  <section class="card" id="history-card" hidden>
-    <h2 style="margin-top:0">Tournament history</h2>
-    <div id="history" data-search="tournaments" class="muted">Loading…</div>
-  </section>
-  <section class="card" id="cash-card" hidden>
-    <h2 style="margin-top:0">Cash games <span class="muted">(admin-only)</span></h2>
-    <div class="stat-row" id="cash-summary"></div>
-    <div id="cash-history" data-search="sessions" class="muted" style="overflow:auto"></div>
-  </section>
-</main>
-<script src="/static/app.js"></script>
-<script>
 // Generated from ui/pages/player.ts by npm run build.
 document.getElementById("nav").innerHTML = nav("Players");
 const id = pathId();
@@ -118,6 +86,3 @@ Promise.all([api("/api/players/" + id + "/stats"), loadFeatures()]).then(([d, fe
 }).catch(e => {
     document.querySelector("main").innerHTML = `<p class="error">${esc(e.message)}</p>`;
 });
-</script>
-</body>
-</html>
