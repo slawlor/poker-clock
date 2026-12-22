@@ -135,12 +135,12 @@ data**, pick **What to include**, then **Download JSON**:
 
 | Choice | Scope | Contents |
 | --- | --- | --- |
-| All data | `all` | Everything for the enabled modules: players, seasons, templates, tournaments with full history, club logo, custom sound library, cash-game sessions (seats and ledger entries), and — with the credit module enabled — credit settings, accounts and transactions. A disabled module's data is omitted |
+| All data | `all` | Everything for the enabled modules: players (including payment handles), seasons, templates, tournaments with full history, club logo, custom sound library, cash-game sessions (seats and ledger entries), settle-up checklists with their paid marks, and — with the credit module enabled — credit settings, accounts and transactions. A disabled module's data is omitted |
 | Players, including inactive players | `players` | The roster (plus credit data when the module is enabled). Tournament history travels with tournament records, not here |
 | Tournament templates | `profiles` | All templates, or pick one |
 | Season settings | `seasons` | All seasons' settings, or pick one. Settings only — for standings, export a season with its tournaments |
 | One season with tournament records | `season` | The selected season, all its tournaments, and their linked templates and players. Standings rebuild from finalized results |
-| Tournament records | `tournaments` | All tournaments, or pick one; each includes its full history, schedule, linked season and template, participating/waiting players and any custom sounds it assigns |
+| Tournament records | `tournaments` | All tournaments, or pick one; each includes its full history, schedule, linked season and template, participating/waiting players, any custom sounds it assigns, and its settle-up checklist (a host who did not play is included in the roster so the checklist can travel) |
 
 Tournament files include linked players, seasons, templates, level
 snapshots, entries, results, bounty history, seats, check-ins,
@@ -200,10 +200,29 @@ How records are matched:
   Resume from the control room when you are ready. See
   [Running the clock](06-running-the-clock.md).
 - **Disabled modules' data is skipped.** Importing a file that
-  carries a disabled module's data (tournaments, seasons, cash, credit)
-  skips those sections — the import report names them — and
-  imports everything else. Re-enable the module and import again
-  to pick them up. Exports likewise omit disabled modules' data,
+  carries a disabled module's data (tournaments, seasons, cash, credit,
+  templates, sounds) skips those sections without validating them —
+  the import report names them — and imports everything else, even
+  if a skipped section is corrupt or from an older version.
+  Re-enable the module and import again to pick them up.
+- **Stale files do not resurrect old state.** Cash sessions, seats
+  and entries, and settle-up checklists, match by identity as well
+  as by content: re-importing an export taken before an entry was
+  edited or voided, a player left, a session closed, or a transfer
+  was marked paid keeps the current local version and notes it in
+  the preview, instead of adding a duplicate row. A checklist that
+  overlaps a different saved checklist for the same night (or whose
+  transfers differ from the saved one) is skipped whole — one
+  active checklist per night, imports included. Seat rows that
+  conflict with who is already seated are skipped and counted as
+  skipped, not matched.
+- **Credit-recorded marks need the ledger.** A settle-up transfer
+  recorded in the credit ledger only keeps that mark in an export
+  when the credit section travels with it (all-data/players scope
+  with the module enabled). Otherwise the mark is cleared in the
+  file — and on import, for older files — so the transfer can be
+  recorded on the importing installation instead of claiming a
+  ledger entry that is not there. Exports likewise omit disabled modules' data,
   so an all-data export from a cash-only deployment carries no
   tournament history. With the
   module on, credit settings, accounts and transactions are

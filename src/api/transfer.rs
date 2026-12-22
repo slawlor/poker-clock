@@ -592,15 +592,17 @@ fn archive_snapshot(
                 .collect(),
         });
     }
-    // Settle-up checklists travel when their source and every
-    // referenced player are in the file, and only for source
-    // modules that are enabled (a disabled module's data is
-    // omitted, like its section above). A mixed checklist is
-    // keyed by its tournament and aggregates every linked
-    // session, so it travels only when the tournament and at
-    // least one of its linked sessions are both in the file.
+    // Settle-up checklists travel when their source is in the
+    // file, and only for source modules that are enabled (a
+    // disabled module's data is omitted, like its section
+    // above). A mixed checklist is keyed by its tournament and
+    // aggregates every linked session, so it travels only when
+    // the tournament and at least one of its linked sessions
+    // are both in the file. Players a travelling checklist
+    // references — above all a host who did not play, so a
+    // tournament-scope export would otherwise drop the whole
+    // checklist silently — are added to the file's roster.
     if modules.cash || modules.tournaments {
-        let exported_players: HashSet<i64> = data.players.iter().map(|p| p.id).collect();
         let exported_tournaments: HashSet<i64> =
             data.tournaments.iter().map(|e| e.tournament.id).collect();
         let exported_sessions: HashSet<i64> = data
@@ -631,41 +633,101 @@ fn archive_snapshot(
             }
             _ => false,
         };
-        data.settlements = super::settle::load_all_settlements(conn)?
+        let rows: Vec<_> = super::settle::load_all_settlements(conn)?
+            .into_iter()
+            .filter(|row| source_travels(&row.source_kind, row.source_id, row.tournament_id))
+            .collect();
+        let headers: Vec<_> = super::settle::load_all_checklists(conn)?
+            .into_iter()
+            .filter(|header| {
+                source_travels(&header.source_kind, header.source_id, header.tournament_id)
+            })
+            .collect();
+        let mut exported_players: HashSet<i64> = data.players.iter().map(|p| p.id).collect();
+        let referenced: HashSet<i64> = rows
+            .iter()
+            .flat_map(|row| {
+                [
+                    Some(row.from_player_id),
+                    Some(row.to_player_id),
+                    row.host_player_id,
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .chain(headers.iter().filter_map(|header| header.host_player_id))
+            .collect();
+        let missing: Vec<i64> = referenced.difference(&exported_players).copied().collect();
+        if !missing.is_empty() {
+            // Deterministic order: roster order, appended after
+            // the players the scope itself selected.
+            for player in db::list_players(conn, true).map_err(internal)? {
+                if missing.contains(&player.id) {
+                    exported_players.insert(player.id);
+                    data.players.push(player);
+                }
+            }
+        }
+        // The credit-ledger pair only travels when the credit
+        // section does (all/players scope with the module on).
+        // A row recorded in a ledger that is not in the file
+        // must not arrive claiming to be recorded — record-credit
+        // would be refused forever on the importing install,
+        // with no ledger entries to show for it — so the
+        // recorded state is cleared here and the transfer can
+        // be recorded there. Re-importing into this install
+        // keeps the local recorded state (merge never
+        // downgrades it).
+        let exported_credit_txns: HashSet<i64> = data
+            .credit
+            .as_ref()
+            .map(|credit| credit.transactions.iter().map(|txn| txn.id).collect())
+            .unwrap_or_default();
+        data.settlements = rows
             .into_iter()
             .filter(|row| {
-                source_travels(&row.source_kind, row.source_id, row.tournament_id)
-                    && exported_players.contains(&row.from_player_id)
+                exported_players.contains(&row.from_player_id)
                     && exported_players.contains(&row.to_player_id)
                     && row
                         .host_player_id
                         .is_none_or(|host| exported_players.contains(&host))
             })
-            .map(|row| SettlementExport {
-                id: row.id,
-                source_kind: row.source_kind,
-                source_id: row.source_id,
-                mode: row.mode,
-                host_player_id: row.host_player_id,
-                absorb_residual: row.absorb_residual,
-                from_player_id: row.from_player_id,
-                to_player_id: row.to_player_id,
-                amount_cents: row.amount_cents,
-                paid_at: row.paid_at,
-                credit_recorded_at: row.credit_recorded_at,
-                tournament_id: row.tournament_id,
-                credit_repayment_txn_id: row.credit_repayment_txn_id,
-                credit_withdrawal_txn_id: row.credit_withdrawal_txn_id,
-                created_at: row.created_at,
+            .map(|row| {
+                let pair_travels = matches!(
+                    (row.credit_repayment_txn_id, row.credit_withdrawal_txn_id),
+                    (Some(a), Some(b))
+                        if exported_credit_txns.contains(&a)
+                            && exported_credit_txns.contains(&b)
+                );
+                SettlementExport {
+                    id: row.id,
+                    source_kind: row.source_kind,
+                    source_id: row.source_id,
+                    mode: row.mode,
+                    host_player_id: row.host_player_id,
+                    absorb_residual: row.absorb_residual,
+                    from_player_id: row.from_player_id,
+                    to_player_id: row.to_player_id,
+                    amount_cents: row.amount_cents,
+                    paid_at: row.paid_at,
+                    credit_recorded_at: pair_travels.then_some(row.credit_recorded_at).flatten(),
+                    tournament_id: row.tournament_id,
+                    credit_repayment_txn_id: pair_travels
+                        .then_some(row.credit_repayment_txn_id)
+                        .flatten(),
+                    credit_withdrawal_txn_id: pair_travels
+                        .then_some(row.credit_withdrawal_txn_id)
+                        .flatten(),
+                    created_at: row.created_at,
+                }
             })
             .collect();
-        data.settlement_checklists = super::settle::load_all_checklists(conn)?
+        data.settlement_checklists = headers
             .into_iter()
             .filter(|header| {
-                source_travels(&header.source_kind, header.source_id, header.tournament_id)
-                    && header
-                        .host_player_id
-                        .is_none_or(|host| exported_players.contains(&host))
+                header
+                    .host_player_id
+                    .is_none_or(|host| exported_players.contains(&host))
             })
             .map(|header| ChecklistExport {
                 source_kind: header.source_kind,
@@ -681,10 +743,11 @@ fn archive_snapshot(
     Ok(Snapshot { data, logo, sounds })
 }
 
-/// A second connection to the same database file, for bulk
-/// import/export work that must not hold the global DB mutex.
-/// WAL lets readers on the main connection proceed during an import
-/// write transaction; busy_timeout makes writers queue briefly
+/// A second connection to the same database file, for read-only
+/// bulk work that must not hold the global DB mutex: export
+/// snapshots and the import-preview VACUUM. Import *apply* never
+/// uses it (see `import`). WAL lets the main connection proceed
+/// during these reads; busy_timeout makes a reader queue briefly
 /// instead of failing with SQLITE_BUSY.
 fn second_connection(path: &str) -> Result<Connection, ApiError> {
     let conn = Connection::open(path).map_err(|e| internal(e.into()))?;
@@ -743,6 +806,10 @@ pub async fn export(
 struct Counts {
     added: usize,
     matched: usize,
+    /// Rows in the file that did not land (a seat conflict, a
+    /// stale checklist version): reported, never counted as
+    /// matched. The reason is named in `Report::skipped`.
+    skipped: usize,
 }
 
 type IdMap = HashMap<i64, i64>;
@@ -999,6 +1066,10 @@ struct Report {
     branding: bool,
     /// Tournaments already present with identical content; skipped.
     skipped: Vec<String>,
+    /// Reconcile explanations the preview must show: stale rows
+    /// kept local, seat conflicts, checklists kept local, credit
+    /// recorded state cleared because the ledger did not travel.
+    notes: Vec<String>,
     /// Tournaments whose identity (name, scheduled time, creation
     /// time) matches a local tournament but whose content differs.
     /// They are not imported (and credit transactions referencing
@@ -1057,12 +1128,16 @@ fn validate_archive(
     {
         return Err(bad("The file contains no records"));
     }
+    // Record caps gate with their module like validation below:
+    // a disabled module's section is skipped wholesale, so its
+    // size (within the request-body cap) must not fail the
+    // sections that do land.
     if !limits::timestamp_ok(data.exported_at)
         || data.players.len() > limits::MAX_IMPORT_PLAYERS
-        || data.profiles.len() > limits::MAX_IMPORT_PROFILES
-        || data.seasons.len() > limits::MAX_IMPORT_SEASONS
-        || data.tournaments.len() > limits::MAX_IMPORT_TOURNAMENTS
-        || data.sounds.len() > limits::MAX_SOUNDS
+        || (modules.tournaments && data.profiles.len() > limits::MAX_IMPORT_PROFILES)
+        || (modules.seasons_effective() && data.seasons.len() > limits::MAX_IMPORT_SEASONS)
+        || (modules.tournaments && data.tournaments.len() > limits::MAX_IMPORT_TOURNAMENTS)
+        || (modules.tournaments && data.sounds.len() > limits::MAX_SOUNDS)
     {
         return Err(bad("The file contains too many records"));
     }
@@ -1088,9 +1163,21 @@ fn validate_archive(
             "Player payment handle",
         )?;
     }
-    let mut profile_ids = HashSet::new();
+    // A disabled module's section is skipped wholesale at merge
+    // time, so it is not validated here either — for every
+    // module, uniformly. A cash-only install importing a file
+    // whose tournament section is corrupt or legacy-invalid
+    // still lands the players and cash; the skipped sections
+    // are named in the report. IDs are still collected (without
+    // duplicate checks) so references from enabled sections can
+    // resolve or be dropped, never dangle.
+    let profile_ids: HashSet<i64> = data.profiles.iter().map(|p| p.id).collect();
+    let mut seen_profiles = HashSet::new();
     for p in &data.profiles {
-        if p.id <= 0 || !profile_ids.insert(p.id) {
+        if !modules.tournaments {
+            continue;
+        }
+        if p.id <= 0 || !seen_profiles.insert(p.id) {
             return Err(bad("Invalid or duplicate profile in file"));
         }
         check_len(&p.name, limits::MAX_NAME_CHARS, "Profile name")?;
@@ -1098,10 +1185,14 @@ fn validate_archive(
         // Same settings/levels validation as the live profile API.
         tournament_structure(&json!(p), Settings::default(), Vec::new())?;
     }
-    let mut season_ids = HashSet::new();
+    let season_ids: HashSet<i64> = data.seasons.iter().map(|season| season.id).collect();
+    let mut seen_seasons = HashSet::new();
     for season in &data.seasons {
+        if !modules.seasons_effective() {
+            continue;
+        }
         if season.id <= 0
-            || !season_ids.insert(season.id)
+            || !seen_seasons.insert(season.id)
             || season.name.trim().is_empty()
             || !(0..=limits::MAX_BEST_N_RESULTS).contains(&season.best_n_results)
         {
@@ -1114,23 +1205,35 @@ fn validate_archive(
             money::validate_points_formula(formula).map_err(bad)?;
         }
     }
-    let mut tournament_ids = HashSet::new();
+    let tournament_ids: HashSet<i64> = data
+        .tournaments
+        .iter()
+        .map(|event| event.tournament.id)
+        .collect();
+    let mut seen_tournaments = HashSet::new();
     let mut legacy_bounties = Vec::new();
     for event in &data.tournaments {
-        let unpaid = validate_event(event, &player_ids, &profile_ids, &season_ids)?;
+        if !modules.tournaments {
+            continue;
+        }
+        let unpaid = validate_event(
+            event,
+            &player_ids,
+            &profile_ids,
+            &season_ids,
+            modules.seasons_effective(),
+        )?;
         if unpaid > 0 {
             legacy_bounties.push(json!({"name":event.tournament.name,"unawarded_cents":unpaid}));
         }
-        if event.tournament.id <= 0 || !tournament_ids.insert(event.tournament.id) {
+        if event.tournament.id <= 0 || !seen_tournaments.insert(event.tournament.id) {
             return Err(bad("Duplicate or invalid tournament ID"));
         }
     }
-    // Credit data in the file is only validated (and later
-    // applied) when the credit module is enabled; while disabled
-    // it is skipped wholesale, so a file from a credit-enabled
-    // install still imports cleanly here. Tournaments/seasons
-    // sections are always validated for file integrity, then
-    // skipped at merge time while their module is off.
+    // Credit data likewise: validated and applied only while
+    // the credit module is enabled, skipped wholesale while
+    // disabled, so a file from a credit-enabled install still
+    // imports cleanly here.
     if modules.credit {
         if let Some(credit) = &data.credit {
             credit.settings.validate().map_err(bad)?;
@@ -1210,9 +1313,13 @@ fn validate_archive(
                             || !limits::timestamp_ok(t)
                             || t > txn.created_at
                     })
-                    || txn
-                        .tournament_id
-                        .is_some_and(|id| !tournament_ids.contains(&id))
+                    // With tournaments disabled the link is
+                    // dropped at merge time, so it need not
+                    // resolve inside the file.
+                    || (modules.tournaments
+                        && txn
+                            .tournament_id
+                            .is_some_and(|id| !tournament_ids.contains(&id)))
                 {
                     return Err(bad("Invalid credit transaction in file"));
                 }
@@ -1256,6 +1363,21 @@ fn validate_archive(
                     || !matches!(session.status.as_str(), "open" | "closed")
                     || !limits::timestamp_ok(session.opened_at)
                     || session.closed_at.is_some_and(|t| !limits::timestamp_ok(t))
+                    // Status/timestamp pairing the live code
+                    // maintains: closing stamps closed_at (and
+                    // the count/discrepancy), reopening clears
+                    // all three. An open session carrying
+                    // closed_at would freeze its elapsed/seated
+                    // caps; a closed one without it would accrue
+                    // time forever.
+                    || (session.status == "closed" && session.closed_at.is_none())
+                    || (session.status == "open"
+                        && (session.closed_at.is_some()
+                            || session.counted_chips_cents.is_some()
+                            || session.close_discrepancy_cents.is_some()))
+                    || session
+                        .closed_at
+                        .is_some_and(|t| t < session.opened_at)
                     || session
                         .counted_chips_cents
                         .is_some_and(|v| !(0..=limits::MAX_AMOUNT_CENTS).contains(&v))
@@ -1263,12 +1385,16 @@ fn validate_archive(
                         !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS).contains(&v)
                     })
                     || !(0..=limits::MAX_TIMESTAMP).contains(&session.closed_gap_secs)
-                    || session
-                        .tournament_id
-                        .is_some_and(|id| !tournament_ids.contains(&id))
-                    || session
-                        .season_id
-                        .is_some_and(|id| !season_ids.contains(&id))
+                    // Links into disabled modules are dropped
+                    // at merge time, so they need not resolve.
+                    || (modules.tournaments
+                        && session
+                            .tournament_id
+                            .is_some_and(|id| !tournament_ids.contains(&id)))
+                    || (modules.seasons_effective()
+                        && session
+                            .season_id
+                            .is_some_and(|id| !season_ids.contains(&id)))
                 {
                     return Err(bad("Invalid cash session in file"));
                 }
@@ -1288,6 +1414,10 @@ fn validate_archive(
             let mut seat_ids = HashSet::new();
             let mut active_players = HashSet::new();
             let mut taken_seats = HashSet::new();
+            let mut waitlist_positions = HashSet::new();
+            // Players who held a chair in each session, for the
+            // entry check below.
+            let mut seated_players: HashSet<(i64, i64)> = HashSet::new();
             for seat in &cash.seats {
                 let table_seats = session_seats.get(&seat.session_id).copied();
                 if seat.id <= 0
@@ -1305,8 +1435,29 @@ fn validate_archive(
                         .is_some_and(|n| !(1..=limits::MAX_CASH_SEAT_ROWS as i64).contains(&n))
                     || (seat.status == "seated" && seat.seat_no.is_none())
                     || (seat.status == "waitlist" && seat.waitlist_pos.is_none())
+                    // Cross-field shape the live code maintains:
+                    // a waitlist row holds no chair (a seat_no
+                    // there would count as seated time), seated
+                    // and waitlist rows have not left, a left row
+                    // has a left_at and no waitlist position. A
+                    // left row keeping its seat_no is a seated
+                    // stint's history, not an error.
+                    || (seat.status == "waitlist" && seat.seat_no.is_some())
+                    || (seat.status == "seated" && seat.waitlist_pos.is_some())
+                    || (seat.status != "left" && seat.left_at.is_some())
+                    || (seat.status == "left"
+                        && (seat.left_at.is_none() || seat.waitlist_pos.is_some()))
+                    || seat.left_at.is_some_and(|t| t < seat.joined_at)
                 {
                     return Err(bad("Invalid cash seat in file"));
+                }
+                if seat.status == "seated" || (seat.status == "left" && seat.seat_no.is_some()) {
+                    seated_players.insert((seat.session_id, seat.player_id));
+                }
+                if seat.status == "waitlist"
+                    && !waitlist_positions.insert((seat.session_id, seat.waitlist_pos))
+                {
+                    return Err(bad("Duplicate cash waitlist position in file"));
                 }
                 if seat.status != "left"
                     && !active_players.insert((seat.session_id, seat.player_id))
@@ -1323,6 +1474,12 @@ fn validate_archive(
                     || !entry_ids.insert(entry.id)
                     || !session_ids.contains(&entry.session_id)
                     || !player_ids.contains(&entry.player_id)
+                    // Every entry's player held a chair in the
+                    // session: buy-ins need a seat, cash-outs and
+                    // adjustments need to have played. An entry
+                    // for a player with no seat row (or only a
+                    // waitlist stint) is money from nowhere.
+                    || !seated_players.contains(&(entry.session_id, entry.player_id))
                     || !crate::cash::sign_ok(&entry.kind, entry.amount_cents)
                     || !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS)
                         .contains(&entry.amount_cents)
@@ -1352,8 +1509,9 @@ fn validate_archive(
     // and credit sections: a row whose source module is disabled
     // is skipped wholesale at merge time, so it is not validated
     // here either. References must resolve inside the file.
-    if data.settlements.len() > limits::MAX_SETTLEMENTS
-        || data.settlement_checklists.len() > limits::MAX_SETTLEMENTS
+    if (modules.cash || modules.tournaments)
+        && (data.settlements.len() > limits::MAX_SETTLEMENTS
+            || data.settlement_checklists.len() > limits::MAX_SETTLEMENTS)
     {
         return Err(bad("The file contains too many settlement records"));
     }
@@ -1401,8 +1559,20 @@ fn validate_archive(
             if row.id <= 0
                 || !settlement_ids.insert(row.id)
                 || !matches!(row.mode.as_str(), "minimised" | "host_bank")
-                || (row.mode == "host_bank" && row.host_player_id.is_none())
-                || (row.absorb_residual && row.host_player_id.is_none())
+                // Mode/host/absorb normalization the live
+                // validate_options applies: host_bank never
+                // absorbs and always has a host, minimised
+                // carries a host only when absorbing. Anything
+                // else is a checklist the UI can never display
+                // or regenerate.
+                || (row.mode == "host_bank"
+                    && (row.host_player_id.is_none() || row.absorb_residual))
+                || (row.mode == "minimised"
+                    && row.absorb_residual != row.host_player_id.is_some())
+                // Host-is-bank transfers always involve the host.
+                || (row.mode == "host_bank"
+                    && row.host_player_id != Some(row.from_player_id)
+                    && row.host_player_id != Some(row.to_player_id))
                 || !source_resolves
                 || (row.source_kind != "mixed" && row.tournament_id.is_some())
                 || !credit_pair_ok
@@ -1449,8 +1619,10 @@ fn validate_archive(
                 header.absorb_residual,
             );
             if !matches!(header.mode.as_str(), "minimised" | "host_bank")
-                || (header.mode == "host_bank" && header.host_player_id.is_none())
-                || (header.absorb_residual && header.host_player_id.is_none())
+                || (header.mode == "host_bank"
+                    && (header.host_player_id.is_none() || header.absorb_residual))
+                || (header.mode == "minimised"
+                    && header.absorb_residual != header.host_player_id.is_some())
                 || !source_resolves
                 || (header.source_kind != "mixed" && header.tournament_id.is_some())
                 || !checklist_identities.insert(identity)
@@ -1477,61 +1649,66 @@ fn validate_archive(
             Some((bytes, content_type))
         }
     };
-    // Sounds: same caps and sniffing as a direct upload, plus every
-    // event assignment in the file must reference a sound in the
-    // file (exports always include the referenced ones), so an
-    // assignment can never silently land on an unrelated local sound.
-    let mut sound_ids = HashSet::new();
+    // Sounds gate with tournaments (their only consumers are
+    // profiles/tournaments): while disabled the library in the
+    // file is skipped wholesale, corrupt or not.
     let mut sounds = Vec::new();
-    let mut total_bytes = 0usize;
-    for sound in &data.sounds {
-        if sound.id <= 0 || !sound_ids.insert(sound.id) || sound.name.trim().is_empty() {
-            return Err(bad("Invalid or duplicate sound in file"));
+    if modules.tournaments {
+        // Sounds: same caps and sniffing as a direct upload, plus every
+        // event assignment in the file must reference a sound in the
+        // file (exports always include the referenced ones), so an
+        // assignment can never silently land on an unrelated local sound.
+        let mut sound_ids = HashSet::new();
+        let mut total_bytes = 0usize;
+        for sound in &data.sounds {
+            if sound.id <= 0 || !sound_ids.insert(sound.id) || sound.name.trim().is_empty() {
+                return Err(bad("Invalid or duplicate sound in file"));
+            }
+            check_len(&sound.name, limits::MAX_SOUND_NAME_CHARS, "Sound name")?;
+            if !limits::timestamp_ok(sound.created_at) {
+                return Err(bad("Invalid sound in file"));
+            }
+            let bytes = super::branding::base64_decode(&sound.data_base64)
+                .ok_or_else(|| bad("Sound in file is not valid base64"))?;
+            if bytes.len() > super::sounds::MAX_SOUND_BYTES {
+                return Err(bad(format!(
+                    "Sound “{}” in file is larger than {} MiB",
+                    sound.name,
+                    super::sounds::MAX_SOUND_BYTES / (1024 * 1024)
+                )));
+            }
+            total_bytes += bytes.len();
+            if total_bytes > limits::MAX_SOUND_LIBRARY_BYTES {
+                return Err(bad("Sounds in file exceed the library size limit"));
+            }
+            let content_type = super::sounds::sniff_audio(&bytes).ok_or_else(|| {
+                bad(format!(
+                    "Sound “{}” in file is not an MP3, WAV, Ogg or M4A audio file",
+                    sound.name
+                ))
+            })?;
+            sounds.push(DecodedSound {
+                id: sound.id,
+                name: sound.name.trim().to_string(),
+                content_type,
+                data: bytes,
+                created_at: sound.created_at,
+            });
         }
-        check_len(&sound.name, limits::MAX_SOUND_NAME_CHARS, "Sound name")?;
-        if !limits::timestamp_ok(sound.created_at) {
-            return Err(bad("Invalid sound in file"));
-        }
-        let bytes = super::branding::base64_decode(&sound.data_base64)
-            .ok_or_else(|| bad("Sound in file is not valid base64"))?;
-        if bytes.len() > super::sounds::MAX_SOUND_BYTES {
-            return Err(bad(format!(
-                "Sound “{}” in file is larger than {} MiB",
-                sound.name,
-                super::sounds::MAX_SOUND_BYTES / (1024 * 1024)
-            )));
-        }
-        total_bytes += bytes.len();
-        if total_bytes > limits::MAX_SOUND_LIBRARY_BYTES {
-            return Err(bad("Sounds in file exceed the library size limit"));
-        }
-        let content_type = super::sounds::sniff_audio(&bytes).ok_or_else(|| {
-            bad(format!(
-                "Sound “{}” in file is not an MP3, WAV, Ogg or M4A audio file",
-                sound.name
-            ))
-        })?;
-        sounds.push(DecodedSound {
-            id: sound.id,
-            name: sound.name.trim().to_string(),
-            content_type,
-            data: bytes,
-            created_at: sound.created_at,
-        });
-    }
-    let referenced = data
-        .profiles
-        .iter()
-        .flat_map(|p| p.settings.options.sounds.assigned_ids())
-        .chain(
-            data.tournaments
-                .iter()
-                .flat_map(|e| e.tournament.settings.options.sounds.assigned_ids()),
-        );
-    for id in referenced {
-        if !sound_ids.contains(&id) {
-            return Err(bad("A profile or tournament in the file assigns a sound \
-                 that is not included in the file"));
+        let referenced = data
+            .profiles
+            .iter()
+            .flat_map(|p| p.settings.options.sounds.assigned_ids())
+            .chain(
+                data.tournaments
+                    .iter()
+                    .flat_map(|e| e.tournament.settings.options.sounds.assigned_ids()),
+            );
+        for id in referenced {
+            if !sound_ids.contains(&id) {
+                return Err(bad("A profile or tournament in the file assigns a sound \
+                     that is not included in the file"));
+            }
         }
     }
     Ok(Validated {
@@ -1546,6 +1723,9 @@ fn validate_event(
     player_ids: &HashSet<i64>,
     profile_ids: &HashSet<i64>,
     season_ids: &HashSet<i64>,
+    // False while seasons are disabled: the link is stripped at
+    // merge time, so it need not resolve inside the file.
+    check_season_ref: bool,
 ) -> Result<i64, ApiError> {
     let t = &event.tournament;
     if event.levels.len() > limits::MAX_LEVELS
@@ -1566,7 +1746,7 @@ fn validate_event(
         || !limits::timestamp_ok(t.created_at)
         || t.finished_at.is_some_and(|f| !limits::timestamp_ok(f))
         || t.profile_id.is_some_and(|id| !profile_ids.contains(&id))
-        || t.season_id.is_some_and(|id| !season_ids.contains(&id))
+        || (check_season_ref && t.season_id.is_some_and(|id| !season_ids.contains(&id)))
     {
         return Err(bad("Invalid tournament in file"));
     }
@@ -2488,12 +2668,6 @@ fn merge_transactions(
     Ok(txn_ids)
 }
 
-/// Merge cash sessions/seats/entries by content, consuming each
-/// local match once, so re-importing the same file never doubles
-/// the ledger. A seat row whose player is already active in the
-/// (matched) session, or whose seat is taken, is counted matched
-/// rather than inserted — the live invariants (one active row per
-/// player, one player per seat) win over file contents.
 #[allow(clippy::too_many_arguments)]
 fn session_key(
     name: &str,
@@ -2532,6 +2706,24 @@ fn session_key(
     .to_string()
 }
 
+/// Merge cash sessions/seats/entries, consuming each local
+/// match once, so re-importing the same file never doubles the
+/// ledger — and re-importing a *stale* file never resurrects a
+/// superseded version either. Matching is two-tier:
+///
+/// - exact content matches first (the identical re-import);
+/// - then identity matches (session name+opened_at, seat
+///   session+player+joined_at, entry
+///   session+player+kind+created_at) reconcile mutable state
+///   explicitly: a newer edit/void/close/leave in the file
+///   updates the local row, a stale version in the file is
+///   kept out and noted, never inserted as an additional row.
+///
+/// A seat row whose player is already active in the session, or
+/// whose seat is taken, is counted skipped (with a note), not
+/// matched — the live invariants (one active row per player,
+/// one player per seat) win over file contents.
+#[allow(clippy::too_many_arguments)]
 fn merge_cash(
     tx: &Connection,
     cash: &CashExport,
@@ -2541,16 +2733,15 @@ fn merge_cash(
     report: &mut Report,
 ) -> Result<IdMap, ApiError> {
     use std::collections::VecDeque;
-    // Sessions: match on identity + settings content.
-    let mut local_sessions: std::collections::HashMap<_, VecDeque<i64>> =
+    // Sessions: exact content first, then identity.
+    let local_session_rows = super::cash::load_sessions(tx)?;
+    let mut local_sessions: std::collections::HashMap<String, VecDeque<i64>> =
         std::collections::HashMap::new();
-    let mut local_links: std::collections::HashMap<i64, Option<i64>> =
+    let mut session_identity: std::collections::HashMap<(String, i64), VecDeque<i64>> =
         std::collections::HashMap::new();
-    let mut local_season_links: std::collections::HashMap<i64, Option<i64>> =
+    let mut local_by_id: std::collections::HashMap<i64, super::cash::CashSessionRow> =
         std::collections::HashMap::new();
-    for local in super::cash::load_sessions(tx)? {
-        local_links.insert(local.id, local.tournament_id);
-        local_season_links.insert(local.id, local.season_id);
+    for local in &local_session_rows {
         local_sessions
             .entry(session_key(
                 &local.name,
@@ -2570,8 +2761,16 @@ fn merge_cash(
             ))
             .or_default()
             .push_back(local.id);
+        session_identity
+            .entry((local.name.clone(), local.opened_at))
+            .or_default()
+            .push_back(local.id);
+        local_by_id.insert(local.id, local.clone());
     }
+    let mut consumed_sessions: HashSet<i64> = HashSet::new();
     let mut session_ids: IdMap = HashMap::new();
+    // Pass 1: exact matches, so a changed session cannot steal
+    // an identical one's local row.
     for session in &cash.sessions {
         let key = session_key(
             &session.name,
@@ -2590,39 +2789,66 @@ fn merge_cash(
             &session.notes,
         );
         if let Some(local_id) = local_sessions.get_mut(&key).and_then(VecDeque::pop_front) {
-            // A matched session that is unlinked locally takes
-            // the file's link (when its tournament landed), so a
-            // mixed night — and its combined checklist below —
-            // survives a round trip. An existing different link
-            // is never overwritten.
-            if local_links.get(&local_id).copied().flatten().is_none() {
-                if let Some(tournament_id) = session
-                    .tournament_id
-                    .and_then(|id| tournaments.get(&id).copied())
-                {
-                    tx.execute(
-                        "UPDATE cash_sessions SET tournament_id=?1 WHERE id=?2",
-                        params![tournament_id, local_id],
-                    )?;
-                }
-            }
-            // Same fill-if-unlinked rule for the season link.
-            if local_season_links
-                .get(&local_id)
-                .copied()
-                .flatten()
-                .is_none()
-            {
-                if let Some(season_id) = session.season_id.and_then(|id| seasons.get(&id).copied())
-                {
-                    tx.execute(
-                        "UPDATE cash_sessions SET season_id=?1 WHERE id=?2",
-                        params![season_id, local_id],
-                    )?;
-                }
-            }
+            consumed_sessions.insert(local_id);
             session_ids.insert(session.id, local_id);
             report.cash_sessions.matched += 1;
+        }
+    }
+    // Pass 2: identity matches (same name and opened_at, the
+    // cash analogue of tournament identity) and inserts.
+    for session in &cash.sessions {
+        if session_ids.contains_key(&session.id) {
+            // Fill-if-unlinked links for exact matches too: a
+            // matched session that is unlinked locally takes the
+            // file's link (when its tournament/season landed),
+            // so a mixed night — and its combined checklist
+            // below — survives a round trip. An existing
+            // different link is never overwritten.
+            let local_id = session_ids[&session.id];
+            fill_session_links(tx, session, local_id, &local_by_id, tournaments, seasons)?;
+            continue;
+        }
+        let identity_match = session_identity
+            .get_mut(&(session.name.clone(), session.opened_at))
+            .and_then(|candidates| {
+                let pos = candidates
+                    .iter()
+                    .position(|id| !consumed_sessions.contains(id))?;
+                candidates.remove(pos)
+            });
+        if let Some(local_id) = identity_match {
+            consumed_sessions.insert(local_id);
+            session_ids.insert(session.id, local_id);
+            report.cash_sessions.matched += 1;
+            let local = &local_by_id[&local_id];
+            // Forward-close only: the file closed a session that
+            // is still open here, with the same closed-gap
+            // accounting (a reopen banks gap seconds, so a
+            // differing gap means the local row moved on past
+            // the file's close and must not be re-closed).
+            // Every other differing field keeps the local
+            // version; seats and entries still merge below.
+            if local.status == "open"
+                && session.status == "closed"
+                && local.closed_gap_secs == session.closed_gap_secs
+            {
+                tx.execute(
+                    "UPDATE cash_sessions SET status='closed', closed_at=?1, \
+                     counted_chips_cents=?2, close_discrepancy_cents=?3 WHERE id=?4",
+                    params![
+                        session.closed_at,
+                        session.counted_chips_cents,
+                        session.close_discrepancy_cents,
+                        local_id
+                    ],
+                )?;
+            }
+            report.notes.push(format!(
+                "Cash session “{}” already exists here with different details; \
+                 kept the local session and merged its seats and entries",
+                session.name
+            ));
+            fill_session_links(tx, session, local_id, &local_by_id, tournaments, seasons)?;
             continue;
         }
         let row = super::cash::CashSessionRow {
@@ -2656,10 +2882,15 @@ fn merge_cash(
         report.cash_sessions.added += 1;
     }
 
-    // Seats.
+    // Seats: exact, then identity, then conflict/insert.
     let local_seats = super::cash::load_all_seats(tx)?;
-    let mut seat_keys: std::collections::HashMap<_, VecDeque<i64>> =
+    type SeatKey = (i64, i64, Option<i64>, Option<i64>, String, i64, Option<i64>);
+    let mut seat_keys: std::collections::HashMap<SeatKey, VecDeque<i64>> =
         std::collections::HashMap::new();
+    let mut seat_identity: std::collections::HashMap<
+        (i64, i64, i64),
+        VecDeque<super::cash::CashSeatRow>,
+    > = std::collections::HashMap::new();
     let mut active: HashSet<(i64, i64)> = HashSet::new();
     let mut taken: HashSet<(i64, i64)> = HashSet::new();
     for local in &local_seats {
@@ -2675,6 +2906,10 @@ fn merge_cash(
             ))
             .or_default()
             .push_back(local.id);
+        seat_identity
+            .entry((local.session_id, local.player_id, local.joined_at))
+            .or_default()
+            .push_back(local.clone());
         if local.status != "left" {
             active.insert((local.session_id, local.player_id));
         }
@@ -2684,7 +2919,12 @@ fn merge_cash(
             }
         }
     }
-    for seat in &cash.seats {
+    let mut consumed_seats: HashSet<i64> = HashSet::new();
+    let mut seat_done: Vec<bool> = vec![false; cash.seats.len()];
+    let mut stale_seats = 0usize;
+    let mut conflict_seats = 0usize;
+    // Pass 1: exact.
+    for (index, seat) in cash.seats.iter().enumerate() {
         let session_id = mapped(&session_ids, seat.session_id)?;
         let player_id = mapped(players, seat.player_id)?;
         let key = (
@@ -2696,24 +2936,59 @@ fn merge_cash(
             seat.joined_at,
             seat.left_at,
         );
-        if seat_keys
-            .get_mut(&key)
-            .and_then(VecDeque::pop_front)
-            .is_some()
-        {
+        if let Some(local_id) = seat_keys.get_mut(&key).and_then(VecDeque::pop_front) {
+            consumed_seats.insert(local_id);
+            seat_done[index] = true;
             report.cash_seats.matched += 1;
+        }
+    }
+    // Pass 2: identity reconcile, conflict, or insert.
+    for (index, seat) in cash.seats.iter().enumerate() {
+        if seat_done[index] {
             continue;
         }
-        if seat.status != "left" && active.contains(&(session_id, player_id)) {
-            report.cash_seats.matched += 1;
+        let session_id = mapped(&session_ids, seat.session_id)?;
+        let player_id = mapped(players, seat.player_id)?;
+        let identity_match = seat_identity
+            .get_mut(&(session_id, player_id, seat.joined_at))
+            .and_then(|candidates| {
+                let pos = candidates
+                    .iter()
+                    .position(|row| !consumed_seats.contains(&row.id))?;
+                candidates.remove(pos)
+            });
+        if let Some(local) = identity_match {
+            consumed_seats.insert(local.id);
+            if seat.status == "left" && local.status != "left" {
+                // The file saw this player leave; the local row
+                // is the older, still-active version.
+                tx.execute(
+                    "UPDATE cash_seats SET status='left', waitlist_pos=NULL, \
+                     seat_no=?1, left_at=?2 WHERE id=?3",
+                    params![seat.seat_no.or(local.seat_no), seat.left_at, local.id],
+                )?;
+                active.remove(&(session_id, player_id));
+                if let Some(seat_no) = local.seat_no {
+                    taken.remove(&(session_id, seat_no));
+                }
+                report.cash_seats.matched += 1;
+            } else {
+                // Local row already left (or otherwise moved
+                // on): the file's version is stale and must not
+                // resurrect an active seat.
+                stale_seats += 1;
+                report.cash_seats.matched += 1;
+            }
             continue;
         }
-        if seat.status == "seated"
-            && seat
-                .seat_no
-                .is_some_and(|n| taken.contains(&(session_id, n)))
+        if (seat.status != "left" && active.contains(&(session_id, player_id)))
+            || (seat.status == "seated"
+                && seat
+                    .seat_no
+                    .is_some_and(|n| taken.contains(&(session_id, n))))
         {
-            report.cash_seats.matched += 1;
+            conflict_seats += 1;
+            report.cash_seats.skipped += 1;
             continue;
         }
         let row = super::cash::CashSeatRow {
@@ -2737,11 +3012,40 @@ fn merge_cash(
         }
         report.cash_seats.added += 1;
     }
+    if stale_seats > 0 {
+        report.notes.push(format!(
+            "{stale_seats} cash seat row(s) in the file were superseded here \
+             (the player has since left or moved); kept the local rows"
+        ));
+    }
+    if conflict_seats > 0 {
+        report.notes.push(format!(
+            "{conflict_seats} cash seat row(s) conflicted with who is already \
+             seated or waitlisted here and were skipped"
+        ));
+    }
 
-    // Entries.
-    let mut entry_keys: std::collections::HashMap<_, VecDeque<i64>> =
+    // Entries: exact, then identity reconcile, then insert.
+    let local_entries = super::cash::load_all_entries(tx)?;
+    type EntryKey = (
+        i64,
+        i64,
+        String,
+        i64,
+        Option<i64>,
+        String,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    );
+    let mut entry_keys: std::collections::HashMap<EntryKey, VecDeque<i64>> =
         std::collections::HashMap::new();
-    for local in super::cash::load_all_entries(tx)? {
+    let mut entry_identity: std::collections::HashMap<
+        (i64, i64, String, i64),
+        VecDeque<super::cash::CashEntryRow>,
+    > = std::collections::HashMap::new();
+    for local in &local_entries {
         entry_keys
             .entry((
                 local.session_id,
@@ -2757,8 +3061,20 @@ fn merge_cash(
             ))
             .or_default()
             .push_back(local.id);
+        entry_identity
+            .entry((
+                local.session_id,
+                local.player_id,
+                local.kind.clone(),
+                local.created_at,
+            ))
+            .or_default()
+            .push_back(local.clone());
     }
-    for entry in &cash.entries {
+    let mut consumed_entries: HashSet<i64> = HashSet::new();
+    let mut entry_done: Vec<bool> = vec![false; cash.entries.len()];
+    // Pass 1: exact.
+    for (index, entry) in cash.entries.iter().enumerate() {
         let session_id = mapped(&session_ids, entry.session_id)?;
         let player_id = mapped(players, entry.player_id)?;
         let key = (
@@ -2773,11 +3089,105 @@ fn merge_cash(
             entry.edited_at,
             entry.original_amount_cents,
         );
-        if entry_keys
-            .get_mut(&key)
-            .and_then(VecDeque::pop_front)
-            .is_some()
-        {
+        if let Some(local_id) = entry_keys.get_mut(&key).and_then(VecDeque::pop_front) {
+            consumed_entries.insert(local_id);
+            entry_done[index] = true;
+            report.cash_entries.matched += 1;
+        }
+    }
+    // Remaining counts per identity group bound the pairing: at
+    // most min(incoming, local) rows pair up as versions of one
+    // entry; any excess incoming rows are genuinely new entries
+    // (two same-second buy-ins are indistinguishable from an
+    // edit, so the pairing — and the note below — is the
+    // visible, conservative choice).
+    let mut incoming_remaining: std::collections::HashMap<(i64, i64, String, i64), usize> =
+        std::collections::HashMap::new();
+    for (index, entry) in cash.entries.iter().enumerate() {
+        if entry_done[index] {
+            continue;
+        }
+        let session_id = mapped(&session_ids, entry.session_id)?;
+        let player_id = mapped(players, entry.player_id)?;
+        *incoming_remaining
+            .entry((session_id, player_id, entry.kind.clone(), entry.created_at))
+            .or_default() += 1;
+    }
+    let mut paired: std::collections::HashMap<(i64, i64, String, i64), usize> =
+        std::collections::HashMap::new();
+    // Local rows left per identity group after exact matching,
+    // counted once (not re-filtered per incoming row).
+    let local_remaining_counts: std::collections::HashMap<(i64, i64, String, i64), usize> =
+        entry_identity
+            .iter()
+            .map(|(identity, rows)| {
+                (
+                    identity.clone(),
+                    rows.iter()
+                        .filter(|row| !consumed_entries.contains(&row.id))
+                        .count(),
+                )
+            })
+            .collect();
+    let mut stale_entries = 0usize;
+    let mut updated_entries = 0usize;
+    for (index, entry) in cash.entries.iter().enumerate() {
+        if entry_done[index] {
+            continue;
+        }
+        let session_id = mapped(&session_ids, entry.session_id)?;
+        let player_id = mapped(players, entry.player_id)?;
+        let identity = (session_id, player_id, entry.kind.clone(), entry.created_at);
+        let local_remaining = local_remaining_counts.get(&identity).copied().unwrap_or(0);
+        let pair_budget = incoming_remaining[&identity].min(local_remaining);
+        let identity_match = if paired.get(&identity).copied().unwrap_or(0) < pair_budget {
+            entry_identity.get_mut(&identity).and_then(|candidates| {
+                // Prefer a candidate chained to this version by
+                // the edit audit trail (or the same amount, for
+                // a void/note-only change).
+                let chained = candidates.iter().position(|row| {
+                    !consumed_entries.contains(&row.id)
+                        && (row.original_amount_cents == Some(entry.amount_cents)
+                            || entry.original_amount_cents == Some(row.amount_cents)
+                            || row.amount_cents == entry.amount_cents)
+                });
+                let pos = chained.or_else(|| {
+                    candidates
+                        .iter()
+                        .position(|row| !consumed_entries.contains(&row.id))
+                })?;
+                candidates.remove(pos)
+            })
+        } else {
+            None
+        };
+        if let Some(local) = identity_match {
+            consumed_entries.insert(local.id);
+            *paired.entry(identity).or_default() += 1;
+            let incoming_newer = entry.edited_at.unwrap_or(0) > local.edited_at.unwrap_or(0)
+                || (entry.voided_at.is_some() && local.voided_at.is_none());
+            let local_newer = local.edited_at.unwrap_or(0) > entry.edited_at.unwrap_or(0)
+                || (local.voided_at.is_some() && entry.voided_at.is_none());
+            if incoming_newer && !local_newer {
+                tx.execute(
+                    "UPDATE cash_entries SET amount_cents=?1, chips=?2, note=?3, \
+                     voided_at=?4, edited_at=?5, original_amount_cents=?6 WHERE id=?7",
+                    params![
+                        entry.amount_cents,
+                        entry.chips,
+                        entry.note,
+                        entry.voided_at,
+                        entry.edited_at,
+                        entry.original_amount_cents,
+                        local.id
+                    ],
+                )?;
+                updated_entries += 1;
+            } else {
+                // Stale (or diverged) version: keep local, do
+                // not insert a second ledger row.
+                stale_entries += 1;
+            }
             report.cash_entries.matched += 1;
             continue;
         }
@@ -2797,18 +3207,81 @@ fn merge_cash(
         super::cash::insert_entry_row(tx, &row, session_id, player_id)?;
         report.cash_entries.added += 1;
     }
+    if stale_entries > 0 {
+        report.notes.push(format!(
+            "{stale_entries} cash entr{} in the file were older versions of \
+             entries edited or voided here; kept the local versions",
+            if stale_entries == 1 { "y" } else { "ies" }
+        ));
+    }
+    if updated_entries > 0 {
+        report.notes.push(format!(
+            "{updated_entries} cash entr{} updated from the file \
+             (newer edit or void)",
+            if updated_entries == 1 { "y" } else { "ies" }
+        ));
+    }
     Ok(session_ids)
 }
 
-/// Merge settle-up checklists by content, consuming each local
-/// match once (the cash-seat pattern), so re-importing the same
-/// file never doubles a checklist or its paid marks. Rows whose
-/// source module is disabled are skipped with a note; the rest
-/// still land. Mixed rows resolve to the tournament (current
-/// files key them by tournament; older files keyed them by
-/// cash session, resolved through the session's link in the
-/// file). Checklist headers merge alongside, and are backfilled
-/// for rows from files that predate them.
+/// Fill a matched session's tournament/season links from the
+/// file when it is unlinked locally and the linked record
+/// landed. An existing different link is never overwritten.
+fn fill_session_links(
+    tx: &Connection,
+    session: &CashSessionExport,
+    local_id: i64,
+    local_by_id: &std::collections::HashMap<i64, super::cash::CashSessionRow>,
+    tournaments: &IdMap,
+    seasons: &IdMap,
+) -> Result<(), ApiError> {
+    let Some(local) = local_by_id.get(&local_id) else {
+        return Ok(());
+    };
+    if local.tournament_id.is_none() {
+        if let Some(tournament_id) = session
+            .tournament_id
+            .and_then(|id| tournaments.get(&id).copied())
+        {
+            tx.execute(
+                "UPDATE cash_sessions SET tournament_id=?1 WHERE id=?2",
+                params![tournament_id, local_id],
+            )?;
+        }
+    }
+    if local.season_id.is_none() {
+        if let Some(season_id) = session.season_id.and_then(|id| seasons.get(&id).copied()) {
+            tx.execute(
+                "UPDATE cash_sessions SET season_id=?1 WHERE id=?2",
+                params![season_id, local_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Merge settle-up checklists by identity, so re-importing the
+/// same file never doubles a checklist or its paid marks — and
+/// re-importing a stale file never duplicates a transfer that
+/// has since been marked paid/recorded, nor resurrects a
+/// checklist that was replaced by a different mode/host/absorb
+/// setting (one active checklist per night, import included).
+///
+/// A checklist is identified by (source, mode, host, absorb);
+/// a transfer by that plus from/to/amount. Mutable state —
+/// paid_at, credit_recorded_at and its ledger pair — is
+/// reconciled monotonically: marks in the file fill in local
+/// rows that lack them, local marks are never downgraded by a
+/// stale file. An incoming checklist whose identity overlaps a
+/// different local checklist for the same night, or whose
+/// transfer set differs from the local checklist with the same
+/// identity, is skipped whole with a note (the checklist is
+/// derived from the nets, which did import; regenerating
+/// locally recreates it). Rows whose source module is disabled
+/// are skipped with a note; the rest still land. Mixed rows
+/// resolve to the tournament (current files key them by
+/// tournament; older files keyed them by cash session, resolved
+/// through the session's link in the file).
 #[allow(clippy::too_many_arguments)]
 fn merge_settlements(
     tx: &Connection,
@@ -2823,30 +3296,31 @@ fn merge_settlements(
     report: &mut Report,
 ) -> Result<(), ApiError> {
     use std::collections::VecDeque;
-    // Content key excludes the credit transaction ids: they are
-    // local identities that only remap when the credit section
-    // travels, and including them would duplicate a row on an
-    // import where credit was skipped. A matched row missing
-    // its pair is repaired from the file instead (below).
-    let key = |row: &super::settle::SettlementRow| {
-        json!([
-            row.source_kind,
+    // Checklist identity and transfer identity, as JSON strings
+    // (unambiguous for arbitrary kinds/modes).
+    let identity =
+        |kind: &str, source_id: i64, mode: &str, host: Option<i64>, absorb: bool| -> String {
+            json!([kind, source_id, mode, host, absorb]).to_string()
+        };
+    let row_identity = |row: &super::settle::SettlementRow| {
+        identity(
+            &row.source_kind,
             row.source_id,
-            row.mode,
+            &row.mode,
             row.host_player_id,
             row.absorb_residual,
+        )
+    };
+    let transfer_key = |row: &super::settle::SettlementRow| {
+        json!([
+            row_identity(row),
             row.from_player_id,
             row.to_player_id,
-            row.amount_cents,
-            row.paid_at,
-            row.credit_recorded_at,
-            row.tournament_id,
-            row.created_at,
+            row.amount_cents
         ])
         .to_string()
     };
-    // Resolve a file source to (enabled, local source id,
-    // local tournament identity for mixed rows).
+    // Resolve a file source to (enabled, local source id).
     let resolve = |kind: &str, source_id: i64, tournament_id: Option<i64>| -> (bool, Option<i64>) {
         match kind {
             "cash" => (modules.cash, cash_sessions.get(&source_id).copied()),
@@ -2881,42 +3355,112 @@ fn merge_settlements(
             .map(|rows| rows.filter_map(|r| r.ok()).collect())
             .unwrap_or_default()
     };
-    let ensure_header = |kind: &str,
-                         source_id: i64,
-                         mode: &str,
-                         host_player_id: Option<i64>,
-                         absorb_residual: bool,
-                         generated_at: i64|
-     -> Result<(), ApiError> {
-        super::settle::insert_checklist_row(
-            tx,
-            &super::settle::ChecklistRow {
-                id: 0,
-                source_kind: kind.to_string(),
-                source_id,
-                mode: mode.to_string(),
-                host_player_id,
-                absorb_residual,
-                tournament_id: (kind == "mixed").then_some(source_id),
-                cash_session_ids: if kind == "mixed" {
-                    linked_session_ids(source_id)
-                } else {
-                    Vec::new()
-                },
-                generated_at,
-            },
-        )?;
-        Ok(())
+    let session_tournament = |session_id: i64| -> Option<i64> {
+        tx.query_row(
+            "SELECT tournament_id FROM cash_sessions WHERE id=?1",
+            params![session_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
     };
-    // The tables exist while either source module is enabled
-    // (see db::migrate); with both off every row skips below and
-    // the tables are never touched.
-    let mut local: HashMap<String, VecDeque<super::settle::SettlementRow>> = HashMap::new();
+
+    // Local state, loaded once. The tables exist while either
+    // source module is enabled (see db::migrate); with both off
+    // every row skips below and the tables are never touched.
+    let mut local_rows: HashMap<String, VecDeque<super::settle::SettlementRow>> = HashMap::new();
+    let mut local_transfers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut local_identities: HashSet<String> = HashSet::new();
+    // (kind, source_id) per identity, plus a mixed header's
+    // aggregated sessions, for overlap checks.
+    let mut local_sources: Vec<(String, String, i64, Vec<i64>)> = Vec::new();
     if modules.cash || modules.tournaments {
         for row in super::settle::load_all_settlements(tx)? {
-            local.entry(key(&row)).or_default().push_back(row);
+            let id = row_identity(&row);
+            if local_identities.insert(id.clone()) {
+                local_sources.push((
+                    id.clone(),
+                    row.source_kind.clone(),
+                    row.source_id,
+                    Vec::new(),
+                ));
+            }
+            local_transfers
+                .entry(id)
+                .or_default()
+                .push(transfer_key(&row));
+            local_rows
+                .entry(transfer_key(&row))
+                .or_default()
+                .push_back(row);
+        }
+        for header in super::settle::load_all_checklists(tx)? {
+            let id = identity(
+                &header.source_kind,
+                header.source_id,
+                &header.mode,
+                header.host_player_id,
+                header.absorb_residual,
+            );
+            if local_identities.insert(id.clone()) {
+                local_sources.push((
+                    id,
+                    header.source_kind.clone(),
+                    header.source_id,
+                    header.cash_session_ids.clone(),
+                ));
+            } else if !header.cash_session_ids.is_empty() {
+                // Row-derived entry above has no composition;
+                // the header's snapshot completes it.
+                if let Some(entry) = local_sources.iter_mut().find(|(known, ..)| *known == id) {
+                    entry.3 = header.cash_session_ids.clone();
+                }
+            }
         }
     }
+    for transfers in local_transfers.values_mut() {
+        transfers.sort();
+    }
+
+    // Group incoming rows/headers by checklist identity, in
+    // first-appearance order.
+    struct Group {
+        identity: String,
+        kind: String,
+        source_id: i64,
+        mode: String,
+        host: Option<i64>,
+        absorb: bool,
+        generated_at: i64,
+        rows: Vec<super::settle::SettlementRow>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    let mut group_for = |groups: &mut Vec<Group>,
+                         kind: &str,
+                         source_id: i64,
+                         mode: &str,
+                         host: Option<i64>,
+                         absorb: bool,
+                         generated_at: i64|
+     -> usize {
+        let id = identity(kind, source_id, mode, host, absorb);
+        if let Some(index) = group_index.get(&id) {
+            return *index;
+        }
+        group_index.insert(id.clone(), groups.len());
+        groups.push(Group {
+            identity: id,
+            kind: kind.to_string(),
+            source_id,
+            mode: mode.to_string(),
+            host,
+            absorb,
+            generated_at,
+            rows: Vec::new(),
+        });
+        groups.len() - 1
+    };
     let mut skipped_cash = false;
     let mut skipped_tournament = false;
     let mut skipped_mixed = false;
@@ -2940,15 +3484,16 @@ fn merge_settlements(
             ));
             continue;
         };
+        let host = row
+            .host_player_id
+            .map(|host| mapped(players, host))
+            .transpose()?;
         let local_row = super::settle::SettlementRow {
             id: 0,
             source_kind: row.source_kind.clone(),
             source_id,
             mode: row.mode.clone(),
-            host_player_id: row
-                .host_player_id
-                .map(|host| mapped(players, host))
-                .transpose()?,
+            host_player_id: host,
             absorb_residual: row.absorb_residual,
             from_player_id: mapped(players, row.from_player_id)?,
             to_player_id: mapped(players, row.to_player_id)?,
@@ -2958,7 +3503,9 @@ fn merge_settlements(
             tournament_id: (row.source_kind == "mixed").then_some(source_id),
             // Remapped only when the credit section travelled
             // and landed; otherwise the pair stays unidentified
-            // and checklist replacement warns specifically.
+            // and the recorded state is cleared below rather
+            // than stranding the transfer as recorded in a
+            // ledger that has no such entries.
             credit_repayment_txn_id: row
                 .credit_repayment_txn_id
                 .and_then(|id| credit_txns.get(&id).copied()),
@@ -2967,39 +3514,17 @@ fn merge_settlements(
                 .and_then(|id| credit_txns.get(&id).copied()),
             created_at: row.created_at,
         };
-        ensure_header(
-            &local_row.source_kind,
-            local_row.source_id,
-            &local_row.mode,
-            local_row.host_player_id,
-            local_row.absorb_residual,
-            local_row.created_at,
-        )?;
-        if let Some(existing) = local
-            .get_mut(&key(&local_row))
-            .and_then(VecDeque::pop_front)
-        {
-            // Repair a matched row that never learned its
-            // credit-ledger pair (e.g. first imported without
-            // the credit section).
-            if existing.credit_repayment_txn_id.is_none()
-                && local_row.credit_repayment_txn_id.is_some()
-            {
-                tx.execute(
-                    "UPDATE settlements SET credit_repayment_txn_id=?1, \
-                     credit_withdrawal_txn_id=?2 WHERE id=?3",
-                    params![
-                        local_row.credit_repayment_txn_id,
-                        local_row.credit_withdrawal_txn_id,
-                        existing.id
-                    ],
-                )?;
-            }
-            report.settlements.matched += 1;
-            continue;
-        }
-        super::settle::insert_settlement_row(tx, &local_row)?;
-        report.settlements.added += 1;
+        let index = group_for(
+            &mut groups,
+            &row.source_kind,
+            source_id,
+            &row.mode,
+            host,
+            row.absorb_residual,
+            row.created_at,
+        );
+        groups[index].generated_at = groups[index].generated_at.min(row.created_at);
+        groups[index].rows.push(local_row);
     }
     // Headers travel in their own right so an empty checklist
     // (everyone square) survives the round trip.
@@ -3017,17 +3542,179 @@ fn merge_settlements(
             ));
             continue;
         };
-        ensure_header(
+        let host = header
+            .host_player_id
+            .map(|host| mapped(players, host))
+            .transpose()?;
+        let index = group_for(
+            &mut groups,
             &header.source_kind,
             source_id,
             &header.mode,
-            header
-                .host_player_id
-                .map(|host| mapped(players, host))
-                .transpose()?,
+            host,
             header.absorb_residual,
             header.generated_at,
+        );
+        groups[index].generated_at = header.generated_at;
+    }
+
+    // Does an incoming checklist settle any of the same money
+    // as a known (local or already-accepted) checklist with a
+    // different identity? Same source in any setting, or a
+    // mixed checklist against its tournament/cash parts.
+    let overlaps = |group: &Group, known: &[(String, String, i64, Vec<i64>)]| -> bool {
+        known.iter().any(|(known_id, kind, source_id, sessions)| {
+            if *known_id == group.identity {
+                return false;
+            }
+            match (group.kind.as_str(), kind.as_str()) {
+                (a, b) if a == b => *source_id == group.source_id,
+                ("mixed", "cash") => linked_session_ids(group.source_id).contains(source_id),
+                ("mixed", "tournament") => *source_id == group.source_id,
+                ("cash", "mixed") => {
+                    session_tournament(group.source_id) == Some(*source_id)
+                        || sessions.contains(&group.source_id)
+                }
+                ("tournament", "mixed") => *source_id == group.source_id,
+                _ => false,
+            }
+        })
+    };
+
+    let mut accepted: Vec<(String, String, i64, Vec<i64>)> = Vec::new();
+    let mut cleared_recorded = 0usize;
+    for group in groups {
+        if overlaps(&group, &local_sources) || overlaps(&group, &accepted) {
+            report.settlements.skipped += group.rows.len();
+            report.notes.push(format!(
+                "Settle-up checklist for {} {} in the file overlaps a different \
+                 checklist already saved here; kept the local checklist \
+                 (one active checklist per night)",
+                group.kind, group.source_id
+            ));
+            continue;
+        }
+        let mut incoming_transfers: Vec<String> = group.rows.iter().map(&transfer_key).collect();
+        incoming_transfers.sort();
+        // Dedupe identical transfers within the file: one
+        // checklist never legitimately contains the same
+        // from/to/amount twice.
+        incoming_transfers.dedup();
+        if local_identities.contains(&group.identity)
+            && local_transfers
+                .get(&group.identity)
+                .cloned()
+                .unwrap_or_default()
+                != incoming_transfers
+        {
+            report.settlements.skipped += group.rows.len();
+            report.notes.push(format!(
+                "Settle-up checklist for {} {} in the file differs from the \
+                 checklist saved here; kept the local checklist and its marks",
+                group.kind, group.source_id
+            ));
+            continue;
+        }
+        accepted.push((
+            group.identity.clone(),
+            group.kind.clone(),
+            group.source_id,
+            if group.kind == "mixed" {
+                linked_session_ids(group.source_id)
+            } else {
+                Vec::new()
+            },
+        ));
+        super::settle::insert_checklist_row(
+            tx,
+            &super::settle::ChecklistRow {
+                id: 0,
+                source_kind: group.kind.clone(),
+                source_id: group.source_id,
+                mode: group.mode.clone(),
+                host_player_id: group.host,
+                absorb_residual: group.absorb,
+                tournament_id: (group.kind == "mixed").then_some(group.source_id),
+                cash_session_ids: if group.kind == "mixed" {
+                    linked_session_ids(group.source_id)
+                } else {
+                    Vec::new()
+                },
+                generated_at: group.generated_at,
+            },
         )?;
+        for mut row in group.rows {
+            // Recorded state without its ledger pair travelling
+            // is stranded state; clear it so the transfer can
+            // be recorded on this install.
+            let pair_resolved =
+                row.credit_repayment_txn_id.is_some() && row.credit_withdrawal_txn_id.is_some();
+            if row.credit_recorded_at.is_some() && !pair_resolved {
+                row.credit_recorded_at = None;
+                row.credit_repayment_txn_id = None;
+                row.credit_withdrawal_txn_id = None;
+                cleared_recorded += 1;
+            }
+            let key = transfer_key(&row);
+            if let Some(existing) = local_rows.get_mut(&key).and_then(VecDeque::pop_front) {
+                // Monotonic reconcile: fill in marks the local
+                // row lacks, never downgrade local marks.
+                let paid_at = existing.paid_at.or(row.paid_at);
+                let (recorded_at, repayment, withdrawal) = if existing.credit_recorded_at.is_some()
+                {
+                    (
+                        existing.credit_recorded_at,
+                        existing
+                            .credit_repayment_txn_id
+                            .or(row.credit_repayment_txn_id),
+                        existing
+                            .credit_withdrawal_txn_id
+                            .or(row.credit_withdrawal_txn_id),
+                    )
+                } else {
+                    (
+                        row.credit_recorded_at,
+                        row.credit_repayment_txn_id,
+                        row.credit_withdrawal_txn_id,
+                    )
+                };
+                if paid_at != existing.paid_at
+                    || recorded_at != existing.credit_recorded_at
+                    || repayment != existing.credit_repayment_txn_id
+                    || withdrawal != existing.credit_withdrawal_txn_id
+                {
+                    tx.execute(
+                        "UPDATE settlements SET paid_at=?1, credit_recorded_at=?2, \
+                         credit_repayment_txn_id=?3, credit_withdrawal_txn_id=?4 \
+                         WHERE id=?5",
+                        params![paid_at, recorded_at, repayment, withdrawal, existing.id],
+                    )?;
+                }
+                // Keep the reconciled row in the pool so a
+                // duplicate transfer in the file collapses onto
+                // it instead of inserting a second row.
+                let mut reconciled = existing;
+                reconciled.paid_at = paid_at;
+                reconciled.credit_recorded_at = recorded_at;
+                reconciled.credit_repayment_txn_id = repayment;
+                reconciled.credit_withdrawal_txn_id = withdrawal;
+                local_rows.entry(key).or_default().push_back(reconciled);
+                report.settlements.matched += 1;
+                continue;
+            }
+            let id = super::settle::insert_settlement_row(tx, &row)?;
+            let mut inserted = row;
+            inserted.id = id;
+            local_rows.entry(key).or_default().push_back(inserted);
+            report.settlements.added += 1;
+        }
+    }
+    if cleared_recorded > 0 {
+        report.notes.push(format!(
+            "{cleared_recorded} settle-up transfer(s) were marked recorded in \
+             the credit ledger, but the ledger entries did not travel with \
+             the file; the recorded mark was cleared so they can be recorded here"
+        ));
     }
     if skipped_cash {
         report.skipped.push(
@@ -3096,7 +3783,7 @@ fn import_validated(
                 return Err(bad("Unresolved sound reference in file"));
             }
         }
-    } else if !sounds.is_empty() {
+    } else if !data.sounds.is_empty() {
         report.skipped.push(
             "Custom sounds (tournaments module disabled; enable it and import again to include them)"
                 .into(),
@@ -3279,15 +3966,20 @@ pub async fn import(
     {
         return Err(bad("Upload a JSON file"));
     }
-    // Parse + validate + merge on the blocking pool, never holding
-    // the global DB mutex for the merge itself:
+    // Parse + validate on the blocking pool, before any lock:
     // - preview merges into a scratch VACUUM INTO snapshot, so the
     //   real database only sees a reader and clock writes are never
     //   blocked behind a supposedly read-only preview (M3);
-    // - apply merges in one write transaction on a second
-    //   connection (atomicity for money/credit beats availability
-    //   for a deliberate admin action; concurrent writers queue on
-    //   busy_timeout and then get a retryable 409, see internal()).
+    // - apply merges under the global DB mutex, like every other
+    //   writer. A second connection would bypass the
+    //   check-then-insert invariants the mutex serializes (one
+    //   active seat per player, one player per seat, one active
+    //   checklist per night): SQLite serializes writes, not the
+    //   checks before them, so a concurrent seat/checklist write
+    //   could interleave with the merge and duplicate rows. The
+    //   partial unique indexes on cash_seats back this up at the
+    //   database level. A deliberate admin import briefly
+    //   queueing other requests is the right trade.
     // In-memory installs snapshot under the mutex (a file copy
     // only), then merge on the scratch copy like everyone else.
     //
@@ -3327,10 +4019,7 @@ pub async fn import(
         let merge =
             |conn: &Connection| import_validated(conn, data, &mode, validated, modules, &cancelled);
         if apply {
-            return match &job_state.db_path {
-                Some(path) => merge(&second_connection(path)?),
-                None => merge(&job_state.lock_db()),
-            };
+            return merge(&job_state.lock_db());
         }
         let (conn, _scratch) = match &job_state.db_path {
             Some(path) => {
@@ -4406,5 +5095,474 @@ mod tests {
         let mut bad_file = read(&bytes);
         bad_file.version = 99;
         assert!(import_data(&app.lock_db(), bad_file, true).is_err());
+    }
+
+    /// Seed two players, one open cash session with both seated,
+    /// a buy-in each, and a minimised checklist (Ben pays Ann).
+    /// Returns (ann, ben, session).
+    fn seed_cash_night(conn: &Connection) -> (i64, i64, i64) {
+        conn.execute_batch(
+            "INSERT INTO players(name, created_at) VALUES ('Ann', 100), ('Ben', 100), ('Host', 100);
+             INSERT INTO cash_sessions(name, seats, status, opened_at)
+                 VALUES ('Friday cash', 9, 'open', 1000);",
+        )
+        .unwrap();
+        let (ann, ben, host): (i64, i64, i64) = (1, 2, 3);
+        let session = conn.last_insert_rowid();
+        conn.execute_batch(&format!(
+            "INSERT INTO cash_seats(session_id, player_id, seat_no, status, joined_at)
+                 VALUES ({session}, {ann}, 1, 'seated', 1010),
+                        ({session}, {ben}, 2, 'seated', 1020);
+             INSERT INTO cash_entries(session_id, player_id, kind, amount_cents, created_at)
+                 VALUES ({session}, {ann}, 'buyin', 10000, 1030),
+                        ({session}, {ben}, 'buyin', 10000, 1040),
+                        ({session}, {ann}, 'cashout', 15000, 2000),
+                        ({session}, {ben}, 'cashout', 5000, 2010);
+             INSERT INTO settlement_checklists(source_kind, source_id, mode, generated_at)
+                 VALUES ('cash', {session}, 'minimised', 2100);
+             INSERT INTO settlements(source_kind, source_id, mode, from_player_id,
+                                     to_player_id, amount_cents, created_at)
+                 VALUES ('cash', {session}, 'minimised', {ben}, {ann}, 5000, 2100);"
+        ))
+        .unwrap();
+        let _ = host;
+        (ann, ben, session)
+    }
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn stale_reimport_does_not_resurrect_edited_voided_or_paid() {
+        let app = app();
+        let (_ann, _ben, session) = seed_cash_night(&app.lock_db());
+        let bytes = file(&app, "all", None);
+        // After the export: edit Ann's cash-out, void Ben's
+        // cash-out, mark the transfer paid, close the session
+        // (seats left), then re-import the stale file.
+        {
+            let db = app.lock_db();
+            db.execute_batch(&format!(
+                "UPDATE cash_entries SET amount_cents=16000, edited_at=3000,
+                     original_amount_cents=15000
+                   WHERE session_id={session} AND kind='cashout' AND player_id=1;
+                 UPDATE cash_entries SET voided_at=3010
+                   WHERE session_id={session} AND kind='cashout' AND player_id=2;
+                 UPDATE settlements SET paid_at=3020;
+                 UPDATE cash_seats SET status='left', left_at=3030;
+                 UPDATE cash_sessions SET status='closed', closed_at=3030,
+                     counted_chips_cents=0, close_discrepancy_cents=1000;"
+            ))
+            .unwrap();
+        }
+        let report = import_data(&app.lock_db(), read(&bytes), true).unwrap();
+        assert_eq!(report.cash_sessions.added, 0, "session not duplicated");
+        assert_eq!(report.cash_entries.added, 0, "entries not resurrected");
+        assert_eq!(report.cash_seats.added, 0, "seats not resurrected");
+        assert_eq!(report.settlements.added, 0, "checklist not duplicated");
+        assert!(
+            report.notes.iter().any(|n| n.contains("older versions")),
+            "stale entries noted: {:?}",
+            report.notes
+        );
+        let db = app.lock_db();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM cash_sessions"), 1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM cash_entries"), 4);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM cash_seats"), 2);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM settlements"), 1);
+        // Local newer state survived untouched.
+        assert_eq!(
+            count(
+                &db,
+                "SELECT amount_cents FROM cash_entries WHERE kind='cashout' AND player_id=1"
+            ),
+            16000
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM cash_entries WHERE voided_at IS NOT NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM settlements WHERE paid_at IS NOT NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM cash_seats WHERE status='left'"),
+            2
+        );
+    }
+
+    #[test]
+    fn newer_file_updates_entries_and_marks_forward() {
+        // The mirror image: a stale local copy importing a newer
+        // file picks up the edit/void/paid marks in place.
+        let from = app();
+        let (_ann, _ben, session) = seed_cash_night(&from.lock_db());
+        let stale = file(&from, "all", None);
+        {
+            let db = from.lock_db();
+            db.execute_batch(&format!(
+                "UPDATE cash_entries SET amount_cents=16000, edited_at=3000,
+                     original_amount_cents=15000
+                   WHERE session_id={session} AND kind='cashout' AND player_id=1;
+                 UPDATE settlements SET paid_at=3020;"
+            ))
+            .unwrap();
+        }
+        let newer = file(&from, "all", None);
+        let dest = app();
+        import_data(&dest.lock_db(), read(&stale), true).unwrap();
+        let report = import_data(&dest.lock_db(), read(&newer), true).unwrap();
+        assert_eq!(report.cash_entries.added, 0);
+        assert_eq!(report.settlements.added, 0);
+        let db = dest.lock_db();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM cash_entries"), 4);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT amount_cents FROM cash_entries WHERE kind='cashout' AND player_id=1"
+            ),
+            16000,
+            "newer edit applied in place"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM settlements WHERE paid_at IS NOT NULL"
+            ),
+            1,
+            "paid mark reconciled forward"
+        );
+    }
+
+    #[test]
+    fn replaced_checklist_is_not_resurrected_by_stale_import() {
+        let app = app();
+        let (_ann, _ben, session) = seed_cash_night(&app.lock_db());
+        let bytes = file(&app, "all", None);
+        // Locally the checklist was replaced with host-is-bank.
+        {
+            let db = app.lock_db();
+            db.execute_batch(&format!(
+                "DELETE FROM settlements; DELETE FROM settlement_checklists;
+                 INSERT INTO settlement_checklists(source_kind, source_id, mode,
+                     host_player_id, generated_at)
+                     VALUES ('cash', {session}, 'host_bank', 3, 3000);
+                 INSERT INTO settlements(source_kind, source_id, mode, host_player_id,
+                     from_player_id, to_player_id, amount_cents, created_at)
+                     VALUES ('cash', {session}, 'host_bank', 3, 2, 3, 5000, 3000),
+                            ('cash', {session}, 'host_bank', 3, 3, 1, 5000, 3000);"
+            ))
+            .unwrap();
+        }
+        let report = import_data(&app.lock_db(), read(&bytes), true).unwrap();
+        assert_eq!(report.settlements.added, 0);
+        assert_eq!(report.settlements.skipped, 1);
+        let db = app.lock_db();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM settlements"), 2);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM settlements WHERE mode='minimised'"
+            ),
+            0,
+            "no parallel checklist"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_includes_nonplaying_host_and_clears_stranded_credit_state() {
+        let from = app();
+        let (ann, ben, _session) = seed_cash_night(&from.lock_db());
+        // A finished tournament Ann and Ben played, with a
+        // host-bank checklist whose host did not play, recorded
+        // in the credit ledger.
+        let _ = create_tournament(
+            State(from.clone()),
+            Json(json!({"profile_id": 1, "name": "Friday"})),
+        )
+        .await
+        .unwrap();
+        for name in ["Ann", "Ben"] {
+            let _ = register_player(State(from.clone()), Path(1), Json(json!({"name": name})))
+                .await
+                .unwrap();
+        }
+        let _ = bust_player(
+            State(from.clone()),
+            Path(1),
+            Json(json!({"player_id": ben, "eliminated_by_player_id": ann})),
+        )
+        .await
+        .unwrap();
+        let _ = finalize(State(from.clone()), Path(1)).await.unwrap();
+        let tid = 1;
+        {
+            let db = from.lock_db();
+            db.execute_batch(&format!(
+                "INSERT INTO credit_transactions(player_id, kind, amount_cents, created_at, recorded_at)
+                     VALUES ({ben}, 'repayment', 5000, 2200, 2200),
+                            ({ann}, 'withdrawal', -5000, 2200, 2200);
+                 INSERT INTO settlement_checklists(source_kind, source_id, mode,
+                     host_player_id, generated_at)
+                     VALUES ('tournament', {tid}, 'host_bank', 3, 2100);
+                 INSERT INTO settlements(source_kind, source_id, mode, host_player_id,
+                     from_player_id, to_player_id, amount_cents, paid_at,
+                     credit_recorded_at, credit_repayment_txn_id,
+                     credit_withdrawal_txn_id, created_at)
+                     VALUES ('tournament', {tid}, 'host_bank', 3, {ben}, 3, 5000,
+                             2150, 2200, 1, 2, 2100);"
+            ))
+            .unwrap();
+        }
+        // Tournament-scope export: credit does not travel in
+        // this scope, and the host is not a participant.
+        let data = archive_snapshot(
+            &from.lock_db(),
+            Selection {
+                scope: "tournaments".into(),
+                id: Some(tid),
+            },
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_archive();
+        assert!(
+            data.players.iter().any(|p| p.id == 3),
+            "non-playing host included in the file roster"
+        );
+        assert_eq!(data.settlements.len(), 1, "checklist travels");
+        assert_eq!(data.settlements[0].paid_at, Some(2150));
+        assert_eq!(
+            data.settlements[0].credit_recorded_at, None,
+            "recorded state cleared when the ledger does not travel"
+        );
+        assert_eq!(data.settlements[0].credit_repayment_txn_id, None);
+        // And it imports into a credit-enabled install as an
+        // unrecorded transfer that can be recorded there.
+        let dest = app();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        import_data_with_credit(&dest.lock_db(), read(&bytes), true, true).unwrap();
+        let db = dest.lock_db();
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM settlements WHERE credit_recorded_at IS NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn import_clears_credit_state_when_ledger_does_not_travel() {
+        // An older file (or a hand-built one) that still carries
+        // credit_recorded_at without the credit section.
+        let from = app();
+        seed_cash_night(&from.lock_db());
+        {
+            let db = from.lock_db();
+            db.execute(
+                "UPDATE settlements SET credit_recorded_at=2200,
+                     credit_repayment_txn_id=41, credit_withdrawal_txn_id=42",
+                [],
+            )
+            .unwrap();
+        }
+        let bytes = file(&from, "all", None);
+        // The export itself already clears it (credit off by
+        // default in this snapshot); restore the stranded state
+        // to prove the import side clears it too.
+        let mut archive = read(&bytes);
+        archive.settlements[0].credit_recorded_at = Some(2200);
+        archive.settlements[0].credit_repayment_txn_id = Some(41);
+        archive.settlements[0].credit_withdrawal_txn_id = Some(42);
+        let dest = app();
+        let report = import_data_with_credit(&dest.lock_db(), archive, true, true).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("recorded mark was cleared")),
+            "clearing noted: {:?}",
+            report.notes
+        );
+        let db = dest.lock_db();
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM settlements WHERE credit_recorded_at IS NOT NULL"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn disabled_sections_are_not_validated() {
+        // A file whose tournament/profile/season/sound sections
+        // are corrupt still lands its players and cash on a
+        // cash-only install; the skipped sections are named.
+        let from = app();
+        seed_cash_night(&from.lock_db());
+        let bytes = file(&from, "all", None);
+        let mut archive = read(&bytes);
+        // Corrupt every disabled section.
+        archive.profiles[0].name = String::new();
+        archive.seasons.push(db::Season {
+            id: 99,
+            name: String::new(),
+            starts_on: String::new(),
+            ends_on: String::new(),
+            best_n_results: -5,
+            points_formula: Some(json!("not a formula ((")),
+        });
+        {
+            let db = from.lock_db();
+            db.execute(
+                "INSERT INTO tournaments(name, created_at) VALUES ('X', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let mut corrupt = db::list_tournaments(&from.lock_db())
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        corrupt.id = 77;
+        corrupt.name = String::new();
+        corrupt.status = "bogus".into();
+        archive.tournaments.push(Event {
+            tournament: corrupt,
+            levels: Vec::new(),
+            entries: Vec::new(),
+            results: Vec::new(),
+            bounty_events: Vec::new(),
+            arrivals: Vec::new(),
+        });
+        archive.sounds.push(SoundExport {
+            id: 5,
+            name: "Broken".into(),
+            content_type: "audio/mpeg".into(),
+            data_base64: "!!!not base64!!!".into(),
+            created_at: 1,
+        });
+        let dest = app();
+        let modules = crate::modules::Modules {
+            tournaments: false,
+            seasons: false,
+            casting: false,
+            ..Default::default()
+        };
+        let report = import_data_options(&dest.lock_db(), archive, true, modules, false).unwrap();
+        assert_eq!(report.cash_sessions.added, 1, "cash landed");
+        assert_eq!(report.cash_entries.added, 4);
+        assert!(
+            report.skipped.iter().any(|s| s.contains("Tournaments")),
+            "skipped sections named: {:?}",
+            report.skipped
+        );
+        // The same file with tournaments enabled is refused.
+        let dest2 = app();
+        let mut archive2 = read(&bytes);
+        archive2.profiles[0].name = String::new();
+        assert!(import_data(&dest2.lock_db(), archive2, true).is_err());
+    }
+
+    #[test]
+    fn crafted_cash_and_settlement_invariants_are_rejected() {
+        let from = app();
+        seed_cash_night(&from.lock_db());
+        let bytes = file(&from, "all", None);
+        let reject = |mutate: &dyn Fn(&mut Archive)| {
+            let mut archive = read(&bytes);
+            mutate(&mut archive);
+            let dest = app();
+            assert!(
+                import_data(&dest.lock_db(), archive, true).is_err(),
+                "crafted archive must be rejected"
+            );
+        };
+        // Open session carrying closed_at / counted chips.
+        reject(&|a| a.cash.as_mut().unwrap().sessions[0].closed_at = Some(3000));
+        reject(&|a| a.cash.as_mut().unwrap().sessions[0].counted_chips_cents = Some(0));
+        // Closed session with no closed_at.
+        reject(&|a| a.cash.as_mut().unwrap().sessions[0].status = "closed".into());
+        // Waitlist row carrying a seat number; duplicate waitlist
+        // positions; left row with no left_at.
+        reject(&|a| {
+            let seat = &mut a.cash.as_mut().unwrap().seats[0];
+            seat.status = "waitlist".into();
+            seat.waitlist_pos = Some(1);
+        });
+        reject(&|a| {
+            for seat in &mut a.cash.as_mut().unwrap().seats {
+                seat.status = "waitlist".into();
+                seat.seat_no = None;
+                seat.waitlist_pos = Some(1);
+            }
+        });
+        reject(&|a| {
+            a.cash.as_mut().unwrap().seats[0].status = "left".into();
+        });
+        // Entry for a player who never held a chair.
+        reject(&|a| {
+            a.cash.as_mut().unwrap().entries[0].player_id = 3;
+        });
+        // Settlement normalization: minimised with a host but no
+        // absorb; host_bank with absorb; host_bank transfer not
+        // involving the host.
+        reject(&|a| a.settlements[0].host_player_id = Some(3));
+        reject(&|a| {
+            a.settlements[0].mode = "host_bank".into();
+            a.settlements[0].host_player_id = Some(3);
+            a.settlements[0].absorb_residual = true;
+            a.settlements[0].to_player_id = 3;
+        });
+        reject(&|a| {
+            a.settlements[0].mode = "host_bank".into();
+            a.settlements[0].host_player_id = Some(3);
+        });
+    }
+
+    #[test]
+    fn seat_conflict_is_skipped_not_matched() {
+        // Local session (matched by identity) where Ann already
+        // holds seat 1; the file seats Ben in seat 1 of the same
+        // session. Ben's seat row conflicts and is reported
+        // skipped, not matched.
+        let dest = app();
+        let (_ann, _ben, _session) = seed_cash_night(&dest.lock_db());
+        let from = app();
+        seed_cash_night(&from.lock_db());
+        {
+            let db = from.lock_db();
+            // Ben in seat 1, Ann in seat 2, different join times
+            // so neither row exact/identity-matches locally.
+            db.execute_batch(
+                "UPDATE cash_seats SET seat_no=9, joined_at=1110 WHERE player_id=1;
+                 UPDATE cash_seats SET seat_no=1, joined_at=1120 WHERE player_id=2;
+                 UPDATE cash_seats SET seat_no=2 WHERE player_id=1;",
+            )
+            .unwrap();
+        }
+        let bytes = file(&from, "all", None);
+        let report = import_data(&dest.lock_db(), read(&bytes), true).unwrap();
+        assert_eq!(report.cash_seats.added, 0);
+        assert_eq!(report.cash_seats.skipped, 2, "both conflicts skipped");
+        assert!(
+            report.notes.iter().any(|n| n.contains("conflicted")),
+            "conflict noted: {:?}",
+            report.notes
+        );
     }
 }

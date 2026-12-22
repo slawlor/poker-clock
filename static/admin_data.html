@@ -163,12 +163,12 @@ function resetPreview() {
 }
 el("file").onchange = resetPreview;
 function showReport(report, {apply, copy, replace}) {
-  const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds",credit_transactions:"Credit transactions",cash_sessions:"Cash sessions",cash_entries:"Cash entries",settlements:"Settle-up transfers"};
+  const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds",credit_transactions:"Credit transactions",cash_sessions:"Cash sessions",cash_seats:"Cash seats",cash_entries:"Cash entries",settlements:"Settle-up transfers"};
   const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
   const importable = added || report.branding || report.credit_links;
   el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>
-    <table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th></tr>
-    ${Object.entries(categories).map(([key,title])=>`<tr><td>${title}</td><td class="num">${report[key].added}</td><td class="num">${report[key].matched}</td></tr>`).join("")}</table>
+    <table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th><th class="num">Skipped</th></tr>
+    ${Object.entries(categories).map(([key,title])=>`<tr><td>${title}</td><td class="num">${report[key].added}</td><td class="num">${report[key].matched}</td><td class="num">${report[key].skipped || 0}</td></tr>`).join("")}</table>
     <p>${report.entries} entries · ${report.results} results · ${report.bounties} knockouts · ${report.arrivals} arrivals</p>
     ${report.paused ? `<p>${report.paused} running clock${report.paused === 1 ? "" : "s"} ${apply ? "imported" : "will import"} paused.</p>` : ""}
     ${report.branding ? `<p>Club logo ${apply ? "replaced" : "will be replaced"}.</p>` : ""}
@@ -180,6 +180,7 @@ function showReport(report, {apply, copy, replace}) {
     ${report.legacy_bounties.map(row => `<p>Historical fixed bounties · ${esc(row.name)} · ${money(row.unawarded_cents)} unawarded</p>`).join("")}
     <p class="muted">Identical roster details, templates and seasons are reused. Changed details create separate records.</p>
     ${report.skipped.length ? `<p>Skipped: ${report.skipped.map(esc).join(", ")}</p>` : ""}
+    ${(report.notes || []).map(text => `<p>${esc(text)}</p>`).join("")}
     ${report.conflicts.length ? `<p><b>Changed tournaments:</b> ${report.conflicts.map(esc).join(", ")} — a tournament with the same name, date and creation time already exists here, but its contents differ. ${apply ? (copy ? "Imported as separate copies; the existing tournaments were left untouched." : "Not imported; the existing tournaments were left untouched.") : "Tick the box below to import them as separate copies, or leave it unticked to keep only the existing versions."}</p>` : ""}
     ${!apply && !importable && !report.conflicts.length && !report.credit_changes.length ? "<p>Nothing new to import.</p>" : ""}`;
   el("changed-copy-field").hidden = apply || !report.conflicts.length;

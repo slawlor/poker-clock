@@ -609,6 +609,35 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         add_column_if_missing(conn, "cash_sessions", "closed_gap_secs")?;
         add_column_if_missing(conn, "cash_entries", "edited_at")?;
         add_column_if_missing(conn, "cash_entries", "original_amount_cents")?;
+        // Seat invariants as partial unique indexes, so they hold
+        // at the database level and not only by check-then-insert
+        // under the global DB mutex (import apply takes that
+        // mutex too; see api::transfer). Creation is best-effort:
+        // a database that already contains duplicate active rows
+        // (written before these indexes existed) must still open
+        // — the mutex-guarded checks prevent new duplicates, and
+        // the index lands on a later start once the duplicates
+        // are cleaned up. Waitlist positions are deliberately
+        // not indexed: renumbering rewrites them in place.
+        for (index, sql) in [
+            (
+                "idx_cash_seats_active_player",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_seats_active_player \
+                 ON cash_seats(session_id, player_id) WHERE status != 'left'",
+            ),
+            (
+                "idx_cash_seats_seated_no",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_seats_seated_no \
+                 ON cash_seats(session_id, seat_no) \
+                 WHERE status = 'seated' AND seat_no IS NOT NULL",
+            ),
+        ] {
+            if let Err(err) = conn.execute_batch(sql) {
+                tracing::warn!(
+                    "could not create {index} (existing duplicate cash seat rows?): {err}"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1847,6 +1876,98 @@ fn seed(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cash_seat_unique_indexes_are_migration_safe() {
+        // Fresh database: the partial unique indexes exist and
+        // reject a second active row / second player in a seat.
+        let conn = open(":memory:").unwrap();
+        conn.execute_batch(
+            "INSERT INTO players(name, created_at) VALUES ('Ann', 1), ('Ben', 1);
+             INSERT INTO cash_sessions(name, opened_at) VALUES ('Cash', 100);
+             INSERT INTO cash_seats(session_id, player_id, seat_no, status, joined_at)
+                 VALUES (1, 1, 1, 'seated', 110);",
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO cash_seats(session_id, player_id, seat_no, status, joined_at)
+                 VALUES (1, 1, 2, 'seated', 120)",
+                []
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO cash_seats(session_id, player_id, seat_no, status, joined_at)
+                 VALUES (1, 2, 1, 'seated', 120)",
+                []
+            )
+            .is_err());
+        // A left row frees both the player and the seat.
+        conn.execute(
+            "UPDATE cash_seats SET status='left', left_at=200 WHERE id=1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cash_seats(session_id, player_id, seat_no, status, joined_at)
+                 VALUES (1, 1, 1, 'seated', 210)",
+            [],
+        )
+        .unwrap();
+
+        // A database that already contains duplicates (written
+        // before the indexes existed) still opens; the index
+        // lands once the duplicates are cleaned up.
+        let dir = std::env::temp_dir().join(format!(
+            "poker-clock-db-seat-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("poker-clock.db");
+        let path = path.to_string_lossy().into_owned();
+        {
+            let conn = open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_cash_seats_active_player;
+                 DROP INDEX idx_cash_seats_seated_no;
+                 INSERT INTO players(name, created_at) VALUES ('Ann', 1);
+                 INSERT INTO cash_sessions(name, opened_at) VALUES ('Cash', 100);
+                 INSERT INTO cash_seats(session_id, player_id, seat_no, status, joined_at)
+                     VALUES (1, 1, 1, 'seated', 110), (1, 1, 1, 'seated', 120);",
+            )
+            .unwrap();
+        }
+        let conn = open(&path).unwrap();
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' \
+                 AND name LIKE 'idx_cash_seats_%_player' OR name='idx_cash_seats_seated_no'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 0, "duplicates block index creation, not startup");
+        conn.execute("DELETE FROM cash_seats WHERE id=2", [])
+            .unwrap();
+        drop(conn);
+        let conn = open(&path).unwrap();
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' \
+                 AND name IN ('idx_cash_seats_active_player', 'idx_cash_seats_seated_no')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 2, "indexes land after cleanup");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[cfg(unix)]
     #[test]

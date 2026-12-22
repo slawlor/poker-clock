@@ -134,6 +134,17 @@ the same LAN.
 - [ ] Export all data, import into a fresh database: tournaments, cash,
       settlements (paid marks included) and links round-trip; importing
       with a module off skips that section with a note, not an error.
+- [ ] Stale re-import: export, then edit/void a cash entry, mark a
+      transfer paid and close the session; re-importing the old file
+      adds nothing and notes the kept-local rows — no duplicate
+      entries, seats, sessions or checklist transfers.
+- [ ] Tournament-scope export of a finished tournament whose
+      host-is-bank host did not play: the checklist and the host
+      travel; with credit on but a scope that omits the ledger, the
+      imported transfers arrive unrecorded and can be recorded.
+- [ ] Cash-only (`--no-tournaments`) import of an all-data file:
+      players and cash land, tournament sections are named as
+      skipped.
 
 ## Release gate
 

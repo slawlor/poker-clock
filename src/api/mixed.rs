@@ -30,24 +30,32 @@ fn ensure_tournament(conn: &Connection, id: i64) -> Result<db::Tournament, ApiEr
 fn overview(conn: &Connection, tournament_id: i64) -> Result<Value, ApiError> {
     let tournament = ensure_tournament(conn, tournament_id)?;
     let sessions = super::cash::load_sessions(conn)?;
-    let all_seats = super::cash::load_all_seats(conn)?;
+    // Seat counts and active players grouped by session in one
+    // pass: filtering every seat row per session is
+    // O(sessions × seats) under the DB mutex.
+    let mut seated_counts: HashMap<i64, usize> = HashMap::new();
+    let mut waitlist_counts: HashMap<i64, usize> = HashMap::new();
+    let mut active_players: HashMap<i64, Vec<i64>> = HashMap::new();
+    for seat in super::cash::load_all_seats(conn)? {
+        match seat.status.as_str() {
+            "seated" => *seated_counts.entry(seat.session_id).or_default() += 1,
+            "waitlist" => *waitlist_counts.entry(seat.session_id).or_default() += 1,
+            _ => {}
+        }
+        if seat.status != "left" {
+            active_players
+                .entry(seat.session_id)
+                .or_default()
+                .push(seat.player_id);
+        }
+    }
     let session_view = |session: &super::cash::CashSessionRow| {
         let mut view = super::cash::session_view(session);
-        view["seated_count"] = json!(all_seats
-            .iter()
-            .filter(|s| s.session_id == session.id && s.status == "seated")
-            .count());
-        view["waitlist_count"] = json!(all_seats
-            .iter()
-            .filter(|s| s.session_id == session.id && s.status == "waitlist")
-            .count());
+        view["seated_count"] = json!(seated_counts.get(&session.id).copied().unwrap_or(0));
+        view["waitlist_count"] = json!(waitlist_counts.get(&session.id).copied().unwrap_or(0));
         // Who is already in the cash game, so the control room
         // can hide the one-tap seat button for them.
-        view["player_ids"] = json!(all_seats
-            .iter()
-            .filter(|s| s.session_id == session.id && s.status != "left")
-            .map(|s| s.player_id)
-            .collect::<Vec<_>>());
+        view["player_ids"] = json!(active_players.get(&session.id).cloned().unwrap_or_default());
         view
     };
     Ok(json!({
