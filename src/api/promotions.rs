@@ -32,6 +32,11 @@ pub enum PromoAction {
     Create {
         rules: PromoRules,
     },
+    Rollover {
+        fund: i64,
+        destination: i64,
+        cents: i64,
+    },
     Contribute {
         fund: i64,
         cents: i64,
@@ -370,6 +375,18 @@ impl PromoBook {
                     awards: vec![],
                 });
             }
+            Rollover {
+                fund,
+                destination,
+                cents,
+            } => {
+                check(
+                    fund != destination && *cents > 0 && self.fund(*fund)?.available == *cents,
+                    "Roll the full available balance into a different fund",
+                )?;
+                self.fund(*fund)?.add(-*cents)?;
+                self.fund(*destination)?.add(*cents)?;
+            }
             Contribute { fund, cents, note } => {
                 check(
                     (1..=MAX).contains(cents) && !note.trim().is_empty(),
@@ -498,6 +515,14 @@ impl PromoBook {
                     .get((*event as usize).wrapping_sub(1))
                     .ok_or_else(|| bad("Unknown entry"))?;
                 match item.change.clone() {
+                    Rollover {
+                        fund,
+                        destination,
+                        cents,
+                    } => {
+                        self.fund(destination)?.add(-cents)?;
+                        self.fund(fund)?.add(cents)?;
+                    }
                     Contribute { fund, cents, .. } => self.fund(fund)?.add(-cents)?,
                     Allocate {
                         tournament_id,
@@ -589,6 +614,7 @@ pub struct PromoBoard {
     end: i64,
     cards: String,
     tables: Vec<u16>,
+    awarded_cents: Option<i64>,
 }
 
 fn read(conn: &Connection) -> Result<PromoBook, ApiError> {
@@ -734,6 +760,11 @@ pub async fn board(State(state): State<AppState>) -> ApiResult {
                 end,
                 cards: leaders.first().map(|c| c.cards.clone()).unwrap_or_default(),
                 tables: leaders.iter().map(|c| c.table).collect(),
+                awarded_cents: f
+                    .awards
+                    .iter()
+                    .find(|a| f.rules.kind == "high_hand" && a.round == round)
+                    .map(|a| a.shares.iter().map(|s| s.cents).sum()),
             }
         })
         .collect();

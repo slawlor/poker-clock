@@ -52,6 +52,12 @@
       <input id="contribution-source" required maxlength="300" aria-label="Source" placeholder="Opening balance, host, cash…">
       <button>Record contribution</button>
     </form>
+    <details id="rollover-panel" hidden>
+      <summary>Roll balance into another fund</summary>
+      <p>Move the entire balance including the reserve. Outstanding awards remain here. Reverse any mistake before archiving.</p>
+      <label>Destination <select id="rollover-target" data-search="funds"></select></label>
+      <button id="rollover">Move balance</button>
+    </details>
     <details id="allocation-panel"><summary>Allocate tournament promo money</summary>
       <form id="allocate"><label>Tournament <select id="promo-event" data-search="tournaments"></select></label>
       <p id="allocation-note"></p><div class="form-grid" id="slices"></div>

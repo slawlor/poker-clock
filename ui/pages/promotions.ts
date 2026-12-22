@@ -8,8 +8,8 @@ function draw(){
   const suit={S:"♠",C:"♣",H:"♥",D:"♦"};
   const cards=f.cards.split(/\s+/).filter(Boolean).map(c=>`<b style="color:${"HD".includes(c[1])?"#bc2032":"#152223"}">${esc(c[0])}${suit[c[1]]}</b>`).join("");
   const end=f.end?`<time>${f.end>now?hms(f.end-now):"Round closed"}</time>`:"";
-  board.innerHTML=`<h1>${esc(f.name)}</h1><strong>${money(f.prize_cents||f.available)}</strong>
-    ${f.prize_cents>f.available?'<p>Funding pending</p>':""}
+  board.innerHTML=`<h1>${esc(f.name)}</h1><strong>${money(f.awarded_cents??(f.prize_cents||f.available))}</strong>
+    ${f.awarded_cents!=null?"<p>High hand awarded</p>":f.prize_cents>f.available?'<p>Funding pending</p>':""}
     ${cards?`<div>${cards}</div><p>Table ${f.tables.join(" / ")}</p>`:""}${end}`;
 }
 async function refresh(){

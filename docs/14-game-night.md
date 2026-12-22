@@ -16,6 +16,8 @@ For cash games, collect promotion money **outside the chips in play** and enter 
 
 **Review award** shows the exact payouts. Confirming reserves money without paying it. Mark each share paid after handing out cash. The available balance carries forward. These payments never touch player credit, standings or cash game hourly rates. In the journal reverse a mistaken mark only after recovering actual cash or verifying that no payment occurred. Reverse dependent actions first.
 
+Use **Roll balance into another fund** to carry the entire balance, including the reserve, into a different open fund. This moves no physical cash. Pay any outstanding awards from the original fund. Check the journal before archiving because reversals require both funds to remain open.
+
 ### TV and data
 
 Choose **Publish on TV** to show the fund name, prize or available amount, leading cards, tables and countdown at `/promotions`. Neither the roster nor the private journal appears there. Choose Promotion board in the admin Cast picker. Leave sensitive details out of fund names.

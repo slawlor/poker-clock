@@ -6876,6 +6876,7 @@ fn promotion_funds_claims_payments_and_recovery() {
     );
     assert_eq!(preview["shares"][1]["cents"], 1250);
     let b = change(5, award);
+    assert_eq!(s.get(board)["funds"][0]["awarded_cents"], 2500);
     assert_eq!(b["funds"][0]["available"], 7500);
     change(6, json!({"action":"pay","award":6,"player":p[0]}));
     let undo = json!({"action":"reverse","event":6,"reason":"Correction"});

@@ -36,7 +36,7 @@ function loadBook(data,selected:number) {
   el("promo-history").innerHTML=book.events.length ? `<table><tr><th>Ref</th><th>When</th><th>Action</th><th>Details</th><th></th></tr>`+
     book.events.map(({change:c,at},i)=>{
       const reversed=book.reversed.includes(i+1);
-      const undo=["contribute","claim","allocate","award","pay"].includes(c.action);
+      const undo=["contribute","rollover","claim","allocate","award","pay"].includes(c.action);
       return `<tr><td>#${i+1}</td><td>${esc(new Date(at*1000).toLocaleString())}</td><td>${c.action}</td><td style="overflow-wrap:anywhere">${esc(describe(c))}</td><td>${reversed?"Reversed":undo?`<button onclick="reversePromo(${i+1})">Reverse</button>`:""}</td></tr>`;
     }).reverse().join("")+"</table>" : "No activity yet.";
   if(open.length) renderFund();
@@ -46,6 +46,7 @@ function describe(c:PromoAction){
   switch(c.action){
     case "create":return c.rules.name+" · "+c.rules.kind;
     case "contribute":return label(c.fund)+" · "+money(c.cents)+" · "+c.note;
+    case "rollover":return label(c.fund)+" → "+label(c.destination)+" · "+money(c.cents);
     case "allocate":return "Event #"+c.tournament_id+" through entry "+c.entries+" · "+c.slices.map(s=>label(s.fund)+" "+money(s.cents)+"/entry").join(", ");
     case "claim":return label(c.fund)+" · "+playerName(c.player)+" · "+c.cards+" · T"+c.table;
     case "award":return label(c.fund)+" · "+money(c.cents)+" · "+c.players.map(playerName).join(", ")+" · "+c.note;
@@ -151,6 +152,15 @@ function renderFund(){
   el("promo-summary").innerHTML=`<p>${esc(r.kind.replaceAll("_"," "))} · ${esc(r.rules)}</p>
     <div class="row"><b>Fund ${money(f.available)}</b><span>Reserve ${money(r.reserve_cents)}</span><span>Can award ${money(Math.max(0,f.available-r.reserve_cents))}</span>
     <span>Due ${money(total(false))}</span><span>Paid ${money(total(true))}</span></div>`;
+  const targets=book.funds.filter(d=>d.id!==f.id && !d.archived);
+  el("rollover-panel").hidden=!targets.length || !f.available;
+  el("rollover-target").innerHTML=targets.map(d=>`<option value="${d.id}">${esc(d.rules.name)} · #${d.id}</option>`).join("");
+  el("rollover").onclick=()=>{
+    const target=el("rollover-target");
+    if(confirm("Move "+money(f.available)+" including the reserve to "+target.selectedOptions[0].text+"?")){
+      send({action:"rollover",fund:f.id,destination:Number(target.value),cents:f.available});
+    }
+  };
   el("publish").textContent=f.visible?"Remove from TV":"Publish on TV";
   el("claim").hidden=el("round-choice").hidden=r.kind!=="high_hand";
   el("recipients").hidden=r.kind==="high_hand";
