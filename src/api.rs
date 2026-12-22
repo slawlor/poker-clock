@@ -89,6 +89,73 @@ pub(crate) fn warning_response(warnings: Vec<String>) -> Response {
         .into_response()
 }
 
+// A retry must reference the exact same logical operation. Only commit a
+// receipt alongside a successful insert, never for a confirmation preview.
+struct Receipt {
+    key: String,
+    digest: Vec<u8>,
+    existing: Option<i64>,
+}
+
+impl Receipt {
+    fn lookup(
+        conn: &Connection,
+        scope: &str,
+        target: i64,
+        body: &Value,
+    ) -> Result<Option<Self>, ApiError> {
+        use sha2::{Digest, Sha256};
+        let Some(key) = body.get("operation_id") else {
+            return Ok(None);
+        };
+        let key = key
+            .as_str()
+            .filter(|k| {
+                !k.is_empty()
+                    && k.len() <= 128
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .ok_or_else(|| bad("Invalid operation_id"))?;
+        let mut payload = body.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("confirm");
+        }
+        let digest = Sha256::digest(
+            serde_json::to_vec(&(scope, target, payload)).map_err(|e| internal(e.into()))?,
+        )
+        .to_vec();
+        let saved: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT digest,row_id FROM money_operations WHERE operation_id=?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let existing = match saved {
+            Some((old, _)) if old != digest => {
+                return Err(conflict(
+                    "This operation ID was already used for a different entry.",
+                ))
+            }
+            Some((_, id)) => Some(id),
+            None => None,
+        };
+        Ok(Some(Self {
+            key: key.to_owned(),
+            digest,
+            existing,
+        }))
+    }
+    fn save(self, tx: &rusqlite::Transaction<'_>, row_id: i64) -> Result<(), ApiError> {
+        tx.execute(
+            "INSERT INTO money_operations(operation_id,digest,row_id) VALUES(?1,?2,?3)",
+            params![self.key, self.digest, row_id],
+        )?;
+        Ok(())
+    }
+}
+
 fn check_len(value: &str, max: usize, what: &str) -> Result<(), ApiError> {
     if limits::str_ok(value, max) {
         Ok(())
@@ -145,13 +212,24 @@ pub async fn require_modules_enabled(
     next.run(request).await
 }
 
-pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
+pub async fn dashboard(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let today = match q.get("today") {
+        Some(d) => d
+            .parse::<chrono::NaiveDate>()
+            .map_err(|_| bad("Expected today as YYYY-MM-DD"))?,
+        None => chrono::DateTime::from_timestamp(db::now_secs(), 0)
+            .unwrap()
+            .date_naive(),
+    };
     let conn = state.lock_db();
     // The dashboard itself is core, but its contents belong to the
     // tournaments/seasons modules: a cash-only deployment gets an
     // empty tournament picture, not links into 404s.
     let tournaments = if state.modules.tournaments {
-        db::list_tournaments(&conn).map_err(internal)?
+        db::dashboard_tournaments(&conn).map_err(internal)?
     } else {
         Vec::new()
     };
@@ -198,13 +276,23 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
         }
     }
 
-    // Current season = most recent by start date.
+    // Newest start wins among seasons covering the caller's calendar date.
     let seasons = if state.modules.seasons_effective() {
         db::list_seasons(&conn).map_err(internal)?
     } else {
         Vec::new()
     };
-    let (season_json, mut standings) = match seasons.first() {
+    let current = seasons.iter().find(|s| {
+        (s.starts_on.is_empty()
+            || s.starts_on
+                .parse::<chrono::NaiveDate>()
+                .is_ok_and(|d| d <= today))
+            && (s.ends_on.is_empty()
+                || s.ends_on
+                    .parse::<chrono::NaiveDate>()
+                    .is_ok_and(|d| d >= today))
+    });
+    let (season_json, mut standings) = match current {
         Some(s) => (
             json!({"id": s.id, "name": s.name}),
             season_standings(&conn, s.id).map_err(internal)?,
@@ -213,12 +301,16 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
     };
     // Movement since the season's most recent finished tournament:
     // positive = climbed that many places, null = first result.
-    if let Some(s) = seasons.first() {
-        // The same newest-first order drives recent results and movement.
-        let latest = tournaments
-            .iter()
-            .find(|t| t.status == "finished" && t.season_id == Some(s.id))
-            .map(|t| t.id);
+    if let Some(s) = current {
+        // This season may have no events in the global recent eight.
+        let latest = conn
+            .query_row(
+                "SELECT id FROM tournaments WHERE season_id=? AND status='finished'
+            ORDER BY COALESCE(finished_at,created_at) DESC,id DESC LIMIT 1",
+                [s.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
         if let Some(latest_id) = latest {
             let before =
                 season_standings_excluding(&conn, s.id, Some(latest_id)).map_err(internal)?;
@@ -1757,7 +1849,11 @@ pub async fn get_tournament(State(state): State<AppState>, Path(id): Path<i64>) 
 pub async fn get_state(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.lock_db();
     match state::tournament_state(&conn, id).map_err(internal)? {
-        Some(s) => Ok(Json(s)),
+        Some(mut s) => {
+            // Serialize HTTP and socket reads under the same database lock.
+            s["revision"] = json!(state.hub.current_revision(id));
+            Ok(Json(s))
+        }
         None => Err(not_found("tournament not found")),
     }
 }
@@ -3241,7 +3337,7 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
             })
         })
         .collect();
-    Ok(json!({
+    let mut proposal = json!({
         "remaining_pool_cents": remaining_pool,
         "remaining_payouts_cents": remaining,
         // Counted chips vs chips actually in play: a mismatch means the
@@ -3253,7 +3349,11 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
         "players": rows,
         "bounties_excluded": t.settings.bounty_cents > 0,
         "can_apply": !t.settings.options.progressive && !t.settings.options.mystery,
-    }))
+    });
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&(t.id, &proposal)).map_err(|e| internal(e.into()))?;
+    proposal["proposal_id"] = json!(crate::auth::hex(&Sha256::digest(bytes)));
+    Ok(proposal)
 }
 
 pub async fn get_deal(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
@@ -3300,6 +3400,9 @@ pub async fn apply_deal(
             ));
         }
         let proposal = deal_proposal(&tx, &t)?;
+        if body["proposal_id"] != proposal["proposal_id"] {
+            return Err(conflict("Deal preview missing or changed. Recalculate and review the payouts before applying."));
+        }
         if proposal["chip_count_mismatch"] == true
             && body.get("confirm_chip_mismatch").and_then(|v| v.as_bool()) != Some(true)
         {
@@ -4164,9 +4267,13 @@ mod tests {
         assert!(a["even_cents"].as_i64().unwrap() < a["icm_cents"].as_i64().unwrap());
         assert_eq!(deal["can_apply"], true);
         // Apply ICM: positions by chips, payouts from the deal.
-        let Json(done) = apply_deal(State(app.clone()), Path(id), Json(json!({"method":"icm"})))
-            .await
-            .unwrap();
+        let Json(done) = apply_deal(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"method":"icm","proposal_id":deal["proposal_id"]})),
+        )
+        .await
+        .unwrap();
         assert_eq!(done["status"], "finished");
         let players = done["players"].as_array().unwrap();
         assert_eq!(players[0]["name"], "A");
@@ -4834,7 +4941,9 @@ mod tests {
                 params![finished,id],
             ).unwrap();
         }
-        let Json(d) = dashboard(State(app.clone())).await.unwrap();
+        let Json(d) = dashboard(State(app.clone()), Query(HashMap::new()))
+            .await
+            .unwrap();
         let recent = d["recent"].as_array().unwrap();
         assert_eq!(recent.len(), 8);
         assert_eq!(recent[0]["id"], ids[0]);
@@ -4867,7 +4976,9 @@ mod tests {
         )
         .await
         .is_err());
-        let Json(dash) = dashboard(State(app.clone())).await.unwrap();
+        let Json(dash) = dashboard(State(app.clone()), Query(HashMap::new()))
+            .await
+            .unwrap();
         let profiles = dash["profiles"].as_array().unwrap();
         assert!(!profiles.is_empty());
         assert!(profiles[0]["buyin_cents"].as_i64().unwrap() > 0);
@@ -5112,10 +5223,15 @@ mod tests {
         )
         .await
         .unwrap();
+        let deal = get_deal(State(app.clone()), Path(id)).await.unwrap().0;
         assert!(
-            apply_deal(State(app.clone()), Path(id), Json(json!({"method":"icm"})))
-                .await
-                .is_err(),
+            apply_deal(
+                State(app.clone()),
+                Path(id),
+                Json(json!({"method":"icm","proposal_id":deal["proposal_id"]}))
+            )
+            .await
+            .is_err(),
             "duplicate 1st place must reject the deal"
         );
         let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
@@ -5450,18 +5566,20 @@ mod tests {
         assert_eq!(deal["chips_in_play"], 50000);
         assert_eq!(deal["total_chips"], 1000001);
         // Apply without override: refused, nothing written.
-        assert!(
-            apply_deal(State(app.clone()), Path(id), Json(json!({"method":"icm"})),)
-                .await
-                .is_err()
-        );
+        assert!(apply_deal(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"method":"icm","proposal_id":deal["proposal_id"]})),
+        )
+        .await
+        .is_err());
         let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
         assert_eq!(state["players_remaining"], 2);
         // Explicit override applies and conserves the pool.
         let done = apply_deal(
             State(app.clone()),
             Path(id),
-            Json(json!({"method":"icm","confirm_chip_mismatch":true})),
+            Json(json!({"method":"icm","proposal_id":deal["proposal_id"],"confirm_chip_mismatch":true})),
         )
         .await
         .unwrap()

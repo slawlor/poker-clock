@@ -279,7 +279,10 @@ Open a player and use the buttons above their account settings:
   each headed by the filename it would have on its own. Players with no
   transactions are skipped.
 
-A statement looks like this in structure:
+The browser supplies its time zone so each transaction shows the UTC
+offset in effect on that date, including daylight saving changes. API
+clients can send `time_zone=America/Toronto` or request the older layout
+with `tz_offset_minutes`. The example below uses that older layout.
 
 ```text
 CURRENT BALANCE: $   120.00 owed to Host
@@ -316,6 +319,20 @@ established format, and statement import expects it.)
   is square or in credit, none of those lines appear.
 - Dates and times are rendered in your browser's time zone.
 
+## Recording transactions safely
+
+The ledger stores signed integer cents. Enter plain amounts such as
+`1000.25` without currency symbols or thousands separators. A backdated
+borrow or adjustment cannot leave a later ordinary withdrawal unfunded.
+
+The browser reuses an operation ID when you retry the same entry on the
+same page after losing a response. After a reload, check the account or
+cash session before retrying. API clients can include `operation_id` on
+credit transaction and cash entry creation. Generate a unique ID per
+entry using 1–128 letters, digits, hyphens or underscores. Resend the
+same ID and fields for retries, including when adding `confirm: true`.
+Reusing the ID for a different amount or target returns HTTP 409.
+
 ## Import an existing statement
 
 Moving from a spreadsheet or a different app? Use
@@ -334,7 +351,13 @@ player's account from one:
 2. Under **Import an existing statement**, choose the `.txt` file.
 3. Click **Import statement**.
 
-The import is validated and **all-or-nothing**: the current-balance
+List transactions newest first. Include at least one dated transaction
+for a nonzero balance. For a balance without history, use a dated opening
+balance in starter data. Use an explicit offset such as
+`2026-11-01T01:30:00-04:00` for ambiguous local times. Invalid dates and
+timestamps more than five minutes in the future are rejected.
+
+The import is **all-or-nothing** and the current-balance
 line, every running balance and the prior balance must agree with each
 other, amounts must match the direction of their description, and any
 mismatch rejects the whole file with the offending line named — nothing

@@ -1,6 +1,7 @@
 //! SQLite schema, migrations and seed data.
 
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -250,6 +251,11 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         );
 
         -- Stable legacy keys for partial loads, scoped by source and entity.
+        CREATE TABLE IF NOT EXISTS money_operations (
+            operation_id TEXT PRIMARY KEY,
+            digest BLOB NOT NULL,
+            row_id INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS bootstrap_keys (
             source TEXT NOT NULL,
             section TEXT NOT NULL,
@@ -315,7 +321,9 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_bounties_tournament ON bounty_events(tournament_id);
-        CREATE INDEX IF NOT EXISTS idx_entries_tournament ON entries(tournament_id);
+        CREATE INDEX IF NOT EXISTS idx_entries_player_event ON entries(tournament_id,player_id);
+        CREATE INDEX IF NOT EXISTS idx_live_clocks ON tournaments(id) WHERE status IN ('running','paused');
+        CREATE INDEX IF NOT EXISTS idx_finished_clocks ON tournaments(COALESCE(finished_at,created_at) DESC,id DESC) WHERE status='finished';
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_plevels_profile ON profile_levels(profile_id);
@@ -615,6 +623,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             edited_at INTEGER,
             original_amount_cents INTEGER
         );
+        CREATE INDEX IF NOT EXISTS idx_cash_seats_player ON cash_seats(player_id,session_id);
         CREATE INDEX IF NOT EXISTS idx_cash_seats_session
             ON cash_seats(session_id, status, waitlist_pos, seat_no);
         CREATE INDEX IF NOT EXISTS idx_cash_entries_session
@@ -1344,46 +1353,41 @@ fn settings_from_row(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<Set
 }
 
 pub fn get_player(conn: &Connection, id: i64) -> Result<Option<Player>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, nickname, email, notes, payment_method, payment_handle, active, created_at FROM players WHERE id = ?1",
-    )?;
-    let mut rows = stmt.query(params![id])?;
-    match rows.next()? {
-        Some(r) => Ok(Some(Player {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            nickname: r.get(2)?,
-            email: r.get(3)?,
-            notes: r.get(4)?,
-            payment_method: r.get(5)?,
-            payment_handle: r.get(6)?,
-            active: r.get::<_, i64>(7)? != 0,
-            created_at: r.get(8)?,
-        })),
-        None => Ok(None),
-    }
+    Ok(conn
+        .query_row(
+            &format!("SELECT {PLAYER_COLS} FROM players WHERE id=?1"),
+            [id],
+            player_from_row,
+        )
+        .optional()?)
+}
+
+pub const PLAYER_COLS: &str =
+    "id,name,nickname,email,notes,payment_method,payment_handle,active,created_at";
+pub fn player_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Player> {
+    Ok(Player {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        nickname: r.get(2)?,
+        email: r.get(3)?,
+        notes: r.get(4)?,
+        payment_method: r.get(5)?,
+        payment_handle: r.get(6)?,
+        active: r.get::<_, i64>(7)? != 0,
+        created_at: r.get(8)?,
+    })
 }
 
 pub fn list_players(conn: &Connection, include_inactive: bool) -> Result<Vec<Player>> {
-    let sql = if include_inactive {
-        "SELECT id, name, nickname, email, notes, payment_method, payment_handle, active, created_at FROM players ORDER BY name"
+    let filter = if include_inactive {
+        ""
     } else {
-        "SELECT id, name, nickname, email, notes, payment_method, payment_handle, active, created_at FROM players WHERE active = 1 ORDER BY name"
+        "WHERE active=1"
     };
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([], |r| {
-        Ok(Player {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            nickname: r.get(2)?,
-            email: r.get(3)?,
-            notes: r.get(4)?,
-            payment_method: r.get(5)?,
-            payment_handle: r.get(6)?,
-            active: r.get::<_, i64>(7)? != 0,
-            created_at: r.get(8)?,
-        })
-    })?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PLAYER_COLS} FROM players {filter} ORDER BY name"
+    ))?;
+    let rows = stmt.query_map([], player_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -1560,8 +1564,17 @@ pub fn get_tournament(conn: &Connection, id: i64) -> Result<Option<Tournament>> 
 
 /// One query for every tournament (was 1 + 1 per tournament).
 pub fn list_tournaments(conn: &Connection) -> Result<Vec<Tournament>> {
+    ordered_tournaments(conn, "")
+}
+
+pub fn dashboard_tournaments(conn: &Connection) -> Result<Vec<Tournament>> {
+    ordered_tournaments(conn, "WHERE status IN ('running','paused','scheduled') OR id IN (
+        SELECT id FROM tournaments WHERE status='finished' ORDER BY COALESCE(finished_at,created_at) DESC,id DESC LIMIT 8)")
+}
+
+fn ordered_tournaments(conn: &Connection, filter: &str) -> Result<Vec<Tournament>> {
     let sql = tournament_sql(
-        "",
+        filter,
         "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'paused' THEN 1 \
          WHEN 'scheduled' THEN 2 ELSE 3 END, \
          CASE WHEN status IN ('running','paused','scheduled') THEN scheduled_at END, \
@@ -2641,7 +2654,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE profiles (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-             CREATE TABLE tournaments (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE tournaments (id INTEGER PRIMARY KEY, name TEXT NOT NULL, status TEXT, finished_at INTEGER, created_at INTEGER);
              INSERT INTO profiles (name) VALUES ('old profile');",
         )
         .unwrap();

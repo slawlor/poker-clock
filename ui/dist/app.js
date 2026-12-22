@@ -69,6 +69,53 @@ async function api(path, options = {}) {
     }
     return data;
 }
+// Keep one operation ID across confirmation and an uncertain network
+// outcome. A successful response ends the operation, allowing a repeat.
+const pendingMoney = new Set();
+const moneyRetries = new Map();
+async function submitMoney(path, fields, current, method = "POST", button) {
+    if (!current() || pendingMoney.has(path))
+        return;
+    pendingMoney.add(path);
+    if (button)
+        button.disabled = true;
+    const key = JSON.stringify([method, path, fields]);
+    try {
+        let operation_id = moneyRetries.get(key);
+        if (method === "POST" && !operation_id) {
+            operation_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+            moneyRetries.set(key, operation_id);
+        }
+        for (const confirmed of [false, true]) {
+            const response = await fetch(path, {
+                method, headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ...fields, operation_id, confirm: confirmed }),
+            });
+            const result = await response.json();
+            if (response.ok) {
+                moneyRetries.delete(key);
+                return current() ? result : undefined;
+            }
+            if (response.status < 500)
+                moneyRetries.delete(key);
+            if (!current())
+                return;
+            if (!confirmed && response.status === 409 && result.requires_confirmation) {
+                if (!confirm(result.warnings.join("\n") + "\n\nRecord anyway?"))
+                    return;
+                if (operation_id)
+                    moneyRetries.set(key, operation_id);
+                continue;
+            }
+            throw new Error(result.error || "HTTP " + response.status);
+        }
+    }
+    finally {
+        pendingMoney.delete(path);
+        if (button)
+            button.disabled = false;
+    }
+}
 function post(path, body) {
     return api(path, { method: "POST", body: JSON.stringify(body || {}) });
 }
@@ -79,9 +126,17 @@ function del(path) {
     return api(path, { method: "DELETE" });
 }
 // Dollars (form input) <-> cents (API).
-function dollarsToCents(v) {
-    const n = parseFloat(v);
-    return isNaN(n) ? 0 : Math.round(n * 100);
+function dollarsToCents(value) {
+    const text = String(value).trim();
+    if (!text)
+        return 0;
+    const parts = /^([+-]?)(\d+)(?:\.(\d{1,2}))?$/.exec(text);
+    if (!parts)
+        throw new Error("Enter a plain amount such as 1000.00, without commas or currency symbols.");
+    const cents = Number(parts[2] + (parts[3] || "").padEnd(2, "0"));
+    if (!Number.isSafeInteger(cents))
+        throw new Error("Amount is too large.");
+    return parts[1] === "-" ? -cents : cents;
 }
 function centsToDollars(c) {
     return (c / 100).toString();

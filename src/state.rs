@@ -595,20 +595,37 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         t.settings.options.surrender_bounty,
     );
     let (prize_pool, bounty_pool, promo_pool) = (pools.prize, pools.bounty, pools.promo);
-    let percents = money::payout_percents(
-        &t.settings.payout_structure,
-        agg.entries(),
-        agg.unique_players,
-    );
-    let payout_amounts = money::compute_payouts(prize_pool, &percents);
-    let payouts: Vec<Payout> = payout_amounts
-        .iter()
-        .enumerate()
-        .map(|(i, amt)| Payout {
-            place: i + 1,
-            amount_cents: *amt,
-        })
-        .collect();
+    let players = player_rows(conn, t.id)?;
+    // A deal can change both the number of paid places and their amounts.
+    let payouts: Vec<Payout> = if t.status == "finished" {
+        let mut paid = players
+            .iter()
+            .filter(|p| p.payout_cents > 0)
+            .filter_map(|p| {
+                Some(Payout {
+                    place: usize::try_from(p.finish_position?).ok()?,
+                    amount_cents: p.payout_cents,
+                })
+            })
+            .collect::<Vec<_>>();
+        paid.sort_by_key(|p| p.place);
+        paid
+    } else {
+        let percents = money::payout_percents(
+            &t.settings.payout_structure,
+            agg.entries(),
+            agg.unique_players,
+        );
+        let payout_amounts = money::compute_payouts(prize_pool, &percents);
+        payout_amounts
+            .iter()
+            .enumerate()
+            .map(|(i, amt)| Payout {
+                place: i + 1,
+                amount_cents: *amt,
+            })
+            .collect()
+    };
 
     let average_stack = if agg.players_remaining > 0 {
         agg.total_chips / agg.players_remaining
@@ -616,8 +633,6 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         0
     };
 
-    // Players table for the control room / clock sidebar.
-    let players = player_rows(conn, t.id)?;
     // Recorded chip counts (0 = not recorded) for deal making.
     let counted: Vec<i64> = players
         .iter()

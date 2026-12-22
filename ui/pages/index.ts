@@ -42,6 +42,7 @@ loadFeatures().then(async d => {
   if (!d.seasons) document.getElementById("standings-card").style.display = "none";
 });
 let dashboardSeasonId = null;
+let dashboardDate = "";
 
 // Install suggestion: only when the browser offers a prompt (Android /
 // desktop Chrome) or on iOS, where it's a manual Share-sheet step.
@@ -95,7 +96,9 @@ function emptyState(glyph, text, href, label) {
 }
 
 async function load() {
-  const d = await api("/api/dashboard");
+  const date = localDate();
+  const d = await api("/api/dashboard?today=" + date);
+  dashboardDate = date;
   dashboardSeasonId = d.season ? d.season.id : null;
 
   const live = document.getElementById("live");
@@ -214,10 +217,13 @@ async function quickStart(profileId, button) {
   button.disabled = true;
   button.textContent = "Creating…";
   try {
+    const today = localDate();
+    const seasonId = dashboardDate === today ? dashboardSeasonId
+      : (await api("/api/dashboard?today=" + today)).season?.id ?? null;
     const d = await post("/api/tournaments", {
       profile_id: profileId,
-      season_id: dashboardSeasonId,
-      scheduled_at: localDate(),
+      season_id: seasonId,
+      scheduled_at: today,
     });
     location.href = "/admin/tournaments/" + d.tournament.id;
   } catch (e) {
@@ -288,7 +294,7 @@ setInterval(() => {
     if (t.status === "running") {
       remaining = Math.max(0, t.remaining - (Date.now() - t.fetchedAt) / 1000);
     }
-    el.textContent = mmss(remaining);
+    el.textContent = mmss(Math.ceil(remaining));
   });
 }, 500);
 

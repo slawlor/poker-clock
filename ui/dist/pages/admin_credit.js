@@ -2,8 +2,11 @@
 document.getElementById("nav").innerHTML = nav("Credit");
 const el = document.getElementById.bind(document);
 const tz = () => -new Date().getTimezoneOffset();
+const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+const zoneQuery = () => new URLSearchParams({ tz_offset_minutes: String(tz()), time_zone: zone() || "" }).toString();
 let settings = null;
 let selected = null;
+let playerGeneration = 0;
 function fmt(cents) {
     const sym = esc(settings?.currency_symbol || "$");
     const neg = cents < 0;
@@ -27,7 +30,7 @@ async function load() {
         `<span class="chip">Owed to host <b>${fmt(d.totals.owed_to_host_cents)}</b></span>` +
             `<span class="chip">Held for players <b>${fmt(d.totals.held_for_players_cents)}</b></span>` +
             `<span class="chip">Net <b>${fmt(d.totals.net_cents)}</b></span>`;
-    el("download-all").href = "/api/credit/statements.txt?tz_offset_minutes=" + tz();
+    el("download-all").href = "/api/credit/statements.txt?" + zoneQuery();
     el("accounts").innerHTML = d.accounts.length === 0
         ? "No players yet. Add players first, then run their credit here."
         : `<table class="credit-table"><tr><th>Player</th><th class="num">Balance</th>
@@ -79,11 +82,19 @@ async function saveSettings() {
     }
 }
 async function selectPlayer(playerId, keepScroll) {
+    const generation = ++playerGeneration;
+    if (selected !== playerId) {
+        el("txn-amount").value = "";
+        el("txn-kind").selectedIndex = 0;
+        el("txn-note").value = "";
+        el("txn-when").value = "";
+        el("import-file").value = "";
+    }
     selected = playerId;
     el("detail-card").hidden = true;
-    const offset = tz();
-    const d = await api(`/api/credit/players/${playerId}?tz_offset_minutes=${offset}`).catch(fail);
-    if (!d || selected !== playerId)
+    const query = zoneQuery();
+    const d = await api(`/api/credit/players/${playerId}?${query}`).catch(fail);
+    if (!d || generation !== playerGeneration)
         return;
     settings = d.settings;
     el("detail-card").hidden = false;
@@ -96,7 +107,7 @@ async function selectPlayer(playerId, keepScroll) {
                 ? ` · accrued interest ${fmt(d.accrued_interest_cents)}` : "");
     el("post-interest").hidden = !(d.accrued_interest_cents > 0);
     el("statement-download").href =
-        `/api/credit/players/${playerId}/statement.txt?tz_offset_minutes=${offset}`;
+        `/api/credit/players/${playerId}/statement.txt?${query}`;
     el("statement-status").textContent = "";
     el("statement-text").hidden = true;
     el("statement-text").value = d.statement;
@@ -126,31 +137,21 @@ async function selectPlayer(playerId, keepScroll) {
     if (!keepScroll)
         el("detail-card").scrollIntoView({ behavior: "smooth" });
 }
-async function recordTxn(confirmWarnings) {
+async function recordTxn() {
     el("error").textContent = "";
-    const when = el("txn-when").value;
-    const body = {
-        kind: el("txn-kind").value,
-        amount_cents: dollarsToCents(el("txn-amount").value),
-        note: el("txn-note").value.trim(),
-        created_at: when ? Math.floor(new Date(when).getTime() / 1000) : null,
-        confirm: !!confirmWarnings,
-    };
+    if (!selected || el("detail-card").hidden)
+        return;
+    const generation = playerGeneration;
     try {
-        const res = await fetch(`/api/credit/players/${selected}/transactions`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(body),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 409 && data.requires_confirmation) {
-            if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
-                return recordTxn(true);
-            }
+        const when = el("txn-when").value;
+        const data = await submitMoney(`/api/credit/players/${selected}/transactions`, {
+            kind: el("txn-kind").value,
+            amount_cents: dollarsToCents(el("txn-amount").value),
+            note: el("txn-note").value.trim(),
+            created_at: when ? Math.floor(new Date(when).getTime() / 1000) : null,
+        }, () => generation === playerGeneration, "POST", el("record-txn"));
+        if (!data)
             return;
-        }
-        if (!res.ok)
-            throw new Error(data.error || "HTTP " + res.status);
         el("txn-amount").value = "";
         el("txn-note").value = "";
         el("txn-when").value = "";
@@ -166,9 +167,12 @@ async function voidTxn(txnId) {
     if (!confirm("Void this transaction? An offsetting adjustment entry is recorded; the original stays in the ledger."))
         return;
     try {
+        const generation = playerGeneration;
         const url = `/api/credit/players/${selected}/transactions/${txnId}/void`;
         const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
         const data = await res.json().catch(() => ({}));
+        if (generation !== playerGeneration)
+            return;
         if (res.status === 409 && data.requires_confirmation) {
             const dialog = el("void-dialog");
             el("void-warning").textContent = data.warnings.join(" ");
@@ -177,7 +181,7 @@ async function voidTxn(txnId) {
             dialog.returnValue = "";
             dialog.showModal();
             await new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
-            if (dialog.returnValue !== "void")
+            if (generation !== playerGeneration || dialog.returnValue !== "void")
                 return;
             await post(url, { confirm: true, keep_paid: data.settlement && el("keep-paid").checked });
         }
@@ -251,8 +255,14 @@ async function importStatement() {
         return;
     }
     try {
+        const generation = playerGeneration;
+        const player = selected;
         const text = await file.text();
-        const d = await post(`/api/credit/players/${selected}/import-statement`, { text, tz_offset_minutes: tz() });
+        if (generation !== playerGeneration || el("import-file").files[0] !== file)
+            return;
+        const d = await post(`/api/credit/players/${player}/import-statement`, { text, tz_offset_minutes: tz(), time_zone: zone() });
+        if (generation !== playerGeneration)
+            return;
         alert(`Imported ${d.imported_transactions} transaction(s). Balance ${fmt(d.balance_cents)}.`);
         el("import-file").value = "";
         await load();

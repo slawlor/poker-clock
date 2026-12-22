@@ -52,14 +52,30 @@ function payCash(index, action) {
     return loadPayouts(change);
 }
 function clearErr() { document.getElementById("error").textContent = ""; }
+let connectionGeneration = 0;
+function acceptState(next, generation) {
+    if (generation !== connectionGeneration || !next?.id)
+        return;
+    if (next.revision != null && next.revision <= (window.__rev ?? -1) && ws?.readyState === WebSocket.OPEN)
+        return;
+    if (next.revision != null)
+        window.__rev = next.revision;
+    state = next;
+    serverSkewMs = next.server_now * 1000 - Date.now();
+    render();
+    // Either HTTP or the socket can deliver the first copy of a roster change.
+    if (next.unique_players !== rosterSize || next.registration_open !== registrationOpen) {
+        rosterSize = next.unique_players;
+        registrationOpen = next.registration_open;
+        refreshDesk();
+    }
+}
 async function act(fn) {
+    const generation = connectionGeneration;
     clearErr();
     try {
         const s = await fn();
-        if (s && s.id) {
-            state = s;
-            render();
-        }
+        acceptState(s, generation);
         return s;
     }
     catch (e) {
@@ -96,12 +112,33 @@ function surrender(playerId, name) {
     entry(playerId, "surrender");
 }
 let chipKey = "";
+let chipEdits = 0;
+const drafts = new Map();
+function invalidateDeal() {
+    lastDeal = null;
+    document.getElementById("deal").replaceChildren();
+}
+document.getElementById("chip-counts").addEventListener("input", event => {
+    const input = event.target;
+    const player = state.players.find(p => "chips-" + p.player_id === input.id);
+    if (player)
+        drafts.set(player.player_id, { saved: player.chip_count, value: input.value });
+    chipEdits++;
+    invalidateDeal();
+});
 function renderChipCounts(t) {
     const alive = t.players.filter(p => p.alive);
-    const key = alive.map(p => p.player_id + ":" + p.chip_count).join(",");
+    const key = JSON.stringify([t.status === "cancelled", t.status === "finished",
+        t.total_chips, t.prize_pool_cents, t.payouts, alive.map(p => [p.player_id, p.name, p.chip_count])]);
     if (key === chipKey)
         return; // don't clobber typing on every tick
     chipKey = key;
+    for (const [id, draft] of drafts) {
+        const player = alive.find(p => p.player_id === id);
+        if (!player || player.chip_count !== draft.saved)
+            drafts.delete(id);
+    }
+    invalidateDeal();
     document.getElementById("deal-card").style.display =
         ["finished", "cancelled"].includes(t.status) ? "none" : "";
     document.getElementById("chip-counts").innerHTML = alive.length === 0
@@ -110,7 +147,7 @@ function renderChipCounts(t) {
             alive.map(p => `<tr>
         <td>${esc(p.name)}</td>
         <td class="num"><input type="number" min="0" step="100" style="width:8rem;text-align:right"
-          id="chips-${p.player_id}" value="${p.chip_count || ""}" placeholder="—"></td>
+          id="chips-${p.player_id}" value="${esc(drafts.get(p.player_id)?.value ?? (p.chip_count || ""))}" placeholder="—"></td>
         <td class="num">${p.chip_count && t.counted_chips
                 ? (100 * p.chip_count / t.counted_chips).toFixed(1) + "%" : "—"}</td>
       </tr>`).join("") + `</table>` +
@@ -119,18 +156,28 @@ function renderChipCounts(t) {
                 (t.total_chips ? ` (chips in play: ${chips(t.total_chips)})` : "") + `.</p>` : "");
 }
 async function saveChipCounts() {
-    const counts = state.players.filter(p => p.alive).map(p => ({
-        player_id: p.player_id,
-        chips: Math.max(0, parseInt(document.getElementById("chips-" + p.player_id).value) || 0),
-    }));
-    chipKey = "";
-    await act(() => post(`/api/tournaments/${id}/chip_counts`, { counts }));
+    const counts = [];
+    for (const p of state.players.filter(p => p.alive)) {
+        const input = document.getElementById("chips-" + p.player_id);
+        const count = Number(input.value);
+        if (input.validity.badInput || !Number.isSafeInteger(count) || count < 0) {
+            err(new Error("Enter a whole, non-negative chip count for " + p.name));
+            return false;
+        }
+        counts.push({ player_id: p.player_id, chips: count });
+    }
+    return act(() => post(`/api/tournaments/${id}/chip_counts`, { counts }));
 }
 async function showDeal() {
     const el = document.getElementById("deal");
     try {
-        await saveChipCounts();
+        invalidateDeal();
+        const edits = chipEdits;
+        if (!await saveChipCounts() || edits !== chipEdits)
+            return;
         const d = await api(`/api/tournaments/${id}/deal`);
+        if (edits !== chipEdits)
+            return;
         lastDeal = d;
         el.innerHTML =
             `<p>Remaining prizes: ${d.remaining_payouts_cents.map(money).join(" / ")} ` +
@@ -160,14 +207,16 @@ async function showDeal() {
 }
 let lastDeal = null;
 function applyDeal(method) {
-    const mismatch = lastDeal && lastDeal.chip_count_mismatch;
+    if (!lastDeal)
+        return;
+    const mismatch = lastDeal.chip_count_mismatch;
     const warning = mismatch
         ? " Chip counts (" + chips(lastDeal.total_chips) + ") don't match the chips " +
             "in play (" + chips(lastDeal.chips_in_play) + ")."
         : "";
     if (!confirm("Apply the " + method.replace("_", " ") + " deal and finalize the tournament?" + warning))
         return;
-    act(() => post(`/api/tournaments/${id}/deal/apply`, { method, confirm_chip_mismatch: !!mismatch }));
+    act(() => post(`/api/tournaments/${id}/deal/apply`, { method, proposal_id: lastDeal.proposal_id, confirm_chip_mismatch: !!mismatch }));
 }
 function undoBust() { return act(() => post(`/api/tournaments/${id}/undo_bust`)); }
 function finalize() {
@@ -476,9 +525,10 @@ function editAppearance() {
 document.getElementById("appearance-form").onsubmit = async (ev) => {
     ev.preventDefault();
     try {
-        state = await deskAction({ action: "appearance", ...appearanceValues() });
+        const generation = connectionGeneration;
+        const updated = await deskAction({ action: "appearance", ...appearanceValues() });
         document.getElementById("appearance-dialog").close();
-        render();
+        acceptState(updated, generation);
     }
     catch (e) {
         showError(document.getElementById("appearance-error"), e);
@@ -501,10 +551,11 @@ document.getElementById("level-form").onsubmit = async (ev) => {
     ev.preventDefault();
     const number = key => document.getElementById("edit-" + key).valueAsNumber;
     try {
-        state = await deskAction({ ...editing, duration_secs: Math.round(60 * number("minutes")),
+        const generation = connectionGeneration;
+        const updated = await deskAction({ ...editing, duration_secs: Math.round(60 * number("minutes")),
             small_blind: number("small"), big_blind: number("big"), ante: number("ante") });
         document.getElementById("level-dialog").close();
-        render();
+        acceptState(updated, generation);
     }
     catch (e) {
         showError(document.getElementById("edit-error"), e);
@@ -721,7 +772,7 @@ let ws, reconnectMs = 1000;
 function connect() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(proto + "//" + location.host + "/ws/tournaments/" + id);
-    ws.onopen = () => { window.__rev = -1; reconnectMs = 1000; };
+    ws.onopen = () => { connectionGeneration++; window.__rev = -1; reconnectMs = 1000; };
     ws.onmessage = (ev) => {
         try {
             const data = JSON.parse(ev.data);
@@ -729,26 +780,11 @@ function connect() {
                 err(new Error(data.error));
                 return;
             }
-            // Drop frames at or below the last revision seen: the
-            // initial snapshot is stamped with the current revision,
-            // so a broadcast queued before it must not regress us.
-            if (data.revision != null && data.revision <= (window.__rev ?? -1))
-                return;
-            if (data.revision != null)
-                window.__rev = data.revision;
-            state = data;
-            serverSkewMs = data.server_now * 1000 - Date.now();
-            render();
-            // The clock heartbeat is not a roster change.
-            if (data.unique_players !== rosterSize || data.registration_open !== registrationOpen) {
-                rosterSize = data.unique_players;
-                registrationOpen = data.registration_open;
-                refreshDesk();
-            }
+            acceptState(data, connectionGeneration);
         }
         catch (_) { }
     };
-    ws.onclose = () => { setTimeout(connect, reconnectMs); reconnectMs = Math.min(reconnectMs * 2, 10000); };
+    ws.onclose = () => { connectionGeneration++; setTimeout(connect, reconnectMs); reconnectMs = Math.min(reconnectMs * 2, 10000); };
     ws.onerror = () => { try {
         ws.close();
     }
@@ -909,7 +945,13 @@ async function seatInCash(sessionId, playerId, name, confirmWarnings, buyinCents
         const entered = prompt(`Buy-in for ${name} in ${session ? session.name : "the cash game"} ($, blank = seat only):`, session && session.min_buyin_cents ? centsToDollars(session.min_buyin_cents) : "");
         if (entered === null)
             return;
-        buyin = entered.trim() === "" ? null : dollarsToCents(entered);
+        try {
+            buyin = entered.trim() === "" ? null : dollarsToCents(entered);
+        }
+        catch (e) {
+            err(e);
+            return;
+        }
         if (buyin !== null && !(buyin > 0)) {
             err(new Error("Enter a positive buy-in, or leave it blank."));
             return;
@@ -979,38 +1021,19 @@ async function loadCredit() {
             box.innerHTML = `<span class="error">${esc(errorMessage(e))}</span>`;
     }
 }
-async function creditAction(playerId, kind, name, confirmWarnings, amountCents) {
-    const labels = { borrow: "Borrow", repayment: "Paid back", withdrawal: "Withdraw from deposit" };
-    let cents = amountCents;
-    if (cents == null) {
-        const entered = prompt(`${labels[kind]} — amount for ${name}:`);
-        if (entered == null)
-            return;
-        cents = dollarsToCents(entered);
-        if (!(cents > 0)) {
-            err(new Error("Enter a positive amount."));
-            return;
-        }
-    }
+async function creditAction(playerId, kind, name) {
+    const labels = { borrow: "Borrow", repayment: "Paid back", deposit: "Deposit", withdrawal: "Withdraw" };
+    const entered = prompt(`${labels[kind]} — amount for ${name}:`);
+    if (entered == null)
+        return;
     clearErr();
     try {
-        const res = await fetch(`/api/credit/players/${playerId}/transactions`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                kind, amount_cents: cents, tournament_id: Number(id),
-                confirm: !!confirmWarnings,
-            }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 409 && data.requires_confirmation) {
-            if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
-                return creditAction(playerId, kind, name, true, cents);
-            }
+        const cents = dollarsToCents(entered);
+        if (cents <= 0)
+            throw new Error("Enter a positive amount.");
+        const data = await submitMoney(`/api/credit/players/${playerId}/transactions`, { kind, amount_cents: cents, tournament_id: Number(id) }, () => true);
+        if (!data)
             return;
-        }
-        if (!res.ok)
-            throw new Error(data.error || "HTTP " + res.status);
         if (data.reminder)
             alert(data.reminder);
         await loadCredit();

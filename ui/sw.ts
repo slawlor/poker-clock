@@ -19,7 +19,7 @@
 
 const worker = self as unknown as ServiceWorkerGlobalScope;
 
-const VERSION = "v6";
+const VERSION = "v7";
 const CACHE = `poker-clock-shell-${VERSION}`;
 const OFFLINE_URL = "/offline.html";
 const SHELL = [

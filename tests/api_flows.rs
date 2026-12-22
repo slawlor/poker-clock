@@ -659,12 +659,31 @@ fn chip_counts_and_icm_deal() {
     // Chip leader gets the most, but less than the $247 first prize.
     assert_eq!(icm, vec![16_900, 12_400, 8_700]);
 
+    // Another operator moves chips without changing their sum.
+    server.post(&format!("/api/tournaments/{tid}/chip_counts"),json!({"counts":[
+        {"player_id":ann,"chips":30000},{"player_id":ben,"chips":50000},{"player_id":cat,"chips":20000}
+    ]}));
+    let apply = format!("/api/tournaments/{tid}/deal/apply");
+    for request in [
+        json!({"method":"icm"}),
+        json!({"method":"icm","proposal_id":deal["proposal_id"]}),
+    ] {
+        assert_eq!(server.json("POST", &apply, Some(request)).0, 409);
+    }
+    server.post(&format!("/api/tournaments/{tid}/chip_counts"),json!({"counts":[
+        {"player_id":ann,"chips":50000},{"player_id":ben,"chips":30000},{"player_id":cat,"chips":20000}
+    ]}));
     // Applying finalizes with positions by chip count.
     let state = server.post(
         &format!("/api/tournaments/{tid}/deal/apply"),
-        json!({ "method": "icm" }),
+        json!({ "method": "icm", "proposal_id":deal["proposal_id"] }),
     );
     assert_eq!(state["status"], "finished");
+    assert_eq!(state["places_paid"], 3);
+    assert_eq!(
+        state["payouts"],
+        json!([{"place":1,"amount_cents":16900},{"place":2,"amount_cents":12400},{"place":3,"amount_cents":8700}])
+    );
     for (player_id, finish, payout) in [(ann, 1, 16_900), (ben, 2, 12_400), (cat, 3, 8_700)] {
         let p = player(&state, player_id);
         assert_eq!(p["finish_position"], finish);
@@ -6502,6 +6521,13 @@ fn starter_openapi_examples_support_independent_loads_and_safe_retries() {
     );
     assert_eq!(s.post(LOAD, history)["records"]["credit"]["matched"], 1);
     assert_eq!(s.get("/api/credit/players/1")["balance_cents"], -2500);
+    assert_eq!(
+        s.json("DELETE", &format!("/api/profiles/{profile}"), None)
+            .0,
+        200
+    );
+    let retry = json!({"version":1,"source":"legacy-club","profiles":examples["setup"]["value"]["profiles"]});
+    assert_eq!(s.json("POST", LOAD, Some(retry)).0, 409);
     setup["players"][0]["name"] = json!("Different");
     assert_eq!(s.json("POST", LOAD, Some(setup)).0, 409);
 }
@@ -6636,4 +6662,107 @@ fn swagger_uses_admin_session_and_live_rest_examples() {
     assert_eq!(account["balance_cents"], -2500);
     s.post("/admin/logout", json!({}));
     assert_eq!(s.raw("GET", path, None, "application/json").0, 401);
+}
+
+#[test]
+fn dashboard_uses_inclusive_local_season_dates() {
+    let s = Server::start(None);
+    for (name, start, end) in [
+        ("Year", "2026-01-01", "2026-12-31"),
+        ("Winter", "2026-12-01", "2026-12-22"),
+        ("Future", "2027-02-01", ""),
+    ] {
+        s.post(
+            "/api/seasons",
+            json!({"name":name,"starts_on":start,"ends_on":end}),
+        );
+    }
+    for (day, season) in [
+        ("2026-12-01", "Winter"),
+        ("2026-12-22", "Winter"),
+        ("2026-12-23", "Year"),
+        ("2027-02-02", "Future"),
+    ] {
+        assert_eq!(
+            s.get(&format!("/api/dashboard?today={day}"))["season"]["name"],
+            season
+        );
+    }
+    assert!(s.get("/api/dashboard?today=2027-01-01")["season"].is_null());
+    assert_eq!(
+        s.json("GET", "/api/dashboard?today=2027-02-29", None).0,
+        400
+    );
+}
+
+#[test]
+fn ledger_and_cash_retries_and_backdating() {
+    let s = Server::start_credit(None);
+    let players = s.add_players(&["Ann", "Ben"]);
+    let path = format!("/api/credit/players/{}/transactions", players[0]);
+    let deposit = json!({"operation_id":"deposit-1","kind":"deposit","amount_cents":10000,"created_at":1700000000});
+    let first = s.post(&path, deposit.clone());
+    let again = s.post(&path, deposit.clone());
+    assert_eq!(first["transaction_id"], again["transaction_id"]);
+    assert_eq!(again["balance_cents"], 10000);
+    assert_eq!(
+        s.json(
+            "POST",
+            &format!("/api/credit/players/{}/transactions", players[1]),
+            Some(deposit)
+        )
+        .0,
+        409
+    );
+    s.post(
+        &path,
+        json!({"kind":"withdrawal","amount_cents":10000,"created_at":1700200000}),
+    );
+    assert_eq!(
+        s.json(
+            "POST",
+            &path,
+            Some(json!({"kind":"borrow","amount_cents":1,"created_at":1700100000}))
+        )
+        .0,
+        400
+    );
+    let import = format!("/api/credit/players/{}/import-statement", players[1]);
+    for text in [
+        "CURRENT BALANCE: $1.00 owed to Host\nPrior Balance -$ 1.00",
+        "CURRENT BALANCE: $1.00 owed to Host\n2099-01-01 12:00 PM Borrowed -$ 1.00 -$ 1.00",
+    ] {
+        assert_eq!(
+            s.json(
+                "POST",
+                &import,
+                Some(json!({"text":text,"tz_offset_minutes":0}))
+            )
+            .0,
+            400
+        );
+    }
+    assert_eq!(
+        s.get(&format!("/api/credit/players/{}", players[1]))["balance_cents"],
+        0
+    );
+    let sid = s.post(
+        "/api/cash/sessions",
+        json!({"name":"Test","min_buyin_cents":5000}),
+    )["id"]
+        .clone();
+    let cash = format!("/api/cash/sessions/{sid}");
+    s.post(&format!("{cash}/seats"), json!({"player_id":players[0]}));
+    let entries = format!("{cash}/entries");
+    let mut buy =
+        json!({"operation_id":"cash-1","kind":"buyin","player_id":players[0],"amount_cents":1000});
+    assert_eq!(s.json("POST", &entries, Some(buy.clone())).0, 409);
+    buy["confirm"] = json!(true);
+    s.post(&entries, buy.clone());
+    assert_eq!(
+        s.post(&entries, buy.clone())["totals"]["money_on_table_cents"],
+        1000
+    );
+    buy["amount_cents"] = json!(5000);
+    assert_eq!(s.json("POST", &entries, Some(buy)).0, 409);
 }

@@ -410,6 +410,12 @@ When the remaining players want to chop, record stacks first:
    - **Even** — equal shares.
 4. Press **Apply ICM & finalize** (or chip chop / even) to set
    finish positions by chip count and lock the chosen payouts.
+   If the proposal has changed, recalculate and review it again.
+   Finished clocks show the locked payouts.
+
+API clients must send the `proposal_id` from `GET /api/tournaments/{id}/deal`
+alongside `method` in `POST /api/tournaments/{id}/deal/apply`. A missing
+or stale ID returns HTTP 409. Review the new split before retrying.
 
 > **Warning — money:** with progressive or mystery bounties the
 > calculator is a guide only — unsettled heads and envelopes cannot

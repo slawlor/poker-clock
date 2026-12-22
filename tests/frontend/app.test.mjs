@@ -88,7 +88,10 @@ test("blindsText covers breaks and antes", () => {
 test("dollars/cents conversion", () => {
   assert.equal(dollarsToCents("12.34"), 1234);
   assert.equal(dollarsToCents(""), 0);
-  assert.equal(dollarsToCents("abc"), 0);
+  assert.equal(dollarsToCents("-10.1"), -1010);
+  for (const bad of ["abc","10abc","1,000.00","25,50","1.005","1e5","$100"]) {
+    assert.throws(() => dollarsToCents(bad));
+  }
   assert.equal(centsToDollars(1234), "12.34");
 });
 
@@ -443,4 +446,36 @@ test("the admin form sets the local date before loading profiles and preserves e
   fields["f-date"].value = "2027-01-09";
   await ctx.loadForm();
   assert.equal(fields["f-date"].value, "2027-01-09");
+});
+
+test("money requests suppress double-clicks and reuse the receipt after a lost response", async () => {
+  const requests = [];
+  const {promise, reject} = Promise.withResolvers();
+  const context = {...sandbox, crypto:globalThis.crypto, fetch:async (path, init) => {
+    requests.push(JSON.parse(init.body));
+    if (requests.length === 1) return promise;
+    return {ok:true, json:async () => ({transaction_id:4})};
+  }};
+  vm.runInNewContext(appJs, context);
+  const send = () => context.submitMoney("/txns", {amount_cents:123}, () => true);
+  const first = send();
+  await send();
+  assert.equal(requests.length, 1);
+  reject(Error("lost response"));
+  await assert.rejects(first, /lost/);
+  await send();
+  await send();
+  assert.match(requests[0].operation_id, /^[0-9a-f]{32}$/);
+  assert.equal(requests[0].operation_id, requests[1].operation_id);
+  assert.notEqual(requests[1].operation_id, requests[2].operation_id);
+});
+
+test("a confirmation arriving after switching players cannot resubmit", async () => {
+  let current = true;
+  const context = {...sandbox, crypto:globalThis.crypto, fetch:async () => {
+    current = false;
+    return {ok:false, status:409, json:async () => ({requires_confirmation:true,warnings:["limit"]})};
+  }, confirm:() => assert.fail("stale confirmation")};
+  vm.runInNewContext(appJs, context);
+  await context.submitMoney("/txns", {amount_cents:123}, () => current);
 });

@@ -139,6 +139,12 @@ Ties on points break in this order:
 2. More top-3 finishes.
 3. More total money won (prizes plus bounties).
 
+The dashboard and Quick Start use the browser's local date. Both season
+boundaries are inclusive. A blank boundary leaves that end open. If several
+seasons match, the latest start wins, then the highest season ID. When none
+match, Quick Start leaves the tournament unassigned. API clients can supply
+`GET /api/dashboard?today=2026-12-22`. The default date is UTC.
+
 The dashboard's season card shows the same standings with movement
 arrows — each player's rank change since the most recent finished
 event — so the room can see who is climbing.

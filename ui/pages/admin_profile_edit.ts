@@ -65,12 +65,12 @@ document.getElementById("form").addEventListener("submit", async (ev) => {
     points_formula.decay = parseFloat(val("f-points-decay")) || 5;
   }
 
-  const body = {
-    name: val("f-name"), game: val("f-game") || "NLHE", notes: val("f-notes"),
-    ...structureValues(),
-    payout_structure, points_formula,
-  };
   try {
+    const body = {
+      name: val("f-name"), game: val("f-game") || "NLHE", notes: val("f-notes"),
+      ...structureValues(),
+      payout_structure, points_formula,
+    };
     if (isNew) await post("/api/profiles", body);
     else await put("/api/profiles/" + id, body);
     location.href = "/admin/profiles";

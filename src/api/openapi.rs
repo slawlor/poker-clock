@@ -217,11 +217,11 @@ fn schemas(s: &mut Value) {
         &["counts"],
     );
     s["Deal"] = object(
-        json!({"method":choices(&["icm","chip_chop","even"]),"confirm_chip_mismatch":flag}),
-        &["method"],
+        json!({"proposal_id":text,"method":choices(&["icm","chip_chop","even"]),"confirm_chip_mismatch":flag}),
+        &["method", "proposal_id"],
     );
     s["Proposal"] = object(
-        json!({"players":rows,"can_apply":flag,"remaining_pool_cents":int,"bounties_excluded":flag,"chip_count_mismatch":flag,"chips_in_play":int,"total_chips":int}),
+        json!({"proposal_id":text,"players":rows,"can_apply":flag,"remaining_pool_cents":int,"bounties_excluded":flag,"chip_count_mismatch":flag,"chips_in_play":int,"total_chips":int}),
         &[],
     );
     let payment = json!({"player_id":int,"revision":int,"prize_paid":flag,"bounty_paid_cents":int});
@@ -302,7 +302,7 @@ fn schemas(s: &mut Value) {
     );
     s["Admit"] = object(json!({"seat_no":int}), &[]);
     s["CashEntry"] = object(
-        json!({"player_id":int,"kind":choices(&["buyin","topup","cashout","adjustment"]),"amount_cents":int,"note":text,"chips":nullable,"confirm":confirm}),
+        json!({"operation_id":text,"player_id":int,"kind":choices(&["buyin","topup","cashout","adjustment"]),"amount_cents":int,"note":text,"chips":nullable,"confirm":confirm}),
         &["player_id", "kind", "amount_cents"],
     );
     s["EditEntry"] = object(
@@ -358,14 +358,17 @@ fn schemas(s: &mut Value) {
     s["Settings"] = object(json!({"settings":reference("Policy")}), &["settings"]);
     s["Limit"] = object(json!({"credit_limit_cents":nullable}), &[]);
     s["Transaction"] = object(
-        json!({"kind":choices(&["deposit","withdrawal","borrow","repayment","adjustment"]),
+        json!({"operation_id":text,"kind":choices(&["deposit","withdrawal","borrow","repayment","adjustment"]),
         "amount_cents":{"type":"integer","description":"Positive for all kinds except adjustment, which accepts either sign. Unlike starter data, borrow and withdrawal take positive amounts."},
         "created_at":int,"note":text,"tournament_id":nullable,"confirm":confirm}),
         &["kind", "amount_cents"],
     );
     s["Transaction"]["example"] = json!({"kind":"borrow","amount_cents":2500});
     s["VoidTransaction"] = object(json!({"note":text,"confirm":confirm,"keep_paid":flag}), &[]);
-    s["Statement"] = object(json!({"text":text,"tz_offset_minutes":int}), &["text"]);
+    s["Statement"] = object(
+        json!({"text":text,"time_zone":text,"tz_offset_minutes":int}),
+        &["text"],
+    );
     s["LedgerEntry"] = object(
         json!({"id":int,"kind":text,"amount_cents":int,"balance_after_cents":int,"note":text,
         "created_at":int,"recorded_at":int,"reverses_id":nullable,"tournament_id":nullable}),
@@ -464,6 +467,7 @@ fn parameters(path: &str, id: &str) -> Vec<Value> {
                 query(key, &flag);
             }
         }
+        "dashboard" => query("today", &json!({"type":"string","format":"date"})),
         "listPlayers" => query("all", &choices(&["0", "1"])),
         "getSession" => query("counted_chips_cents", &int),
         "listDevices" => query("refresh", &flag),
@@ -475,6 +479,7 @@ fn parameters(path: &str, id: &str) -> Vec<Value> {
         }
         "getAccount" | "getStatement" | "allStatements" => {
             query("tz_offset_minutes", &int);
+            query("time_zone", &text);
             if id == "allStatements" {
                 query("all", &choices(&["0", "1"]));
             }

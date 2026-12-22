@@ -191,17 +191,13 @@ pub fn balance(txns: &[CreditTxn]) -> i64 {
         .fold(0i64, |sum, t| sum.saturating_add(t.amount_cents))
 }
 
-/// Chronological order: effective time, then insertion order.
-pub fn chronological(txns: &mut [CreditTxn]) {
-    txns.sort_by_key(|t| (t.created_at, t.id));
-}
-
 /// One unpaid principal lot. `recorded_at` is when the entry was
 /// recorded in the ledger (as opposed to `created_at`, its effective
 /// date, which may be backdated): an interest posting only covers
 /// lots that were already recorded when it was made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Lot {
+    pub transaction_id: i64,
     pub created_at: i64,
     pub recorded_at: i64,
     pub cents: i64,
@@ -272,6 +268,7 @@ pub fn ageing(txns: &[CreditTxn]) -> Ageing {
             owed -= spend;
             if owed > 0 {
                 lots.push_back(Lot {
+                    transaction_id: txn.id,
                     created_at: txn.created_at,
                     recorded_at: effective_recorded_at(txn),
                     cents: owed,
@@ -322,7 +319,7 @@ pub fn accrued_interest_with_ageing(
     // offsetting entry whose `reverses_id` names the posting.
     let reversed: std::collections::HashSet<i64> =
         txns.iter().filter_map(|t| t.reverses_id).collect();
-    let postings: Vec<(i64, i64)> = txns
+    let mut postings: Vec<((i64, i64), i64)> = txns
         .iter()
         .filter(|t| t.kind == "interest" && t.amount_cents < 0 && !reversed.contains(&t.id))
         .map(|t| {
@@ -334,18 +331,22 @@ pub fn accrued_interest_with_ageing(
                 .interest_through_at
                 .unwrap_or(t.created_at)
                 .min(t.created_at);
-            (effective_recorded_at(t), through)
+            ((effective_recorded_at(t), t.id), through)
         })
         .collect();
+    // Each suffix stores the latest through-date among postings recorded
+    // after this loan. IDs break ties when writes share a recording second.
+    postings.sort_unstable_by_key(|p| p.0);
+    let mut latest = 0;
+    for (_, through) in postings.iter_mut().rev() {
+        latest = latest.max(*through);
+        *through = latest;
+    }
     let grace_secs = settings.grace_days.saturating_mul(86_400);
     let mut total: i128 = 0;
     for lot in &ageing.lots {
-        let covered_through = postings
-            .iter()
-            .filter(|(recorded_at, _)| lot.recorded_at <= *recorded_at)
-            .map(|(_, through)| *through)
-            .max()
-            .unwrap_or(0);
+        let first = postings.partition_point(|p| p.0 < (lot.recorded_at, lot.transaction_id));
+        let covered_through = postings.get(first).map_or(0, |p| p.1);
         let start = lot
             .created_at
             .saturating_add(grace_secs)
@@ -363,85 +364,41 @@ pub fn accrued_interest_with_ageing(
 }
 
 // ---------------------------------------------------------------------------
-// Dates (no timezone database: callers pass minutes east of UTC)
-// ---------------------------------------------------------------------------
-
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+// Keep fixed-offset statements readable. Named zones use ISO timestamps
+// with each row's own offset, including the repeated hour at DST fall-back.
+#[derive(Clone, Copy)]
+pub enum StatementZone {
+    Fixed(i64),
+    Named(chrono_tz::Tz),
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
+impl From<i64> for StatementZone {
+    fn from(offset: i64) -> Self {
+        Self::Fixed(offset)
+    }
 }
 
-pub fn format_datetime(epoch: i64, tz_offset_minutes: i64) -> String {
-    let local = epoch + tz_offset_minutes * 60;
-    let days = local.div_euclid(86_400);
-    let secs = local.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    let (h24, min) = (secs / 3600, (secs % 3600) / 60);
-    let (h12, ampm) = match h24 {
-        0 => (12, "AM"),
-        1..=11 => (h24, "AM"),
-        12 => (12, "PM"),
-        _ => (h24 - 12, "PM"),
+fn format_datetime(epoch: i64, zone: impl Into<StatementZone>) -> String {
+    let Some(date) = chrono::DateTime::from_timestamp(epoch, 0) else {
+        return "Invalid date".into();
     };
-    format!("{y:04}-{m:02}-{d:02} {h12:02}:{min:02} {ampm}")
+    match zone.into() {
+        StatementZone::Fixed(minutes) => (date + chrono::Duration::minutes(minutes))
+            .format("%Y-%m-%d %I:%M %p")
+            .to_string(),
+        StatementZone::Named(tz) => date
+            .with_timezone(&tz)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+    }
 }
 
-fn parse_datetime(s: &str, tz_offset_minutes: i64) -> Option<i64> {
-    // "2026-10-28 02:24 AM"
-    let b = s.as_bytes();
-    if b.len() != 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' {
-        return None;
+fn parse_datetime(s: &str, zone: impl Into<StatementZone>) -> Option<i64> {
+    use chrono::TimeZone;
+    let local = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %I:%M %p").ok()?;
+    match zone.into() {
+        StatementZone::Fixed(minutes) => Some(local.and_utc().timestamp() - minutes * 60),
+        StatementZone::Named(tz) => Some(tz.from_local_datetime(&local).single()?.timestamp()),
     }
-    // get() rather than slicing: hostile input may place a
-    // multibyte character across these byte offsets.
-    let num = |a: usize, b2: usize| s.get(a..b2)?.parse::<i64>().ok();
-    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
-    let (mut h, min) = (num(11, 13)?, num(14, 16)?);
-    match s.get(17..19)? {
-        "AM" => {
-            if h == 12 {
-                h = 0;
-            }
-        }
-        "PM" => {
-            if h != 12 {
-                h += 12;
-            }
-        }
-        _ => return None,
-    }
-    if !(1970..=2100).contains(&y)
-        || !(1..=12).contains(&mo)
-        || !(1..=31).contains(&d)
-        || h > 23
-        || min > 59
-    {
-        return None;
-    }
-    // Reject impossible dates (Feb 30) by round-tripping.
-    let days = days_from_civil(y, mo, d);
-    if civil_from_days(days) != (y, mo, d) {
-        return None;
-    }
-    Some(days * 86_400 + h * 3600 + min * 60 - tz_offset_minutes * 60)
 }
 
 // ---------------------------------------------------------------------------
@@ -489,8 +446,9 @@ pub fn statement(
     player_name: &str,
     txns: &[CreditTxn],
     settings: &CreditSettings,
-    tz_offset_minutes: i64,
+    zone: impl Into<StatementZone>,
 ) -> String {
+    let zone = zone.into();
     let mut sorted: Vec<&CreditTxn> = txns.iter().collect();
     sorted.sort_by_key(|t| (t.created_at, t.id));
     let total = balance(txns);
@@ -545,7 +503,7 @@ pub fn statement(
         };
         out += &format!(
             "{:<21}   {:<15}    {:>11}   {:>11}        {:>14}\n",
-            format_datetime(txn.created_at, tz_offset_minutes),
+            format_datetime(txn.created_at, zone),
             kind_label(&txn.kind),
             withdrawals,
             deposits,
@@ -679,7 +637,11 @@ fn parse_amount(s: &str) -> Option<i64> {
     if dollars.is_empty() || !dollars.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let value = dollars.parse::<i64>().ok()?.checked_mul(100)? + cents.parse::<i64>().ok()?;
+    let value = dollars
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(cents.parse::<i64>().ok()?)?;
     (value <= limits::MAX_AMOUNT_CENTS).then_some(value)
 }
 
@@ -687,7 +649,11 @@ fn parse_amount(s: &str) -> Option<i64> {
 /// hosts already email around). Validates every running balance and
 /// the current-balance line; any mismatch is an error and nothing is
 /// imported. A non-zero prior balance becomes an opening adjustment.
-pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedStatement, String> {
+pub fn parse_statement(
+    text: &str,
+    zone: impl Into<StatementZone>,
+) -> Result<ParsedStatement, String> {
+    let zone = zone.into();
     if text.chars().count() > 1_000_000 {
         return Err("Statement file is too large".into());
     }
@@ -696,7 +662,7 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
     let mut rows: Vec<(i64, &'static str, i64, i64)> = Vec::new();
     let mut prior: Option<i64> = None;
     for (lineno, raw) in text.lines().enumerate() {
-        let line = raw.trim_end();
+        let line = raw.trim();
         let at = |msg: &str| format!("Line {}: {msg}", lineno + 1);
         if let Some(rest) = line.strip_prefix("CURRENT BALANCE:") {
             if declared.is_some() {
@@ -740,19 +706,43 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
             prior = Some(amounts[0].cents);
             continue;
         }
-        // Transaction rows start with a date. get() keeps a
-        // multibyte character straddling byte 19 from panicking.
-        let Some(created_at) = line
-            .get(..19)
-            .and_then(|head| parse_datetime(head, tz_offset_minutes))
-        else {
+        // Never silently discard a malformed transaction and fold its
+        // amount into a fabricated opening balance.
+        if !line.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            if amounts_in(line).len() >= 2 {
+                return Err(at("Expected a dated transaction"));
+            }
             continue;
+        }
+        let (created_at, rest) = if line.as_bytes().get(10) == Some(&b'T') {
+            let (stamp, rest) = line
+                .split_once(' ')
+                .ok_or_else(|| at("Missing transaction"))?;
+            (
+                chrono::DateTime::parse_from_rfc3339(stamp)
+                    .map_err(|_| at("Invalid ISO timestamp"))?
+                    .timestamp(),
+                rest,
+            )
+        } else {
+            let stamp = line
+                .get(..19)
+                .ok_or_else(|| at("Invalid transaction date"))?;
+            (
+                parse_datetime(stamp, zone).ok_or_else(|| {
+                    at("Invalid or ambiguous local date. Use an ISO timestamp with offset.")
+                })?,
+                &line[19..],
+            )
         };
-        let amounts = amounts_in(line);
+        if !limits::timestamp_ok(created_at) || rows.last().is_some_and(|row| row.0 < created_at) {
+            return Err(at("Use valid dates in newest-first order"));
+        }
+        let amounts = amounts_in(rest);
         if amounts.len() != 2 {
             return Err(at("expected a transaction amount and a running balance"));
         }
-        let description = line[19..amounts[0].start].trim();
+        let description = rest[..amounts[0].start].trim();
         let kind = kind_from_label(description)
             .ok_or_else(|| at(&format!("unknown description \"{description}\"")))?;
         let delta = amounts[0].cents;
@@ -788,7 +778,7 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
     let mut running = derived_prior;
     let mut txns = Vec::new();
     if derived_prior != 0 {
-        let at = rows.first().map(|r| r.0.saturating_sub(1)).unwrap_or(0);
+        let at = rows.first().ok_or("A nonzero balance needs dated transactions. Use a dated opening balance in starter data.")?.0.saturating_sub(1).max(0);
         txns.push(CreditTxn {
             id: 0,
             kind: "adjustment".into(),
@@ -808,7 +798,7 @@ pub fn parse_statement(text: &str, tz_offset_minutes: i64) -> Result<ParsedState
         if running != bal {
             return Err(format!(
                 "Running balance mismatch at {}: statement says {bal} cents, transactions add up to {running} cents",
-                format_datetime(created_at, tz_offset_minutes)
+                format_datetime(created_at, zone)
             ));
         }
         txns.push(CreditTxn {
@@ -874,6 +864,7 @@ mod tests {
         assert_eq!(
             age.lots,
             vec![Lot {
+                transaction_id: 3 * DAY,
                 created_at: 3 * DAY,
                 recorded_at: 3 * DAY,
                 cents: 2_000
@@ -924,6 +915,58 @@ mod tests {
         // Rate off by default.
         assert_eq!(
             accrued_interest_cents(&txns, &CreditSettings::default(), 999 * DAY),
+            0
+        );
+    }
+
+    #[test]
+    fn statement_dates_preserve_dst_offsets() {
+        let zone = StatementZone::Named(chrono_tz::America::Toronto);
+        let instants = [
+            "2026-07-01T00:30:00-04:00",
+            "2026-11-01T01:30:00-04:00",
+            "2026-11-01T01:30:00-05:00",
+        ];
+        let txns = instants.map(|s| {
+            txn(
+                "deposit",
+                100,
+                chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp(),
+            )
+        });
+        let text = statement("Jo", &txns, &CreditSettings::default(), zone);
+        for stamp in instants {
+            assert!(text.contains(stamp));
+        }
+        let imported = parse_statement(&text, 0).unwrap();
+        for (a, b) in txns.iter().zip(&imported.txns) {
+            assert_eq!(a.created_at, b.created_at);
+        }
+        assert!(parse_statement("CURRENT BALANCE: $100.00 owed to Host", 0).is_err());
+        assert!(parse_statement(&text.replace("2026-07-01", "2026-02-31"), zone).is_err());
+        assert!(parse_statement(&text.replace(instants[0], "missing"), zone).is_err());
+        assert!(parse_datetime("2026-11-01 01:30 AM", zone).is_none());
+    }
+
+    #[test]
+    fn same_second_interest_uses_recording_order() {
+        let settings = CreditSettings {
+            interest_rate_bps: 3650,
+            grace_days: 0,
+            ..Default::default()
+        };
+        let mut debt = txn("borrow", -10000, DAY);
+        let mut posting = txn("interest", -100, 11 * DAY);
+        debt.recorded_at = posting.recorded_at;
+        posting.id = 2;
+        debt.id = 3;
+        assert_eq!(
+            accrued_interest_cents(&[debt.clone(), posting.clone()], &settings, 11 * DAY),
+            100
+        );
+        debt.id = 1;
+        assert_eq!(
+            accrued_interest_cents(&[debt, posting], &settings, 11 * DAY),
             0
         );
     }

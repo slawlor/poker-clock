@@ -77,12 +77,28 @@ pub fn load_txns(conn: &Connection, player_id: i64) -> Result<Vec<CreditTxn>, Ap
 pub fn load_all_txns(
     conn: &Connection,
 ) -> Result<std::collections::HashMap<i64, Vec<CreditTxn>>, ApiError> {
-    let mut stmt = conn.prepare(
+    roster_txns(conn, None)
+}
+
+fn roster_filter(tournament_id: Option<i64>) -> &'static str {
+    if tournament_id.is_some() {
+        " WHERE player_id IN (SELECT player_id FROM results WHERE tournament_id=?1)"
+    } else {
+        ""
+    }
+}
+
+fn roster_txns(
+    conn: &Connection,
+    tournament_id: Option<i64>,
+) -> Result<std::collections::HashMap<i64, Vec<CreditTxn>>, ApiError> {
+    let filter = roster_filter(tournament_id);
+    let mut stmt = conn.prepare(&format!(
         "SELECT player_id, id, kind, amount_cents, note, tournament_id, reverses_id,
                 interest_through_at, created_at, recorded_at
-         FROM credit_transactions ORDER BY player_id, created_at, id",
-    )?;
-    let rows = stmt.query_map([], |r| {
+         FROM credit_transactions{filter} ORDER BY player_id, created_at, id",
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(tournament_id), |r| {
         Ok((
             r.get::<_, i64>(0)?,
             CreditTxn {
@@ -106,11 +122,15 @@ pub fn load_all_txns(
     Ok(grouped)
 }
 
-fn load_all_accounts(
+fn roster_accounts(
     conn: &Connection,
+    tournament_id: Option<i64>,
 ) -> Result<std::collections::HashMap<i64, Account>, ApiError> {
-    let mut stmt = conn.prepare("SELECT player_id, credit_limit_cents FROM credit_accounts")?;
-    let rows = stmt.query_map([], |r| {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT player_id, credit_limit_cents FROM credit_accounts{}",
+        roster_filter(tournament_id)
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(tournament_id), |r| {
         Ok((
             r.get::<_, i64>(0)?,
             Account {
@@ -222,10 +242,12 @@ pub async fn overview(State(state): State<AppState>) -> ApiResult {
     let now = db::now_secs();
     // One query for every ledger/account, not two per player.
     let mut all_txns = load_all_txns(&conn)?;
-    let all_accounts = load_all_accounts(&conn)?;
+    let all_accounts = roster_accounts(&conn, None)?;
     let mut accounts = Vec::new();
     let (mut owed, mut held) = (0i64, 0i64);
-    for player in db::list_players(&conn, true).map_err(internal)? {
+    let players = db::list_players(&conn, true).map_err(internal)?;
+    drop(conn);
+    for player in players {
         let txns = all_txns.remove(&player.id).unwrap_or_default();
         let account = all_accounts.get(&player.id).cloned().unwrap_or_default();
         let view = account_view_from(&player, &account, &txns, &settings, now);
@@ -267,20 +289,22 @@ pub async fn player_detail(
     let player = ensure_player(&conn, player_id)?;
     let settings = load_settings(&conn)?;
     let now = db::now_secs();
-    let mut view = account_view(&conn, &player, &settings, now)?;
-    let mut txns = load_txns(&conn, player_id)?;
-    if query.contains_key("tz_offset_minutes") {
+    let account = load_account(&conn, player_id)?;
+    let txns = load_txns(&conn, player_id)?;
+    drop(conn);
+    let mut view = account_view_from(&player, &account, &txns, &settings, now);
+    if query.contains_key("tz_offset_minutes") || query.contains_key("time_zone") {
         view["statement"] = json!(credit::statement(
             &player.name,
             &txns,
             &settings,
-            tz_offset(&query)
+            statement_zone(&query)?
         ));
     }
     // Running balance per transaction, newest first for display.
     let mut running = 0i64;
     let mut rows: Vec<Value> = Vec::new();
-    credit::chronological(&mut txns);
+    // load_txns already orders by effective time and insertion ID.
     for txn in &txns {
         running = running.saturating_add(txn.amount_cents);
         let mut row = json!(txn);
@@ -336,6 +360,13 @@ pub async fn create_transaction(
     let mut conn = state.lock_db();
     ensure_player(&conn, player_id)?;
     let settings = load_settings(&conn)?;
+    let receipt = Receipt::lookup(&conn, "credit", player_id, &body)?;
+    if let Some(id) = receipt.as_ref().and_then(|r| r.existing) {
+        let player = ensure_player(&conn, player_id)?;
+        let mut view = account_view(&conn, &player, &settings, db::now_secs())?;
+        view["transaction_id"] = json!(id);
+        return Ok(Json(view).into_response());
+    }
     let kind = body["kind"]
         .as_str()
         .filter(|k| credit::KINDS.contains(k) && *k != "interest")
@@ -392,25 +423,24 @@ pub async fn create_transaction(
 
     let txns = load_txns(&conn, player_id)?;
     let balance = credit::balance(&txns);
-    if kind == "withdrawal" {
-        // Checked against the deposit as of the withdrawal's own
-        // date, so a backdated withdrawal cannot spend a deposit
-        // that had not happened yet (and a future-dated deposit
-        // already in the book cannot fund today's withdrawal).
-        let balance_then: i64 = txns
+    if delta < 0 {
+        let balance_then = txns
             .iter()
             .filter(|t| t.created_at <= created_at)
             .fold(0i64, |sum, t| sum.saturating_add(t.amount_cents));
-        // A newly inserted row sorts after all existing rows at the same time.
-        // Later withdrawals must remain fully funded after the insertion.
-        let mut projected = balance_then.saturating_sub(amount);
-        for row in txns.iter().filter(|row| row.created_at > created_at) {
-            projected = projected.saturating_add(row.amount_cents);
-            if row.kind == "withdrawal" && projected < 0 {
+        let mut baseline = balance_then;
+        for row in txns.iter().filter(|t| t.created_at > created_at) {
+            baseline = baseline.saturating_add(row.amount_cents);
+            if row.kind == "withdrawal"
+                && baseline.saturating_add(delta) < 0
+                && super::settle::recording_for_txn(&conn, row.id)?.is_none()
+            {
                 return Err(bad("This would leave a later withdrawal unfunded"));
             }
         }
-        if amount > balance_then.max(0) || projected < 0 {
+        if kind == "withdrawal"
+            && (amount > balance_then.max(0) || balance.saturating_add(delta) < 0)
+        {
             return Err(bad(
                 "Withdrawal exceeds the player's deposit; record the rest as a borrow",
             ));
@@ -480,6 +510,9 @@ pub async fn create_transaction(
             recorded_at: now,
         },
     )?;
+    if let Some(r) = receipt {
+        r.save(&tx, id)?;
+    }
     tx.commit()?;
     let player = ensure_player(&conn, player_id)?;
     let mut view = account_view(&conn, &player, &settings, now)?;
@@ -630,12 +663,27 @@ pub async fn post_interest(State(state): State<AppState>, Path(player_id): Path<
     Ok(Json(view))
 }
 
-fn tz_offset(query: &HashMap<String, String>) -> i64 {
-    query
+fn parse_zone(name: Option<&str>, offset: i64) -> Result<credit::StatementZone, ApiError> {
+    if let Some(name) = name.filter(|s| !s.is_empty()) {
+        return name
+            .parse()
+            .map(credit::StatementZone::Named)
+            .map_err(|_| bad("Unknown time zone"));
+    }
+    if !(-840..=840).contains(&offset) {
+        return Err(bad("Invalid timezone offset"));
+    }
+    Ok(credit::StatementZone::Fixed(offset))
+}
+
+fn statement_zone(query: &HashMap<String, String>) -> Result<credit::StatementZone, ApiError> {
+    let offset = query
         .get("tz_offset_minutes")
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|v| (-14 * 60..=14 * 60).contains(v))
-        .unwrap_or(0)
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|_| bad("Invalid timezone offset"))?
+        .unwrap_or(0);
+    parse_zone(query.get("time_zone").map(String::as_str), offset)
 }
 
 fn statement_filename(name: &str) -> String {
@@ -707,7 +755,7 @@ pub async fn statement(
     let player = ensure_player(&conn, player_id)?;
     let settings = load_settings(&conn)?;
     let txns = load_txns(&conn, player_id)?;
-    let body = credit::statement(&player.name, &txns, &settings, tz_offset(&query));
+    let body = credit::statement(&player.name, &txns, &settings, statement_zone(&query)?);
     Ok(text_download(&statement_filename(&player.name), body))
 }
 
@@ -729,7 +777,7 @@ pub async fn statements_all(
             continue;
         }
         out += &format!("===== {} =====\n\n", statement_filename(&player.name));
-        out += &credit::statement(&player.name, &txns, &settings, tz_offset(&query));
+        out += &credit::statement(&player.name, &txns, &settings, statement_zone(&query)?);
         out += "\n\n";
     }
     if out.is_empty() {
@@ -748,7 +796,11 @@ pub async fn import_statement(
 ) -> ApiResult {
     let mut conn = state.lock_db();
     ensure_player(&conn, player_id)?;
-    if !load_txns(&conn, player_id)?.is_empty() {
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM credit_transactions WHERE player_id=?1)",
+        [player_id],
+        |r| r.get::<_, bool>(0),
+    )? {
         return Err(conflict(
             "This player already has credit transactions; statement import only seeds an empty account",
         ));
@@ -760,8 +812,12 @@ pub async fn import_statement(
     if !(-14 * 60..=14 * 60).contains(&offset) {
         return Err(bad("Invalid timezone offset"));
     }
-    let parsed = credit::parse_statement(text, offset).map_err(bad)?;
+    let zone = parse_zone(body["time_zone"].as_str(), offset)?;
+    let parsed = credit::parse_statement(text, zone).map_err(bad)?;
     let now = db::now_secs();
+    if parsed.txns.iter().any(|t| t.created_at > now + 300) {
+        return Err(bad("Statement includes a future transaction"));
+    }
     let tx = conn.transaction()?;
     for txn in &parsed.txns {
         let mut txn = txn.clone();
@@ -792,19 +848,26 @@ pub async fn tournament_credit(
     }
     let settings = load_settings(&conn)?;
     let now = db::now_secs();
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT p.id FROM results r JOIN players p ON p.id=r.player_id
-         WHERE r.tournament_id=?1 ORDER BY p.name",
-    )?;
-    let ids = stmt
-        .query_map(params![tournament_id], |r| r.get::<_, i64>(0))?
+    let mut stmt=conn.prepare(&format!("SELECT {} FROM players WHERE id IN (SELECT player_id FROM results WHERE tournament_id=?1) ORDER BY name", db::PLAYER_COLS))?;
+    let players = stmt
+        .query_map([tournament_id], db::player_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
-    let mut accounts = Vec::new();
-    for id in ids {
-        let player = ensure_player(&conn, id)?;
-        accounts.push(account_view(&conn, &player, &settings, now)?);
-    }
+    let txns = roster_txns(&conn, Some(tournament_id))?;
+    let limits = roster_accounts(&conn, Some(tournament_id))?;
+    drop(conn);
+    let accounts: Vec<_> = players
+        .iter()
+        .map(|p| {
+            account_view_from(
+                p,
+                &limits.get(&p.id).cloned().unwrap_or_default(),
+                txns.get(&p.id).map(Vec::as_slice).unwrap_or_default(),
+                &settings,
+                now,
+            )
+        })
+        .collect();
     Ok(Json(json!({"accounts": accounts, "settings": settings})))
 }
 

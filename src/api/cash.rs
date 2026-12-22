@@ -165,10 +165,21 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashEntryRow> {
 }
 
 pub fn load_sessions(conn: &Connection) -> Result<Vec<CashSessionRow>, ApiError> {
+    load_sessions_for(conn, None)
+}
+fn load_sessions_for(
+    conn: &Connection,
+    player: Option<i64>,
+) -> Result<Vec<CashSessionRow>, ApiError> {
+    let filter = if player.is_some() {
+        "WHERE id IN (SELECT session_id FROM cash_entries WHERE player_id=?1 UNION SELECT session_id FROM cash_seats WHERE player_id=?1)"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {SESSION_COLS} FROM cash_sessions ORDER BY opened_at DESC, id DESC"
+        "SELECT {SESSION_COLS} FROM cash_sessions {filter} ORDER BY opened_at DESC, id DESC"
     ))?;
-    let rows = stmt.query_map([], session_from_row)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(player), session_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -206,10 +217,21 @@ pub fn load_seats(conn: &Connection, session_id: i64) -> Result<Vec<CashSeatRow>
 }
 
 pub fn load_all_seats(conn: &Connection) -> Result<Vec<CashSeatRow>, ApiError> {
+    load_all_seats_for(conn, None)
+}
+fn load_all_seats_for(
+    conn: &Connection,
+    player: Option<i64>,
+) -> Result<Vec<CashSeatRow>, ApiError> {
+    let filter = if player.is_some() {
+        "WHERE player_id=?1"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {SEAT_COLS} FROM cash_seats ORDER BY session_id, id"
+        "SELECT {SEAT_COLS} FROM cash_seats {filter} ORDER BY session_id, id"
     ))?;
-    let rows = stmt.query_map([], seat_from_row)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(player), seat_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -223,10 +245,21 @@ pub fn load_entries(conn: &Connection, session_id: i64) -> Result<Vec<CashEntryR
 }
 
 pub fn load_all_entries(conn: &Connection) -> Result<Vec<CashEntryRow>, ApiError> {
+    load_all_entries_for(conn, None)
+}
+fn load_all_entries_for(
+    conn: &Connection,
+    player: Option<i64>,
+) -> Result<Vec<CashEntryRow>, ApiError> {
+    let filter = if player.is_some() {
+        "WHERE player_id=?1"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {ENTRY_COLS} FROM cash_entries ORDER BY session_id, created_at, id"
+        "SELECT {ENTRY_COLS} FROM cash_entries {filter} ORDER BY session_id, created_at, id"
     ))?;
-    let rows = stmt.query_map([], entry_from_row)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(player), entry_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -1214,8 +1247,12 @@ pub async fn create_entry(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    let conn = state.lock_db();
+    let mut conn = state.lock_db();
     let session = ensure_session(&conn, id)?;
+    let receipt = Receipt::lookup(&conn, "cash", id, &body)?;
+    if receipt.as_ref().and_then(|r| r.existing).is_some() {
+        return Ok(Json(detail_view(&conn, &session, None)?).into_response());
+    }
     ensure_open(&session)?;
     let player_id = body["player_id"]
         .as_i64()
@@ -1281,8 +1318,9 @@ pub async fn create_entry(
         return Ok(warning_response(warnings));
     }
 
-    insert_entry_row(
-        &conn,
+    let tx = conn.transaction()?;
+    let row_id = insert_entry_row(
+        &tx,
         &CashEntryRow {
             id: 0,
             session_id: id,
@@ -1299,6 +1337,10 @@ pub async fn create_entry(
         id,
         player_id,
     )?;
+    if let Some(r) = receipt {
+        r.save(&tx, row_id)?;
+    }
+    tx.commit()?;
     Ok(Json(detail_view(&conn, &session, None)?).into_response())
 }
 
@@ -1705,14 +1747,15 @@ impl PlayerSessionCash {
 /// large database.
 fn player_session_cash(
     conn: &Connection,
+    player: Option<i64>,
     now: i64,
 ) -> Result<HashMap<i64, Vec<PlayerSessionCash>>, ApiError> {
-    let sessions = load_sessions(conn)?;
+    let sessions = load_sessions_for(conn, player)?;
     // session -> player -> ledger totals, plus who has a
     // counting (non-voided) entry there.
     let mut totals: HashMap<i64, HashMap<i64, Totals>> = HashMap::new();
     let mut counting: std::collections::HashSet<(i64, i64)> = Default::default();
-    for entry in load_all_entries(conn)? {
+    for entry in load_all_entries_for(conn, player)? {
         totals
             .entry(entry.session_id)
             .or_default()
@@ -1730,7 +1773,7 @@ fn player_session_cash(
     let mut stints: StintsBySession = HashMap::new();
     let mut seat_players: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut seen_seat_players: std::collections::HashSet<(i64, i64)> = Default::default();
-    for seat in load_all_seats(conn)? {
+    for seat in load_all_seats_for(conn, player)? {
         if seen_seat_players.insert((seat.session_id, seat.player_id)) {
             seat_players
                 .entry(seat.session_id)
@@ -1826,7 +1869,7 @@ fn cash_summary(rows: &[PlayerSessionCash]) -> Value {
 /// One player's cash history for the player stats endpoint.
 /// Admin-only data: the caller gates on admin + cash module.
 pub fn player_cash_view(conn: &Connection, player_id: i64) -> Result<Value, ApiError> {
-    let all = player_session_cash(conn, db::now_secs())?;
+    let all = player_session_cash(conn, Some(player_id), db::now_secs())?;
     let rows = all.get(&player_id).map(Vec::as_slice).unwrap_or(&[]);
     let mut history: Vec<&PlayerSessionCash> = rows.iter().filter(|r| r.played).collect();
     history.sort_by(|a, b| {
@@ -1843,7 +1886,7 @@ pub fn player_cash_view(conn: &Connection, player_id: i64) -> Result<Value, ApiE
 /// route (cash module), like every cash endpoint.
 pub async fn list_player_stats(State(state): State<AppState>) -> ApiResult {
     let conn = state.lock_db();
-    let all = player_session_cash(&conn, db::now_secs())?;
+    let all = player_session_cash(&conn, None, db::now_secs())?;
     let mut players: Vec<Value> = all
         .iter()
         .filter_map(|(player_id, rows)| {
@@ -1870,7 +1913,7 @@ pub fn season_cash_view(conn: &Connection, season_id: i64) -> Result<Value, ApiE
         .into_iter()
         .filter(|s| s.season_id == Some(season_id))
         .collect();
-    let all = player_session_cash(conn, now)?;
+    let all = player_session_cash(conn, None, now)?;
     let names: HashMap<i64, String> = db::list_players(conn, true)
         .map_err(internal)?
         .into_iter()

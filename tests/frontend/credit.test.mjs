@@ -20,7 +20,7 @@ async function openCredit(clipboard, allowCopy) {
         return allowCopy;
       }
     },
-    navigator: {clipboard}, nav: () => "", esc: String, showError: (_,e) => {throw e;},
+    URLSearchParams, navigator: {clipboard}, nav: () => "", esc: String, showError: (_,e) => {throw e;},
     api: async path => path === "/api/credit"
       ? {accounts:[], settings:{}, totals:{}}
       : {settings:{}, transactions:[], balance_cents:0,
@@ -85,4 +85,43 @@ test("settlement void can be cancelled or confirmed with an external payment", a
     await context.voidTxn(42);
   }
   assert.deepEqual(writes, [["/api/credit/players/1/transactions/42/void", true, true]]);
+});
+
+test("switching players clears drafts and cancels in-flight statement reads", async () => {
+  const {context, el} = await openCredit(undefined, false);
+  const fields = ["txn-amount","txn-note","txn-when","import-file"];
+  for (const field of fields) el(field).value = "previous player";
+  const {promise,resolve} = Promise.withResolvers();
+  el("import-file").files = [{text:() => promise}];
+  context.post = () => assert.fail("wrong account");
+  const importing = context.importStatement();
+  await context.selectPlayer(2);
+  resolve("Ann's statement");
+  await importing;
+  for (const field of fields) assert.equal(el(field).value,"");
+});
+
+test("failed cash session switch hides previous details and clears the draft", async () => {
+  const fields = {};
+  const el = id => fields[id] ??= {value:""};
+  const pending = () => new Promise(() => {});
+  const context = {document:{getElementById:el}, nav:() => "", api:pending,
+    location:{search:""}, URLSearchParams, setInterval(){}, loadFeatures:pending, showError(){}};
+  vm.runInNewContext(loadScript("pages/admin_cash"),context);
+  vm.runInContext("selected=1; detail={id:1};",context);
+  el("entry-amount").value = "175";
+  context.api = async () => {throw Error("unavailable");};
+  await context.selectSession(2);
+  assert.equal(el("detail-card").hidden,true);
+  assert.equal(el("entry-amount").value,"");
+  assert.equal(vm.runInContext("detail",context), null);
+  const elapsed = {dataset:{elapsedBase:"120", fetchedAt:"1"}};
+  const hourly = {dataset:{seatedBase:"7200",hourlyNet:"-1"}};
+  context.performance = {now:() => 3000};
+  context.document.querySelectorAll = sel => sel.startsWith("[data-elapsed") ? [elapsed]
+    : sel === "[data-hourly-net]" ? [hourly] : [];
+  context.cashDurationText = context.hourlyText = String;
+  context.tickTimers();
+  assert.equal(elapsed.textContent,"122");
+  assert.equal(hourly.textContent,"-1");
 });

@@ -206,6 +206,16 @@ fn load(
                 if stored != digest.as_slice() {
                     return Err(context(conflict(format!("Source key {external} already imported with different content. Review it in Admin."))));
                 }
+                let lookup = match section {
+                    "players" => "SELECT 1 FROM players WHERE id=?1",
+                    "profiles" => "SELECT 1 FROM profiles WHERE id=?1",
+                    "seasons" => "SELECT 1 FROM seasons WHERE id=?1",
+                    "credit" => "SELECT 1 FROM credit_transactions WHERE id=?1",
+                    _ => unreachable!(),
+                };
+                if !tx.prepare_cached(lookup)?.exists([id])? {
+                    return Err(context(conflict(format!("Previously imported record {external} was deleted. Review the source key before retrying."))));
+                }
                 matched += 1;
                 ids.insert(external, id);
                 continue;

@@ -69,14 +69,14 @@ async function remove(id) {
 document.getElementById("form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const seasonVal = document.getElementById("f-season").value;
-    const body = {
-        ...structureValues(),
-        profile_id: parseInt(document.getElementById("f-profile").value),
-        season_id: seasonVal ? parseInt(seasonVal) : null,
-        name: document.getElementById("f-name").value,
-        scheduled_at: document.getElementById("f-date").value,
-    };
     try {
+        const body = {
+            ...structureValues(),
+            profile_id: parseInt(document.getElementById("f-profile").value),
+            season_id: seasonVal ? parseInt(seasonVal) : null,
+            name: document.getElementById("f-name").value,
+            scheduled_at: document.getElementById("f-date").value,
+        };
         const d = await post("/api/tournaments", body);
         location.href = "/admin/tournaments/" + d.tournament.id;
     }

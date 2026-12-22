@@ -4,6 +4,7 @@ document.getElementById("nav").innerHTML = nav("Cash");
 const el: Document["getElementById"] = document.getElementById.bind(document);
 let selected = null;
 let detail = null;
+let sessionGeneration = 0;
 let editingEntry = null;
 let editingAmountCents = null;
 let roster = [];
@@ -31,6 +32,7 @@ async function load() {
     const seasons = await api("/api/seasons").catch(() => ({ seasons: [] }));
     seasonOptions = seasons.seasons;
   }
+  const fetchedAt = performance.now() / 1000;
   fillSeasonSelect("new-season", el("new-season").value);
   roster = players.players;
   el("sessions").innerHTML = sessions.sessions.length === 0
@@ -41,7 +43,7 @@ async function load() {
       sessions.sessions.map(s => `<tr>
         <td><b>${esc(s.name)}</b>${s.stakes_label ? ` <span class="muted">${esc(s.stakes_label)}</span>` : ""}${mixedEnabled && s.tournament_id ? ' <span class="badge">mixed night</span>' : ""}</td>
         <td>${esc(s.status)}</td>
-        <td class="num"><span data-elapsed-opened="${s.opened_at}" data-elapsed-closed="${s.closed_at ?? ""}" data-elapsed-gap="${s.closed_gap_secs || 0}">${cashDurationText(s.elapsed_secs)}</span></td>
+        <td class="num"><span data-elapsed-base="${s.elapsed_secs}" data-elapsed-live="${s.status === "open" ? 1 : 0}" data-fetched-at="${fetchedAt}">${cashDurationText(s.elapsed_secs)}</span></td>
         <td class="num">${s.seated_count}/${s.seats}${s.waitlist_count ? ` (+${s.waitlist_count} waiting)` : ""}</td>
         <td class="num">${money(s.totals.in_cents)}</td>
         <td class="num">${money(s.totals.out_cents)}</td>
@@ -68,16 +70,12 @@ function seasonName(id) {
 // time for players still in a chair (server base + time since
 // the fetch), and the hourly rate that follows from it.
 function tickTimers() {
-  const now = Date.now() / 1000;
-  document.querySelectorAll<HTMLElement>("[data-elapsed-opened]").forEach(elm => {
-    const opened = Number(elm.dataset.elapsedOpened);
-    const closed = elm.dataset.elapsedClosed === ""
-      ? null : Number(elm.dataset.elapsedClosed);
-    // Closed gaps (reopened sessions) never accrue.
-    const gap = Number(elm.dataset.elapsedGap || 0);
-    elm.textContent = cashDurationText((closed ?? now) - opened - gap);
+  const now = performance.now() / 1000;
+  document.querySelectorAll<HTMLElement>("[data-elapsed-live='1']").forEach(elm => {
+    elm.textContent = cashDurationText(Number(elm.dataset.elapsedBase) +
+      Math.max(0, now - Number(elm.dataset.fetchedAt)));
   });
-  document.querySelectorAll<HTMLElement>("[data-seated-base]").forEach(elm => {
+  document.querySelectorAll<HTMLElement>("[data-seated-base]:not([data-hourly-net])").forEach(elm => {
     const secs = Number(elm.dataset.seatedBase) +
       (elm.dataset.seatedLive === "1"
         ? Math.max(0, now - Number(elm.dataset.fetchedAt)) : 0);
@@ -89,9 +87,9 @@ function tickTimers() {
         ? Math.max(0, now - Number(elm.dataset.fetchedAt)) : 0);
     // Same 15-minute floor as the server: no extrapolated
     // rate for a brief stint.
-    elm.textContent = secs >= 900
-      ? money(Math.round(Number(elm.dataset.hourlyNet) * 3600 / secs)) + "/h"
-      : "—";
+    const net = Number(elm.dataset.hourlyNet);
+    elm.textContent = hourlyText(secs >= 900
+      ? Math.sign(net) * Math.round(Math.abs(net) * 3600 / Math.floor(secs)) : null);
   });
 }
 setInterval(tickTimers, 1000);
@@ -134,9 +132,22 @@ async function createSession() {
 }
 
 async function selectSession(id, keepScroll) {
+  const generation = ++sessionGeneration;
+  if (detail?.id !== id) {
+    el("detail-card").hidden = true;
+    detail = null;
+    ++mixedRequest;
+    cancelEdit();
+    for (const field of ["entry-amount","entry-chips","entry-note","counted","add-seat"]) {
+      (el(field) as HTMLInputElement).value = "";
+    }
+    el("entry-kind").selectedIndex = 0;
+    el("add-waitlist").checked = false;
+    el("add-seat").disabled = false;
+  }
   selected = id;
-  const d = await api(`/api/cash/sessions/${id}`).catch(fail);
-  if (!d || selected !== id) return;
+  const d = await api(`/api/cash/sessions/${id}`).catch(e => { if (generation === sessionGeneration) fail(e); });
+  if (!d || generation !== sessionGeneration || selected !== id) return;
   renderDetail(d);
   if (!keepScroll) el("detail-card").scrollIntoView({ behavior: "smooth" });
 }
@@ -158,9 +169,9 @@ function renderDetail(d) {
     (d.notes ? ` · ${d.notes}` : "");
   el("entries-csv").href = `/api/cash/sessions/${d.id}/entries.csv`;
   el("summary-csv").href = `/api/cash/sessions/${d.id}/summary.csv`;
-  const fetchedAt = Date.now() / 1000;
+  const fetchedAt = performance.now() / 1000;
   el("detail-totals").innerHTML =
-    `<span class="chip">${d.status === "open" ? "Elapsed" : "Duration"} <b><span data-elapsed-opened="${d.opened_at}" data-elapsed-closed="${d.closed_at ?? ""}" data-elapsed-gap="${d.closed_gap_secs || 0}">${cashDurationText(d.elapsed_secs)}</span></b></span>` +
+    `<span class="chip">${d.status === "open" ? "Elapsed" : "Duration"} <b><span data-elapsed-base="${d.elapsed_secs}" data-elapsed-live="${d.status === "open" ? 1 : 0}" data-fetched-at="${fetchedAt}">${cashDurationText(d.elapsed_secs)}</span></b></span>` +
     `<span class="chip">Bought in <b>${money(d.totals.in_cents)}</b></span>` +
     `<span class="chip">Cashed out <b>${money(d.totals.out_cents)}</b></span>` +
     `<span class="chip">Money on table <b>${money(d.totals.money_on_table_cents)}</b></span>` +
@@ -207,9 +218,11 @@ function renderDetail(d) {
   el("add-player").innerHTML = roster
     .filter(p => !inSession.has(p.id))
     .map(p => `<option value="${p.id}">${esc(playerLabel(p))}</option>`).join("");
+  const previousPlayer = el("entry-player").value;
   el("entry-player").innerHTML = d.players
     .map(p => `<option value="${p.player_id}">${esc(playerLabel(p))}</option>`).join("");
 
+  if (d.players.some(p => String(p.player_id) === previousPlayer)) el("entry-player").value = previousPlayer;
   el("players").innerHTML = d.players.length === 0
     ? "No players yet."
     : `<table><tr><th>Player</th><th>Where</th><th class="num">Seated</th><th class="num">In</th>
@@ -357,36 +370,27 @@ function cancelEdit() {
   el("entry-cancel").hidden = true;
 }
 
-async function saveEntry(confirmWarnings) {
+async function saveEntry() {
   el("error").textContent = "";
-  const chipsValue = el("entry-chips").value.trim();
-  const body: CashEntryInput = {
-    player_id: parseInt(el("entry-player").value),
-    kind: el("entry-kind").value,
-    amount_cents: dollarsToCents(el("entry-amount").value),
-    chips: chipsValue === "" ? null : parseInt(chipsValue),
-    note: el("entry-note").value.trim(),
-    confirm: !!confirmWarnings,
-  };
-  if (editingEntry) body.expected_amount_cents = editingAmountCents;
+  if (!detail || detail.id !== selected) return;
+  const generation = sessionGeneration;
+  const path = `/api/cash/sessions/${selected}/entries`;
+  const edit = editingEntry;
   try {
-    // Edits get the same confirmation flow as new entries: an
-    // edit cannot walk around the range/cash-out warnings.
-    const res = await fetch(editingEntry
-      ? `/api/cash/sessions/${selected}/entries/${editingEntry}`
-      : `/api/cash/sessions/${selected}/entries`, {
-      method: editingEntry ? "PATCH" : "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.status === 409 && data.requires_confirmation) {
-      if (confirm(data.warnings.join("\n") + "\n\nRecord anyway?")) {
-        return saveEntry(true);
-      }
-      return;
-    }
-    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    const chipsValue = el("entry-chips").value.trim();
+    const body: CashEntryInput = {
+      player_id: Number(el("entry-player").value),
+      kind: el("entry-kind").value,
+      amount_cents: dollarsToCents(el("entry-amount").value),
+      chips: chipsValue === "" ? null : Number(chipsValue),
+      note: el("entry-note").value.trim(),
+      confirm: false,
+    };
+    if (edit) body.expected_amount_cents = editingAmountCents;
+    const data = await submitMoney(edit ? path + "/" + edit : path, body,
+      () => generation === sessionGeneration && edit === editingEntry,
+      edit ? "PATCH" : "POST", el("entry-save"));
+    if (!data) return;
     if (editingEntry) cancelEdit();
     el("entry-amount").value = "";
     el("entry-chips").value = "";
@@ -407,34 +411,35 @@ async function voidEntry(entryId) {
 async function checkBalancing() {
   el("error").textContent = "";
   try {
+    const generation = sessionGeneration;
     const counted = dollarsToCents(el("counted").value);
     const d = await api(`/api/cash/sessions/${selected}?counted_chips_cents=${counted}`);
-    renderBalancing(d.balancing);
+    if (generation === sessionGeneration) renderBalancing(d.balancing);
   } catch (e) { fail(e); }
 }
 
-async function closeSession(confirmWarnings) {
+async function closeSession() {
   el("error").textContent = "";
-  const countedText = el("counted").value.trim();
-  const body = {
-    counted_chips_cents: countedText === "" ? null : dollarsToCents(countedText),
-    confirm: !!confirmWarnings,
-  };
+  if (!detail || detail.id !== selected) return;
+  const generation = sessionGeneration;
+  const path = `/api/cash/sessions/${selected}/close`;
   try {
-    const res = await fetch(`/api/cash/sessions/${selected}/close`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.status === 409 && data.requires_confirmation) {
-      if (confirm(data.warnings.join("\n") + "\n\nClose anyway?")) {
-        return closeSession(true);
+    const counted = el("counted").value.trim();
+    const counted_chips_cents = counted === "" ? null : dollarsToCents(counted);
+    for (const confirmed of [false, true]) {
+      const res = await fetch(path, {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ counted_chips_cents, confirm: confirmed }),
+      });
+      const data = await res.json();
+      if (generation !== sessionGeneration) return;
+      if (res.ok) { await refresh(); return; }
+      if (!confirmed && res.status === 409 && data.requires_confirmation) {
+        if (!confirm(data.warnings.join("\n") + "\n\nClose anyway?")) return;
+        continue;
       }
-      return;
+      throw new Error(data.error || "HTTP " + res.status);
     }
-    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
-    await refresh();
   } catch (e) { fail(e); }
 }
 
@@ -454,7 +459,9 @@ async function deleteSession() {
   if (!confirm("Delete this session? Only possible before any money is recorded.")) return;
   el("error").textContent = "";
   try {
+    const generation = sessionGeneration;
     await del(`/api/cash/sessions/${selected}`);
+    if (generation !== sessionGeneration) return;
     selected = null;
     detail = null;
     el("detail-card").hidden = true;
