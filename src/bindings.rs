@@ -64,6 +64,10 @@ fn declarations() -> String {
     declare!(
         serde_json::Value,
         api::Features,
+        api::nights::Rotation,
+        api::nights::GameNight,
+        api::nights::NightGuest,
+        api::nights::NightRequest,
         api::drawer::DrawerCount,
         api::drawer::DrawerMovement,
         api::promotions::PromoRules,

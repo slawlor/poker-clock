@@ -6978,6 +6978,44 @@ fn cash_drawer_snapshot_guards_and_correction_history() {
 }
 
 #[test]
+fn night_schedule_keeps_guests_private_and_publishes_only_one_rotation() {
+    let s = Server::start(None);
+    let player = s.add_players(&["Ann"])[0];
+    let t = s.post("/api/tournaments", json!({"profile_id":1}))["tournament"]["id"].clone();
+    let body = json!({"id":null,"revision":0,"night":{"label":"Private","starts_at":1800000000_i64,
+        "invitation":"private address","guests":[{"player_id":player,"response":"yes"}],
+        "tournament_id":t,"published":true,"games":["PLO","Drawmaha"],"mode":"hands",
+        "interval":2,"offset":0,"hands":0},"repeats":[1800604800_i64]});
+    let id = s.post("/api/nights", body.clone())["id"].clone();
+    let display = format!("/api/nights/{id}/rotation");
+    let public = s.get(&display);
+    assert_eq!(
+        public["rotation"],
+        json!({"id":id,"current":"PLO","next":"Drawmaha","change_at":null})
+    );
+    assert!(!public.to_string().contains("private"));
+    assert_eq!(s.json("POST", "/api/nights", Some(body)).0, 409);
+    let list = s.get("/api/nights");
+    assert_eq!(list["nights"].as_array().unwrap().len(), 2);
+    let second = &list["nights"][0]["night"];
+    assert_eq!(second["guests"][0]["response"], "invited");
+    assert_eq!(second["published"], false);
+    assert!(second["tournament_id"].is_null());
+    let mut edit = list["nights"][1].clone();
+    edit["night"]["hands"] = json!(2);
+    s.post("/api/nights", edit.clone());
+    assert_eq!(s.json("POST", "/api/nights", Some(edit)).0, 409);
+    let clock = format!("/api/tournaments/{t}/state");
+    assert_eq!(s.get(&clock)["rotation"]["current"], "Drawmaha");
+    assert_eq!(
+        s.json("DELETE", &format!("/api/tournaments/{t}"), None).0,
+        200
+    );
+    assert_eq!(s.json("GET", &display, None).0, 404);
+    assert!(s.get("/api/nights")["nights"][1]["night"]["tournament_id"].is_null());
+}
+
+#[test]
 fn rollovers_move_reserves_without_double_counting_drawer_cash() {
     let s = Server::start(None);
     let change = |rev: usize, c: Value| {

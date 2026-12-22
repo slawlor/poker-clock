@@ -529,7 +529,7 @@ function render() {
   if (!state) return;
   const t = state;
   document.title = t.name + " — Control room";
-  document.getElementById("title").textContent = t.name;
+  document.getElementById("title").textContent = t.name + (t.rotation?" · "+t.rotation.current+" → "+t.rotation.next:"");
   document.getElementById("subtitle").textContent =
     t.game + " · " + money(t.buyin_cents) + " buy-in · " + chips(t.starting_stack) + " stack" +
     (t.bounty_cents > 0 ? " · " + money(t.bounty_cents) + (t.mystery ? " mystery bounty" : t.options.progressive ? " progressive bounty" : " bounty") : "") +

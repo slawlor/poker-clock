@@ -40,12 +40,13 @@ function render() {
   paintClock(document.body, t.options);
   document.body.dataset.layout = isBroadcast(t) ? "broadcast" : "hero";
   document.getElementById("brand").textContent = t.options.brand;
-  document.getElementById("bug-brand").textContent = t.options.brand || t.game;
+  const game = t.rotation ? t.rotation.current + " → " + t.rotation.next : t.game;
+  document.getElementById("bug-brand").textContent = t.rotation ? game : t.options.brand || t.game;
   document.getElementById("bug-name").textContent = t.name;
   document.getElementById("chip-info").textContent = chipText(t);
   document.title = t.name + " — Clock";
   document.getElementById("tname").innerHTML =
-    esc(t.name) + ' <span class="game">' + esc(t.game) + "</span>";
+    esc(t.name) + ' <span class="game">' + esc(game) + "</span>";
 
   const lvl = t.current_level;
   document.getElementById("level").textContent =

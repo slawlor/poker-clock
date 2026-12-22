@@ -23,6 +23,14 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
 
 ## Features
 
+- **[Game night tools](docs/14-game-night.md)** include recurring invitations,
+  host-managed RSVPs, mixed-game rotations, pot-limit and side-pot
+  calculators, and shareable recaps.
+- **Promotions** support shared funds, per-entry splits, high hands,
+  bad beats, attendance draws, a public TV board and cash payout tracking.
+- **Cash management** includes chip counts, quick buy-ins, a correction
+  history and drawer reconciliation across games.
+
 - **Clock display** (`/clock/<id>`): huge countdown, blinds/ante, next
   level, players left, entries, prize pool, average stack, payout table,
   break state. Open it on as many screens as you like — every screen stays

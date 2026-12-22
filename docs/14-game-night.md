@@ -31,3 +31,32 @@ In Swagger, read `GET /api/promotions` and use the number of events as `revision
 **Cash games → Reconcile cash drawer** uses whole sessions and tournaments. Select only games paid in cash. Cash entries count buy-ins and top-ups less cash-outs. Tournament collections include rebuys, re-entries and add-ons. Only prizes and bounties marked paid are subtracted. Do not add promo allocations twice. Select external promo contributions and paid awards only when they moved money through this drawer. Use Other for signed corrections and explain them.
 
 Save a reviewed count to keep a snapshot. If a source amount changes, review again. Snapshots do not post money or close sessions. The latest 50 are displayed. The SQLite backup includes all snapshots and corrections.
+
+## Schedule a game
+
+Open **Admin → Game night**. Pick a local start time, add invitation details and select guests. Set **Weekly games including first** to make up to 52 dates. Each copy keeps the local start time across daylight saving changes in the browser's time zone. Copies start with everyone invited, no tournament link and publishing off. Edit each date independently. Use **Copy lineup for next week** to make one more date from an existing night.
+
+Use **Prepare invitation**, review the text and share it in your usual chat. Record replies in the guest list and save. The host manages replies. No messages go out automatically and RSVPs never create registrations, seats or buy-ins.
+
+### Mixed games
+
+Enter one game per line. Add short rules to the name if useful. Select **Publish games** and save to enable the TV link at `/rotation/<night-id>`. Only the current game, next game and timing information are public. A linked tournament also shows the rotation on the clock and in the control room. It keeps its configured blinds and antes.
+
+- Use **Next game** for a manual change or **Orbit complete** when the button comes back.
+- In hands mode tap **Hand dealt** for each hand. Use **Undo hand** to correct a tap.
+- Minutes run from the scheduled start, including pauses. The dedicated TV page follows wall time even before a linked tournament is running.
+- Level mode follows play levels and skips breaks. Link the night to a tournament first. Schedule repeating dates in another mode and link them individually.
+
+Previous and next shift the rotation without resetting the hand counter or timer. To stop displaying the games, clear publishing and save.
+
+### Pot calculators
+
+Use dollars or chips consistently. For a pot-limit raise, include all bets already on the table in the current pot. With 150 in the pot, 50 to call and 20 already bet this street, you can add 250 for a total of 270. Enter the stack behind to cap the amount.
+
+For side pots, enter total contributions for the hand, including blinds and folded bets. Mark folds. With 100, 75, 50 and a folded 25 the main pot is 175, the side pot is 50, and 25 goes back uncalled. The tools run locally and never change game records.
+
+### Share results
+
+Save the night and finalize any linked tournament. Choose the published promotion balances or awards to include, then **Prepare recap**. Check the dates, names, prize amounts and next game before sharing. Edit the text freely. Use Copy or the device share sheet. On browsers that restrict clipboard access, select and copy the text manually.
+
+In Swagger use `GET /api/nights` and `POST /api/nights`. Create with a null ID and revision zero. Supply Unix seconds for the start and any additional dates in `repeats`. Edit with the saved ID, current revision and empty repeats. A conflict requires a refresh. Only the published rotation is available through `GET /api/nights/{id}/rotation`.

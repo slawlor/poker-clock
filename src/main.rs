@@ -1303,6 +1303,8 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/", get(pages::index))
         .route("/promotions", get(pages::promotions))
         .route("/api/promotions/board", get(api::promotions::board))
+        .route("/rotation/{id}", get(pages::rotation))
+        .route("/api/nights/{id}/rotation", get(api::nights::display))
         .route("/tv", get(pages::tv))
         .route("/api/qr.svg", get(api::cast::qr_svg))
         .route("/clock/{id}", get(pages::clock))
@@ -1408,6 +1410,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/admin", get(pages::admin_home))
         .route("/admin/data", get(pages::admin_data))
         .route("/admin/promotions", get(pages::admin_promotions))
+        .route("/admin/nights", get(pages::admin_nights))
         .route("/admin/players", get(pages::admin_players))
         .route("/admin/profiles", get(pages::admin_profiles))
         .route("/admin/profiles/new", get(pages::admin_profile_edit))
@@ -1436,6 +1439,10 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     // Protected API: mutations, check-in desk, data transfer.
     // 401 JSON without a session.
     let admin_api = Router::new()
+        .route(
+            "/api/nights",
+            get(api::nights::list).post(api::nights::save),
+        )
         .route(
             "/api/promotions",
             get(api::promotions::book).post(api::promotions::change),
