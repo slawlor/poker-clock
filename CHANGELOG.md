@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## v0.8.0 — Unreleased
+
+- Explore the REST API in Swagger UI at `/admin/api/` or download the
+  OpenAPI 3.0.3 definition from `/api/openapi.json`. Both use the existing
+  admin session.
 
 - Import starter data from another system with a versioned JSON format,
   preview, stable source IDs, local Swagger UI and an OpenAPI definition.
