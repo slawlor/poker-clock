@@ -1389,6 +1389,15 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     // Admin pages: redirect to /admin/login without a session.
     let admin_pages = Router::new()
         .merge(
+            utoipa_swagger_ui::SwaggerUi::new("/admin/api").config(
+                utoipa_swagger_ui::Config::new(["/api/openapi.json"])
+                    .validator_url("")
+                    .filter(true)
+                    .doc_expansion("none")
+                    .query_config_enabled(false),
+            ),
+        )
+        .merge(
             utoipa_swagger_ui::SwaggerUi::new("/admin/bootstrap").config(
                 utoipa_swagger_ui::Config::new(["/api/data/bootstrap/openapi.json"])
                     .validator_url("")
@@ -1424,6 +1433,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     // Protected API: mutations, check-in desk, data transfer.
     // 401 JSON without a session.
     let admin_api = Router::new()
+        .route("/api/openapi.json", get(api::openapi::document))
         .route("/api/data/export", get(api::transfer::export))
         .route(
             "/api/data/bootstrap/openapi.json",

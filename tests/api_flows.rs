@@ -6569,3 +6569,71 @@ fn starter_ui_is_local_and_admin_only() {
         }
     }
 }
+
+#[test]
+fn swagger_uses_admin_session_and_live_rest_examples() {
+    let mut s = Server::start_credit(Some("4242"));
+    let path = "/api/openapi.json";
+    assert_eq!(s.raw("GET", path, None, "application/json").0, 401);
+    for page in ["/admin/api/", "/admin/api/swagger-ui-bundle.js"] {
+        assert_eq!(s.raw("GET", page, None, "text/html").0, 303);
+    }
+    let (status, headers, _) = s.raw(
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    s.cookie = Some(headers["set-cookie"].split(';').next().unwrap().to_owned());
+    let (status, _, js) = s.raw("GET", "/admin/api/swagger-initializer.js", None, "*/*");
+    assert_eq!(status, 200);
+    let js = String::from_utf8(js).unwrap();
+    assert!(js.contains(path) && !js.contains("petstore"));
+    let doc = s.get(path);
+    assert_eq!(
+        doc["components"]["securitySchemes"]["admin"]["name"],
+        "admin_session"
+    );
+    assert_eq!(doc["security"], json!([{"admin":[]}]));
+    assert_eq!(
+        doc["paths"][STARTER]["post"]["requestBody"],
+        s.get(SPEC)["paths"][STARTER]["post"]["requestBody"]
+    );
+    let example = |path: &str| {
+        let schema =
+            &doc["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"];
+        let pointer = schema["$ref"].as_str().unwrap().strip_prefix('#').unwrap();
+        doc.pointer(pointer).unwrap()["example"].clone()
+    };
+    for path in [
+        "/api/players",
+        "/api/seasons",
+        "/api/structure/plan",
+        "/api/structure/generate",
+        "/api/cash/sessions",
+    ] {
+        s.post(path, example(path));
+    }
+    let profile = s.post("/api/profiles", example("/api/profiles"));
+    let mut event = example("/api/tournaments");
+    event["profile_id"] = profile["profile"]["id"].clone();
+    let id = s.post("/api/tournaments", event)["tournament"]["id"]
+        .as_i64()
+        .unwrap();
+    for action in ["register", "desk"] {
+        let state = s.post(
+            &format!("/api/tournaments/{id}/{action}"),
+            example(&format!("/api/tournaments/{{id}}/{action}")),
+        );
+        assert_eq!(state["players_remaining"], 1);
+    }
+    assert_eq!(s.state(id)["options"]["hide_finish"], true);
+    let account = s.post(
+        "/api/credit/players/1/transactions",
+        example("/api/credit/players/{id}/transactions"),
+    );
+    assert_eq!(account["balance_cents"], -2500);
+    s.post("/admin/logout", json!({}));
+    assert_eq!(s.raw("GET", path, None, "application/json").0, 401);
+}

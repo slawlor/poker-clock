@@ -7,7 +7,7 @@ phone, and finalize at the end of the night.
 
 Running a cash game instead of (or alongside) a tournament? The
 same server does both: see [Cash games](13-cash-games.md) for seats,
-buy-ins, cash-outs and settle-up.
+buy-ins, chip redemptions and closing the table.
 
 This chapter assumes you have already installed Poker Clock — see
 [Installation](01-installation.md). It uses `run` mode, the
@@ -288,6 +288,12 @@ Chopping early instead of playing it out? Set finish positions
 manually with the ✎ button first, then finalize. The chip-count
 deal calculator (ICM / chip chop / even split) is covered in
 [Tournaments](05-tournaments.md).
+
+If you took cash at entry, open **Cash payouts**. For each winner,
+enter the total of any bounties you already paid, hand over the
+remaining balance, and select **Mark … paid**. Check that **Remaining
+to pay** is zero. Leave deferred payments closed. See the
+[worked example](05-tournaments.md#cash-payouts).
 
 After finalizing, **Results CSV** in the control room downloads
 one row per player (finish, entries, spent, prize, bounties,

@@ -165,8 +165,8 @@ asks — specifically, naming who is still seated and the residual
 settle-up would carry — whenever players are still seated or a
 positive chip count is entered, even when the count balances
 exactly: an aggregate count does not allocate stacks to players,
-so the session is not **settle-ready** (the balancing card says
-so, with the residual) until everyone has cashed out
+so the balancing card shows **Cash-outs pending** while stacks
+remain. It shows **Cashed out** when everyone has cashed out
 individually. Closing marks seated and waitlisted players left at
 the close time; a closed session never lists anyone as still
 seated. Closing with everyone cashed out and nothing on the table
@@ -181,7 +181,10 @@ tournament link can still be edited.
 
 If players bought chips with cash, use **Cash out** to record the full
 value redeemed and pay them from the bank. That completes the exchange.
-Use the credit ledger separately for money actually borrowed.
+For example, a player buys $100 in chips and redeems $160.
+Hand them $160 and record a $160 cash-out. The $60 net is their
+profit. Sending another $60 would pay them twice. Use the credit
+ledger separately for money actually borrowed or held on deposit.
 
 For deferred payments only, expand **Optional · Settle deferred payments**.
 This calculates transfers from each player's net
@@ -249,10 +252,11 @@ separate switch.
 
 ## Mixed nights
 
-A cash session can be **linked to a tournament** for a mixed
-night: the tournament runs, busted players flow into the cash
-game, and the night settles once. Mixed nights need both the
-cash and tournaments modules enabled; with either off, the
+Link a cash session to a tournament to seat busted players in the
+cash game. Linking keeps the two games' records separate. On a
+cash-paid night, use [Cash payouts](05-tournaments.md#cash-payouts)
+for tournament winnings and **Cash out** for chips. Mixed nights need both the
+cash and tournaments modules enabled. With either off, the
 mixed-night controls disappear and their API routes return 404
 (the link itself is kept, and returns when both are back on).
 
@@ -294,8 +298,10 @@ way.
 
 ### Combined nets and settle-up
 
-Both the control room card and the cash session show **combined
-nets**: tournament net (`payout + bounties − paid in`, counted
+Only when the group deferred payments in **both** games, expand
+**Optional · Deferred payments across both games** in the control
+room or cash session. Combined nets include the tournament net
+(`payout + bounties − paid in`, counted
 once) plus cash net (`out + adjustments − in`, summed over
 every linked session) per player, over everyone who played
 any side. The control room shows one combined panel for the

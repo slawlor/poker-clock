@@ -18,7 +18,7 @@ pub struct Mode {
 pub async fn openapi() -> Json<Value> {
     Json(spec().clone())
 }
-fn spec() -> &'static Value {
+pub(super) fn spec() -> &'static Value {
     static SPEC: OnceLock<Value> = OnceLock::new();
     SPEC.get_or_init(|| {
         serde_json::from_str(include_str!("bootstrap.openapi.json")).expect("embedded OpenAPI")

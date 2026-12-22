@@ -2,7 +2,7 @@
 
 Poker Clock is a home game manager for poker night: one
 self-contained binary that runs the tournament clock (buy-ins, rebuys,
-re-entries, add-ons, bounties and payouts), cash games, settle-up,
+re-entries, add-ons, bounties and payouts), cash games, optional deferred payments,
 season-long points standings, and casting the clock to a TV — plus an
 optional host credit ledger, off by default. Everything lives in a
 single SQLite file, served as a web UI you put on the TV and drive
@@ -27,6 +27,17 @@ admin pages can be locked behind a PIN.
   the QR code, put the clock on the TV, register players, start.
   (Haven't downloaded it yet? [Installation](01-installation.md)
   first.)
+- **Automate game management** — [REST API and Swagger UI](10-data-and-backups.md#rest-api-and-swagger-ui)
+  covers signing in, fetching the API definition and managing live data.
+- **Move from another system** — [Starter data and Swagger UI](10-data-and-backups.md#import-from-another-system)
+  covers loading just the templates, players, seasons or credit history you need.
+- **Pay out the night** — [Tournament cash payouts](05-tournaments.md#cash-payouts)
+  and [cash-game chip redemptions](13-cash-games.md#settle-up) explain
+  how to pay players once and keep profit figures separate.
+- **Set up the TV** — [Running the clock](06-running-the-clock.md)
+  covers casting, seat lookup, sound and voice. See
+  [troubleshooting](11-troubleshooting.md#clock-screen-or-sounds-misbehave)
+  for screen fit and sleep settings.
 - **Run it as a service** — [Running as a service](04-running-as-a-service.md):
   install once and the clock starts at boot or login on Linux,
   macOS or Windows, with config, data and logs in the platform's

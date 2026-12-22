@@ -22,6 +22,8 @@ roster and season points see
 - [Deals and the ICM calculator](#deals-and-the-icm-calculator)
 - [Manual finish positions and chops](#manual-finish-positions-and-chops)
 - [Finalize](#finalize)
+- [Cash payouts](#cash-payouts)
+- [Optional deferred payments](#settle-up)
 - [Copying a tournament](#copying-a-tournament)
 - [Editing the structure live](#editing-the-structure-live)
 - [Results CSV and the structure sheet](#results-csv-and-the-structure-sheet)
@@ -32,6 +34,12 @@ A profile is a reusable tournament template: game, buy-in, starting
 stack, bounty, promo and house-fee portions, rebuy / re-entry / add-on rules,
 blind structure with breaks, payout structure, points formula, and
 clock appearance. Manage them under **Admin → Profiles**.
+
+To migrate just templates from another app, supply a `profiles` array in
+a [starter file](10-data-and-backups.md#import-from-another-system).
+Each template needs an `external_id`, `name`, `buyin_cents`,
+`starting_stack` and ordered `levels`. The import creates reusable
+templates without starting a tournament.
 
 **Snapshot semantics.** Creating a tournament copies the profile's
 settings into the tournament. Editing a profile afterwards never
@@ -426,25 +434,54 @@ attribution it names, then try again. Do not work around it by
 editing amounts by hand — the refusal means the ledger does not
 reconcile.
 
+## Cash payouts
+
+Use **Cash payouts** in the control room after finalizing a tournament
+where you collected buy-ins as players entered. The amounts here are
+what the host still needs to hand out.
+
+1. For a player who received bounty money during play, select
+   **Bounties paid … · Edit**. Enter the **total paid so far** in
+   dollars. Entering a new amount replaces the previous total.
+2. Give the player the amount on **Mark … paid**, then select the
+   button and confirm. This marks the prize and remaining bounties paid.
+3. Check **Remaining to pay**. Use **Refresh** if another host is
+   helping. **Clear marks** resets both payment amounts for that
+   player. Re-enter any bounties already paid before using the new balance.
+
+For example, Sam bought in for $100, won a $300 prize and earned $50 in
+bounties. You handed Sam $20 of those bounties during play.
+
+| What you need to know | Calculation | Amount |
+| --- | --- | ---: |
+| Total winnings | $300 prize + $50 bounties | $350 |
+| Cash still due | $350 winnings − $20 already paid | **$330** |
+| Profit in the results | $350 winnings − $100 entry | $250 |
+
+Payment marks are private to admins. They travel with tournament
+exports and leave points, winnings and credit balances unchanged.
+The app blocks deletion while a tournament has recorded payouts.
+
 ## Settle up
 
-Once finalized, the control room shows **Cash payouts**. If players paid
-at entry, pay each winner the full prize plus any unpaid bounties. Use
-**Bounties paid** to enter the total already handed out, then mark the
-remaining amount paid. **Clear marks** corrects a mistake. These marks
-travel with tournament exports and never change credit balances.
+Use **Optional · Settle deferred payments** only when the group
+agreed to exchange money at the end. Both modes calculate each
+player's net (`payout + bounties − total entry costs`).
 
-Only if your group deferred payment, open **Optional · Settle deferred
-payments**. It calculates transfers from each player's net (`payout + bounties − everything paid
-in`). **Fewest transfers** finds the shortest list that
-settles the night; **Host is the bank** settles every player
-with the host alone. **Save paid checklist** persists the
-transfers to tick off as money moves. There is one active
-checklist per night: saving a different mode/host/absorb
-setting — or the combined mixed-night checklist — replaces
-the old one, asking first whenever paid or credit-recorded
-marks would be replaced, and identical transfers keep their
-marks.
+- **Fewest transfers** calculates payments between players.
+- **Host is the bank** routes each net payment through the host.
+  With the figures above it would show $250 in profit, so it would
+  give the wrong amount for a cash buy-in.
+- **Save paid checklist** saves the transfers for marking as paid.
+  Changing the mode, host or residual handling can replace the saved
+  checklist. The app asks before replacing paid or credit-recorded
+  transfers. Identical transfers keep their marks.
+
+Once you record a cash payout, the app blocks tournament and combined
+net payments. Conversely, if a tournament or mixed transfer is marked
+paid or recorded in credit, review that checklist before entering cash
+payouts. Correct mistaken marks only after checking what changed hands.
+See [reversing a ledger payment](08-credit-ledger.md#the-ledger-is-immutable--void-dont-delete).
 
 The promo and house-fee slices (and surrendered bounties set to
 **Removed**) leave the pool by design, so tournament nets usually
@@ -465,9 +502,9 @@ same panel serves cash sessions — see
 
 Running a cash game alongside? The control room's **Mixed
 night — cash game** card (while the cash module is enabled)
-opens or links a cash session, seats busted players into it in
-one tap, and — once the tournament is finalized — settles the
-whole night on combined tournament + cash nets. See
+lets you link a cash session and seat busted players in one tap.
+Pay tournament prizes here and redeem cash-game chips at the table.
+Only combine nets if both games used deferred payments. See
 [Mixed nights](13-cash-games.md#mixed-nights).
 
 ## Copying a tournament

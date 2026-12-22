@@ -17,6 +17,7 @@ volumes, database upgrades, and deleting your data.
 - [What lives where](#what-lives-where)
 - [Back up the whole bundle](#back-up-the-whole-bundle)
 - [Restore a bundle](#restore-a-bundle)
+- [REST API and Swagger UI](#rest-api-and-swagger-ui)
 - [JSON export](#json-export)
 - [Import from another system](#import-from-another-system)
 - [JSON import](#json-import)
@@ -129,6 +130,87 @@ Rules restore enforces for you:
   restore. Old WAL sidecars are removed before the restored
   database lands, so a stale log can never replay onto it.
 
+## REST API and Swagger UI
+
+Open **Admin → REST API** (`/admin/api/`) on the main server. Expand
+a group such as **Players** or **Control room**, select an operation,
+then choose **Try it out**. **Execute** sends a real request using your
+current session. Start with `GET /api/features` to check enabled modules.
+For practice, run a separate server with a temporary database. The
+following command limits access to this machine and discards changes
+at shutdown. Open `http://127.0.0.1:3100/admin/api/`.
+
+```sh
+poker-clock run --no-config --ephemeral --bind 127.0.0.1 --port 3100 --no-mdns
+```
+
+For scripts and agents, download `GET /api/openapi.json` from the target
+server. It describes the REST operations, request fields, response models
+and examples in OpenAPI 3.0.3. Swagger UI and its assets are bundled
+with Poker Clock. No hosted documentation service is needed.
+
+### Sign in from a script
+
+Use the main origin, including its port. The read-only TV listener
+refuses admin requests. For a remote server use trusted HTTPS. This Bash
+example uses `jq`. Adjust `BASE` to your installation. If you have no
+PIN, skip the login request and omit the cookie options.
+
+```bash
+BASE=http://127.0.0.1:3100
+jar=$(mktemp)
+trap 'rm -f "$jar"' EXIT
+read -rsp 'Admin PIN: ' pin
+printf '\n'
+printf '%s' "$pin" | jq -Rs '{pin: .}' |
+  curl --fail-with-body -c "$jar" --json @- "$BASE/admin/login"
+unset pin
+curl --fail-with-body -b "$jar" "$BASE/api/openapi.json" -o poker-clock.openapi.json
+curl --fail-with-body -b "$jar" "$BASE/api/players?all=1"
+```
+
+Treat the cookie file like a password. When you finish, run
+`curl --fail-with-body -b "$jar" -X POST "$BASE/admin/logout"`.
+Browser clients should run on the same origin. A different origin can
+trigger a 403 even with a valid session. A 401 means you need to sign
+in again. A 404 can mean the module is disabled or the record is missing.
+
+### Manage a game programmatically
+
+1. List templates with `GET /api/profiles`. Send a chosen `profile_id`
+   and optional `name` to `POST /api/tournaments`. Keep `tournament.id`
+   from the response. Use that value for `{id}` below.
+2. Read `GET /api/players`, then send `{"player_id":17}` with the
+   correct local ID to `POST /api/tournaments/{id}/register`. This records
+   a buy-in. For check-in only, use `/desk` with `action` set to `checkin`.
+3. Send `{"action":"start"}` to `POST /api/tournaments/{id}/clock`.
+   Read `GET /api/tournaments/{id}/state` for the live display, including
+   `current_level` and `seconds_remaining`.
+4. After finalization, read `GET /api/tournaments/{id}/payouts`. Use the
+   player's latest `revision` when recording a [cash payout](05-tournaments.md#cash-payouts)
+   with `PUT`. Refresh on a conflict and check what has already been paid.
+
+For display updates, `POST /api/tournaments/{id}/desk` accepts a
+partial change such as `{"action":"appearance","hide_finish":true}`.
+For live updates, connect to `/ws/tournaments/{id}` over WebSocket.
+The server sends the full state on connection and after each change.
+
+Use integer cents for money and seconds for level durations. Live credit
+transactions use positive amounts for borrowing and withdrawals. The
+[starter ledger](#credit-migration) uses signed amounts. Avoid retrying
+a write after a timeout until you check whether it succeeded. For a 409
+with `requires_confirmation`, review the warnings with the host before
+resubmitting with `confirm: true`.
+
+### Choose a data transfer method
+
+| Goal | Method |
+| --- | --- |
+| Load a simple roster | [Player CSV](07-players-and-seasons.md#player-csv-import-and-export) |
+| Bring over templates, seasons, players or opening balances from another app | [Starter JSON](#import-from-another-system) |
+| Move Poker Clock records and tournament results | [Export](#json-export) and [import](#json-import) an archive |
+| Recover the installation including migration keys | [Restore a backup](#restore-a-bundle) |
+
 ## JSON export
 
 Open **Admin → Import & export** (`/admin/data`). Under **Export
@@ -202,20 +284,25 @@ are seconds. Each row in `levels` is played in file order.
 ```
 
 Use `POST /api/data/bootstrap` with `Content-Type: application/json`.
-Preview is the default. Review the returned counts and
-`credit_changes_cents`, then submit the same bytes with `?apply=true`.
-The IDs in preview are provisional. Use the applied response's
-`records.players.ids` for local IDs. A script can also use `player_ref`
-to refer to a player imported in the same batch or previously under
-the same source.
+Preview is the default. Save the example as `starter.json`. Use the
+`BASE` and cookie file from [sign-in](#sign-in-from-a-script), omitting
+`-b "$jar"` if the server has no PIN.
 
 ```sh
-curl --fail-with-body -b cookies.txt --json @starter.json "$BASE/api/data/bootstrap"
-curl --fail-with-body -b cookies.txt --json @starter.json "$BASE/api/data/bootstrap?apply=true"
+curl --fail-with-body -b "$jar" --json @starter.json "$BASE/api/data/bootstrap"
 ```
 
-Set `BASE` to the server origin. Supply an authenticated cookie file
-when using a PIN. Omit `-b cookies.txt` for a server without a PIN.
+For each section, check `added`, `matched` and `ids` under `records`.
+Verify `credit_changes_cents` for each affected local player. The IDs in
+a preview are provisional. After review, apply the **same file**.
+
+```sh
+curl --fail-with-body -b "$jar" --json @starter.json "$BASE/api/data/bootstrap?apply=true"
+```
+
+Save `records.players.ids` from the applied response for local IDs.
+A script can also use `player_ref` to refer to a player imported in the
+same batch or previously under the same source.
 
 ### Credit migration
 
@@ -265,8 +352,9 @@ archives.
 
 ## JSON import
 
-Imports are **additive**: existing records stay in place, and
-nothing is overwritten. The flow is preview first, then save:
+An archive merges into the current database. Review new records,
+matches, conflicts, payout changes and any replacement settings before
+saving. Take a backup first if you might need to undo a merge.
 
 1. On **Admin → Import & export**, under **Import data**, choose
    the file (Poker Clock JSON, up to **64 MiB** per request).
@@ -289,10 +377,11 @@ How records are matched:
   (creation time excluded), and matching templates and seasons,
   are reused instead of duplicated. Different details create
   separate records.
-- **Already-imported tournaments are skipped.** A tournament with
-  the same name, scheduled date and creation timestamp *and*
-  identical contents is skipped as already imported, so importing
-  the same file twice is safe.
+- **Identical tournaments match.** The name, scheduled date and creation
+  time identify the event. Differences in cash payout marks alone do
+  not create a new event. A newer payout revision updates that player's
+  marks. Equal or older conflicting revisions keep the local marks.
+  Check the preview before handing out more cash.
 - **Changed tournaments conflict.** Same identity but different
   contents: the preview reports a conflict, and you can choose to
   import it as a separate copy. The existing tournament is never
@@ -321,7 +410,9 @@ How records are matched:
   transfers differ from the saved one) is skipped whole — one
   active checklist per night, imports included. Seat rows that
   conflict with who is already seated are skipped and counted as
-  skipped, not matched.
+  skipped, not matched. An entry that would lose its required
+  seat can cause the whole file to be rejected. For transfer marks the
+  latest change wins. If timestamps match, the transfer stays unpaid.
 - **Credit-recorded marks need the ledger.** A settle-up transfer
   recorded in the credit ledger only keeps that mark in an export
   when the credit section travels with it (all-data/players scope

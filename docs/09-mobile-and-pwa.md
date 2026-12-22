@@ -320,13 +320,15 @@ used to open the admin pages — that is deliberate (see
 
 ## Keeping screens awake
 
-The clock display holds a screen wake lock where the browser
-supports it, so a tablet or TV stick showing the clock does not go
-to sleep mid-level. Wake Lock needs a secure context (HTTPS or
-localhost), which is one more reason to use `--tls` for a tablet
-clock. If a screen still sleeps, check its own sleep/screensaver
-settings — the wake lock is best-effort and not every TV browser
-supports it.
+A visible clock asks for a screen wake lock when the browser supports
+it. The page retries after a release and when you return to the clock.
+Use trusted HTTPS on a tablet. A clock loaded over LAN HTTP usually
+cannot request a wake lock.
+
+While casting, the server sends a heartbeat to the most recent receiver
+every five seconds. Cast again after a server restart. A heartbeat
+keeps that connection active, but the TV controls its own sleep timer.
+See [The TV goes to sleep](11-troubleshooting.md#the-tv-goes-to-sleep).
 
 ## Admin PIN and sessions
 

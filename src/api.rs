@@ -9,6 +9,7 @@ pub mod cast;
 pub mod credit;
 mod desk;
 pub mod mixed;
+pub mod openapi;
 pub mod payouts;
 pub mod settle;
 pub mod sounds;
