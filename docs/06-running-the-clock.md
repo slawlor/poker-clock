@@ -269,6 +269,9 @@ make the TV load the new page.
 Select **Sound on TV** for tones and custom clips and **Voice on TV**
 for speech before pressing **Cast to TV**. The choices apply only to
 that display, including when you choose a tournament through the TV picker.
+With sound selected, the clock plays a short chime on load. It tries the
+TV media player first and falls back to Web Audio. **Voice unavailable**
+means the TV cannot speak announcements. Tones are independent.
 Cast again to change the options. If the receiver blocks autoplay, use
 the remote to select **Enable sound** or **Enable voice**. Some receivers
 lack speech synthesis or remote input. In that case open the clock in
@@ -305,6 +308,10 @@ Things to know:
   carries a cache-buster. If the TV still shows an old page,
   stop casting, wait a few seconds, and cast again; power-cycling
   the Chromecast clears a stuck receiver.
+- **TV sleep.** The server keeps the current Cast connection alive with
+  heartbeats. On supported secure connections the clock also requests a
+  screen wake lock. LAN HTTP typically lacks wake locks. Check the TV's
+  sleep timer and automatic power-off settings if the TV still sleeps.
 - **State is best-effort.** The server remembers what it last
   cast in memory only. Restarting the server forgets it (the TV
   keeps showing the clock); casting again or stopping from
