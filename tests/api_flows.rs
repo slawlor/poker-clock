@@ -6416,3 +6416,47 @@ fn cash_payment_corrections_survive_stale_import_and_regeneration() {
     );
     check(&s, true);
 }
+
+#[test]
+fn gross_cash_payouts_track_partial_bounties_and_exclude_net_payments() {
+    let s = Server::start_credit(None);
+    let players = s.add_players(&["A", "B", "C"]);
+    let id = s.start_tournament("NLHE $100 Bounty", &players, None);
+    let path = format!("/api/tournaments/{id}/payouts");
+    assert_eq!(s.json("GET", &path, None).0, 409);
+    s.bust(id, 3, 1);
+    s.bust(id, 2, 1);
+    s.post(&format!("/api/tournaments/{id}/finalize"), json!({}));
+    let initial = s.get(&path);
+    let winner = &initial["players"][0];
+    let due = cents(&winner["prize_cents"]) + cents(&winner["bounty_cents"]);
+    assert_eq!(winner["due_cents"], due);
+    let stale = s.get(ARCHIVE);
+    let mark = |paid, amount, revision| json!({"player_id":1,"prize_paid":paid,"bounty_paid_cents":amount,"revision":revision});
+    let change = |data| s.json("PUT", &path, Some(data));
+    let (status, new) = change(mark(false, 2500, 0));
+    assert_eq!(status, 200, "{new}");
+    assert_eq!(new["players"][0]["due_cents"], due - 2500);
+    assert_eq!(change(mark(false, 0, 0)).0, 409);
+    assert_eq!(change(mark(false, 999999, 1)).0, 409);
+    let fresh = s.get(ARCHIVE);
+    s.post(APPLY, stale.clone());
+    assert_eq!(s.get(&path), new);
+    let d = Server::start_credit(None);
+    d.post(APPLY, stale);
+    d.post(APPLY, fresh);
+    assert_eq!(d.get(&path), new);
+    let generate = format!("/api/tournaments/{id}/settle/generate");
+    assert_eq!(s.json("POST", &generate, Some(json!({}))).0, 409);
+    let (_, paid) = change(mark(true, cents(&winner["bounty_cents"]), 1));
+    assert_eq!(paid["players"][0]["due_cents"], 0);
+    assert_eq!(s.get("/api/credit/players/1")["transactions"], json!([]));
+    assert_eq!(change(mark(false, 0, 2)).0, 200);
+    let transfer = s.post(&generate, json!({}))["transfers"][0]["id"].clone();
+    s.post(
+        &format!("/api/tournaments/{id}/settle/transfers/{transfer}/paid"),
+        json!({"paid":true}),
+    );
+    assert_eq!(s.get(&path)["net_started"], true);
+    assert_eq!(change(mark(true, 0, 3)).0, 409);
+}

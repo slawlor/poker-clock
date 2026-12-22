@@ -179,8 +179,12 @@ tournament link can still be edited.
 
 ## Settle up
 
-The **Settle up** panel on a session turns the ledger into
-who-pays-whom transfers from each player's net
+If players bought chips with cash, use **Cash out** to record the full
+value redeemed and pay them from the bank. That completes the exchange.
+Use the credit ledger separately for money actually borrowed.
+
+For deferred payments only, expand **Optional · Settle deferred payments**.
+This calculates transfers from each player's net
 (`out + adjustments − in`):
 
 - **Fewest transfers** finds the shortest list that settles

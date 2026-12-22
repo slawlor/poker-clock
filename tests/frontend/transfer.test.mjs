@@ -56,10 +56,10 @@ test("service worker only removes outdated Poker Clock caches", async () => {
   let activate, done;
   vm.runInNewContext(read("sw.js"), {
     self:{addEventListener(name,fn){if(name==="activate") activate=fn;},clients:{claim(){}}},
-    caches:{keys:async()=>["another-app","poker-clock-shell-v1","poker-clock-shell-v2","poker-clock-shell-v3"],
+    caches:{keys:async()=>["another-app","poker-clock-shell-v1","poker-clock-shell-v2","poker-clock-shell-v3","poker-clock-shell-v4"],
             delete:name=>removed.push(name)}
   });
   activate({waitUntil(promise){done=promise;}});
   await done;
-  assert.deepEqual(removed,["poker-clock-shell-v1","poker-clock-shell-v2"]);
+  assert.deepEqual(removed,["poker-clock-shell-v1","poker-clock-shell-v2","poker-clock-shell-v3"]);
 });

@@ -614,14 +614,25 @@ function settleParams(mode, hostId, absorb) {
   return query ? "?" + query : "";
 }
 
+function cashPayoutHTML({players, net_started}) {
+  if (net_started) return "<p>Deferred transfers have already been paid. Review the saved checklist below before paying anyone again.</p>";
+  if (!players.length) return "<p>No prizes or bounties to pay.</p>";
+  const due = players.reduce((sum,p) => sum+p.due_cents, 0);
+  return `<p><b>Remaining to pay · ${money(due)}</b></p>` + players.map((p,i) =>
+    `<div style="padding:.6rem 0;border-top:1px solid var(--border)">
+      <div class="row" style="justify-content:space-between">
+        <b>${esc(p.name)}</b>
+        ${p.due_cents ? `<button class="small primary" onclick="payCash(${i},'pay')">Mark ${money(p.due_cents)} paid</button>` : "<b class='pos'>Paid</b>"}
+      </div>
+      <span class="muted">Prize ${money(p.prize_cents)}${p.prize_paid ? " (paid)" : ""}</span>
+      ${p.bounty_cents ? `<button class="small" onclick="payCash(${i},'bounty')">Bounties paid ${money(p.bounty_paid_cents)} of ${money(p.bounty_cents)} · Edit</button>` : ""}
+      ${p.prize_paid || p.bounty_paid_cents ? `<button class="small" onclick="payCash(${i},'undo')">Clear marks</button>` : ""}
+    </div>`).join("");
+}
+
 function settlePanelHTML(prefix) {
   return `
-  <p class="muted">Who pays whom so everyone ends square. Fewest
-    transfers finds the shortest list that settles the night;
-    host-is-bank settles everyone with the host alone. Tick
-    transfers off as they are paid — the checklist is saved, and
-    saving a different checklist for the same night replaces the
-    old one, so the night is only ever settled once.</p>
+  <p>Only use this if players deferred payment. If you collected buy-ins or redeemed chips in cash, these transfers would count that money again.</p>
   <div class="form-grid">
     <div class="field"><label for="${prefix}-settle-mode">Mode</label>
       <select id="${prefix}-settle-mode" onchange="settleControlsChanged('${prefix}')">
@@ -676,8 +687,14 @@ function combinedNetsHTML(rows) {
 // for the same source keeps the host/mode choices and just
 // reloads, so page refreshes show a stale checklist as stale.
 async function initSettlePanel(prefix, base) {
+  const root = document.getElementById(prefix + "-settle");
+  const optIn = root.closest("details");
+  if (optIn) {
+    optIn.ontoggle = () => { if (optIn.open) initSettlePanel(prefix,base); };
+    if (!optIn.open) return;
+  }
   const existing = settlePanels[prefix];
-  if (existing && existing.base === base) {
+  if (existing && existing.base === base && root.childElementCount) {
     return settleLoad(prefix);
   }
   settlePanels[prefix] = { base, data: null, recap: "" };

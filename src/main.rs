@@ -1599,6 +1599,10 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
             get(api::settle::cash_recap),
         )
         .route(
+            "/api/tournaments/{id}/payouts",
+            get(api::payouts::get).put(api::payouts::update),
+        )
+        .route(
             "/api/tournaments/{id}/settle",
             get(api::settle::get_tournament_settle),
         )

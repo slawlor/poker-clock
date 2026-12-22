@@ -208,9 +208,7 @@
       <h2 style="margin:0">Mixed night — cash game</h2>
       <button class="small" onclick="loadMixed()">Refresh</button>
     </div>
-    <p class="muted">Link a cash session to this tournament: busted
-      players take a cash seat in one tap, and the night can settle
-      once on combined tournament + cash nets.</p>
+    <p class="muted">Link a cash session so busted players can take a seat in one tap. Cash out chips separately from tournament prizes.</p>
     <div id="mixed-body" class="muted">Loading…</div>
     <h3>Open linked cash session</h3>
     <div class="form-grid">
@@ -254,8 +252,16 @@
   </section>
 
   <section class="card" id="settle-card" style="display:none">
-    <h2 style="margin-top:0">Settle up</h2>
-    <div id="tournament-settle"></div>
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Cash payouts</h2>
+      <button class="small" onclick="loadPayouts()">Refresh</button>
+    </div>
+    <p class="muted">Buy-ins were collected at entry. Record any bounties already paid before handing out the balance.</p>
+    <div id="cash-payouts" aria-live="polite">Loading…</div>
+    <details id="deferred-tournament">
+      <summary>Optional · Settle deferred payments</summary>
+      <div id="tournament-settle"></div>
+    </details>
   </section>
 
   <section class="card" id="player-cards-card">
@@ -365,6 +371,41 @@ let serverSkewMs = 0;
 let bustVictim = null;
 
 function err(e) { showError(document.getElementById("error"), e); }
+let payoutRows = [], payoutRequest = 0;
+async function loadPayouts(change) {
+  const request = ++payoutRequest;
+  const url = `/api/tournaments/${id}/payouts`;
+  try {
+    const d = await (change ? put(url, change) : api(url));
+    if (request !== payoutRequest) return;
+    payoutRows = d.players;
+    document.getElementById("cash-payouts").innerHTML = cashPayoutHTML(d);
+    document.getElementById("deferred-tournament").hidden =
+      payoutRows.some(p => p.prize_paid || p.bounty_paid_cents);
+  } catch (e) { err(e); }
+}
+function payCash(index, action) {
+  const p = payoutRows[index];
+  const change = { player_id:p.player_id, revision:p.revision,
+    prize_paid:p.prize_paid, bounty_paid_cents:p.bounty_paid_cents };
+  if (action === "bounty") {
+    const input = prompt(`Total bounty cash already paid to ${p.name} (up to ${money(p.bounty_cents)})`,
+      centsToDollars(p.bounty_paid_cents || p.bounty_cents));
+    if (input === null) return;
+    if (!/^\d+(\.\d{1,2})?$/.test(input.trim()) || dollarsToCents(input) > p.bounty_cents)
+      return err(new Error("Enter a valid amount up to the bounty total."));
+    change.bounty_paid_cents = dollarsToCents(input);
+  } else if (action === "undo") {
+    if (!confirm(`Clear all cash payment marks for ${p.name}?`)) return;
+    change.prize_paid = false;
+    change.bounty_paid_cents = 0;
+  } else {
+    if (!confirm(`Confirm you paid ${money(p.due_cents)} to ${p.name}?`)) return;
+    change.prize_paid = p.prize_cents > 0;
+    change.bounty_paid_cents = p.bounty_cents;
+  }
+  return loadPayouts(change);
+}
 function clearErr() { document.getElementById("error").textContent = ""; }
 
 async function act(fn) {
@@ -861,6 +902,7 @@ function render() {
   document.getElementById("settle-card").style.display =
     t.status === "finished" ? "" : "none";
   if (t.status === "finished") {
+    loadPayouts();
     initSettlePanel("tournament", `/api/tournaments/${id}`);
   }
   maybeLoadMixed(t);
@@ -1084,12 +1126,12 @@ function renderMixed() {
       // One combined view for the whole night: the tournament
       // net counted once plus every linked session's cash nets,
       // and one combined checklist — not one per session.
-      `<h3>Combined nets${d.linked_sessions.length > 1
+      `<details><summary>Optional · Deferred payments across both games</summary><h3>Combined nets${d.linked_sessions.length > 1
           ? " (tournament + all linked cash sessions)" : ""}</h3>
        <div id="mixed-combined" class="muted" style="overflow:auto">Loading…</div>
        ${finished
          ? `<h3>Combined settle up</h3><div id="mixed-settle"></div>`
-         : `<p class="muted">Combined settle-up unlocks when the tournament is finalized.</p>`}`;
+         : `<p class="muted">Combined settle-up unlocks when the tournament is finalized.</p>`}</details>`;
   const linkRow = document.getElementById("mixed-link-row");
   linkRow.hidden = d.available_sessions.length === 0;
   document.getElementById("mixed-link-select").innerHTML =

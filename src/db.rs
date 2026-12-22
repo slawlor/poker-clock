@@ -325,6 +325,9 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         "chip_count",
         "bust_token",
         "deal_payout_cents",
+        "prize_paid",
+        "bounty_paid_cents",
+        "cash_paid_revision",
     ] {
         add_column_if_missing(conn, "results", col)?;
     }

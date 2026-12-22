@@ -303,7 +303,8 @@ records!(Entry, entries, player_id:i64, kind:String, amount_cents:i64, chips:i64
 records!(Finish, results, player_id:i64, alive:bool, finish_position:Option<i64>,
     payout_cents:i64, bounty_cents:i64, points:f64, eliminated_by_player_id:Option<i64>,
     busted_at:Option<i64>, seat:i64, head_cents:i64, bust_order:i64,
-    chip_count:i64, deal_payout_cents:i64 = "minus_one");
+    chip_count:i64, deal_payout_cents:i64 = "minus_one",
+    prize_paid:bool, bounty_paid_cents:i64, cash_paid_revision:i64);
 records!(Bounty, bounty_events, hunter_player_id:i64, victim_player_id:i64,
     amount_cents:i64, carried_cents:i64, created_at:i64);
 records!(Arrival, arrivals, player_id:i64, waiting:bool);
@@ -1826,6 +1827,11 @@ fn validate_event(
                 p < 1 || p > limits::MAX_PLAYERS_PER_TOURNAMENT as i64 || !places.insert(p)
             })
             || (r.alive && r.finish_position.is_some())
+            || !(0..=i32::MAX as i64).contains(&r.cash_paid_revision)
+            || (r.cash_paid_revision > 0 && t.status != "finished")
+            || (r.prize_paid && r.payout_cents == 0)
+            || !(0..=r.bounty_cents).contains(&r.bounty_paid_cents)
+            || ((r.prize_paid || r.bounty_paid_cents > 0) && r.cash_paid_revision == 0)
             || !(0..=limits::MAX_POOL_CENTS).contains(&r.payout_cents)
             || !(0..=limits::MAX_POOL_CENTS).contains(&r.bounty_cents)
             || !(0..=limits::MAX_POOL_CENTS).contains(&r.head_cents)
@@ -2346,6 +2352,13 @@ fn canonical_event(
         }
         Ok(())
     };
+    // Payment progress can change after finalization without changing
+    // tournament identity, results, points or the prize pool.
+    for result in value["results"].as_array_mut().into_iter().flatten() {
+        result["prize_paid"] = json!(false);
+        result["bounty_paid_cents"] = json!(0);
+        result["cash_paid_revision"] = json!(0);
+    }
     remap(&mut value["entries"], &["player_id"])?;
     remap(
         &mut value["results"],
@@ -2495,6 +2508,18 @@ fn merge_tournaments(
                 slot.insert(canonical_local_event(tx, candidate, data.exported_at)?);
             }
             if local_canonical[&candidate] == incoming {
+                for mark in event.results.iter().filter(|r| r.cash_paid_revision > 0) {
+                    let player = mapped(players, mark.player_id)?;
+                    let updated=tx.execute("UPDATE results SET prize_paid=?1,bounty_paid_cents=?2,cash_paid_revision=?3
+                        WHERE tournament_id=?4 AND player_id=?5 AND cash_paid_revision<?3",
+                        params![mark.prize_paid,mark.bounty_paid_cents,mark.cash_paid_revision,candidate,player])?;
+                    if updated>0 {
+                        report.notes.push(format!("Updated cash payout for player {player} in “{}”.",t.name));
+                    } else if tx.query_row("SELECT prize_paid!=?1 OR bounty_paid_cents!=?2 FROM results WHERE tournament_id=?3 AND player_id=?4",
+                        params![mark.prize_paid,mark.bounty_paid_cents,candidate,player],|r|r.get::<_,bool>(0))? {
+                        report.notes.push(format!("Conflicting cash payout for player {player} in “{}”. Kept the local payment.",t.name));
+                    }
+                }
                 tournament_ids.insert(t.id, candidate);
                 candidates.remove(index);
                 report.tournaments.matched += 1;
@@ -4138,6 +4163,11 @@ fn import_validated(
             modules,
             &mut report,
         )?;
+    }
+    for &id in tournaments.values() {
+        if super::payouts::cash_started(&tx, id)? && super::payouts::net_started(&tx, id)? {
+            return Err(bad("Cash payouts and paid net transfers conflict for the same tournament. Reconcile them before importing."));
+        }
     }
     if let Some((bytes, content_type)) = &branding {
         super::branding::set_logo(&tx, bytes, content_type).map_err(internal)?;

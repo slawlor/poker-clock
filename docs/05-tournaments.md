@@ -428,9 +428,14 @@ reconcile.
 
 ## Settle up
 
-Once a tournament is finalized, the control room gains a
-**Settle up** panel: who pays whom so everyone ends square,
-from each player's net (`payout + bounties − everything paid
+Once finalized, the control room shows **Cash payouts**. If players paid
+at entry, pay each winner the full prize plus any unpaid bounties. Use
+**Bounties paid** to enter the total already handed out, then mark the
+remaining amount paid. **Clear marks** corrects a mistake. These marks
+travel with tournament exports and never change credit balances.
+
+Only if your group deferred payment, open **Optional · Settle deferred
+payments**. It calculates transfers from each player's net (`payout + bounties − everything paid
 in`). **Fewest transfers** finds the shortest list that
 settles the night; **Host is the bank** settles every player
 with the host alone. **Save paid checklist** persists the

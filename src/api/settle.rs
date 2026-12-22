@@ -252,14 +252,10 @@ pub(crate) fn delete_checklists_for_tournament(
     if !table_exists(conn, "settlements")? {
         return Ok(());
     }
-    let paid: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settlements WHERE source_kind IN ('tournament','mixed')
-         AND source_id=?1 AND (paid_at IS NOT NULL OR credit_recorded_at IS NOT NULL))",
-        [tournament_id],
-        |r| r.get(0),
-    )?;
-    if paid {
-        return Err(conflict("This tournament has paid transfers. Reconcile them in settle-up and the credit ledger before deleting it."));
+    if super::payouts::cash_started(conn, tournament_id)?
+        || super::payouts::net_started(conn, tournament_id)?
+    {
+        return Err(conflict("This tournament has paid transfers or cash payouts. Reconcile them before deleting it."));
     }
     conn.execute(
         "DELETE FROM settlements WHERE source_kind IN ('tournament','mixed') \
@@ -1329,6 +1325,15 @@ pub(super) fn void_recording(
     Ok(())
 }
 
+fn check_deferred(conn: &Connection, source: &Source) -> Result<(), ApiError> {
+    if matches!(source.kind, "mixed" | "tournament")
+        && super::payouts::cash_started(conn, source.checklist_id)?
+    {
+        return Err(conflict("Cash payouts have already been recorded. Do not settle tournament winnings a second time."));
+    }
+    Ok(())
+}
+
 fn generate_settle(
     state: &AppState,
     source_ref: SourceRef,
@@ -1341,6 +1346,7 @@ fn generate_settle(
         .unwrap_or(false);
     let mut conn = state.lock_db();
     let source = source_ref.load(&conn)?;
+    check_deferred(&conn, &source)?;
     validate_options(&conn, &mut options)?;
     let settlement = proposed(&source, &options);
     let exact = source_identity(&source, &options);
@@ -1597,6 +1603,7 @@ fn ensure_markable(
     source: &Source,
     row: &SettlementRow,
 ) -> Result<Options, ApiError> {
+    check_deferred(conn, source)?;
     let mut options = row_options(row);
     validate_options(conn, &mut options)?;
     let exact = source_identity(source, &options);
