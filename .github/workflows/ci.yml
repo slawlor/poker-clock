@@ -35,7 +35,7 @@ concurrency:
 #   RUST_TOOLCHAIN / Cargo.toml rust-version, NFPM_VERSION + hashes,
 #   CARGO_WIX_VERSION, cargo-audit version, cosign-release +
 #   COSIGN_SHA256, node version, fedora digest, runner labels
-#   (ubuntu-24.04 / macos-15 / macos-15-intel pinned; windows-latest floats because
+#   (ubuntu-24.04 / macos-26 / macos-15-intel pinned; windows-latest floats because
 #   the .msi build needs the WiX v3 preinstalled on that image).
 env:
   RUST_TOOLCHAIN: '1.100.0'
@@ -446,7 +446,7 @@ jobs:
           - platform: windows-x86_64
             runner: windows-latest
           - platform: macos-arm64
-            runner: macos-15
+            runner: macos-26
           - platform: macos-x86_64
             runner: macos-15-intel
     steps:
