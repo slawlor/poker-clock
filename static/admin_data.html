@@ -45,7 +45,7 @@
       </div>
       <div class="field" id="subset" hidden>
         <label for="selection">Selection</label>
-        <select id="selection"></select>
+        <select id="selection" data-search="records"></select>
       </div>
       <p class="muted" id="description"></p>
       <button id="download" class="primary">Download JSON</button>
@@ -124,7 +124,7 @@ async function selectScope() {
     if (scope !== el("scope").value) return;
     if (scope !== "season") select.add(new Option("All", ""));
     for (const item of data[resource]) {
-      select.add(new Option([item.name, item.scheduled_at || item.starts_on, "#" + item.id].filter(Boolean).join(" · "), item.id));
+      select.add(new Option([playerLabel(item), item.scheduled_at || item.starts_on, "#" + item.id].filter(Boolean).join(" · "), item.id));
     }
     if (!data[resource].length) throw Error("No matching records to export.");
     el("download").disabled = false;

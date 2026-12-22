@@ -32,7 +32,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
 
   <section class="card">
     <h2 style="margin-top:0">Sessions</h2>
-    <div id="sessions" class="muted" style="overflow:auto">Loading…</div>
+    <div id="sessions" data-search="sessions" class="muted" style="overflow:auto">Loading…</div>
     <h2>New session</h2>
     <div class="form-grid">
       <div class="field"><label for="new-name">Name</label>
@@ -52,7 +52,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
       <div class="field"><label for="new-notes">Notes (optional)</label>
         <input id="new-notes" maxlength="500"></div>
       <div class="field" id="new-season-field" hidden><label for="new-season">Season (optional)</label>
-        <select id="new-season"></select></div>
+        <select id="new-season" data-search="seasons"></select></div>
     </div>
     <button class="primary" onclick="createSession()">Open session</button>
   </section>
@@ -81,12 +81,12 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
 
     <div id="open-tools">
       <h2>Seats</h2>
-      <div id="seats" class="muted" style="overflow:auto">—</div>
+      <div id="seats" data-search="players" data-search-column="1" class="muted" style="overflow:auto">—</div>
       <h2>Waitlist</h2>
-      <div id="waitlist" class="muted" style="overflow:auto">—</div>
+      <div id="waitlist" data-search="players" data-search-column="1" class="muted" style="overflow:auto">—</div>
       <div class="form-grid" style="margin-top:1rem">
         <div class="field"><label for="add-player">Add player</label>
-          <select id="add-player"></select></div>
+          <select id="add-player" data-search="players"></select></div>
         <div class="field"><label for="add-seat">Seat (blank = next free / waitlist)</label>
           <input id="add-seat" type="number" min="1" max="20"></div>
       </div>
@@ -99,7 +99,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
       <h2 id="entry-title">Record entry</h2>
       <div class="form-grid">
         <div class="field"><label for="entry-player">Player</label>
-          <select id="entry-player"></select></div>
+          <select id="entry-player" data-search="players"></select></div>
         <div class="field"><label for="entry-kind">Kind</label>
           <select id="entry-kind">
             <option value="buyin">Buy-in</option>
@@ -121,7 +121,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
     </div>
 
     <h2>Players</h2>
-    <div id="players" class="muted" style="overflow:auto">—</div>
+    <div id="players" data-search="players" class="muted" style="overflow:auto">—</div>
 
     <div id="mixed-box" hidden>
       <h2>Mixed night</h2>
@@ -133,7 +133,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
       <div id="cash-settle"></div>
     </details>
     <h2>Ledger</h2>
-    <div id="entries" class="muted" style="overflow:auto">—</div>
+    <div id="entries" data-search="players" data-search-column="1" class="muted" style="overflow:auto">—</div>
 
     <h2>Session settings</h2>
     <div class="form-grid">
@@ -154,7 +154,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
       <div class="field"><label for="edit-notes">Notes</label>
         <input id="edit-notes" maxlength="500"></div>
       <div class="field" id="edit-season-field" hidden><label for="edit-season">Season (optional)</label>
-        <select id="edit-season"></select></div>
+        <select id="edit-season" data-search="seasons"></select></div>
     </div>
     <button onclick="saveSession()">Save settings</button>
   </section>
@@ -367,16 +367,16 @@ function renderDetail(d) {
     .map(p => p.player_id));
   el("add-player").innerHTML = roster
     .filter(p => !inSession.has(p.id))
-    .map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+    .map(p => `<option value="${p.id}">${esc(playerLabel(p))}</option>`).join("");
   el("entry-player").innerHTML = d.players
-    .map(p => `<option value="${p.player_id}">${esc(p.name)}</option>`).join("");
+    .map(p => `<option value="${p.player_id}">${esc(playerLabel(p))}</option>`).join("");
 
   el("players").innerHTML = d.players.length === 0
     ? "No players yet."
     : `<table><tr><th>Player</th><th>Where</th><th class="num">Seated</th><th class="num">In</th>
        <th class="num">Out</th><th class="num">Adj.</th>
        <th class="num">Net</th><th class="num">Hourly</th></tr>` +
-      d.players.map(p => `<tr>
+      d.players.map(p => `<tr data-search-key="${esc(playerLabel(p))}">
         <td><b>${esc(p.name)}</b>${p.active ? "" : ' <span class="muted">(inactive)</span>'}</td>
         <td>${p.seat_status === "seated" ? "Seat " + p.seat_no
           : p.seat_status === "waitlist" ? "Waitlist #" + p.waitlist_pos
@@ -651,9 +651,10 @@ async function renderMixed(d) {
     body.innerHTML = `
       <p>Link a tournament to seat busted players here. Tournament prizes remain separate.</p>
       <div class="row">
-        <select id="mixed-link-tournament" style="flex:2;min-width:180px"></select>
+        <select id="mixed-link-tournament" data-search="tournaments" style="flex:2;min-width:180px"></select>
         <button onclick="linkTournament()">Link tournament</button>
       </div>`;
+    initSearch(body);
     try {
       const tournaments = await api("/api/tournaments");
       if (request !== mixedRequest) return;
@@ -678,10 +679,11 @@ async function renderMixed(d) {
       </div>
       <details><summary>Optional · Deferred payments across both games</summary>\n      ${combined.warnings.length
         ? `<p class="muted">${combined.warnings.map(w => esc(w)).join("<br>")}</p>` : ""}
-      <div style="overflow:auto">${combinedNetsHTML(combined.players)}</div>
+      <div data-search="players" style="overflow:auto">${combinedNetsHTML(combined.players)}</div>
       ${combined.tournament_final
         ? `<h3>Combined settle up</h3><div id="mixed-settle"></div>`
         : `<p class="muted">Combined settle-up unlocks when the tournament is finalized; the nets above are provisional until then.</p>`}</details>`;
+    initSearch(body);
     if (combined.tournament_final) {
       initSettlePanel("mixed", `/api/mixed/cash-sessions/${d.id}`);
     } else {

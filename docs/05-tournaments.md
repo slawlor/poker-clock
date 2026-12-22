@@ -287,6 +287,16 @@ starting value. The last survivor collects their own bounty.
 
 ## Late registration
 
+**Finding players.** With more than ten choices, select **Search players**
+next to the roster, type part of a name or nickname, then choose the
+match. The search ignores case and accents. Tap **Register (buy-in)**,
+**Check in** or **Waitlist** to complete the action. Long player lists
+also have a search field. Filtering leaves totals and finish order intact.
+
+In a regular tournament, **Bust** records the elimination immediately.
+Use **Undo last bust** to correct a mistake. In bounty events, choose who
+won the bounty. With more than ten candidates, filter that list too.
+
 **Late registration** controls first buy-ins only; re-entry and
 rebuy windows are separate. All scheduled (not yet started) events
 accept players. Choose one of:

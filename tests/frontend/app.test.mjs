@@ -315,15 +315,97 @@ test("Cast picker sends the selected TV audio settings for either target", async
   ctx.api = async () => ({devices:[{id:"screen",name:"TV"}],tournaments:[]});
   let sent;
   ctx.post = async (url, body) => { sent = {url,...body}; return {url:"test"}; };
-  await ctx.renderCastPicker({}, {tournamentId:7});
+  const root = {querySelectorAll: () => []};
+  await ctx.renderCastPicker(root, {tournamentId:7});
   el("device").value = "screen";
   el("sound").checked = true;
   el("voice").checked = false;
   await el("start").onclick();
   assert.deepEqual(sent,{url:"/api/cast/start",device:"screen",tournament_id:7,sound:true,voice:false});
-  await ctx.renderCastPicker({});
+  await ctx.renderCastPicker(root);
   el("tournament").value = "tv";
   el("voice").checked = true;
   await el("start").onclick();
   assert.deepEqual(sent,{url:"/api/cast/start",device:"screen",tv:true,sound:true,voice:true});
+});
+
+test("search matches accents, partial names and nicknames in any order", () => {
+  const name = sandbox.playerLabel({name:"Zoë Martínez", nickname:"Pocket Aces"});
+  assert.equal(sandbox.searchMatches(name," ACES  zoe  mart"), true);
+  assert.equal(sandbox.searchMatches(name,"ace bob"), false);
+  assert.equal(sandbox.seatMatches({name:"José"}, "jose"), true);
+});
+
+test("list search respects the ten-item cutoff and survives replacement rows", () => {
+  let refresh, bar;
+  const ctx = {
+    ...sandbox,
+    document:{...sandbox.document, createElement:() => ({
+      setAttribute(){}, append(input,count){ this.input=input; this.count=count; }
+    })},
+    MutationObserver: class { constructor(fn){ refresh=fn; } observe(){} }
+  };
+  vm.runInNewContext(readFileSync(appJs, "utf8"),ctx);
+  const row = i => ({dataset:{searchKey:"Player " + i},querySelector:()=>null});
+  let rows = Array.from({length:10},(_,i)=>row(i));
+  const target = {dataset:{search:"players"}, before(node){bar=node;},querySelectorAll:()=>rows};
+  ctx.initSearch({querySelectorAll:()=>[target]});
+  assert.equal(bar.hidden,true);
+  rows.push(row(10));
+  refresh();
+  assert.equal(bar.hidden,false);
+  bar.input.value="10";
+  bar.input.oninput();
+  assert.equal(bar.count.textContent,"1 of 11");
+  rows = rows.map((_,i)=>row(i));
+  refresh();
+  assert.equal(rows[0].hidden,true);
+  assert.equal(rows[10].hidden,false);
+  rows.pop();
+  refresh();
+  assert.equal(bar.hidden,true);
+  assert.equal(rows.some(r=>r.hidden),false);
+});
+
+test("a long select excludes empty and disabled choices and keeps the existing value", () => {
+  let refresh, find;
+  const ctx = {...sandbox,MutationObserver:class {constructor(fn){refresh=fn;} observe(){}}};
+  vm.runInNewContext(readFileSync(appJs,"utf8"),ctx);
+  const select = {
+    tagName:"SELECT",dataset:{search:"players"},value:"4",after(button){find=button;},
+    options:[{value:""},{value:"inactive",disabled:true},...Array.from({length:10},(_,i)=>({value:String(i)}))]
+  };
+  ctx.initSearch({querySelectorAll:()=>[select]});
+  assert.equal(find.hidden,true);
+  select.options.push({value:"10"});
+  refresh();
+  assert.equal(find.hidden,false);
+  select.disabled=true;
+  refresh();
+  assert.equal(find.hidden,true);
+  assert.equal(select.value,"4");
+});
+
+test("regular eliminations skip attribution while bounty games ask who won", () => {
+  const control = readFileSync(join(dirname(appJs),"admin_control.html"),"utf8");
+  const code = control.slice(control.indexOf("function openBust("),control.indexOf("function closeBust("));
+  let recorded, opened=false;
+  const list = {};
+  const ctx = {...sandbox, state:{players:[{player_id:1,name:"Pat",alive:true},
+      {player_id:2,name:"Alex",nickname:"Ace",alive:true}],options:{},bounty_cents:0},
+    document:{querySelector:()=>null,getElementById:id=>id==="hunter-list"?list:{showModal(){opened=true;}}},
+    confirmBust:hunter=>{recorded=[ctx.bustVictim,hunter];}};
+  vm.runInNewContext(code,ctx);
+  ctx.openBust(1);
+  assert.deepEqual(recorded,[1,null]);
+  assert.equal(opened,false);
+  ctx.state.bounty_cents=500;
+  ctx.openBust(1);
+  assert.equal(opened,true);
+  assert.match(list.innerHTML,/Alex \(Ace\)/);
+  assert.doesNotMatch(list.innerHTML,/Pat/);
+  assert.match(list.innerHTML,/Nobody/);
+  ctx.state.options.progressive=true;
+  ctx.openBust(1);
+  assert.doesNotMatch(list.innerHTML,/Nobody/);
 });

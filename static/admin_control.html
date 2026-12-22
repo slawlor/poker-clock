@@ -183,7 +183,7 @@
   <section class="card" id="register-card">
     <h2 style="margin-top:0">Register player</h2>
     <form id="register-form" class="row">
-      <select id="reg-player" style="flex:2;min-width:180px"></select>
+      <select id="reg-player" data-search="players" style="flex:2;min-width:180px"></select>
       <input id="reg-new" placeholder="…or quick-add new player name" style="flex:2;min-width:180px">
       <button class="primary" type="submit" value="register">Register (buy-in)</button>
       <button type="submit" value="checkin">Check in</button>
@@ -192,7 +192,7 @@
   </section>
 
   <section class="card" id="desk">
-    <div id="arrivals"></div>
+    <div id="arrivals" data-search="players"></div>
     <div class="row">
       <label for="size">Seats per table</label>
       <input type="number" min="2" max="12" id="size" style="width:5rem">
@@ -227,7 +227,7 @@
     <div id="mixed-link-row" hidden>
       <h3>Link existing session</h3>
       <div class="row">
-        <select id="mixed-link-select" style="flex:2;min-width:180px"></select>
+        <select id="mixed-link-select" data-search="cash games" style="flex:2;min-width:180px"></select>
         <button onclick="linkExistingCash()">Link session</button>
       </div>
     </div>
@@ -243,7 +243,7 @@
       </div>
     </div>
     <div id="players-table-wrap">
-    <div id="players" class="muted" style="margin-top:0.6rem;overflow:auto">Loading…</div>
+    <div id="players" data-search="players" class="muted" style="margin-top:0.6rem;overflow:auto">Loading…</div>
     <p class="muted" id="finish-help" style="margin-bottom:0">
       Busts record finish positions automatically. To end early (chop / chip count),
       set finish positions manually with the ✎ button, then finalize.
@@ -257,7 +257,7 @@
       <button class="small" onclick="loadPayouts()">Refresh</button>
     </div>
     <p class="muted">Buy-ins were collected at entry. Record any bounties already paid before handing out the balance.</p>
-    <div id="cash-payouts" aria-live="polite">Loading…</div>
+    <div id="cash-payouts" data-search="players" aria-live="polite">Loading…</div>
     <details id="deferred-tournament">
       <summary>Optional · Settle deferred payments</summary>
       <div id="tournament-settle"></div>
@@ -271,7 +271,7 @@
       <button id="filter-busted" onclick="setFilter('busted')">Busted</button>
       <button id="filter-all" onclick="setFilter('all')">All</button>
     </div>
-    <div id="player-cards" class="muted">Loading…</div>
+    <div id="player-cards" data-search="players" class="muted">Loading…</div>
   </section>
 
 
@@ -283,7 +283,7 @@
     <p class="muted">Entered players' bank balances. Quick borrow / repay /
       withdraw actions record ledger entries only — they never change the
       prize or bounty pools.</p>
-    <div id="credit-accounts" class="muted" style="overflow:auto">Loading…</div>
+    <div id="credit-accounts" data-search="players" class="muted" style="overflow:auto">Loading…</div>
   </section>
 
   <section class="card" id="deal-card">
@@ -298,8 +298,8 @@
       split, a chip chop and an even split of the remaining prizes.
       Applying a deal sets finish positions by chip count and finalizes
       (not available with progressive or mystery bounties).</p>
-    <div id="chip-counts" class="muted">—</div>
-    <div id="deal" style="margin-top:0.8rem"></div>
+    <div id="chip-counts" data-search="players" class="muted">—</div>
+    <div id="deal" data-search="players" style="margin-top:0.8rem"></div>
   </section>
 
   <div class="grid">
@@ -353,7 +353,7 @@
 
 <dialog class="modal" id="bust-modal" aria-labelledby="bust-title" oncancel="closeBust()">
   <h2 id="bust-title">Who busted them?</h2>
-  <div class="hunter-list" id="hunter-list"></div>
+  <div class="hunter-list" id="hunter-list" data-search="players"></div>
   <div class="row">
     <button onclick="closeBust()" autofocus>Cancel</button>
   </div>
@@ -525,18 +525,26 @@ function cancelTournament() {
 
 function openBust(playerId) {
   const player = state.players.find(p => p.player_id === playerId);
-  const name = player.name;
-  const amount = state.options.progressive ? player.head_cents : state.bounty_cents;
+  if (!player?.alive) return;
   bustVictim = playerId;
+  const name = player.name;
+  if (!state.bounty_cents && !state.mystery && !state.options.progressive) {
+    // Finishing order still matters, attribution does not.
+    return confirmBust(null);
+  }
+  const amount = state.options.progressive ? player.head_cents : state.bounty_cents;
   document.getElementById("bust-title").textContent =
     "Who busted " + name + "?" + (state.mystery ? " Draw a mystery prize" : state.bounty_cents > 0 ? " (" + money(amount) + " bounty)" : "");
   const hunters = state.players.filter(p => p.alive && p.player_id !== playerId);
-  document.getElementById("hunter-list").innerHTML =
+  const list = document.getElementById("hunter-list");
+  const search = document.querySelector("#bust-modal input[type=search]");
+  if (search) search.value = "";
+  list.innerHTML =
     hunters.map(p =>
-      `<button onclick="confirmBust(${p.player_id})">${esc(p.name)}</button>`).join("") +
+      `<button data-search-key="${esc(playerLabel(p))}" onclick="confirmBust(${p.player_id})">${esc(playerLabel(p))}</button>`).join("") +
     (state.options.progressive || state.mystery ? "" : `<button onclick="confirmBust(null)" style="color:var(--muted)">Nobody / split pot / unknown</button>`);
   document.getElementById("bust-modal").showModal();
-  document.getElementById("hunter-list").scrollTop = 0;
+  list.scrollTop = 0;
 }
 function closeBust() {
   document.getElementById("bust-modal").close();
@@ -661,7 +669,7 @@ function renderCards(t) {
           </div>`;
         }
       }
-      return `<div class="player-card${p.alive ? "" : " out"}">
+      return `<div data-search-key="${esc(playerLabel(p))}" class="player-card${p.alive ? "" : " out"}">
         <div class="pc-top">
           <span class="pc-name"><a href="/players/${p.player_id}">${esc(p.name)}</a></span>
           <span class="pc-stack">${stack}</span>
@@ -748,7 +756,7 @@ async function loadArrivals(key) {
     const players = arrivals.filter(p => p.waiting === waiting);
     if (!players.length) return "";
     return `<h2>${waiting ? "Waitlist" : "Checked in"} · ${players.length}</h2>` +
-      players.map((p,i) => `<p class="row">${i+1}. ${esc(p.name)}
+      players.map((p,i) => `<p class="row" data-search-key="${esc(p.name)}">${i+1}. ${esc(p.name)}
       ${state.registration_open ? `<button class="small primary" onclick="admit(${p.player_id})">Buy in · ${money(state.buyin_cents)}</button>
         <button class="small" onclick="arrival(${p.player_id},'${waiting ? "checkin" : "wait"}')">${waiting ? "Check in" : "Waitlist"}</button>` : ""}
       <button class="small" onclick="arrival(${p.player_id},'remove')">Remove</button></p>`).join("");
@@ -793,6 +801,7 @@ function renderDesk(t, live) {
 
 function editAppearance() {
   document.getElementById("appearance-fields").innerHTML = appearanceFields();
+  initSearch(document.getElementById("appearance-fields"));
   loadAppearance(state.options);
   document.getElementById("appearance-error").textContent = "";
   document.getElementById("appearance-dialog").showModal();
@@ -931,16 +940,16 @@ function render() {
     ? "No players registered yet."
     : `<table>
         <tr><th>Player</th><th class="num">Finish</th><th class="num">Entries</th>
-            <th class="num">Spent</th><th class="num">Bounties</th>
+            <th class="num">Spent</th>${t.bounty_cents ? '<th class="num">Bounties</th>' : ""}
             ${finished ? '<th class="num">Payout</th><th class="num">Points</th>' : "<th></th>"}</tr>
-        ${t.players.map(p => `<tr class="${p.alive ? "" : "busted"}">
+        ${t.players.map(p => `<tr data-search-key="${esc(playerLabel(p))}" class="${p.alive ? "" : "busted"}">
           <td><a href="/players/${p.player_id}">${esc(p.name)}</a>
               ${seatText(t,p)} ${p.alive && t.options.progressive ? " · " + money(p.head_cents) + " bounty" : ""}
               ${p.alive ? "" : '<span class="badge">out</span>'}</td>
           <td class="num">${p.finish_position || "—"}</td>
           <td class="num">${p.entries}${p.reentries ? " (" + p.reentries + " re)" : ""}${p.surrenders ? " (" + p.surrenders + " surr)" : ""}${p.rebuys ? " +" + p.rebuys + " rb" : ""}${p.addons ? " +ao" : ""}</td>
           <td class="num">${money(p.spent_cents)}</td>
-          <td class="num">${p.bounties_won ? "🎯×" + p.bounties_won + " " + money(p.bounty_cents) : "—"}</td>
+          ${t.bounty_cents ? `<td class="num">${p.bounties_won ? "🎯×" + p.bounties_won + " " + money(p.bounty_cents) : "—"}</td>` : ""}
           ${finished
             ? `<td class="num">${money(p.payout_cents + p.bounty_cents)}</td><td class="num">${p.points}</td>`
             : `<td class="num" style="white-space:nowrap">
@@ -1017,11 +1026,18 @@ async function loadRegisterOptions() {
   select.innerHTML =
     `<option value="">— existing player —</option>` +
     d.players.filter(p => !registered.has(p.id))
-      .map(p => `<option value="${p.id}">${esc(p.name)}${p.nickname ? " (" + esc(p.nickname) + ")" : ""}</option>`)
+      .map(p => `<option value="${p.id}">${esc(playerLabel(p))}</option>`)
       .join("");
   if (old && !registered.has(Number(old))) select.value = old;
 }
 
+// Picking an existing player and quick-adding a name are mutually exclusive.
+document.getElementById("reg-player").onchange = () => {
+  document.getElementById("reg-new").value = "";
+};
+document.getElementById("reg-new").oninput = () => {
+  document.getElementById("reg-player").value = "";
+};
 document.getElementById("register-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const pid = document.getElementById("reg-player").value;
@@ -1029,8 +1045,8 @@ document.getElementById("register-form").addEventListener("submit", async (ev) =
   if (!pid && !name) { err(new Error("Pick a player or type a new name.")); return; }
   const action = ev.submitter?.value || "register";
   const player = name ? { name } : { player_id: parseInt(pid) };
-  await act(() => action === "register" ? post(`/api/tournaments/${id}/register`, player) : deskAction({action, ...player}));
-  document.getElementById("reg-new").value = "";
+  const saved = await act(() => action === "register" ? post(`/api/tournaments/${id}/register`, player) : deskAction({action, ...player}));
+  if (saved) ev.target.reset();
 });
 
 // Live sync over WebSocket so multiple admins/screens agree.
@@ -1116,22 +1132,23 @@ function renderMixed() {
           ${session.status === "open" ? `
           <h3>Busted players</h3>
           ${busted.length === 0 ? "<p class=\"muted\">Nobody has busted yet.</p>"
-            : `<table>${busted.map(p => `<tr>
+            : `<div data-search="busted players"><table>${busted.map(p => `<tr>
                 <td>${esc(p.name)}${p.finish_position ? ` <span class="muted">(${ordinal(p.finish_position)})</span>` : ""}</td>
                 <td class="num">${session.player_ids.includes(p.player_id)
                   ? '<span class="muted">in the cash game</span>'
                   : `<button class="small primary" onclick="seatInCash(${session.id}, ${p.player_id}, ${esc(JSON.stringify(p.name))})">${d.linked_sessions.length > 1 ? "Seat in " + esc(session.name) : "Seat in cash"}</button>`}</td>
-              </tr>`).join("")}</table>`}` : ""}
+              </tr>`).join("")}</table></div>`}` : ""}
         </div>`).join("") +
       // One combined view for the whole night: the tournament
       // net counted once plus every linked session's cash nets,
       // and one combined checklist — not one per session.
       `<details><summary>Optional · Deferred payments across both games</summary><h3>Combined nets${d.linked_sessions.length > 1
           ? " (tournament + all linked cash sessions)" : ""}</h3>
-       <div id="mixed-combined" class="muted" style="overflow:auto">Loading…</div>
+       <div id="mixed-combined" data-search="players" class="muted" style="overflow:auto">Loading…</div>
        ${finished
          ? `<h3>Combined settle up</h3><div id="mixed-settle"></div>`
          : `<p class="muted">Combined settle-up unlocks when the tournament is finalized.</p>`}</details>`;
+  initSearch(document.getElementById("mixed-body"));
   const linkRow = document.getElementById("mixed-link-row");
   linkRow.hidden = d.available_sessions.length === 0;
   document.getElementById("mixed-link-select").innerHTML =

@@ -21,8 +21,8 @@
     <h2 style="margin-top:0">New tournament</h2>
     <form id="form">
       <div class="form-grid">
-        <div class="field"><label>Profile *</label><select id="f-profile" required></select></div>
-        <div class="field" id="season-field" hidden><label>Season (optional)</label><select id="f-season"></select></div>
+        <div class="field"><label>Profile *</label><select id="f-profile" data-search="profiles" required></select></div>
+        <div class="field" id="season-field" hidden><label>Season (optional)</label><select id="f-season" data-search="seasons"></select></div>
         <div class="field"><label>Name (blank = profile name)</label><input id="f-name"></div>
         <div class="field"><label>Date</label><input id="f-date" type="date"></div>
       </div>
@@ -34,7 +34,7 @@
   </section>
   <section class="card">
     <h2 style="margin-top:0">All tournaments</h2>
-    <div id="list" class="muted">Loading…</div>
+    <div id="list" data-search="tournaments" class="muted">Loading…</div>
   </section>
 </main>
 <script src="/static/app.js"></script>

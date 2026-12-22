@@ -41,7 +41,7 @@
   <section class="card">
     <h2 style="margin-top:0">Library</h2>
     <p class="muted" id="library-status">Loading…</p>
-    <div id="sound-list"></div>
+    <div id="sound-list" data-search="sounds"></div>
   </section>
 </main>
 <script src="/static/app.js"></script>
@@ -61,7 +61,7 @@ async function loadSounds() {
     ? `${d.sounds.length} of ${d.max_sounds} sounds · ${sizeText(d.total_bytes)} of ${sizeText(d.max_library_bytes)}`
     : "No sounds yet. Upload one above, then assign it in a profile.";
   el("sound-list").innerHTML = d.sounds.map(s => `
-    <div class="row" style="justify-content:space-between;border-bottom:1px solid var(--border);padding:0.6rem 0">
+    <div data-search-key="${esc(s.name)}" class="row" style="justify-content:space-between;border-bottom:1px solid var(--border);padding:0.6rem 0">
       <div style="min-width:10rem">
         <b>${esc(s.name)}</b><br>
         <span class="muted">${esc(s.content_type)} · ${sizeText(s.bytes)}</span>

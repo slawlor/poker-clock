@@ -78,7 +78,7 @@
 
   <section class="card" id="cash-card" hidden>
     <h2 style="margin-top:0">Cash games</h2>
-    <div id="cash-summary" class="muted">Loading…</div>
+    <div id="cash-summary" data-search="sessions" class="muted">Loading…</div>
     <div class="hero-actions">
       <a class="btn primary" href="/admin/cash">Cash sessions</a>
       <a class="btn" href="/admin/players">Players</a>
@@ -87,17 +87,17 @@
 
   <section class="card" id="quick-card">
     <h2 style="margin-top:0">Quick start</h2>
-    <div id="quick" class="muted">Loading…</div>
+    <div id="quick" data-search="profiles" class="muted">Loading…</div>
   </section>
 
   <div class="grid">
     <section class="card" id="upcoming-card">
       <h2 style="margin-top:0">Upcoming</h2>
-      <div id="upcoming" class="muted">Loading…</div>
+      <div id="upcoming" data-search="tournaments" class="muted">Loading…</div>
     </section>
     <section class="card" id="standings-card">
       <h2 style="margin-top:0" id="standings-title">Season standings</h2>
-      <div id="standings" class="muted">Loading…</div>
+      <div id="standings" data-search="players" data-search-column="2" class="muted">Loading…</div>
     </section>
   </div>
 
@@ -280,7 +280,7 @@ async function load() {
           p.promo_cents > 0 ? money(p.promo_cents) + " promo" : "",
           p.house_fee_cents > 0 ? money(p.house_fee_cents) + " house fee" : "",
         ].filter(Boolean).join(" · ");
-        return `<div class="quick-card">
+        return `<div class="quick-card" data-search-key="${esc(p.name)} ${esc(p.game)}">
           <div><span class="q-name">${esc(p.name)}</span> <span class="tag">${esc(p.game)}</span></div>
           <div class="q-split">${split}</div>
           <div class="q-meta">${chips(p.starting_stack)} stack · ${p.level_mins}-min levels ·

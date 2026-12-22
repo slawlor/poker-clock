@@ -23,11 +23,11 @@
       <h2 style="margin-top:0">Standings</h2>
       <a class="btn small" id="standings-csv">Standings CSV</a>
     </div>
-    <div id="standings" class="muted">Loading…</div>
+    <div id="standings" data-search="players" data-search-column="1" class="muted">Loading…</div>
   </section>
   <section class="card">
     <h2 style="margin-top:0">Tournaments</h2>
-    <div id="tournaments" class="muted">Loading…</div>
+    <div id="tournaments" data-search="tournaments" class="muted">Loading…</div>
   </section>
   <section class="card" id="cash-card" hidden>
     <h2 style="margin-top:0">Cash games <span class="muted">(admin-only)</span></h2>
@@ -104,7 +104,7 @@ api("/api/seasons/" + id + "/standings").then(d => {
         </tr>`).join("")}
       </table>` +
       (d.cash.players.length === 0 ? "" :
-      `<h3>Cash net by player</h3>
+      `<h3>Cash net by player</h3><div data-search="players">
        <table>
         <tr><th>Player</th><th class="num">Sessions</th><th class="num">Seated</th>
             <th class="num">Cash net</th><th class="num">Hourly</th></tr>
@@ -115,7 +115,8 @@ api("/api/seasons/" + id + "/standings").then(d => {
           <td class="num ${p.net_cents >= 0 ? "pos" : "neg"}">${money(p.net_cents)}</td>
           <td class="num">${hourlyText(p.hourly_cents)}</td>
         </tr>`).join("")}
-      </table>`);
+      </table></div>`);
+    initSearch(document.getElementById("cash"));
   }
 }).catch(e => {
   document.querySelector("main").innerHTML = `<p class="error">${esc(e.message)}</p>`;

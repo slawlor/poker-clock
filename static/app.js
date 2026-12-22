@@ -274,10 +274,7 @@ function seatText(t, player) {
 // entered player's name or nickname, case-insensitively. An empty
 // query matches everyone (the page lists the whole field).
 function seatMatches(player, query) {
-  const q = String(query || "").trim().toLowerCase();
-  if (!q) return true;
-  return String(player.name || "").toLowerCase().includes(q) ||
-    String(player.nickname || "").toLowerCase().includes(q);
+  return searchMatches(playerLabel(player), query || "");
 }
 
 // One-line seat answer for the lookup page. `player` is a row from
@@ -357,13 +354,13 @@ function regionalFields() {
   };
   return `<div class="form-grid">
     <div class="field"><label for="time-zone">Time zone</label>
-      <select id="time-zone" onchange="previewClock()">
+      <select id="time-zone" data-search="time zones" onchange="previewClock()">
         <option value="">Display’s time zone</option>
         ${[...new Set(["UTC", ...zones])].map(zone=>`<option value="${esc(zone)}">${esc(zone.replaceAll("_"," "))}</option>`).join("")}
       </select>
     </div>
     <div class="field"><label for="time-locale">Time region</label>
-      <select id="time-locale" onchange="previewClock()">
+      <select id="time-locale" data-search="regions" onchange="previewClock()">
         <option value="">Display’s region</option>
         ${Object.entries(locales).map(([key,label])=>`<option value="${key}">${label}</option>`).join("")}
       </select>
@@ -619,7 +616,7 @@ function cashPayoutHTML({players, net_started}) {
   if (!players.length) return "<p>No prizes or bounties to pay.</p>";
   const due = players.reduce((sum,p) => sum+p.due_cents, 0);
   return `<p><b>Remaining to pay · ${money(due)}</b></p>` + players.map((p,i) =>
-    `<div style="padding:.6rem 0;border-top:1px solid var(--border)">
+    `<div data-search-key="${esc(p.name)}" style="padding:.6rem 0;border-top:1px solid var(--border)">
       <div class="row" style="justify-content:space-between">
         <b>${esc(p.name)}</b>
         ${p.due_cents ? `<button class="small primary" onclick="payCash(${i},'pay')">Mark ${money(p.due_cents)} paid</button>` : "<b class='pos'>Paid</b>"}
@@ -640,7 +637,7 @@ function settlePanelHTML(prefix) {
         <option value="host_bank">Host is the bank</option>
       </select></div>
     <div class="field"><label for="${prefix}-settle-host">Host</label>
-      <select id="${prefix}-settle-host" onchange="settleControlsChanged('${prefix}')"></select></div>
+      <select id="${prefix}-settle-host" data-search="players" onchange="settleControlsChanged('${prefix}')"></select></div>
   </div>
   <div class="check">
     <input type="checkbox" id="${prefix}-settle-absorb"
@@ -649,8 +646,8 @@ function settlePanelHTML(prefix) {
       (promo/house-fee slices, adjustments, chips left on the table)</label>
   </div>
   <p id="${prefix}-settle-warnings" class="muted"></p>
-  <div id="${prefix}-settle-nets" class="muted" style="overflow:auto">Loading…</div>
-  <div id="${prefix}-settle-transfers" class="muted" style="overflow:auto;margin-top:0.6rem"></div>
+  <div id="${prefix}-settle-nets" data-search="players" class="muted" style="overflow:auto">Loading…</div>
+  <div id="${prefix}-settle-transfers" data-search="transfers" data-search-column="1" class="muted" style="overflow:auto;margin-top:0.6rem"></div>
   <p id="${prefix}-settle-status" role="status" class="muted"></p>
   <div class="row">
     <button id="${prefix}-settle-generate" onclick="settleGenerate('${prefix}')">Save paid checklist</button>
@@ -698,7 +695,8 @@ async function initSettlePanel(prefix, base) {
     return settleLoad(prefix);
   }
   settlePanels[prefix] = { base, data: null, recap: "" };
-  document.getElementById(prefix + "-settle").innerHTML = settlePanelHTML(prefix);
+  root.innerHTML = settlePanelHTML(prefix);
+  initSearch(root);
   return settleLoad(prefix);
 }
 
@@ -975,8 +973,8 @@ async function renderCastPicker(el, opts = {}) {
   el.innerHTML = `
     <p class="muted" id="${uid}-current" style="margin-top:0">Looking for Cast devices…</p>
     <div class="row" style="flex-wrap:wrap">
-      ${opts.tournamentId ? "" : `<select id="${uid}-tournament" style="flex:2;min-width:180px" aria-label="Tournament to cast"></select>`}
-      <select id="${uid}-device" style="flex:2;min-width:180px" aria-label="Cast device"></select>
+      ${opts.tournamentId ? "" : `<select id="${uid}-tournament" data-search="tournaments" style="flex:2;min-width:180px" aria-label="Tournament to cast"></select>`}
+      <select id="${uid}-device" data-search="devices" style="flex:2;min-width:180px" aria-label="Cast device"></select>
       <button class="small" id="${uid}-refresh">Refresh devices</button>
     </div>
     <div class="row" style="margin:0.8rem 0">
@@ -990,6 +988,7 @@ async function renderCastPicker(el, opts = {}) {
     </div>
     <p class="muted" id="${uid}-note" style="margin-bottom:0"></p>
     <p class="error" id="${uid}-error"></p>`;
+  initSearch(el);
   const $ = (suffix) => document.getElementById(uid + suffix);
   const note = (text) => { $( "-note").textContent = text || ""; };
   const fail = (e) => { $("-error").textContent = e.message || String(e); };
@@ -1058,3 +1057,143 @@ async function renderCastPicker(el, opts = {}) {
   await loadTournaments();
   await loadDevices(false);
 }
+
+// Opt in with data-search="players" on a select or list container.
+// Tables use the first cell (or data-search-column, zero based).
+// Cards and nickname-aware rows supply their own data-search-key.
+// Call initSearch(root) after mounting a dynamically created container.
+const SEARCH_THRESHOLD = 10;
+const searchableLists = new WeakSet();
+
+function searchText(text) {
+  return text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
+}
+
+function searchMatches(text, query) {
+  if (!query) return true;
+  const key = searchText(text);
+  return searchText(query).split(/\s+/).every(word => key.includes(word));
+}
+
+function playerLabel(p) {
+  return p.nickname ? p.name + " (" + p.nickname + ")" : p.name || "";
+}
+
+function searchField(label) {
+  const bar = document.createElement("div");
+  bar.className = "list-search";
+  const input = document.createElement("input");
+  input.type = "search";
+  input.placeholder = "Search " + label;
+  input.setAttribute("aria-label", input.placeholder);
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  const count = document.createElement("span");
+  count.setAttribute("role", "status");
+  bar.append(input, count);
+  return {bar, input, count};
+}
+
+// Keep native select semantics, IDs and form validation. Only an explicit
+// choice changes the value, even when the server refreshes the options.
+function findOption(select) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "search-dialog";
+  dialog.setAttribute("aria-label", "Search " + select.dataset.search);
+  const {bar, input, count} = searchField(select.dataset.search);
+  const results = document.createElement("div");
+  results.className = "search-results";
+  const cancel = document.createElement("button");
+  cancel.textContent = "Cancel";
+  cancel.onclick = () => dialog.close();
+  dialog.append(bar, results, cancel);
+  document.body.append(dialog);
+
+  function renderOptions() {
+    if (!select.isConnected || select.disabled) return dialog.close();
+    const matches = Array.from(select.options).filter(o =>
+      o.value && !o.disabled && searchMatches(o.text, input.value));
+    count.textContent = matches.length ? String(matches.length) : "No matches";
+    // Bound the work on a phone, but search the entire roster.
+    results.replaceChildren(...matches.slice(0, 50).map(option => {
+      const button = document.createElement("button");
+      button.textContent = option.text;
+      button.onclick = () => {
+        if (!select.isConnected || select.disabled || !select.contains(option) || option.disabled) return;
+        select.value = option.value;
+        dialog.close();
+        select.dispatchEvent(new Event("change", {bubbles:true}));
+      };
+      return button;
+    }));
+    if (matches.length > 50) results.append("Showing 50. Type more to narrow the list.");
+    results.scrollTop = 0;
+  }
+  const observer = new MutationObserver(renderOptions);
+  observer.observe(select, {childList:true, attributes:true, attributeFilter:["disabled"]});
+  dialog.onclose = () => { observer.disconnect(); dialog.remove(); };
+  input.oninput = renderOptions;
+  input.onkeydown = e => {
+    if (e.key === "Enter" && !e.isComposing && results.childElementCount === 1) {
+      e.preventDefault();
+      results.firstElementChild.click();
+    }
+  };
+  dialog.showModal();
+  renderOptions();
+  input.focus();
+}
+
+function initSearch(root = document) {
+  for (const target of root.querySelectorAll("[data-search]")) {
+    if (searchableLists.has(target)) continue;
+    searchableLists.add(target);
+    if (target.tagName === "SELECT") {
+      const find = document.createElement("button");
+      find.type = "button";
+      find.className = "small find-option";
+      find.textContent = "Search " + target.dataset.search;
+      find.onclick = () => findOption(target);
+      target.after(find);
+      const update = () => {
+        find.hidden = target.disabled || target.hidden ||
+          Array.from(target.options).filter(o => o.value && !o.disabled).length <= SEARCH_THRESHOLD;
+      };
+      new MutationObserver(update).observe(target, {
+        childList:true, attributes:true, attributeFilter:["disabled","hidden"]
+      });
+      update();
+      continue;
+    }
+    const {bar, input, count} = searchField(target.dataset.search);
+    target.before(bar);
+    let rows = [];
+    function filter() {
+      let visible = 0;
+      for (const [row, text] of rows) {
+        row.hidden = !searchMatches(text, input.value);
+        if (!row.hidden) visible++;
+      }
+      count.textContent = visible ? visible + " of " + rows.length : "No matches";
+    }
+    function refresh() {
+      const column = Number(target.dataset.searchColumn || 0);
+      rows = [];
+      for (const row of target.querySelectorAll("tr,[data-search-key]")) {
+        const text = row.dataset.searchKey ?? row.cells?.[column]?.textContent;
+        if (text && !row.querySelector("th")) rows.push([row, text]);
+      }
+      bar.hidden = rows.length <= SEARCH_THRESHOLD;
+      if (bar.hidden) input.value = "";
+      filter();
+    }
+    input.oninput = () => {
+      filter();
+      target.scrollTop = 0;
+    };
+    new MutationObserver(refresh).observe(target, {childList:true});
+    refresh();
+  }
+}
+
+window.addEventListener("DOMContentLoaded", () => initSearch());

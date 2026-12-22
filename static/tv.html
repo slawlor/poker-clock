@@ -45,7 +45,7 @@
   <h1>♠ Poker Clock <span class="muted" style="font-size:0.55em;font-weight:400">— home game manager</span></h1>
   <p class="muted tv-sub">Pick a tournament to put its clock on this screen.</p>
   <p class="error" id="error"></p>
-  <div class="tv-list" id="list"><p class="tv-empty">Loading…</p></div>
+  <div class="tv-list" id="list" data-search="tournaments"><p class="tv-empty">Loading…</p></div>
   <div class="tv-qr">
     <img id="qr" alt="QR code linking to this page">
     <p>On another screen? Scan to open this picker there, or type
@@ -67,7 +67,7 @@ const prefs = new URLSearchParams(location.search);
 const audioFlags = ["sound", "voice"].filter(key => prefs.get(key) === "1")
   .map(key => key + "=1").join("&amp;");
 function tvItem(t, meta) {
-  return `<a class="tv-item" href="/clock/${t.id}${audioFlags ? "?" + audioFlags : ""}">
+  return `<a class="tv-item" data-search-key="${esc(t.name)}" href="/clock/${t.id}${audioFlags ? "?" + audioFlags : ""}">
     <span>
       <span class="tv-name">${esc(t.name)}</span>
       <span class="badge ${esc(t.status)}">${esc(t.status)}</span>

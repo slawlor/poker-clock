@@ -35,8 +35,9 @@ control room becomes a one-thumb remote:
   view while you scroll, with summary chips under it.
 - **Stack-sorted player cards** with big actions for rebuys,
   re-entries, add-ons and busts.
-- A **bust-out bottom sheet**: tap Bust, then pick who busted them
-  (that is how bounties get collected).
+- **Bust out** records a regular elimination in one tap. In a bounty
+  event, pick the player who won the bounty in the bottom sheet.
+  Search appears when more than ten players are eligible.
 - A **12-second undo strip** after a bust, so a mis-tap is one tap
   to take back.
 - A **bottom thumb bar** for the main clock controls, where your

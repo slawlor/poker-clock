@@ -49,7 +49,7 @@
       <h2 style="margin:0">Roster</h2>
       <label class="check" style="margin:0"><input type="checkbox" id="show-inactive"> Show inactive</label>
     </div>
-    <div id="list" class="muted">Loading…</div>
+    <div id="list" data-search="players" class="muted">Loading…</div>
   </section>
 </main>
 <script src="/static/app.js"></script>
@@ -79,7 +79,7 @@ async function load() {
         <tr><th>Name</th><th>Nickname</th><th>Email</th><th>Payment</th>
         ${cashStats ? '<th class="num">Cash sessions</th><th class="num">Cash net</th><th class="num">Cash hourly</th>' : ""}
         <th></th><th></th></tr>
-        ${players.map(p => { const c = cashStats && cashStats.get(p.id); return `<tr class="${p.active ? "" : "busted"}">
+        ${players.map(p => { const c = cashStats && cashStats.get(p.id); return `<tr data-search-key="${esc(playerLabel(p))}" class="${p.active ? "" : "busted"}">
           <td><a href="/players/${p.id}">${esc(p.name)}</a>${p.active ? "" : ' <span class="badge">inactive</span>'}</td>
           <td>${esc(p.nickname)}</td>
           <td>${esc(p.email)}</td>

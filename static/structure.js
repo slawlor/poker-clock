@@ -250,7 +250,7 @@ function renderSoundAssignments() {
       <select id="sound-mode-${event}" aria-label="${label} sound mode"
         onchange="setSoundMode('${event}', this.value)">${modeOptions.join("")}</select>
       <div class="row" style="flex-wrap:nowrap;margin-top:0.4rem">
-        <select id="sound-${event}" aria-label="${label} custom sound" ${custom ? "" : "disabled"}
+        <select id="sound-${event}" data-search="sounds" aria-label="${label} custom sound" ${custom ? "" : "disabled"}
           onchange="pendingSoundAssignments['${event}'] = this.value ? Number(this.value) : null">${options.join("")}</select>
         <button type="button" class="small" id="sound-preview-${event}"
           aria-label="Preview ${label} sound" ${mode === "off" ? "disabled" : ""}
@@ -258,6 +258,7 @@ function renderSoundAssignments() {
       </div>
     </div>`;
   }).join("");
+  initSearch(wrap);
 }
 
 function setSoundMode(event, mode) {

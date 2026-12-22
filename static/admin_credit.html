@@ -39,7 +39,7 @@
         <a class="btn small" id="download-all">Download all statements (.txt)</a>
       </span>
     </div>
-    <div id="accounts" class="muted" style="overflow:auto;margin-top:0.6rem">Loading…</div>
+    <div id="accounts" data-search="players" class="muted" style="overflow:auto;margin-top:0.6rem">Loading…</div>
   </section>
 
   <section class="card" id="detail-card" hidden>
@@ -163,7 +163,7 @@ async function load() {
     ? "No players yet. Add players first, then run their credit here."
     : `<table class="credit-table"><tr><th>Player</th><th class="num">Balance</th>
        <th>Status</th><th>Debt age</th><th class="num">Limit / headroom</th><th></th></tr>` +
-      d.accounts.map(a => `<tr>
+      d.accounts.map(a => `<tr data-search-key="${esc(playerLabel(a))}">
         <td><b>${esc(a.name)}</b>${a.active ? "" : ' <span class="muted">(inactive)</span>'}</td>
         <td class="num">${fmt(a.balance_cents)}</td>
         <td>${statusText(a)}${a.overdue ? ' <span class="badge paused">overdue</span>' : ""}</td>

@@ -21,7 +21,7 @@
     <a class="btn primary" href="/admin/profiles/new">New profile</a>
   </div>
   <p class="muted">Templates for creating tournaments. Editing a profile never changes tournaments already created from it.</p>
-  <div id="list">Loading…</div>
+  <div id="list" data-search="profiles">Loading…</div>
 </main>
 <script src="/static/app.js"></script>
 <script>
@@ -60,7 +60,7 @@ async function load() {
   document.getElementById("list").innerHTML = d.profiles.length === 0
     ? `<section class="card">No profiles yet.</section>`
     : d.profiles.map(p => `
-      <section class="card">
+      <section class="card" data-search-key="${esc(p.name)} ${esc(p.game)}">
         <div class="row" style="justify-content:space-between">
           <div>
             <span class="big">${esc(p.name)}</span>
