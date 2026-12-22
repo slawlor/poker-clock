@@ -36,6 +36,7 @@ use crate::cash::{self, EntryAmounts, Totals};
 
 #[derive(Debug, Clone)]
 pub struct CashSessionRow {
+    pub portable_id: String,
     pub id: i64,
     pub name: String,
     pub stakes_label: String,
@@ -85,7 +86,7 @@ pub struct CashEntryRow {
 const SESSION_COLS: &str = "id, name, stakes_label, small_blind_cents, \
     big_blind_cents, min_buyin_cents, max_buyin_cents, seats, status, \
     tournament_id, opened_at, closed_at, counted_chips_cents, \
-    close_discrepancy_cents, notes, season_id, closed_gap_secs";
+    close_discrepancy_cents, notes, season_id, closed_gap_secs, portable_id";
 const SEAT_COLS: &str =
     "id, session_id, player_id, seat_no, waitlist_pos, status, joined_at, left_at";
 const ENTRY_COLS: &str = "id, session_id, player_id, kind, amount_cents, \
@@ -110,6 +111,7 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashSessionRow> {
         notes: r.get(14)?,
         season_id: r.get(15)?,
         closed_gap_secs: r.get(16)?,
+        portable_id: r.get(17)?,
     })
 }
 
@@ -220,8 +222,8 @@ pub fn insert_session_row(
         "INSERT INTO cash_sessions(name, stakes_label, small_blind_cents, \
          big_blind_cents, min_buyin_cents, max_buyin_cents, seats, status, \
          tournament_id, opened_at, closed_at, counted_chips_cents, \
-         close_discrepancy_cents, notes, season_id, closed_gap_secs) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+         close_discrepancy_cents, notes, season_id, closed_gap_secs, portable_id) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,COALESCE(NULLIF(?17,''),lower(hex(randomblob(16)))))",
         params![
             row.name,
             row.stakes_label,
@@ -239,6 +241,7 @@ pub fn insert_session_row(
             row.notes,
             season_id,
             row.closed_gap_secs,
+            row.portable_id,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -300,7 +303,7 @@ fn entry_amounts(entry: &CashEntryRow) -> EntryAmounts<'_> {
     }
 }
 
-fn session_totals(entries: &[CashEntryRow]) -> Totals {
+pub(super) fn session_totals(entries: &[CashEntryRow]) -> Totals {
     cash::totals(entries.iter().map(entry_amounts))
 }
 
@@ -713,6 +716,7 @@ pub(crate) fn create_session_row(
     tournament_id: Option<i64>,
 ) -> Result<CashSessionRow, ApiError> {
     let base = CashSessionRow {
+        portable_id: String::new(),
         id: 0,
         name: default_name.to_string(),
         stakes_label: String::new(),
@@ -879,7 +883,7 @@ pub async fn delete_session(State(state): State<AppState>, Path(id): Path<i64>) 
 
 /// Keep waitlist positions contiguous 1..=n in arrival order after
 /// an admit/remove.
-fn renumber_waitlist(conn: &Connection, session_id: i64) -> Result<(), ApiError> {
+pub(super) fn renumber_waitlist(conn: &Connection, session_id: i64) -> Result<(), ApiError> {
     let mut stmt = conn.prepare(
         "SELECT id FROM cash_seats WHERE session_id=?1 AND status='waitlist' \
          ORDER BY waitlist_pos, id",
@@ -1561,6 +1565,21 @@ pub async fn close_session(
     }
     let closed_at = db::now_secs();
     let tx = conn.transaction()?;
+    close_rows(&tx, id, closed_at, counted, discrepancy)?;
+    tx.commit()?;
+    let session = ensure_session(&conn, id)?;
+    Ok(Json(detail_view(&conn, &session, None)?).into_response())
+}
+
+/// Apply the same seat and ledger snapshot for a confirmed local close
+/// and for an imported close that reconciles with the local table.
+pub(super) fn close_rows(
+    tx: &Connection,
+    id: i64,
+    closed_at: i64,
+    counted: Option<i64>,
+    discrepancy: i64,
+) -> Result<(), ApiError> {
     tx.execute(
         "UPDATE cash_sessions SET status='closed', closed_at=?1, \
          counted_chips_cents=?2, close_discrepancy_cents=?3 WHERE id=?4",
@@ -1574,9 +1593,7 @@ pub async fn close_session(
          WHERE session_id=?2 AND status IN ('seated', 'waitlist')",
         params![closed_at, id],
     )?;
-    tx.commit()?;
-    let session = ensure_session(&conn, id)?;
-    Ok(Json(detail_view(&conn, &session, None)?).into_response())
+    Ok(())
 }
 
 /// Reopen a closed session to fix the ledger. The closed gap

@@ -263,6 +263,21 @@ fn valid_qr_path(path: &str) -> bool {
 /// Host header values we are willing to echo into a QR code:
 /// hostnames, IPv4, bracketed IPv6, optional port. Anything else
 /// (spaces, slashes, userinfo tricks) is refused.
+fn qr_host<'a>(
+    version: axum::http::Version,
+    uri: &'a axum::http::Uri,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    if version == axum::http::Version::HTTP_2 {
+        uri.authority().map(|a| a.as_str())
+    } else {
+        headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+    }
+    .filter(|host| valid_host_header(host))
+}
+
 fn valid_host_header(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
@@ -277,6 +292,8 @@ fn valid_host_header(host: &str) -> bool {
 /// listener the TV used; without it, HTTPS wins when TLS is on.
 pub async fn qr_svg(
     State(state): State<AppState>,
+    request: axum::extract::OriginalUri,
+    version: axum::http::Version,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
@@ -291,10 +308,7 @@ pub async fn qr_svg(
         None if state.tls.is_some() => "https",
         None => "http",
     };
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .filter(|host| valid_host_header(host))
+    let host = qr_host(version, &request.0, &headers)
         .ok_or_else(|| bad("missing or invalid Host header"))?;
     let url = format!("{scheme}://{host}{path}");
     let code = qrcode::QrCode::new(url.as_bytes())
@@ -332,6 +346,28 @@ mod tests {
             "?sound=1&voice=1"
         );
         assert!(audio_query(&json!({"voice":"yes"})).is_err());
+    }
+
+    #[test]
+    fn qr_uses_http2_authority_and_http1_host() {
+        use axum::http::Version;
+        let uri = "https://clock.local:8443/api/qr.svg?path=/tv"
+            .parse()
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            qr_host(Version::HTTP_2, &uri, &headers),
+            Some("clock.local:8443")
+        );
+        headers.insert(header::HOST, "other.local".parse().unwrap());
+        assert_eq!(
+            qr_host(Version::HTTP_2, &uri, &headers),
+            Some("clock.local:8443")
+        );
+        assert_eq!(
+            qr_host(Version::HTTP_11, &uri, &headers),
+            Some("other.local")
+        );
     }
 
     #[test]

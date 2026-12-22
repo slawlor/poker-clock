@@ -4941,7 +4941,7 @@ fn settle_up_gates_per_source_module() {
 
 #[test]
 fn mixed_night_combined_nets_and_settle() {
-    let server = Server::start(None);
+    let server = Server::start_credit(None);
     assert_eq!(server.get("/api/features")["mixed"], true);
     let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
     let (ann, ben, cat, dan) = (players[0], players[1], players[2], players[3]);
@@ -5123,6 +5123,13 @@ fn mixed_night_combined_nets_and_settle() {
         &format!("/api/mixed/cash-sessions/{sid}/settle/transfers/{first}/paid"),
         json!({"paid": true}),
     );
+    assert_eq!(
+        server
+            .json("DELETE", &format!("/api/tournaments/{tid}"), None)
+            .0,
+        409,
+        "deleting the tournament must not detach a paid mixed settlement"
+    );
     let cash_view = server.get(&format!("/api/cash/sessions/{sid}/settle"));
     assert_eq!(cash_view["generated"], false, "cash checklist not saved");
     assert_eq!(cash_view["other_checklists"].as_array().unwrap().len(), 1);
@@ -5176,6 +5183,18 @@ fn mixed_night_combined_nets_and_settle() {
     let view = dest.get(&format!("/api/mixed/cash-sessions/{imported_sid}/settle"));
     assert_eq!(view["source_kind"], "mixed");
     assert_eq!(view["paid_count"], 1, "mixed paid mark imported: {view}");
+    server.post(
+        &format!("/api/mixed/cash-sessions/{sid}/settle/transfers/{first}/record-credit"),
+        json!({}),
+    );
+    assert_eq!(
+        server
+            .json("DELETE", &format!("/api/tournaments/{tid}"), None)
+            .0,
+        409
+    );
+    let review = server.get(&format!("/api/mixed/cash-sessions/{sid}/settle"));
+    assert!(review["transfers"][0]["credit_recorded_at"].is_number());
     assert_eq!(view["transfers"].as_array().unwrap().len(), 2);
 }
 
@@ -6205,4 +6224,195 @@ fn old_export_without_house_fee_imports_as_zero_and_new_fee_travels() {
     let state = dest2.state(house["id"].as_i64().unwrap());
     assert_eq!(cents(&state["house_fee_pool_cents"]), 2_000);
     assert_eq!(cents(&state["prize_pool_cents"]), 17_000);
+}
+
+const TABLE: &str = "/api/cash/sessions/1";
+const ARCHIVE: &str = "/api/data/export?scope=all";
+const APPLY: &str = "/api/data/import?apply=true";
+const PREVIEW: &str = "/api/data/import?apply=false";
+
+fn friday() -> Server {
+    let s = Server::start_credit(None);
+    s.add_players(&["A", "B"]);
+    s.post("/api/cash/sessions", json!({"name":"Friday","seats":8}));
+    s
+}
+
+fn buy_in(s: &Server, player: i64, chair: i64) {
+    s.post(
+        &format!("{TABLE}/seats"),
+        json!({"player_id":player,"seat_no":chair}),
+    );
+    s.post(
+        &format!("{TABLE}/entries"),
+        json!({"player_id":player,"kind":"buyin","amount_cents":10000}),
+    );
+}
+
+#[test]
+fn cash_rename_and_shrink_preserve_identity_and_seat_history() {
+    let s = friday();
+    buy_in(&s, 1, 8);
+    let before = s.get(ARCHIVE);
+    assert_eq!(s.json("DELETE", &format!("{TABLE}/seats/1"), None).0, 200);
+    assert_eq!(
+        s.json("PATCH", TABLE, Some(json!({"name":"Renamed","seats":2})))
+            .0,
+        200
+    );
+    let report = s.post(APPLY, before.clone());
+    assert_eq!(report["cash_sessions"]["added"], 0);
+    let after = s.get(ARCHIVE);
+    assert_eq!(after["cash"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(after["cash"]["seats"][0]["seat_no"], 8);
+    let dest = Server::start_credit(None);
+    dest.post(APPLY, after);
+    dest.post(PREVIEW, dest.get(ARCHIVE));
+    let mut legacy = before;
+    legacy["cash"]["sessions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("portable_id");
+    assert_eq!(s.json("POST", PREVIEW, Some(legacy)).0, 400);
+}
+
+#[test]
+fn cash_import_rolls_back_money_for_an_occupied_chair() {
+    let s = friday();
+    let d = Server::start_credit(None);
+    d.post(APPLY, s.get(ARCHIVE));
+    buy_in(&s, 1, 1);
+    buy_in(&d, 2, 1);
+    for path in [PREVIEW, APPLY] {
+        let (code, body) = d.json("POST", path, Some(s.get(ARCHIVE)));
+        assert_eq!(code, 400);
+        assert!(body["error"].as_str().unwrap().contains("10000"));
+    }
+    assert_eq!(d.get(TABLE)["totals"]["in_cents"], 10000);
+    d.post(PREVIEW, d.get(ARCHIVE));
+}
+
+#[test]
+fn cash_import_promotes_waitlist_and_only_closes_matching_tables() {
+    let s = friday();
+    s.post(
+        &format!("{TABLE}/seats"),
+        json!({"player_id":1,"waitlist":true}),
+    );
+    let mut base = s.get(ARCHIVE);
+    let joined = base["cash"]["seats"][0]["joined_at"].as_i64().unwrap();
+    base["cash"]["seats"][0]["joined_at"] = json!(joined - 1);
+    let d = Server::start_credit(None);
+    d.post(APPLY, base);
+    s.post(&format!("{TABLE}/seats/1/admit"), json!({}));
+    s.post(
+        &format!("{TABLE}/entries"),
+        json!({"player_id":1,"kind":"buyin","amount_cents":10000}),
+    );
+    d.post(APPLY, s.get(ARCHIVE));
+    assert_eq!(d.get(TABLE)["seats_list"][0]["player_id"], 1);
+    d.post(PREVIEW, d.get(ARCHIVE));
+    let other = Server::start_credit(None);
+    other.post(APPLY, s.get(ARCHIVE));
+    buy_in(&other, 2, 2);
+    s.post(
+        &format!("{TABLE}/close"),
+        json!({"confirm":true,"counted_chips_cents":10000}),
+    );
+    let closed = s.get(ARCHIVE);
+    d.post(APPLY, closed.clone());
+    assert_eq!(d.get(TABLE)["status"], "closed");
+    for path in [PREVIEW, APPLY] {
+        let r = other.post(path, closed.clone());
+        assert!(r["notes"].to_string().contains("open"));
+        assert_eq!(other.get(TABLE)["status"], "open");
+        assert_eq!(other.get(TABLE)["seats_list"].as_array().unwrap().len(), 2);
+        assert!(other.get(TABLE)["close_discrepancy_cents"].is_null());
+    }
+}
+
+#[test]
+fn credit_void_over_limit_requires_explicit_confirmation() {
+    let s = friday();
+    assert_eq!(
+        s.json(
+            "PUT",
+            "/api/credit/settings",
+            Some(json!({"default_credit_limit_cents":0,"credit_limit_mode":"block"}))
+        )
+        .0,
+        200
+    );
+    let path = "/api/credit/players/1/transactions";
+    for kind in ["deposit", "withdrawal"] {
+        s.post(path, json!({"kind":kind,"amount_cents":10000}));
+    }
+    let url = format!("{path}/1/void");
+    let (code, warning) = s.json("POST", &url, Some(json!({})));
+    assert_eq!(code, 409);
+    assert_eq!(warning["requires_confirmation"], true);
+    assert!(warning["error"].to_string().contains("-10000"));
+    assert_eq!(s.get("/api/credit/players/1")["balance_cents"], 0);
+    assert_eq!(
+        s.post(&url, json!({"confirm":true}))["balance_cents"],
+        -10000
+    );
+}
+
+#[test]
+fn cash_payment_corrections_survive_stale_import_and_regeneration() {
+    let s = friday();
+    buy_in(&s, 1, 1);
+    buy_in(&s, 2, 2);
+    s.post(
+        &format!("{TABLE}/entries"),
+        json!({"player_id":1,"kind":"cashout","amount_cents":20000}),
+    );
+    let generate = format!("{TABLE}/settle/generate");
+    s.post(&generate, json!({}));
+    let transfer = format!("{TABLE}/settle/transfers/1");
+    let mark = format!("{transfer}/paid");
+    s.post(&mark, json!({"paid":true}));
+    let paid = s.get(ARCHIVE);
+    s.post(&mark, json!({"paid":false}));
+    let d = Server::start_credit(None);
+    d.post(APPLY, paid.clone());
+    d.post(APPLY, s.get(ARCHIVE));
+    s.post(APPLY, paid);
+    let check = |server: &Server, paid: bool| {
+        let view = server.get(&format!("{TABLE}/settle"));
+        assert_eq!(view["transfers"][0]["paid_at"].is_number(), paid, "{view}");
+        assert!(view["transfers"][0]["credit_recorded_at"].is_null());
+    };
+    check(&s, false);
+    check(&d, false);
+    let record = format!("{transfer}/record-credit");
+    s.post(&record, json!({}));
+    let recorded = s.get(ARCHIVE);
+    let void = "/api/credit/players/1/transactions/2/void";
+    let (code, body) = s.json("POST", void, Some(json!({})));
+    assert_eq!(code, 409);
+    assert_eq!(body["settlement"], true);
+    assert_eq!(s.get("/api/credit/players/1")["balance_cents"], -10000);
+    s.post(void, json!({"confirm":true,"keep_paid":false}));
+    assert_eq!(s.json("POST", void, Some(json!({"confirm":true}))).0, 409);
+    d.post(APPLY, recorded.clone());
+    d.post(APPLY, s.get(ARCHIVE));
+    s.post(APPLY, recorded);
+    for server in [&s, &d] {
+        for player in [1, 2] {
+            assert_eq!(
+                server.get(&format!("/api/credit/players/{player}"))["balance_cents"],
+                0
+            );
+        }
+        server.post(&generate, json!({"confirm":true}));
+        check(server, false);
+    }
+    s.post(&record, json!({}));
+    s.post(
+        "/api/credit/players/2/transactions/5/void",
+        json!({"confirm":true,"keep_paid":true}),
+    );
+    check(&s, true);
 }

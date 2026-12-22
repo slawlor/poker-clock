@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Cash imports preserve table identity across renames, recognize waitlist
+  admissions and historical chairs, and reject unresolved buy-ins.
+  A remote close requires matching seats and ledger activity.
+- Settlement corrections survive backup merges. A linked credit void
+  reverses both accounts together, with a choice to retain an external
+  payment. Over-limit corrections require confirmation. Paid tournament
+  and mixed checklists block tournament deletion.
+- TV and seating QR codes work on HTTP/2 connections without a Host header.
+
 - **Import/export integrity and cash-list performance (Dec 21
   audit fixes).** Applying an import now merges under the same
   global database lock as every other writer (preview still

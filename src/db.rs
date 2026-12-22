@@ -342,7 +342,10 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=OLD.tournament_id; END;")?;
     add_column_if_missing(conn, "players", "payment_method")?;
     add_column_if_missing(conn, "players", "payment_handle")?;
-    if modules.cash || modules.tournaments {
+    if modules.cash
+        || modules.tournaments
+        || (modules.credit && conn.table_exists(None, "settlements")?)
+    {
         // Settle-up checklists (admin-only): the persisted
         // who-pays-whom transfers for one cash session, one
         // finished tournament, or one mixed night, with paid
@@ -422,6 +425,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             "tournament_id",
             "credit_repayment_txn_id",
             "credit_withdrawal_txn_id",
+            "paid_changed_at",
         ] {
             add_column_if_missing(conn, "settlements", col)?;
         }
@@ -524,6 +528,9 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         "#,
         )?;
     }
+    if modules.credit && conn.table_exists(None, "settlements")? {
+        detach_voided_recordings(conn)?;
+    }
     if modules.cash {
         // Cash-game sessions (admin-only; --cash, on by default).
         // A session is a ledger plus seats: entries are never hard
@@ -603,6 +610,12 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             ON cash_entries(player_id, created_at, id);
         "#,
         )?;
+        // Portable identity survives local renames and import ID remapping.
+        add_column_if_missing(conn, "cash_sessions", "portable_id")?;
+        conn.execute_batch(
+            "UPDATE cash_sessions SET portable_id=lower(hex(randomblob(16))) WHERE portable_id='';
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_portable ON cash_sessions(portable_id) WHERE portable_id!='';",
+        )?;
         // Sessions opened before the season link existed.
         add_column_if_missing(conn, "cash_sessions", "season_id")?;
         // Closed-gap accounting and the entry edit audit trail.
@@ -642,6 +655,19 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
     Ok(())
 }
 
+/// Older versions allowed independently voiding both entries. Release the
+/// recording lock while leaving the external payment decision to the host.
+pub fn detach_voided_recordings(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE settlements SET credit_recorded_at=NULL,
+        credit_repayment_txn_id=NULL,credit_withdrawal_txn_id=NULL
+        WHERE credit_recorded_at IS NOT NULL
+        AND EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=credit_repayment_txn_id)
+        AND EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=credit_withdrawal_txn_id)",
+        [],
+    )
+}
+
 /// `ALTER TABLE ... ADD COLUMN` guarded by a column-exists check, so opening
 /// a database created by an older version upgrades it in place.
 fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result<()> {
@@ -655,6 +681,7 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str) -> Result
         } else if column == "clock_notice"
             || column == "payment_method"
             || column == "payment_handle"
+            || column == "portable_id"
         {
             "TEXT NOT NULL DEFAULT ''"
         } else if column == "season_id" {
@@ -2360,6 +2387,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(gap, 0, "old session has no closed gap");
+        let portable_id = || {
+            conn.query_row(
+                "SELECT portable_id FROM cash_sessions WHERE id=1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let id = portable_id();
+        assert_eq!(id.len(), 32);
+        migrate(&conn, crate::modules::Modules::default()).unwrap();
+        assert_eq!(portable_id(), id);
         let (edited_at, original): (Option<i64>, Option<i64>) = conn
             .query_row(
                 "SELECT edited_at, original_amount_cents FROM cash_entries WHERE id=1",

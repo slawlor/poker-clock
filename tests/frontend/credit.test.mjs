@@ -62,3 +62,28 @@ test("secure context uses clipboard API immediately", async () => {
   assert.equal(copied, "Ann & Co\n$5 #1");
   await pending;
 });
+
+test("settlement void can be cancelled or confirmed with an external payment", async () => {
+  const {el, context} = await openCredit(undefined, false);
+  const dialog = el("void-dialog");
+  const writes = [];
+  context.confirm = () => true;
+  context.fetch = async () => ({
+    status: 409,
+    json: async () => ({requires_confirmation:true, settlement:true, warnings:["Both accounts change"]})
+  });
+  context.post = async (url, body) => writes.push([url, body.confirm, body.keep_paid]);
+  dialog.showModal = () => {};
+  for (const choice of ["cancel", "void"]) {
+    dialog.addEventListener = (event, done) => {
+      assert.equal(event, "close");
+      assert.equal(el("void-warning").textContent, "Both accounts change");
+      assert.equal(el("keep-paid").checked, false);
+      el("keep-paid").checked = true;
+      dialog.returnValue = choice;
+      done();
+    };
+    await context.voidTxn(42);
+  }
+  assert.deepEqual(writes, [["/api/credit/players/1/transactions/42/void", true, true]]);
+});

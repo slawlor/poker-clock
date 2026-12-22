@@ -66,6 +66,7 @@ pub struct SettlementRow {
     pub to_player_id: i64,
     pub amount_cents: i64,
     pub paid_at: Option<i64>,
+    pub paid_changed_at: i64,
     pub credit_recorded_at: Option<i64>,
     /// Mixed checklists only: the tournament they settle (equal
     /// to `source_id`). `Some(0)` marks a pre-aggregate legacy
@@ -98,7 +99,7 @@ pub struct ChecklistRow {
 const SETTLEMENT_COLS: &str = "id, source_kind, source_id, mode, host_player_id, \
     absorb_residual, from_player_id, to_player_id, amount_cents, paid_at, \
     credit_recorded_at, tournament_id, credit_repayment_txn_id, \
-    credit_withdrawal_txn_id, created_at";
+    credit_withdrawal_txn_id, created_at, paid_changed_at";
 
 fn settlement_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SettlementRow> {
     Ok(SettlementRow {
@@ -117,6 +118,7 @@ fn settlement_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SettlementRow>
         credit_repayment_txn_id: r.get(12)?,
         credit_withdrawal_txn_id: r.get(13)?,
         created_at: r.get(14)?,
+        paid_changed_at: r.get(15)?,
     })
 }
 
@@ -162,8 +164,8 @@ pub fn insert_settlement_row(conn: &Connection, row: &SettlementRow) -> Result<i
         "INSERT INTO settlements(source_kind, source_id, mode, host_player_id, \
          absorb_residual, from_player_id, to_player_id, amount_cents, paid_at, \
          credit_recorded_at, tournament_id, credit_repayment_txn_id, \
-         credit_withdrawal_txn_id, created_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+         credit_withdrawal_txn_id, created_at, paid_changed_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
             row.source_kind,
             row.source_id,
@@ -179,6 +181,7 @@ pub fn insert_settlement_row(conn: &Connection, row: &SettlementRow) -> Result<i
             row.credit_repayment_txn_id,
             row.credit_withdrawal_txn_id,
             row.created_at,
+            row.paid_changed_at,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -248,6 +251,15 @@ pub(crate) fn delete_checklists_for_tournament(
 ) -> Result<(), ApiError> {
     if !table_exists(conn, "settlements")? {
         return Ok(());
+    }
+    let paid: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settlements WHERE source_kind IN ('tournament','mixed')
+         AND source_id=?1 AND (paid_at IS NOT NULL OR credit_recorded_at IS NOT NULL))",
+        [tournament_id],
+        |r| r.get(0),
+    )?;
+    if paid {
+        return Err(conflict("This tournament has paid transfers. Reconcile them in settle-up and the credit ledger before deleting it."));
     }
     conn.execute(
         "DELETE FROM settlements WHERE source_kind IN ('tournament','mixed') \
@@ -1252,7 +1264,7 @@ fn reverse_credit_recording(
                 note: {
                     let note = format!(
                         "Reversal of settle-up credit recording for {source_name}: \
-                         {} paid {} {} (checklist replaced)",
+                         {} paid {} {}",
                         name_of(row.from_player_id),
                         name_of(row.to_player_id),
                         money_text(row.amount_cents)
@@ -1268,6 +1280,53 @@ fn reverse_credit_recording(
         )?;
     }
     Ok(true)
+}
+
+/// A linked credit void belongs to the entire transfer, even when initiated
+/// from just one account. Caller holds the database transaction.
+pub(super) fn recording_for_txn(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<SettlementRow>, ApiError> {
+    if !table_exists(conn, "settlements")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {SETTLEMENT_COLS} FROM settlements WHERE
+        credit_repayment_txn_id=?1 OR credit_withdrawal_txn_id=?1"
+            ),
+            [id],
+            settlement_from_row,
+        )
+        .optional()?)
+}
+
+pub(super) fn void_recording(
+    conn: &Connection,
+    row: &SettlementRow,
+    keep_paid: bool,
+    now: i64,
+) -> Result<(), ApiError> {
+    if !reverse_credit_recording(
+        conn,
+        row,
+        "ledger correction",
+        &|id| format!("player #{id}"),
+        now,
+    )? {
+        return Err(conflict(
+            "Cannot identify both sides of this settlement. Review the original ledger entries.",
+        ));
+    }
+    conn.execute(
+        "UPDATE settlements SET credit_recorded_at=NULL, credit_repayment_txn_id=NULL,
+        credit_withdrawal_txn_id=NULL, paid_at=CASE WHEN ?1 THEN COALESCE(paid_at,?2) END,
+        paid_changed_at=?2 WHERE id=?3",
+        params![keep_paid, now, row.id],
+    )?;
+    Ok(())
 }
 
 fn generate_settle(
@@ -1480,6 +1539,7 @@ fn generate_settle(
                 from_player_id: transfer.from_player_id,
                 to_player_id: transfer.to_player_id,
                 amount_cents: transfer.amount_cents,
+                paid_changed_at: carry.map_or(0, |r| r.paid_changed_at),
                 paid_at: carry.and_then(|r| r.paid_at.or(r.credit_recorded_at)),
                 credit_recorded_at: carry.and_then(|r| r.credit_recorded_at),
                 tournament_id: if source.kind == "mixed" {
@@ -1606,9 +1666,10 @@ fn mark_paid(
     } else {
         row_options(&row)
     };
+    let now = db::now_secs();
     conn.execute(
-        "UPDATE settlements SET paid_at=?1 WHERE id=?2",
-        params![paid.then(db::now_secs), settlement_id],
+        "UPDATE settlements SET paid_at=?1, paid_changed_at=?3 WHERE id=?2",
+        params![paid.then_some(now), settlement_id, now],
     )?;
     Ok(Json(settle_view(
         &conn,
@@ -1739,7 +1800,7 @@ fn record_credit(
     }
     tx.execute(
         "UPDATE settlements SET credit_recorded_at=?1, \
-         paid_at=COALESCE(paid_at, ?1), \
+         paid_at=COALESCE(paid_at, ?1), paid_changed_at=?1, \
          credit_repayment_txn_id=?2, credit_withdrawal_txn_id=?3 \
          WHERE id=?4",
         params![now, txn_ids[0], txn_ids[1], settlement_id],
