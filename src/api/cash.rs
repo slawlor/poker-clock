@@ -304,6 +304,20 @@ fn session_totals(entries: &[CashEntryRow]) -> Totals {
     cash::totals(entries.iter().map(entry_amounts))
 }
 
+/// Entry totals grouped by session in one pass. The list/stats
+/// endpoints run under the global DB mutex, so filtering every
+/// entry per session (O(sessions × entries)) would stall the
+/// clock on a large database; grouping keeps them linear.
+fn totals_by_session(entries: &[CashEntryRow]) -> HashMap<i64, Totals> {
+    let mut out: HashMap<i64, Totals> = HashMap::new();
+    for entry in entries {
+        out.entry(entry.session_id)
+            .or_default()
+            .add(entry_amounts(entry));
+    }
+    out
+}
+
 fn totals_view(totals: &Totals) -> Value {
     json!({
         "in_cents": totals.in_cents,
@@ -356,18 +370,6 @@ fn session_end_cap(session: &CashSessionRow, now: i64) -> i64 {
 /// number was seated; a left waitlist row has none.
 fn is_seated_stint(seat: &CashSeatRow) -> bool {
     seat.status == "seated" || (seat.status == "left" && seat.seat_no.is_some())
-}
-
-/// One player's seated seconds in one session, summed over
-/// stints and capped at the session end.
-fn seated_secs_for(seats: &[CashSeatRow], player_id: i64, end_cap: i64) -> i64 {
-    cash::seated_secs(
-        seats
-            .iter()
-            .filter(|s| s.player_id == player_id && is_seated_stint(s))
-            .map(|s| (s.joined_at, s.left_at)),
-        end_cap,
-    )
 }
 
 /// Full session detail: seats, waitlist, ledger, per-player roll-up
@@ -464,12 +466,24 @@ pub(crate) fn detail_view(
             })
             .then_with(|| player_name(*a).cmp(&player_name(*b)))
     });
+    // Seated time per player in one pass over the seat rows,
+    // not one filter per player.
+    let mut stints: HashMap<i64, Vec<(i64, Option<i64>)>> = HashMap::new();
+    for seat in seats.iter().filter(|seat| is_seated_stint(seat)) {
+        stints
+            .entry(seat.player_id)
+            .or_default()
+            .push((seat.joined_at, seat.left_at));
+    }
     let player_views: Vec<Value> = player_ids
         .iter()
         .map(|id| {
             let t = rollup.get(id).copied().unwrap_or_default();
             let seat = latest_seat.get(id);
-            let seated_secs = seated_secs_for(&seats, *id, end_cap);
+            let seated_secs = stints
+                .get(id)
+                .map(|rows| cash::seated_secs(rows.iter().copied(), end_cap))
+                .unwrap_or(0);
             json!({
                 "player_id": id,
                 "name": player_name(*id),
@@ -547,27 +561,28 @@ pub(crate) fn detail_view(
 pub async fn list_sessions(State(state): State<AppState>) -> ApiResult {
     let conn = state.lock_db();
     let sessions = load_sessions(&conn)?;
-    let all_entries = load_all_entries(&conn)?;
-    let all_seats = load_all_seats(&conn)?;
-    let mut views = Vec::new();
-    for session in &sessions {
-        let entries: Vec<&CashEntryRow> = all_entries
-            .iter()
-            .filter(|e| e.session_id == session.id)
-            .collect();
-        let totals = cash::totals(entries.iter().map(|e| entry_amounts(e)));
-        let mut view = session_view(session);
-        view["totals"] = totals_view(&totals);
-        view["seated_count"] = json!(all_seats
-            .iter()
-            .filter(|s| s.session_id == session.id && s.status == "seated")
-            .count());
-        view["waitlist_count"] = json!(all_seats
-            .iter()
-            .filter(|s| s.session_id == session.id && s.status == "waitlist")
-            .count());
-        views.push(view);
+    let totals = totals_by_session(&load_all_entries(&conn)?);
+    // (seated, waitlist) counts per session, one pass.
+    let mut seat_counts: HashMap<i64, (usize, usize)> = HashMap::new();
+    for seat in load_all_seats(&conn)? {
+        let counts = seat_counts.entry(seat.session_id).or_default();
+        match seat.status.as_str() {
+            "seated" => counts.0 += 1,
+            "waitlist" => counts.1 += 1,
+            _ => {}
+        }
     }
+    let views: Vec<Value> = sessions
+        .iter()
+        .map(|session| {
+            let mut view = session_view(session);
+            view["totals"] = totals_view(&totals.get(&session.id).copied().unwrap_or_default());
+            let (seated, waitlist) = seat_counts.get(&session.id).copied().unwrap_or_default();
+            view["seated_count"] = json!(seated);
+            view["waitlist_count"] = json!(waitlist);
+            view
+        })
+        .collect();
     Ok(Json(json!({ "sessions": views })))
 }
 
@@ -1642,50 +1657,77 @@ impl PlayerSessionCash {
 }
 
 /// Every player's per-session cash results, keyed by player.
-/// One pass over sessions/seats/entries; home-game volumes make
-/// anything cleverer unnecessary.
+/// Entries and seats are grouped by session (and player) in one
+/// pass each: this runs under the global DB mutex for the
+/// roster/player/season pages, so the old per-session filter
+/// over every entry and seat — O(sessions × entries), with a
+/// per-player seat filter inside — could stall the clock on a
+/// large database.
 fn player_session_cash(
     conn: &Connection,
     now: i64,
 ) -> Result<HashMap<i64, Vec<PlayerSessionCash>>, ApiError> {
     let sessions = load_sessions(conn)?;
-    let seats = load_all_seats(conn)?;
-    let entries = load_all_entries(conn)?;
+    // session -> player -> ledger totals, plus who has a
+    // counting (non-voided) entry there.
+    let mut totals: HashMap<i64, HashMap<i64, Totals>> = HashMap::new();
+    let mut counting: std::collections::HashSet<(i64, i64)> = Default::default();
+    for entry in load_all_entries(conn)? {
+        totals
+            .entry(entry.session_id)
+            .or_default()
+            .entry(entry.player_id)
+            .or_default()
+            .add(entry_amounts(&entry));
+        if entry.voided_at.is_none() {
+            counting.insert((entry.session_id, entry.player_id));
+        }
+    }
+    // session -> player -> seated stints; and every player with
+    // any seat row in the session (waitlist-only included, so
+    // they still get a not-played row as before).
+    type StintsBySession = HashMap<i64, HashMap<i64, Vec<(i64, Option<i64>)>>>;
+    let mut stints: StintsBySession = HashMap::new();
+    let mut seat_players: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut seen_seat_players: std::collections::HashSet<(i64, i64)> = Default::default();
+    for seat in load_all_seats(conn)? {
+        if seen_seat_players.insert((seat.session_id, seat.player_id)) {
+            seat_players
+                .entry(seat.session_id)
+                .or_default()
+                .push(seat.player_id);
+        }
+        if is_seated_stint(&seat) {
+            stints
+                .entry(seat.session_id)
+                .or_default()
+                .entry(seat.player_id)
+                .or_default()
+                .push((seat.joined_at, seat.left_at));
+        }
+    }
     let mut out: HashMap<i64, Vec<PlayerSessionCash>> = HashMap::new();
     for session in &sessions {
         let end_cap = session_end_cap(session, now);
-        let mut totals: HashMap<i64, Totals> = HashMap::new();
-        let mut counting_entry: std::collections::HashSet<i64> = Default::default();
-        for entry in entries.iter().filter(|e| e.session_id == session.id) {
-            totals
-                .entry(entry.player_id)
-                .or_default()
-                .add(entry_amounts(entry));
-            if entry.voided_at.is_none() {
-                counting_entry.insert(entry.player_id);
-            }
-        }
-        let session_seats: Vec<&CashSeatRow> = seats
-            .iter()
-            .filter(|s| s.session_id == session.id)
-            .collect();
-        let mut player_ids: Vec<i64> = totals.keys().copied().collect();
-        for seat in &session_seats {
-            if !totals.contains_key(&seat.player_id) && !player_ids.contains(&seat.player_id) {
-                player_ids.push(seat.player_id);
+        let session_totals = totals.get(&session.id);
+        let session_stints = stints.get(&session.id);
+        let mut player_ids: Vec<i64> = session_totals
+            .map(|rows| rows.keys().copied().collect())
+            .unwrap_or_default();
+        if let Some(players) = seat_players.get(&session.id) {
+            let known: std::collections::HashSet<i64> = player_ids.iter().copied().collect();
+            for player_id in players {
+                if !known.contains(player_id) {
+                    player_ids.push(*player_id);
+                }
             }
         }
         for player_id in player_ids {
-            let seated_secs = cash::seated_secs(
-                session_seats
-                    .iter()
-                    .filter(|s| s.player_id == player_id && is_seated_stint(s))
-                    .map(|s| (s.joined_at, s.left_at)),
-                end_cap,
-            );
-            let held_seat = session_seats
-                .iter()
-                .any(|s| s.player_id == player_id && is_seated_stint(s));
+            let held_seat = session_stints.is_some_and(|rows| rows.contains_key(&player_id));
+            let seated_secs = session_stints
+                .and_then(|rows| rows.get(&player_id))
+                .map(|rows| cash::seated_secs(rows.iter().copied(), end_cap))
+                .unwrap_or(0);
             out.entry(player_id).or_default().push(PlayerSessionCash {
                 session_id: session.id,
                 session_name: session.name.clone(),
@@ -1693,9 +1735,12 @@ fn player_session_cash(
                 opened_at: session.opened_at,
                 closed_at: session.closed_at,
                 season_id: session.season_id,
-                totals: totals.get(&player_id).copied().unwrap_or_default(),
+                totals: session_totals
+                    .and_then(|rows| rows.get(&player_id))
+                    .copied()
+                    .unwrap_or_default(),
                 seated_secs,
-                played: held_seat || counting_entry.contains(&player_id),
+                played: held_seat || counting.contains(&(session.id, player_id)),
             });
         }
     }
@@ -1836,22 +1881,21 @@ pub fn season_cash_view(conn: &Connection, season_id: i64) -> Result<Value, ApiE
             })
     });
 
-    let entries = load_all_entries(conn)?;
+    let totals = totals_by_session(&load_all_entries(conn)?);
+    // Players per session in one pass over the per-player rows,
+    // not one scan of every player per session.
+    let mut player_counts: HashMap<i64, usize> = HashMap::new();
+    for rows in by_player.values() {
+        for row in rows {
+            *player_counts.entry(row.session_id).or_default() += 1;
+        }
+    }
     let session_views: Vec<Value> = sessions
         .iter()
         .map(|session| {
-            let totals = cash::totals(
-                entries
-                    .iter()
-                    .filter(|e| e.session_id == session.id)
-                    .map(entry_amounts),
-            );
             let mut view = session_view(session);
-            view["totals"] = totals_view(&totals);
-            view["player_count"] = json!(by_player
-                .values()
-                .filter(|rows| rows.iter().any(|r| r.session_id == session.id))
-                .count());
+            view["totals"] = totals_view(&totals.get(&session.id).copied().unwrap_or_default());
+            view["player_count"] = json!(player_counts.get(&session.id).copied().unwrap_or(0));
             view
         })
         .collect();

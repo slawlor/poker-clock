@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- **Import/export integrity and cash-list performance (Dec 21
+  audit fixes).** Applying an import now merges under the same
+  global database lock as every other writer (preview still
+  merges into a scratch snapshot and never blocks the clock),
+  and cash seats gain partial unique indexes — one active row
+  per player, one player per seat — created best-effort so a
+  database with pre-existing duplicates still opens and gains
+  them once cleaned up. Cash sessions/seats/entries and
+  settle-up checklists match by identity as well as content:
+  re-importing a stale export no longer resurrects an edited
+  or voided entry, a left seat, an open session or an unpaid
+  transfer, and never mints a parallel checklist over a
+  replaced one; newer edits, voids and paid/recorded marks in
+  the file reconcile forward in place, with every kept-local
+  row noted in the preview. Seat conflicts are counted
+  skipped, not matched. Exports include a non-playing
+  settle-up host in the roster so tournament-scope checklists
+  travel, and a credit-recorded mark is cleared (in the file
+  and on import) when the credit ledger does not travel with
+  it, so the transfer can be recorded on the importing
+  install. Disabled modules' sections are skipped without
+  validation, uniformly — a cash-only install lands players
+  and cash from a file whose tournament section is corrupt —
+  and crafted cash/settlement rows must satisfy the live
+  cross-field invariants (open/closed pairing, waitlist shape
+  and positions, entries only for players who held a chair,
+  mode/host/absorb normalization, host involvement in
+  host-is-bank transfers). Cash session list, player/season
+  cash stats and the mixed-night overview group entries and
+  seats by session in one pass instead of filtering every row
+  per session under the lock.
+
 - **Cash edges and extras (Dec 21 audit fixes).** Closing a cash
   session with players still seated or chips counted on the
   table now asks for confirmation specifically — naming who is
@@ -177,9 +209,9 @@
   checklist per night; replacing it confirms before replacing
   paid marks), and a
   plain-text recap to copy, email or download. Money that left
-  the pool (promo slice, removed surrendered bounties, cash
-  adjustments, chips still on the table) shows as an explicit
-  residual the host can absorb. Roster payment handles
+  the pool (promo and house-fee slices, removed surrendered
+  bounties, cash adjustments, chips still on the table) shows
+  as an explicit residual the host can absorb. Roster payment handles
   (admin-only, like email) produce PayPal.Me amount links and
   Interac e-Transfer instructions; with the credit module on, a
   transfer can optionally be recorded in the credit ledger

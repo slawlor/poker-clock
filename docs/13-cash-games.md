@@ -311,7 +311,7 @@ and can be host-absorbed exactly as in the single-source
 panels.
 
 The link and combined checklists travel in **All data** exports
-while both modules are enabled, and merge by content on import;
+while both modules are enabled, and merge by content and identity on import;
 with either module disabled, imports skip mixed checklists with
 a note in the report.
 
@@ -320,16 +320,22 @@ a note in the report.
 Cash sessions, seats and entries travel in **All data** exports
 while the module is enabled (closed-gap seconds and the entry
 edit audit trail included; older files without them import as
-never-reopened/unedited), and merge by content on import —
-re-importing the same file never doubles the ledger. While the
-module is disabled, exports omit cash data and imports skip it with
-a note in the report. Settle-up checklists (paid marks and
+never-reopened/unedited), and merge by content and identity on
+import — re-importing the same file never doubles the ledger,
+and re-importing a stale file taken before an edit, void, leave
+or close keeps the current local version (noted in the preview)
+instead of resurrecting the old row. While the module is
+disabled, exports omit cash data and imports skip it with a note
+in the report. Settle-up checklists (paid marks and
 empty-checklist markers included) travel with their session or
-tournament whenever the source and its players are in the file
-(a combined checklist needs its tournament and a linked
-session in the file, so it travels in **All data** exports),
-and merge by content the same way;
-payment handles travel with the roster. Both are private,
+tournament whenever the source is in the file — a host who did
+not play is added to the file's roster so the checklist is not
+dropped (a combined checklist needs its tournament and a linked
+session in the file, so it travels in **All data** exports) —
+and merge the same way; a checklist overlapping a different
+saved checklist for the night is skipped, and a credit-recorded
+mark only travels when the credit ledger does. Payment handles
+travel with the roster. Both are private,
 admin-only data — treat export files accordingly. See
 [Data, backups and restore](10-data-and-backups.md).
 
