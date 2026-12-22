@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Cash drawer — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <div class="row"><h1>Cash drawer</h1><a href="/admin/cash">Back to sessions</a></div>
+  <p>Choose whole sessions and tournaments collected in cash. Tournament payouts use the marked payments. Include only promotion money that physically entered or left this drawer. Check that the opening float doesn't already contain those contributions.</p>
+  <form id="drawer-form" class="card">
+    <div class="form-grid">
+      <div class="field"><label for="drawer-name">Count label</label><input id="drawer-name" required maxlength="100"></div>
+      <div class="field"><label for="opening">Opening cash ($)</label><input id="opening" inputmode="decimal" required value="0"></div>
+      <div class="field"><label for="drawer-total">Cash counted ($)</label><input id="drawer-total" inputmode="decimal" required></div>
+      <div class="field"><label for="other">Other cash in (+) or out (−)</label><input id="other" inputmode="decimal" placeholder="0"></div>
+      <div class="field"><label for="drawer-note">Reason or correction reference</label><input id="drawer-note" maxlength="500"></div>
+    </div>
+    <div id="drawer-options"></div>
+    <p class="error" id="drawer-error"></p>
+    <button class="primary">Review count</button>
+  </form>
+  <section class="card" hidden id="review-count"><div id="drawer-review"></div><button id="record-count">Save snapshot</button></section>
+  <h2>Recent counts</h2>
+  <p>Counts are independent snapshots. To correct a count, save another and reference the previous count in your note.</p>
+  <div id="drawer-history"></div>
+</main>
+<script src="/static/app.js"></script>

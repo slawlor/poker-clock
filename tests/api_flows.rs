@@ -6942,3 +6942,70 @@ fn promotion_funds_claims_payments_and_recovery() {
     assert_eq!(dest.get(board)["funds"], json!([]));
     assert_eq!(dest.get(api)["book"]["funds"][0]["available"], 10000);
 }
+
+#[test]
+fn cash_drawer_snapshot_guards_and_correction_history() {
+    let s = Server::start(None);
+    let p = s.add_players(&["Ann"])[0];
+    let session = s.post("/api/cash/sessions", json!({"name":"Friday"}));
+    let path = format!("/api/cash/sessions/{}", session["id"]);
+    s.post(&format!("{path}/seats"), json!({"player_id":p}));
+    let buy = s.post(
+        &format!("{path}/entries"),
+        json!({"player_id":p,"kind":"buyin","amount_cents":10000}),
+    );
+    let id = &buy["entries"][0]["id"];
+    let drawer = "/api/cash/drawer";
+    let mut req = json!({"label":"Friday","opening_cents":50000,"counted_cents":60000,"other_cents":0,"note":"","sessions":[session["id"]],"tournaments":[],"promotions":[]});
+    let first = s.post(drawer, req.clone());
+    assert_eq!(first["snapshot"]["difference_cents"], 0);
+    req["review"] = first["review"].clone();
+    let (status, changed) = s.json(
+        "PATCH",
+        &format!("{path}/entries/{id}"),
+        Some(json!({"amount_cents":9900,"note":"recount"})),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(changed["corrections"][0]["before"], 10000);
+    assert_eq!(s.json("POST", drawer, Some(req.clone())).0, 409);
+    req["review"] = Value::Null;
+    let second = s.post(drawer, req.clone());
+    assert_eq!(second["snapshot"]["difference_cents"], 100);
+    req["review"] = second["review"].clone();
+    s.post(drawer, req.clone());
+    assert_eq!(s.json("POST", drawer, Some(req)).0, 409);
+    assert_eq!(s.get(drawer)["history"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn rollovers_move_reserves_without_double_counting_drawer_cash() {
+    let s = Server::start(None);
+    let change = |rev: usize, c: Value| {
+        s.post("/api/promotions", json!({"revision":rev,"change":c}))["book"].clone()
+    };
+    let mut create = s.get("/api/openapi.json")["components"]["schemas"]["PromoRequest"]["example"]
+        ["change"]
+        .clone();
+    create["rules"]["reserve_cents"] = json!(500);
+    change(0, create.clone());
+    change(1, create);
+    change(
+        2,
+        json!({"action":"contribute","fund":1,"cents":600,"note":"Opening"}),
+    );
+    let drawer = s.get("/api/cash/drawer")["promotions"].clone();
+    let rollover = json!({"action":"rollover","fund":1,"destination":2,"cents":600});
+    let moved = change(3, rollover.clone());
+    assert_eq!(moved["funds"][0]["available"], 0);
+    assert_eq!(moved["funds"][1]["available"], 600);
+    assert_eq!(s.get("/api/cash/drawer")["promotions"], drawer);
+    let undo = change(
+        4,
+        json!({"action":"reverse","event":4,"reason":"Wrong target"}),
+    );
+    assert_eq!(undo["funds"][0]["available"], 600);
+    assert_eq!(undo["funds"][1]["available"], 0);
+    change(5, rollover);
+    let archived = change(6, json!({"action":"archive","fund":1}));
+    assert_eq!(archived["funds"][0]["archived"], true);
+}

@@ -23,3 +23,11 @@ Use **Roll balance into another fund** to carry the entire balance, including th
 Choose **Publish on TV** to show the fund name, prize or available amount, leading cards, tables and countdown at `/promotions`. Neither the roster nor the private journal appears there. Choose Promotion board in the admin Cast picker. Leave sensitive details out of fund names.
 
 In Swagger, read `GET /api/promotions` and use the number of events as `revision` on `POST /api/promotions`. Preview an action with `?preview=true`. Refresh after conflicts. The dedicated promotion JSON export is separate from the general data file. Preview and restore only into an empty journal with matching player IDs, names and tournament records. Restoring leaves public displays off. Use a SQLite backup for a complete copy.
+
+## Cash count
+
+**Cash games → Count chips by denomination** multiplies each value by its quantity. Use **Fill cash-out** to copy the amount and chip count to a new cash-out. Verify the player, then press Record. The quick buy-in and top-up buttons also fill amounts without posting. **Change history** lists edits and voids made since this version was installed.
+
+**Cash games → Reconcile cash drawer** uses whole sessions and tournaments. Select only games paid in cash. Cash entries count buy-ins and top-ups less cash-outs. Tournament collections include rebuys, re-entries and add-ons. Only prizes and bounties marked paid are subtracted. Do not add promo allocations twice. Select external promo contributions and paid awards only when they moved money through this drawer. Use Other for signed corrections and explain them.
+
+Save a reviewed count to keep a snapshot. If a source amount changes, review again. Snapshots do not post money or close sessions. The latest 50 are displayed. The SQLite backup includes all snapshots and corrections.

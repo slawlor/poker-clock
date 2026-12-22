@@ -147,7 +147,10 @@ fn is_credit_path(path: &str) -> bool {
 }
 
 fn is_cash_path(path: &str) -> bool {
-    path == "/admin/cash" || path == "/api/cash" || path.starts_with("/api/cash/")
+    path == "/admin/cash"
+        || path == "/admin/cash/drawer"
+        || path == "/api/cash"
+        || path.starts_with("/api/cash/")
 }
 
 fn is_seasons_path(path: &str) -> bool {

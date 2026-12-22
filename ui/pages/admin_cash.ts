@@ -137,6 +137,7 @@ async function selectSession(id, keepScroll) {
     el("detail-card").hidden = true;
     detail = null;
     ++mixedRequest;
+    if(el("chip-rows")?.children) clearChipCount();
     cancelEdit();
     for (const field of ["entry-amount","entry-chips","entry-note","counted","add-seat"]) {
       (el(field) as HTMLInputElement).value = "";
@@ -180,6 +181,13 @@ function renderDetail(d) {
   renderBalancing(d.balancing);
   const open = d.status === "open";
   el("open-tools").hidden = !open;
+  el("chip-cashout").hidden=!open;
+  el("quick-amounts").innerHTML="Buy-in or top-up "+[...new Set([d.min_buyin_cents,5000,10000,d.max_buyin_cents].filter(v=>v>0))].sort((a,b)=>a-b)
+    .map(v=>`<button class="small" onclick="fillBuyin(${v})">${money(v)}</button>`).join("");
+  el("corrections").innerHTML=d.corrections.length?`<table><tr><th>Entry</th><th>Time</th><th>Before</th><th>After</th></tr>`+
+    d.corrections.map(c=>`<tr><td>#${c.entry_id}</td><td>${whenText(c.at)}</td>
+      <td>${money(c.before)} · ${c.before_chips??"—"} chips · ${esc(c.before_note)}</td>
+      <td>${c.voided?"Voided":money(c.after)} · ${c.after_chips??"—"} chips · ${esc(c.after_note)}</td></tr>`).join("")+"</table>":"No changes recorded.";
   el("close-btn").hidden = !open;
   el("reopen-btn").hidden = open;
   el("delete-btn").hidden = d.entries.length > 0;
@@ -246,7 +254,7 @@ function renderDetail(d) {
     : `<table><tr><th>When</th><th>Player</th><th>Kind</th>
        <th class="num">Amount</th><th class="num">Chips</th><th>Note</th><th></th></tr>` +
       [...d.entries].reverse().map(e => `<tr class="${e.voided_at ? "voided" : ""}">
-        <td>${whenText(e.created_at)}</td>
+        <td>#${e.id} · ${whenText(e.created_at)}</td>
         <td>${esc(e.name)}</td>
         <td>${kindLabel(e.kind)}${e.voided_at ? " (voided)" : ""}</td>
         <td class="num">${money(e.amount_cents)}</td>
@@ -337,6 +345,9 @@ async function removeSeat(seatId) {
 
 function quickEntry(playerId, kind) {
   cancelEdit();
+  el("entry-amount").value="";
+  el("entry-chips").value="";
+  el("entry-note").value="";
   el("entry-player").value = playerId;
   el("entry-kind").value = kind;
   el("entry-amount").focus();
@@ -392,6 +403,7 @@ async function saveEntry() {
       edit ? "PATCH" : "POST", el("entry-save"));
     if (!data) return;
     if (editingEntry) cancelEdit();
+    if(body.kind==="cashout") clearChipCount();
     el("entry-amount").value = "";
     el("entry-chips").value = "";
     el("entry-note").value = "";
@@ -568,3 +580,59 @@ const wantedSession = parseInt(
   new URLSearchParams(location.search).get("session"));
 if (wantedSession) selected = wantedSession;
 load().catch(fail);
+
+function fillBuyin(amount:number){
+  if(editingEntry || !["buyin","topup"].includes(el("entry-kind").value)){
+    fail(Error("Choose a new buy-in or top-up first.")); return;
+  }
+  el("entry-amount").value=centsToDollars(amount);
+  el("entry-chips").value="";
+}
+function addChipRow(value=""){
+  const row=document.createElement("div");
+  row.className="row";
+  row.innerHTML=`<input inputmode="decimal" placeholder="Value ($)" aria-label="Value per chip" value="${esc(value)}" style="width:8rem">
+    × <input type="number" min="0" step="1" data-quantity aria-label="Chip quantity" placeholder="Count" style="width:7rem"><span></span>`;
+  el("chip-rows").append(row);
+}
+function totalChips(){
+  let count=0,cents=0;
+  for(const row of el("chip-rows").children){
+    const [value,qty]=row.querySelectorAll("input");
+    const amount=dollarsToCents(value.value);
+    const n=Number(qty.value);
+    if(!qty.validity.valid || !Number.isSafeInteger(n) || n<0 || amount<0 || (n && !amount))throw Error("Use positive values and whole chip counts.");
+    count+=n;cents+=amount*n;
+    if(count>1000000000||cents>10000000000)throw Error("Check the chip count and values.");
+    row.querySelector("span").textContent=money(amount*n);
+  }
+  return {count,cents};
+}
+function chipPreview(){
+  try{
+    const {count,cents}=totalChips();
+    el("chip-sum").textContent=chips(count)+" chips · "+money(cents);
+  }catch(e){el("chip-sum").textContent=errorMessage(e)}
+}
+function clearChipCount(){
+  for(const q of el("chip-rows").querySelectorAll<HTMLInputElement>("[data-quantity]"))q.value="";
+  chipPreview();
+}
+function useChipCount(cashout:boolean){
+  try{
+    const {count,cents}=totalChips();
+    if(!cashout){el("counted").value=centsToDollars(cents);return;}
+    if(editingEntry || !count)throw Error("Finish any edits and enter a nonzero count first.");
+    el("entry-kind").value="cashout";
+    el("entry-amount").value=centsToDollars(cents);
+    el("entry-chips").value=String(count);
+    el("entry-player").focus();
+  }catch(e){fail(e)}
+}
+el("chip-tool").ontoggle=()=>{
+  if(!el("chip-rows").children.length){
+    ["0.25","1","5","25","100"].forEach(addChipRow);
+    chipPreview();
+  }
+};
+el("chip-rows").oninput=chipPreview;

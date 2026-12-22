@@ -602,6 +602,19 @@ pub(crate) fn detail_view(
             "original_amount_cents": e.original_amount_cents,
         }))
         .collect::<Vec<_>>());
+    let mut history=conn.prepare("SELECT entry_id,changed_at,before_cents,after_cents,before_chips,after_chips,before_note,after_note,voided FROM cash_corrections WHERE session_id=?1 ORDER BY id DESC")?;
+    let corrections = history
+        .query_map([session.id], |r| {
+            Ok(json!({
+                "entry_id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,
+                "before":r.get::<_,i64>(2)?,"after":r.get::<_,i64>(3)?,
+                "before_chips":r.get::<_,Option<i64>>(4)?,"after_chips":r.get::<_,Option<i64>>(5)?,
+                "before_note":r.get::<_,String>(6)?,"after_note":r.get::<_,String>(7)?,
+                "voided":r.get::<_,bool>(8)?
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    view["corrections"] = json!(corrections);
     view["players"] = json!(player_views);
     view["totals"] = totals_view(&totals);
     view["balancing"] = json!({

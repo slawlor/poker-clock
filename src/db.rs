@@ -644,6 +644,19 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         add_column_if_missing(conn, "cash_sessions", "closed_gap_secs")?;
         add_column_if_missing(conn, "cash_entries", "edited_at")?;
         add_column_if_missing(conn, "cash_entries", "original_amount_cents")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS drawer_counts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, snapshot TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS cash_corrections(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,session_id INTEGER NOT NULL,entry_id INTEGER NOT NULL,
+                changed_at INTEGER NOT NULL,before_cents INTEGER NOT NULL,after_cents INTEGER NOT NULL,
+                before_chips INTEGER,after_chips INTEGER,before_note TEXT NOT NULL,after_note TEXT NOT NULL,voided INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_cash_corrections ON cash_corrections(session_id,id);
+            CREATE TRIGGER IF NOT EXISTS cash_edit_history AFTER UPDATE OF amount_cents,chips,note,voided_at ON cash_entries
+            WHEN OLD.amount_cents!=NEW.amount_cents OR OLD.chips IS NOT NEW.chips OR OLD.note!=NEW.note OR OLD.voided_at IS NOT NEW.voided_at
+            BEGIN
+                INSERT INTO cash_corrections(session_id,entry_id,changed_at,before_cents,after_cents,before_chips,after_chips,before_note,after_note,voided)
+                VALUES(NEW.session_id,NEW.id,unixepoch(),OLD.amount_cents,NEW.amount_cents,OLD.chips,NEW.chips,OLD.note,NEW.note,NEW.voided_at IS NOT NULL);
+            END;")?;
         // Seat invariants as partial unique indexes, so they hold
         // at the database level and not only by check-then-insert
         // under the global DB mutex (import apply takes that
@@ -2241,7 +2254,7 @@ mod tests {
         )
         .unwrap();
         assert!(tables(&conn, "credit_%").is_empty());
-        assert_eq!(tables(&conn, "cash_%").len(), 3);
+        assert_eq!(tables(&conn, "cash_%").len(), 4);
         // Enabling later creates them; data then survives a
         // disabled run (tables are never dropped).
         migrate(
