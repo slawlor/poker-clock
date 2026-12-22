@@ -691,7 +691,7 @@ document.addEventListener("visibilitychange", () => {
 });
 keepAwake();
 
-// A user gesture unlocks audio on this display only.
+// Per-display audio. A receiver may require a gesture before playback.
 let audio, sound = false, previousSeconds;
 function tone(hz, length) {
   if (!sound || !audio) return;
@@ -783,36 +783,55 @@ function soundButtons() {
 function voiceButtons() {
   return [document.getElementById("voice"), document.getElementById("bug-voice")];
 }
-async function toggleSound() {
+function toggleSound() {
+  if (!sound) return enableSound(true);
+  sound = false;
+  soundButtons().forEach(b => b.textContent = "Sound off");
+  for (const player of playingCustom.values()) player.pause();
+  playingCustom.clear();
+}
+let soundAttempt = 0;
+async function enableSound(preview) {
+  const attempt = ++soundAttempt;
   try {
     audio ??= new AudioContext();
+    // resume() can stay pending indefinitely until a user gesture.
+    soundButtons().forEach(b => b.textContent = "Enable sound");
     await audio.resume();
-    sound = !sound;
-    soundButtons().forEach(b => b.textContent = sound ? "Sound on" : "Sound off");
-    if (sound) {
-      preloadCustomSounds();
-      // Preview what a level change will sound like on this screen.
-      fireEvent("level_change", { toneSpec: [660, .3], speech: "" });
-    } else {
-      for (const player of playingCustom.values()) player.pause();
-      playingCustom.clear();
-    }
-  } catch { soundButtons().forEach(b => b.textContent = "Audio unavailable"); }
+    if (attempt !== soundAttempt || audio.state !== "running") return;
+    sound = true;
+    soundButtons().forEach(b => b.textContent = "Sound on");
+    preloadCustomSounds();
+    if (preview) fireEvent("level_change", { toneSpec: [660, .3], speech: "" });
+  } catch (e) {
+    if (attempt === soundAttempt) soundButtons().forEach(b => {
+      b.textContent = e.name === "NotAllowedError" ? "Enable sound" : "Audio unavailable";
+    });
+  }
 }
-// Spoken announcements via the browser's speech synthesis — no audio
-// files, works offline. Like sound, each screen opts in with one tap
-// (browsers require a user gesture). The tournament option
-// voice_announcements just highlights the button so the host remembers.
-let voice = false, eventPrev = null;
+// Speech synthesis is independent of tones and custom clips.
+let voice = false, voiceError = false, eventPrev = null;
+function voiceFailed(error) {
+  if (!voice || ["canceled", "interrupted"].includes(error)) return;
+  voice = false;
+  voiceError = true;
+  voiceButtons().forEach(b => {
+    b.textContent = error === "not-allowed" || error === "NotAllowedError"
+      ? "Enable voice" : "Voice unavailable";
+  });
+}
 function speak(text) {
-  if (!voice || !("speechSynthesis" in window)) return;
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.rate = state?.options?.voice_rate || 1;
-  const voices = speechSynthesis.getVoices();
-  const preferred = voices.find(v => v.lang && v.lang.startsWith("en") && v.default)
-    || voices.find(v => v.lang && v.lang.startsWith("en"));
-  if (preferred) utterance.voice = preferred;
-  speechSynthesis.speak(utterance);
+  if (!voice) return;
+  try {
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = state?.options?.voice_rate || 1;
+    const voices = speechSynthesis.getVoices();
+    const preferred = voices.find(v => v.lang && v.lang.startsWith("en") && v.default)
+      || voices.find(v => v.lang && v.lang.startsWith("en"));
+    if (preferred) utterance.voice = preferred;
+    utterance.onerror = e => voiceFailed(e.error);
+    speechSynthesis.speak(utterance);
+  } catch (e) { voiceFailed(e.name); }
 }
 function levelSpeech(lvl) {
   if (!lvl) return "";
@@ -825,10 +844,12 @@ function levelSpeech(lvl) {
   return text;
 }
 function toggleVoice() {
-  if (!("speechSynthesis" in window)) {
+  if (!window.speechSynthesis || typeof SpeechSynthesisUtterance !== "function") {
+    voiceError = true;
     voiceButtons().forEach(b => b.textContent = "Voice unavailable");
     return;
   }
+  voiceError = false;
   voice = !voice;
   voiceButtons().forEach(b => {
     b.textContent = voice ? "Voice on" : "Voice off";
@@ -845,7 +866,7 @@ function toggleVoice() {
 // speak gate playback), with the first state as a silent baseline
 // so loading a clock mid-tournament replays nothing.
 function announce(t) {
-  if (!voice && t.options.voice_announcements) {
+  if (!voice && !voiceError && t.options.voice_announcements) {
     voiceButtons().forEach(b => {
       b.textContent = "Voice off — tap to enable";
       b.classList.add("wanted");
@@ -1075,6 +1096,10 @@ function connect() {
   ws.onerror = () => { try { ws.close(); } catch (_) {} };
 }
 connect();
+// Run once per navigation, never on a WebSocket reconnect or redraw.
+const requestedAudio = new URLSearchParams(location.search);
+if (requestedAudio.get("sound") === "1") enableSound(false);
+if (requestedAudio.get("voice") === "1") toggleVoice();
 </script>
 </body>
 </html>

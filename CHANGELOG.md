@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Cash imports preserve table identity across renames, recognize waitlist
+  admissions and historical chairs, and reject unresolved buy-ins.
+  A remote close requires matching seats and ledger activity.
+- Settlement corrections survive backup merges. A linked credit void
+  reverses both accounts together, with a choice to retain an external
+  payment. Over-limit corrections require confirmation. Paid tournament
+  and mixed checklists block tournament deletion.
+- TV and seating QR codes work on HTTP/2 connections without a Host header.
+
 - **Import/export integrity and cash-list performance (Dec 21
   audit fixes).** Applying an import now merges under the same
   global database lock as every other writer (preview still
@@ -33,6 +42,14 @@
   cash stats and the mixed-night overview group entries and
   seats by session in one pass instead of filtering every row
   per session under the lock.
+
+- **HTTPS admin saves.** HTTP/2 requests now use the destination scheme
+  and authority for origin checks. Browsers can save credit policies and
+  other settings even when they omit the HTTP/1.1 Host header.
+- **Casting.** Support receivers with X.509 v1 certificates while still
+  checking TLS handshake signatures. Cast errors show the public URL to
+  open directly in the TV browser. Choose sound and voice independently
+  at cast time on receivers that support autoplay.
 
 - **Cash edges and extras (Dec 21 audit fixes).** Closing a cash
   session with players still seated or chips counted on the

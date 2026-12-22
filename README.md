@@ -858,7 +858,8 @@ Re-entry and rebuy windows are independent.
   restores the selected theme’s palette. Warnings retain their alert colours.
   Click **Sound off** on the TV to enable tones for level changes and
   warnings at 60 seconds, 10 seconds and each of the final five seconds.
-  Sound is local to each screen and starts off on reload.
+  Sound is local to each screen. When casting, select **Sound on TV**
+  and **Voice on TV** before pressing **Cast to TV**.
 - **Voice announcements**: click **Voice off** on a clock screen to have
   the browser speak level changes ("Level 8. Blinds 600, 1200. Ante
   1200."), breaks, registration/re-entry closing, the bubble, in the
@@ -866,7 +867,7 @@ Re-entry and rebuy windows are independent.
   built-in speech synthesis — no audio files, works offline. Enable
   **Voice announcements** in a profile, during setup, or live in the
   control room to highlight the button on every screen as a reminder;
-  each screen still needs one tap (browser autoplay rules). Speech rate
+  some browsers require a tap to allow autoplay. Speech rate
   (0.5–2.0×) is set with the profile.
 - **Event sounds**: each clock event — level change, break start/end,
   60-second and 10-second/countdown warnings, registration/re-entry
@@ -999,7 +1000,7 @@ GET    /api/sounds/:id                 sound audio (ETag/range, public for clock
 DELETE /api/sounds/:id                 delete + unassign everywhere (admin)
 GET    /api/features                   module switches {tournaments,cash,credit,seasons,casting,mixed}
 GET    /api/cast/devices               admin Cast device discovery (404 unless casting + tournaments)
-POST   /api/cast/start                 {device, tournament_id|tv} launch DashCast on a device (admin)
+POST   /api/cast/start                 {device, tournament_id|tv, sound?, voice?} launch DashCast (admin, optional booleans)
 POST   /api/cast/stop                  {device?} stop DashCast (admin)
 GET    /api/qr.svg?path=/tv            QR code (SVG) for a local path on this host
 GET    /api/tournaments/:id/seats      public seat lookup (entered players, table/seat)

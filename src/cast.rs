@@ -26,7 +26,7 @@
 //! length-prefixed protobuf `CastMessage`s whose payloads are JSON.
 //! We encode/decode just that one message shape by hand (fields
 //! below) on the rustls+ring stack already in the tree, with
-//! timeouts on every step. No new dependency.
+//! timeouts on every step.
 //!
 //! Trust: Cast devices present a Google-issued certificate whose
 //! name does not match the LAN IP we dial, so chain/hostname
@@ -651,6 +651,26 @@ fn decode_message(bytes: &[u8]) -> Result<CastMessage> {
 #[derive(Debug)]
 struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
 
+// Some receivers use X.509 v1, which webpki rejects as a TLS end-entity
+// certificate. Its trust-anchor parser understands v1. Use it only to
+// extract the key, never to add trust or skip the handshake signature.
+fn legacy_cast_key(
+    cert: &rustls::pki_types::CertificateDer<'_>,
+    error: &rustls::Error,
+) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'static>> {
+    let rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other)) = error else {
+        return None;
+    };
+    if !matches!(
+        other.0.downcast_ref::<webpki::Error>(),
+        Some(webpki::Error::UnsupportedCertVersion)
+    ) {
+        return None;
+    }
+    let anchor = webpki::anchor_from_trusted_cert(cert).ok()?;
+    Some(webpki::spki_for_anchor(&anchor))
+}
+
 impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     fn verify_server_cert(
         &self,
@@ -669,12 +689,28 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
+        let algorithms = &self.0.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms).or_else(|err| {
+            let spki = legacy_cast_key(cert, &err).ok_or(err)?;
+            let key = webpki::RawPublicKeyEntity::try_from(&spki)
+                .map_err(|_| rustls::CertificateError::BadEncoding)?;
+            // TLS 1.2 can map one advertised scheme to multiple key types.
+            let candidates = algorithms
+                .mapping
+                .iter()
+                .find(|(scheme, _)| *scheme == dss.scheme);
+            if let Some((_, candidates)) = candidates {
+                for algorithm in *candidates {
+                    if key
+                        .verify_signature(*algorithm, message, dss.signature())
+                        .is_ok()
+                    {
+                        return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
+                    }
+                }
+            }
+            Err(rustls::CertificateError::BadSignature.into())
+        })
     }
 
     fn verify_tls13_signature(
@@ -683,12 +719,11 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
+        let algorithms = &self.0.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms).or_else(|err| {
+            let spki = legacy_cast_key(cert, &err).ok_or(err)?;
+            rustls::crypto::verify_tls13_signature_with_raw_key(message, &spki, dss, algorithms)
+        })
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -843,6 +878,87 @@ fn is_timeout(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Build a v1 test certificate from rcgen's v3 fields. Version is
+    // implicit and there are no extensions. No private key fixture.
+    fn v1_certificate(key: &rcgen::KeyPair) -> rustls::pki_types::CertificateDer<'static> {
+        use rcgen::SigningKey;
+        let cert = rcgen::CertificateParams::default()
+            .self_signed(key)
+            .unwrap();
+        let outer =
+            yasna::parse_der(cert.der(), |r| r.collect_sequence_of(|r| r.read_der())).unwrap();
+        let fields =
+            yasna::parse_der(&outer[0], |r| r.collect_sequence_of(|r| r.read_der())).unwrap();
+        let tbs = yasna::construct_der(|w| {
+            w.write_sequence(|seq| {
+                // Serial number through SubjectPublicKeyInfo.
+                for field in &fields[1..=6] {
+                    seq.next().write_der(field);
+                }
+            })
+        });
+        let signature = key.sign(&tbs).unwrap();
+        yasna::construct_der(|w| {
+            w.write_sequence(|seq| {
+                seq.next().write_der(&tbs);
+                seq.next().write_der(&outer[1]);
+                seq.next()
+                    .write_bitvec_bytes(&signature, signature.len() * 8);
+            })
+        })
+        .into()
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn cast_v1_handshake_requires_matching_key() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use rustls::sign::{CertifiedKey, SingleCertAndKey};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = v1_certificate(&key);
+        assert!(matches!(
+            webpki::EndEntityCert::try_from(&cert),
+            Err(webpki::Error::UnsupportedCertVersion)
+        ));
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            for matches in [true, false] {
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let signer = if matches {
+                    key.serialize_der()
+                } else {
+                    rcgen::KeyPair::generate().unwrap().serialize_der()
+                };
+                let signer = provider
+                    .key_provider
+                    .load_private_key(PrivatePkcs8KeyDer::from(signer).into())
+                    .unwrap();
+                let identity = CertifiedKey::new(vec![cert.clone()], signer);
+                let config = rustls::ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(SingleCertAndKey::from(identity)));
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = std::thread::spawn(move || {
+                    let (mut tcp, _) = listener.accept().unwrap();
+                    tcp.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+                    tcp.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+                    let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+                    let _ = tls.complete_io(&mut tcp);
+                });
+                let result = CastSession::connect(addr.ip(), addr.port());
+                server.join().unwrap();
+                if matches {
+                    result.unwrap();
+                } else {
+                    let err = result.err().expect("mismatched key accepted");
+                    assert!(format!("{err:#}").contains("BadSignature"), "{err:#}");
+                }
+            }
+        }
+    }
 
     fn txt(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs

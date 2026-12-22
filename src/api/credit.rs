@@ -498,7 +498,7 @@ pub async fn void_transaction(
     State(state): State<AppState>,
     Path((player_id, txn_id)): Path<(i64, i64)>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> Result<Response, ApiError> {
     let mut conn = state.lock_db();
     ensure_player(&conn, player_id)?;
     let txns = load_txns(&conn, player_id)?;
@@ -518,34 +518,75 @@ pub async fn void_transaction(
     check_len(&note, limits::MAX_NOTES_CHARS, "Note")?;
     let now = db::now_secs();
     let tx = conn.transaction()?;
-    let id = insert_txn(
-        &tx,
-        player_id,
-        &CreditTxn {
-            id: 0,
-            kind: "adjustment".into(),
-            amount_cents: original
-                .amount_cents
-                .checked_neg()
-                .ok_or_else(|| bad("That transaction amount cannot be voided"))?,
-            note: if note.is_empty() {
-                format!("Void of transaction #{txn_id}")
-            } else {
-                note
+    let recording = super::settle::recording_for_txn(&tx, txn_id)?;
+    let mut warnings = Vec::new();
+    // Only the repayment side of a settlement can lose credit.
+    let debited = recording.as_ref().map_or(player_id, |r| r.from_player_id);
+    let before = if debited == player_id {
+        credit::balance(&txns)
+    } else {
+        credit::balance(&load_txns(&tx, debited)?)
+    };
+    let id = if let Some(row) = &recording {
+        warnings.push(
+            "This reverses both sides of a settlement and removes its credit recording.".to_owned(),
+        );
+        super::settle::void_recording(&tx, row, body["keep_paid"].as_bool().unwrap_or(false), now)?;
+        tx.query_row(
+            "SELECT id FROM credit_transactions WHERE reverses_id=?1",
+            [txn_id],
+            |r| r.get::<_, i64>(0),
+        )?
+    } else {
+        insert_txn(
+            &tx,
+            player_id,
+            &CreditTxn {
+                id: 0,
+                kind: "adjustment".into(),
+                amount_cents: original
+                    .amount_cents
+                    .checked_neg()
+                    .ok_or_else(|| bad("That transaction amount cannot be voided"))?,
+                note: if note.is_empty() {
+                    format!("Void of transaction #{txn_id}")
+                } else {
+                    note
+                },
+                tournament_id: original.tournament_id,
+                reverses_id: Some(txn_id),
+                interest_through_at: None,
+                created_at: now,
+                recorded_at: now,
             },
-            tournament_id: original.tournament_id,
-            reverses_id: Some(txn_id),
-            interest_through_at: None,
-            created_at: now,
-            recorded_at: now,
-        },
-    )?;
+        )?
+    };
+    // Preview the exact corrections in this transaction. An unconfirmed
+    // warning rolls back both ledger adjustments and checklist changes.
+    let settings = load_settings(&tx)?;
+    if let Some(limit) = load_account(&tx, debited)?
+        .credit_limit_cents
+        .or(settings.default_credit_limit_cents)
+    {
+        let balance = credit::balance(&load_txns(&tx, debited)?);
+        if balance < before && balance.saturating_neg() > limit {
+            let name = ensure_player(&tx, debited)?.name;
+            warnings.push(format!("{name} will have a balance of {balance} cents, beyond the {limit} cent credit limit. Confirm only to correct the ledger."));
+        }
+    }
+    if !warnings.is_empty() && body["confirm"].as_bool() != Some(true) {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"error": warnings.join(" "), "warnings":warnings,
+            "requires_confirmation":true,"settlement":recording.is_some()})),
+        )
+            .into_response());
+    }
     tx.commit()?;
     let player = ensure_player(&conn, player_id)?;
-    let settings = load_settings(&conn)?;
     let mut view = account_view(&conn, &player, &settings, now)?;
     view["transaction_id"] = json!(id);
-    Ok(Json(view))
+    Ok(Json(view).into_response())
 }
 
 /// Post accrued interest (per settings) as an interest transaction.

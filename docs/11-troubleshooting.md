@@ -397,12 +397,9 @@ loses time.
 
 ### Sounds or voice announcements are silent
 
-**Cause:** sound is per screen and starts off. Browsers block audio
-until the user interacts with the page (autoplay rules), so each clock
-screen needs one tap: **Sound off** → on for tones and custom clips,
-**Voice off** → on for spoken announcements. Sound also resets to off
-on reload. The per-event modes in the profile/tournament (tone, voice,
-custom, off) sit behind those master gates: a *Voice only* event is
+Sound and voice start off unless requested for that screen. When casting,
+select **Sound on TV** and **Voice on TV** before starting the cast.
+Browser autoplay rules may still require a click. A *Voice only* event is
 silent on a screen with Sound on but Voice off, and a custom clip
 needs Sound on.
 

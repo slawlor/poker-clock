@@ -172,6 +172,15 @@ it would have been. A transaction can be voided only once.
 A void cannot itself be voided. To restore a charge, record a fresh
 transaction or use **Post accrued interest** for a voided interest charge.
 
+When a correction would increase debt beyond the player's credit limit,
+review the projected balance before confirming. This also applies in
+block mode so the host can correct a genuine ledger error.
+
+Voiding either entry of a settle-up payment reverses both sides together.
+Check **Paid outside the ledger** only if the players settled separately.
+Otherwise the transfer returns to unpaid. Cancelling leaves both accounts
+and the checklist unchanged.
+
 > **Warning:** because voids and corrections are new entries dated when
 > you make them, a statement you already sent will not match the
 > ledger afterwards. Send a fresh statement after correcting an entry

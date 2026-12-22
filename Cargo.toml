@@ -23,6 +23,9 @@ rand = "0.10"
 # some CI cross builds); ring prebuilds cleanly on all five platforms.
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Cast receivers can use X.509 v1. Use rustls's existing webpki
+# implementation for parsing the public key and verifying signatures.
+webpki = { package = "rustls-webpki", version = "0.103.17", features = ["std"] }
 rcgen = "0.14"
 sha2 = "0.11"
 time = "0.3"
@@ -62,6 +65,7 @@ ureq = { version = "3", default-features = false, features = [
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [dev-dependencies]
+yasna = "0.6"
 serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 

@@ -231,6 +231,11 @@ and the recipient's deposit with the host falls by the amount (a
 withdrawal) — a peer payment settling both host positions at
 once. It is never automatic and cannot be recorded twice.
 
+Reconcile paid tournament or mixed-night transfers before deleting the
+tournament. Deletion is blocked while any of those transfers are marked
+paid or recorded in credit. Keep the tournament for a payment that
+actually happened.
+
 Settle-up follows its source module: cash settle-up exists
 exactly while the cash module is enabled, tournament settle-up
 (see [Tournaments](05-tournaments.md#settle-up)) while
@@ -316,6 +321,18 @@ with either module disabled, imports skip mixed checklists with
 a note in the report.
 
 ## Data files
+
+New exports identify a cash table across renames. When an older file
+could describe a renamed table, match the names before retrying or
+restore it to a separate database. Historical seats can exceed the
+current table size after a resize.
+
+If a chair conflict would leave a buy-in without a seat, the import
+stops without applying any changes. Resolve the seating conflict before
+retrying. If the file closes a session with different local activity,
+the preview explains why the table stays open. Recount it locally.
+Payment corrections carry a change time. An explicit unmark wins a tie
+with a paid mark in the same second.
 
 Cash sessions, seats and entries travel in **All data** exports
 while the module is enabled (closed-gap seconds and the entry

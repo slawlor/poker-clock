@@ -98,7 +98,24 @@ fn body_device_id(body: &Value) -> Result<String, ApiError> {
     Ok(id.to_string())
 }
 
-/// POST /api/cast/start {device, tournament_id} or {device, tv:true}
+// Only forward the two per-display preferences, never arbitrary URL input.
+fn audio_query(body: &Value) -> Result<String, ApiError> {
+    let mut query = String::new();
+    for key in ["sound", "voice"] {
+        match body.get(key) {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                query.push(if query.is_empty() { '?' } else { '&' });
+                query.push_str(key);
+                query.push_str("=1");
+            }
+            _ => return Err(bad(format!("{key} must be true or false"))),
+        }
+    }
+    Ok(query)
+}
+
+/// POST /api/cast/start {device, tournament_id|tv, sound?, voice?}
 /// — launch DashCast on the device and point it at the clock (or
 /// the /tv kiosk). Re-casting closes and relaunches the receiver
 /// session (see cast::start_cast).
@@ -120,6 +137,7 @@ pub async fn start(
         (None, true) => "/tv".to_string(),
         _ => return Err(bad("Give exactly one of tournament_id or tv:true.")),
     };
+    let path = path + &audio_query(&body)?;
     let device = resolve_device(&state, &device_id).await?;
     if device.video == Some(false) {
         return Err(bad(format!(
@@ -142,11 +160,13 @@ pub async fn start(
         .await
         .map_err(|err| internal(anyhow::anyhow!("cast task failed: {err}")))?
         .map_err(|err| {
+            let browser_url = url
+                .rsplit_once(['?', '&'])
+                .map_or(url.as_str(), |(base, _)| base);
             ApiError(
                 StatusCode::BAD_GATEWAY,
                 format!(
-                    "Could not cast to {}: {err:#}. Check the device is awake, \
-                     on the same network, and not already in use by another app.",
+                    "Could not cast to {}: {err:#}. You can open {browser_url} in the TV browser.",
                     device.name
                 ),
             )
@@ -243,6 +263,21 @@ fn valid_qr_path(path: &str) -> bool {
 /// Host header values we are willing to echo into a QR code:
 /// hostnames, IPv4, bracketed IPv6, optional port. Anything else
 /// (spaces, slashes, userinfo tricks) is refused.
+fn qr_host<'a>(
+    version: axum::http::Version,
+    uri: &'a axum::http::Uri,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    if version == axum::http::Version::HTTP_2 {
+        uri.authority().map(|a| a.as_str())
+    } else {
+        headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+    }
+    .filter(|host| valid_host_header(host))
+}
+
 fn valid_host_header(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
@@ -257,6 +292,8 @@ fn valid_host_header(host: &str) -> bool {
 /// listener the TV used; without it, HTTPS wins when TLS is on.
 pub async fn qr_svg(
     State(state): State<AppState>,
+    request: axum::extract::OriginalUri,
+    version: axum::http::Version,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
@@ -271,10 +308,7 @@ pub async fn qr_svg(
         None if state.tls.is_some() => "https",
         None => "http",
     };
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .filter(|host| valid_host_header(host))
+    let host = qr_host(version, &request.0, &headers)
         .ok_or_else(|| bad("missing or invalid Host header"))?;
     let url = format!("{scheme}://{host}{path}");
     let code = qrcode::QrCode::new(url.as_bytes())
@@ -298,6 +332,43 @@ pub async fn qr_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cast_audio_is_opt_in_and_independent() {
+        assert_eq!(audio_query(&json!({})).unwrap(), "");
+        assert_eq!(audio_query(&json!({"sound":true})).unwrap(), "?sound=1");
+        assert_eq!(
+            audio_query(&json!({"sound":false,"voice":true})).unwrap(),
+            "?voice=1"
+        );
+        assert_eq!(
+            audio_query(&json!({"sound":true,"voice":true})).unwrap(),
+            "?sound=1&voice=1"
+        );
+        assert!(audio_query(&json!({"voice":"yes"})).is_err());
+    }
+
+    #[test]
+    fn qr_uses_http2_authority_and_http1_host() {
+        use axum::http::Version;
+        let uri = "https://clock.local:8443/api/qr.svg?path=/tv"
+            .parse()
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            qr_host(Version::HTTP_2, &uri, &headers),
+            Some("clock.local:8443")
+        );
+        headers.insert(header::HOST, "other.local".parse().unwrap());
+        assert_eq!(
+            qr_host(Version::HTTP_2, &uri, &headers),
+            Some("clock.local:8443")
+        );
+        assert_eq!(
+            qr_host(Version::HTTP_11, &uri, &headers),
+            Some("other.local")
+        );
+    }
 
     #[test]
     fn qr_path_validation() {

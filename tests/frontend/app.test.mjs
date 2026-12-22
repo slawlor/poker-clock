@@ -303,3 +303,27 @@ test("cast picker labels", () => {
     castCurrentText({ device_name: "Living Room TV", tournament_id: null }),
     "Casting the TV picker to Living Room TV.");
 });
+
+test("Cast picker sends the selected TV audio settings for either target", async () => {
+  const nodes = {};
+  const el = key => nodes[key] ??= {};
+  const ctx = {
+    ...sandbox,
+    document: {...sandbox.document, getElementById:id => el(id.replace(/^cast-[^-]+-/, ""))},
+  };
+  vm.runInNewContext(readFileSync(appJs, "utf8"),ctx);
+  ctx.api = async () => ({devices:[{id:"screen",name:"TV"}],tournaments:[]});
+  let sent;
+  ctx.post = async (url, body) => { sent = {url,...body}; return {url:"test"}; };
+  await ctx.renderCastPicker({}, {tournamentId:7});
+  el("device").value = "screen";
+  el("sound").checked = true;
+  el("voice").checked = false;
+  await el("start").onclick();
+  assert.deepEqual(sent,{url:"/api/cast/start",device:"screen",tournament_id:7,sound:true,voice:false});
+  await ctx.renderCastPicker({});
+  el("tournament").value = "tv";
+  el("voice").checked = true;
+  await el("start").onclick();
+  assert.deepEqual(sent,{url:"/api/cast/start",device:"screen",tv:true,sound:true,voice:true});
+});

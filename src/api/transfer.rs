@@ -75,6 +75,8 @@ struct SettlementExport {
     #[serde(default)]
     paid_at: Option<i64>,
     #[serde(default)]
+    paid_changed_at: i64,
+    #[serde(default)]
     credit_recorded_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tournament_id: Option<i64>,
@@ -118,6 +120,8 @@ struct CashExport {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CashSessionExport {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    portable_id: String,
     id: i64,
     name: String,
     #[serde(default)]
@@ -538,6 +542,7 @@ fn archive_snapshot(
             sessions: super::cash::load_sessions(conn)?
                 .into_iter()
                 .map(|s| CashSessionExport {
+                    portable_id: s.portable_id,
                     id: s.id,
                     name: s.name,
                     stakes_label: s.stakes_label,
@@ -710,6 +715,7 @@ fn archive_snapshot(
                     to_player_id: row.to_player_id,
                     amount_cents: row.amount_cents,
                     paid_at: row.paid_at,
+                    paid_changed_at: row.paid_changed_at,
                     credit_recorded_at: pair_travels.then_some(row.credit_recorded_at).flatten(),
                     tournament_id: row.tournament_id,
                     credit_repayment_txn_id: pair_travels
@@ -1342,6 +1348,7 @@ fn validate_archive(
                 return Err(bad("The file contains too many cash records"));
             }
             let mut session_ids = HashSet::new();
+            let mut portable_ids = HashSet::new();
             let mut session_seats = std::collections::HashMap::new();
             for session in &cash.sessions {
                 let amounts_ok = [
@@ -1354,6 +1361,9 @@ fn validate_archive(
                 .all(|v| (0..=limits::MAX_AMOUNT_CENTS).contains(v));
                 if session.id <= 0
                     || !session_ids.insert(session.id)
+                    || (!session.portable_id.is_empty() && (session.portable_id.len()!=32
+                        || !session.portable_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        || !portable_ids.insert(&session.portable_id)))
                     || session.name.trim().is_empty()
                     || !amounts_ok
                     || (session.min_buyin_cents > 0
@@ -1419,17 +1429,24 @@ fn validate_archive(
             // entry check below.
             let mut seated_players: HashSet<(i64, i64)> = HashSet::new();
             for seat in &cash.seats {
-                let table_seats = session_seats.get(&seat.session_id).copied();
+                let Some(&capacity) = session_seats.get(&seat.session_id) else {
+                    return Err(bad("Invalid cash seat in file"));
+                };
+                // Departed players keep the chair they occupied before a resize.
+                let max_chair = if seat.status == "left" {
+                    limits::MAX_CASH_SEATS
+                } else {
+                    capacity
+                };
                 if seat.id <= 0
                     || !seat_ids.insert(seat.id)
-                    || table_seats.is_none()
                     || !player_ids.contains(&seat.player_id)
                     || !matches!(seat.status.as_str(), "seated" | "waitlist" | "left")
                     || !limits::timestamp_ok(seat.joined_at)
                     || seat.left_at.is_some_and(|t| !limits::timestamp_ok(t))
                     || seat
                         .seat_no
-                        .is_some_and(|n| !(1..=table_seats.unwrap_or(0)).contains(&n))
+                        .is_some_and(|n| !(1..=max_chair).contains(&n))
                     || seat
                         .waitlist_pos
                         .is_some_and(|n| !(1..=limits::MAX_CASH_SEAT_ROWS as i64).contains(&n))
@@ -1584,6 +1601,7 @@ fn validate_archive(
                     .is_some_and(|host| !player_ids.contains(&host))
                 || !(1..=limits::MAX_POOL_CENTS).contains(&row.amount_cents)
                 || !limits::timestamp_ok(row.created_at)
+                || !(0..=limits::MAX_TIMESTAMP).contains(&row.paid_changed_at)
                 || row.paid_at.is_some_and(|t| !limits::timestamp_ok(t))
                 || row
                     .credit_recorded_at
@@ -2709,10 +2727,11 @@ fn session_key(
 /// Merge cash sessions/seats/entries, consuming each local
 /// match once, so re-importing the same file never doubles the
 /// ledger — and re-importing a *stale* file never resurrects a
-/// superseded version either. Matching is two-tier:
+/// superseded version either. Sessions match by portable ID, with
+/// content and opening details as a fallback for old archives.
 ///
 /// - exact content matches first (the identical re-import);
-/// - then identity matches (session name+opened_at, seat
+/// - then identity matches (seat
 ///   session+player+joined_at, entry
 ///   session+player+kind+created_at) reconcile mutable state
 ///   explicitly: a newer edit/void/close/leave in the file
@@ -2733,7 +2752,7 @@ fn merge_cash(
     report: &mut Report,
 ) -> Result<IdMap, ApiError> {
     use std::collections::VecDeque;
-    // Sessions: exact content first, then identity.
+    // Portable IDs take priority. Older archives fall back to content and opening details.
     let local_session_rows = super::cash::load_sessions(tx)?;
     let mut local_sessions: std::collections::HashMap<String, VecDeque<i64>> =
         std::collections::HashMap::new();
@@ -2741,7 +2760,12 @@ fn merge_cash(
         std::collections::HashMap::new();
     let mut local_by_id: std::collections::HashMap<i64, super::cash::CashSessionRow> =
         std::collections::HashMap::new();
+    let legacy = cash.sessions.iter().any(|s| s.portable_id.is_empty());
     for local in &local_session_rows {
+        local_by_id.insert(local.id, local.clone());
+        if !legacy {
+            continue;
+        }
         local_sessions
             .entry(session_key(
                 &local.name,
@@ -2765,13 +2789,27 @@ fn merge_cash(
             .entry((local.name.clone(), local.opened_at))
             .or_default()
             .push_back(local.id);
-        local_by_id.insert(local.id, local.clone());
     }
-    let mut consumed_sessions: HashSet<i64> = HashSet::new();
-    let mut session_ids: IdMap = HashMap::new();
-    // Pass 1: exact matches, so a changed session cannot steal
-    // an identical one's local row.
-    for session in &cash.sessions {
+    let portable: HashMap<_, _> = local_session_rows
+        .iter()
+        .filter(|s| !s.portable_id.is_empty())
+        .map(|s| (s.portable_id.as_str(), s.id))
+        .collect();
+    let mut session_ids: IdMap = cash
+        .sessions
+        .iter()
+        .filter_map(|s| {
+            portable
+                .get(s.portable_id.as_str())
+                .map(|&local| (s.id, local))
+        })
+        .collect();
+    let mut consumed_sessions: HashSet<_> = session_ids.values().copied().collect();
+    let mut pending_closes = std::collections::BTreeMap::new();
+    let mut closing_seats = HashSet::new();
+    let mut divergent = HashSet::new();
+    // Reserve exact legacy matches before matching edited legacy sessions.
+    for session in cash.sessions.iter().filter(|s| s.portable_id.is_empty()) {
         let key = session_key(
             &session.name,
             session.opened_at,
@@ -2788,70 +2826,71 @@ fn merge_cash(
             session.closed_gap_secs,
             &session.notes,
         );
-        if let Some(local_id) = local_sessions.get_mut(&key).and_then(VecDeque::pop_front) {
+        if let Some(local_id) = local_sessions.get_mut(&key).and_then(|ids| {
+            let pos = ids.iter().position(|id| !consumed_sessions.contains(id))?;
+            ids.remove(pos)
+        }) {
             consumed_sessions.insert(local_id);
             session_ids.insert(session.id, local_id);
-            report.cash_sessions.matched += 1;
         }
     }
     // Pass 2: identity matches (same name and opened_at, the
     // cash analogue of tournament identity) and inserts.
     for session in &cash.sessions {
-        if session_ids.contains_key(&session.id) {
-            // Fill-if-unlinked links for exact matches too: a
-            // matched session that is unlinked locally takes the
-            // file's link (when its tournament/season landed),
-            // so a mixed night — and its combined checklist
-            // below — survives a round trip. An existing
-            // different link is never overwritten.
-            let local_id = session_ids[&session.id];
-            fill_session_links(tx, session, local_id, &local_by_id, tournaments, seasons)?;
-            continue;
-        }
-        let identity_match = session_identity
-            .get_mut(&(session.name.clone(), session.opened_at))
-            .and_then(|candidates| {
-                let pos = candidates
-                    .iter()
-                    .position(|id| !consumed_sessions.contains(id))?;
-                candidates.remove(pos)
-            });
-        if let Some(local_id) = identity_match {
+        let matched = session_ids.get(&session.id).copied().or_else(|| {
+            if !session.portable_id.is_empty() {
+                return None;
+            }
+            let candidates =
+                session_identity.get_mut(&(session.name.clone(), session.opened_at))?;
+            let pos = candidates
+                .iter()
+                .position(|id| !consumed_sessions.contains(id))?;
+            candidates.remove(pos)
+        });
+        if let Some(local_id) = matched {
             consumed_sessions.insert(local_id);
             session_ids.insert(session.id, local_id);
             report.cash_sessions.matched += 1;
             let local = &local_by_id[&local_id];
-            // Forward-close only: the file closed a session that
-            // is still open here, with the same closed-gap
-            // accounting (a reopen banks gap seconds, so a
-            // differing gap means the local row moved on past
-            // the file's close and must not be re-closed).
-            // Every other differing field keeps the local
-            // version; seats and entries still merge below.
+            if local.opened_at != session.opened_at {
+                return Err(bad(
+                    "Cash session ID conflicts with a different opening time",
+                ));
+            }
             if local.status == "open"
                 && session.status == "closed"
                 && local.closed_gap_secs == session.closed_gap_secs
             {
-                tx.execute(
-                    "UPDATE cash_sessions SET status='closed', closed_at=?1, \
-                     counted_chips_cents=?2, close_discrepancy_cents=?3 WHERE id=?4",
-                    params![
-                        session.closed_at,
-                        session.counted_chips_cents,
-                        session.close_discrepancy_cents,
-                        local_id
-                    ],
-                )?;
+                let closed_at = session
+                    .closed_at
+                    .ok_or_else(|| bad("Missing cash closing time"))?;
+                pending_closes.insert(local_id, (session, closed_at));
             }
-            report.notes.push(format!(
-                "Cash session “{}” already exists here with different details; \
-                 kept the local session and merged its seats and entries",
-                session.name
-            ));
+            if local.name != session.name || local.seats != session.seats {
+                report.notes.push(format!(
+                    "Matched cash session “{}”. Kept local name “{}” and its {} seats.",
+                    session.name, local.name, local.seats
+                ));
+            }
             fill_session_links(tx, session, local_id, &local_by_id, tournaments, seasons)?;
             continue;
         }
+        if session.portable_id.is_empty()
+            && local_session_rows.iter().any(|s| {
+                s.opened_at == session.opened_at
+                    && s.name != session.name
+                    && !consumed_sessions.contains(&s.id)
+            })
+        {
+            return Err(bad(format!(
+                "Legacy cash session “{}” may have been renamed. Match the names \
+                 before importing or restore to a separate database.",
+                session.name
+            )));
+        }
         let row = super::cash::CashSessionRow {
+            portable_id: session.portable_id.clone(),
             id: 0,
             name: session.name.clone(),
             stakes_label: session.stakes_label.clone(),
@@ -2891,6 +2930,10 @@ fn merge_cash(
         (i64, i64, i64),
         VecDeque<super::cash::CashSeatRow>,
     > = std::collections::HashMap::new();
+    let mut played = HashSet::new();
+    let mut waiting = HashMap::new();
+    let mut reorder = HashSet::new();
+    let mut blocked = HashSet::new();
     let mut active: HashSet<(i64, i64)> = HashSet::new();
     let mut taken: HashSet<(i64, i64)> = HashSet::new();
     for local in &local_seats {
@@ -2910,6 +2953,12 @@ fn merge_cash(
             .entry((local.session_id, local.player_id, local.joined_at))
             .or_default()
             .push_back(local.clone());
+        if local.seat_no.is_some() {
+            played.insert((local.session_id, local.player_id));
+        }
+        if local.status == "waitlist" {
+            waiting.insert((local.session_id, local.player_id), local);
+        }
         if local.status != "left" {
             active.insert((local.session_id, local.player_id));
         }
@@ -2949,6 +2998,47 @@ fn merge_cash(
         }
         let session_id = mapped(&session_ids, seat.session_id)?;
         let player_id = mapped(players, seat.player_id)?;
+        let local_session = local_by_id.get(&session_id);
+        let chair_conflict = seat.status == "seated"
+            && seat.seat_no.is_some_and(|n| {
+                taken.contains(&(session_id, n)) || local_session.is_some_and(|s| n > s.seats)
+            });
+        // Admission resets joined_at. Promote an older waitlist row in place,
+        // including when the player has since left the table.
+        if let Some(wait) = waiting.get(&(session_id, player_id)).filter(|w| {
+            !consumed_seats.contains(&w.id)
+                && seat.seat_no.is_some()
+                && seat.joined_at >= w.joined_at
+        }) {
+            if chair_conflict {
+                blocked.insert((session_id, player_id));
+                divergent.insert(session_id);
+                conflict_seats += 1;
+                report.cash_seats.skipped += 1;
+                continue;
+            }
+            played.insert((session_id, player_id));
+            tx.execute(
+                "UPDATE cash_seats SET status=?1, seat_no=?2, joined_at=?3, \
+                 left_at=?4, waitlist_pos=NULL WHERE id=?5",
+                params![
+                    seat.status,
+                    seat.seat_no,
+                    seat.joined_at,
+                    seat.left_at,
+                    wait.id
+                ],
+            )?;
+            consumed_seats.insert(wait.id);
+            reorder.insert(session_id);
+            if let Some(n) = seat.seat_no.filter(|_| seat.status == "seated") {
+                taken.insert((session_id, n));
+            } else {
+                active.remove(&(session_id, player_id));
+            }
+            report.cash_seats.matched += 1;
+            continue;
+        }
         let identity_match = seat_identity
             .get_mut(&(session_id, player_id, seat.joined_at))
             .and_then(|candidates| {
@@ -2960,6 +3050,19 @@ fn merge_cash(
         if let Some(local) = identity_match {
             consumed_seats.insert(local.id);
             if seat.status == "left" && local.status != "left" {
+                // A remote close ends every active stint at once. Don't clear
+                // local chairs until we know the whole snapshot reconciles.
+                if pending_closes
+                    .get(&session_id)
+                    .is_some_and(|(_, time)| Some(*time) == seat.left_at)
+                {
+                    if local.seat_no != seat.seat_no {
+                        divergent.insert(session_id);
+                    }
+                    closing_seats.insert(local.id);
+                    report.cash_seats.matched += 1;
+                    continue;
+                }
                 // The file saw this player leave; the local row
                 // is the older, still-active version.
                 tx.execute(
@@ -2976,20 +3079,28 @@ fn merge_cash(
                 // Local row already left (or otherwise moved
                 // on): the file's version is stale and must not
                 // resurrect an active seat.
+                divergent.insert(session_id);
                 stale_seats += 1;
                 report.cash_seats.matched += 1;
             }
             continue;
         }
-        if (seat.status != "left" && active.contains(&(session_id, player_id)))
-            || (seat.status == "seated"
-                && seat
-                    .seat_no
-                    .is_some_and(|n| taken.contains(&(session_id, n))))
-        {
+        if (seat.status != "left" && active.contains(&(session_id, player_id))) || chair_conflict {
+            divergent.insert(session_id);
+            if seat.status == "seated" {
+                blocked.insert((session_id, player_id));
+            }
             conflict_seats += 1;
             report.cash_seats.skipped += 1;
             continue;
+        }
+        if local_session.is_some_and(|s| s.status == "closed") {
+            return Err(bad(
+                "Reopen the closed cash session before merging new seats",
+            ));
+        }
+        if seat.status == "waitlist" {
+            reorder.insert(session_id);
         }
         let row = super::cash::CashSeatRow {
             id: 0,
@@ -3002,6 +3113,9 @@ fn merge_cash(
             left_at: seat.left_at,
         };
         super::cash::insert_seat_row(tx, &row, session_id, player_id)?;
+        if seat.seat_no.is_some() {
+            played.insert((session_id, player_id));
+        }
         if seat.status != "left" {
             active.insert((session_id, player_id));
         }
@@ -3011,6 +3125,9 @@ fn merge_cash(
             }
         }
         report.cash_seats.added += 1;
+    }
+    for id in reorder {
+        super::cash::renumber_waitlist(tx, id)?;
     }
     if stale_seats > 0 {
         report.notes.push(format!(
@@ -3137,6 +3254,17 @@ fn merge_cash(
         }
         let session_id = mapped(&session_ids, entry.session_id)?;
         let player_id = mapped(players, entry.player_id)?;
+        if blocked.contains(&(session_id, player_id)) || !played.contains(&(session_id, player_id))
+        {
+            return Err(bad(format!(
+                "Resolve the cash seat conflict for player {player_id} in session {session_id} \
+                 before importing a {} cent {}. No changes applied.",
+                entry.amount_cents, entry.kind
+            )));
+        }
+        let closed = local_by_id
+            .get(&session_id)
+            .is_some_and(|s| s.status == "closed");
         let identity = (session_id, player_id, entry.kind.clone(), entry.created_at);
         let local_remaining = local_remaining_counts.get(&identity).copied().unwrap_or(0);
         let pair_budget = incoming_remaining[&identity].min(local_remaining);
@@ -3169,6 +3297,11 @@ fn merge_cash(
             let local_newer = local.edited_at.unwrap_or(0) > entry.edited_at.unwrap_or(0)
                 || (local.voided_at.is_some() && entry.voided_at.is_none());
             if incoming_newer && !local_newer {
+                if closed {
+                    return Err(bad(
+                        "Reopen the closed cash session before importing ledger changes",
+                    ));
+                }
                 tx.execute(
                     "UPDATE cash_entries SET amount_cents=?1, chips=?2, note=?3, \
                      voided_at=?4, edited_at=?5, original_amount_cents=?6 WHERE id=?7",
@@ -3186,10 +3319,16 @@ fn merge_cash(
             } else {
                 // Stale (or diverged) version: keep local, do
                 // not insert a second ledger row.
+                divergent.insert(session_id);
                 stale_entries += 1;
             }
             report.cash_entries.matched += 1;
             continue;
+        }
+        if closed {
+            return Err(bad(
+                "Reopen the closed cash session before importing new entries",
+            ));
         }
         let row = super::cash::CashEntryRow {
             id: 0,
@@ -3219,6 +3358,41 @@ fn merge_cash(
             "{updated_entries} cash entr{} updated from the file \
              (newer edit or void)",
             if updated_entries == 1 { "y" } else { "ies" }
+        ));
+    }
+    // Only carry a close across when every local row is represented and
+    // the merged ledger and seats agree with the remote closing snapshot.
+    divergent.extend(
+        local_seats
+            .iter()
+            .filter(|s| !consumed_seats.contains(&s.id))
+            .map(|s| s.session_id),
+    );
+    divergent.extend(
+        local_entries
+            .iter()
+            .filter(|e| !consumed_entries.contains(&e.id))
+            .map(|e| e.session_id),
+    );
+    for (id, (session, closed_at)) in pending_closes {
+        let totals = super::cash::session_totals(&super::cash::load_entries(tx, id)?);
+        let gap = crate::cash::discrepancy_cents(&totals, session.counted_chips_cents.unwrap_or(0));
+        if divergent.contains(&id)
+            || session.close_discrepancy_cents.is_some_and(|d| d != gap)
+            || super::cash::load_seats(tx, id)?
+                .iter()
+                .any(|s| s.status != "left" && !closing_seats.contains(&s.id))
+        {
+            report.notes.push(format!(
+                "Kept “{}” open because local activity differs. Recount the table before closing.",
+                session.name
+            ));
+            continue;
+        }
+        super::cash::close_rows(tx, id, closed_at, session.counted_chips_cents, gap)?;
+        report.notes.push(format!(
+            "Closed “{}” from the matching cash session in the file.",
+            session.name
         ));
     }
     Ok(session_ids)
@@ -3269,10 +3443,8 @@ fn fill_session_links(
 ///
 /// A checklist is identified by (source, mode, host, absorb);
 /// a transfer by that plus from/to/amount. Mutable state —
-/// paid_at, credit_recorded_at and its ledger pair — is
-/// reconciled monotonically: marks in the file fill in local
-/// rows that lack them, local marks are never downgraded by a
-/// stale file. An incoming checklist whose identity overlaps a
+/// payment corrections travel with their timestamp. An explicit
+/// unmark wins a same-second tie. An incoming checklist overlapping a
 /// different local checklist for the same night, or whose
 /// transfer set differs from the local checklist with the same
 /// identity, is skipped whole with a note (the checklist is
@@ -3499,6 +3671,7 @@ fn merge_settlements(
             to_player_id: mapped(players, row.to_player_id)?,
             amount_cents: row.amount_cents,
             paid_at: row.paid_at,
+            paid_changed_at: row.paid_changed_at,
             credit_recorded_at: row.credit_recorded_at,
             tournament_id: (row.source_kind == "mixed").then_some(source_id),
             // Remapped only when the credit section travelled
@@ -3655,11 +3828,35 @@ fn merge_settlements(
                 row.credit_withdrawal_txn_id = None;
                 cleared_recorded += 1;
             }
+            if let (Some(a), Some(b)) = (row.credit_repayment_txn_id, row.credit_withdrawal_txn_id)
+            {
+                let reversed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?1)
+                    AND EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?2)",
+                    params![a, b],
+                    |r| r.get(0),
+                )?;
+                if reversed {
+                    row.credit_recorded_at = None;
+                    row.credit_repayment_txn_id = None;
+                    row.credit_withdrawal_txn_id = None;
+                    report
+                        .notes
+                        .push("Ignored a credit recording already reversed in the ledger.".into());
+                }
+            }
             let key = transfer_key(&row);
             if let Some(existing) = local_rows.get_mut(&key).and_then(VecDeque::pop_front) {
-                // Monotonic reconcile: fill in marks the local
-                // row lacks, never downgrade local marks.
-                let paid_at = existing.paid_at.or(row.paid_at);
+                let local_time = existing.paid_changed_at.max(existing.paid_at.unwrap_or(0));
+                let file_time = row.paid_changed_at.max(row.paid_at.unwrap_or(0));
+                let changed = local_time.max(file_time);
+                let mut paid_at = if file_time > local_time
+                    || (file_time == local_time && row.paid_at.is_none())
+                {
+                    row.paid_at
+                } else {
+                    existing.paid_at
+                };
                 let (recorded_at, repayment, withdrawal) = if existing.credit_recorded_at.is_some()
                 {
                     (
@@ -3678,16 +3875,33 @@ fn merge_settlements(
                         row.credit_withdrawal_txn_id,
                     )
                 };
-                if paid_at != existing.paid_at
+                paid_at = paid_at.or(recorded_at);
+                if existing.paid_at.is_some() != row.paid_at.is_some() {
+                    report.notes.push(format!(
+                        "Payment status differed for {} transfer {} → {} ({} cents). {}",
+                        group.kind,
+                        row.from_player_id,
+                        row.to_player_id,
+                        row.amount_cents,
+                        if paid_at.is_some() {
+                            "Kept paid."
+                        } else {
+                            "Kept unpaid."
+                        }
+                    ));
+                }
+
+                if changed != existing.paid_changed_at
+                    || paid_at != existing.paid_at
                     || recorded_at != existing.credit_recorded_at
                     || repayment != existing.credit_repayment_txn_id
                     || withdrawal != existing.credit_withdrawal_txn_id
                 {
                     tx.execute(
                         "UPDATE settlements SET paid_at=?1, credit_recorded_at=?2, \
-                         credit_repayment_txn_id=?3, credit_withdrawal_txn_id=?4 \
+                         credit_repayment_txn_id=?3, credit_withdrawal_txn_id=?4, paid_changed_at=?6 \
                          WHERE id=?5",
-                        params![paid_at, recorded_at, repayment, withdrawal, existing.id],
+                        params![paid_at, recorded_at, repayment, withdrawal, existing.id, changed],
                     )?;
                 }
                 // Keep the reconciled row in the pool so a
@@ -3695,6 +3909,7 @@ fn merge_settlements(
                 // it instead of inserting a second row.
                 let mut reconciled = existing;
                 reconciled.paid_at = paid_at;
+                reconciled.paid_changed_at = changed;
                 reconciled.credit_recorded_at = recorded_at;
                 reconciled.credit_repayment_txn_id = repayment;
                 reconciled.credit_withdrawal_txn_id = withdrawal;
@@ -3885,6 +4100,10 @@ fn import_validated(
         } else {
             report.skipped.push("Host credit ledger (credit module disabled; restart with --credit or CREDIT_ENABLED=1 and import again to include it)".into());
         }
+    }
+    if !credit_txns.is_empty() && (modules.cash || modules.tournaments) {
+        // Imported reversals may have just completed a local pair.
+        db::detach_voided_recordings(&tx)?;
     }
     let mut cash_sessions = IdMap::new();
     if let Some(cash) = &data.cash {

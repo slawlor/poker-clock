@@ -117,6 +117,17 @@
     <button class="primary" onclick="saveSettings()">Save policy</button>
   </section>
 </main>
+<dialog class="modal" id="void-dialog" aria-labelledby="void-title" style="color:var(--text);max-width:min(90vw,32rem)">
+  <form method="dialog">
+    <h2 id="void-title">Confirm ledger correction</h2>
+    <p id="void-warning"></p>
+    <label id="void-payment"><input type="checkbox" id="keep-paid"> Paid outside the ledger. Keep this transfer marked paid.</label>
+    <div class="row">
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="void" class="danger">Confirm reversal</button>
+    </div>
+  </form>
+</dialog>
 <script src="/static/app.js"></script>
 <script>
 document.getElementById("nav").innerHTML = nav("Credit");
@@ -279,7 +290,20 @@ async function recordTxn(confirmWarnings) {
 async function voidTxn(txnId) {
   if (!confirm("Void this transaction? An offsetting adjustment entry is recorded; the original stays in the ledger.")) return;
   try {
-    await post(`/api/credit/players/${selected}/transactions/${txnId}/void`, {});
+    const url = `/api/credit/players/${selected}/transactions/${txnId}/void`;
+    const res = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"});
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.requires_confirmation) {
+      const dialog = el("void-dialog");
+      el("void-warning").textContent = data.warnings.join(" ");
+      el("void-payment").hidden = !data.settlement;
+      el("keep-paid").checked = false;
+      dialog.returnValue = "";
+      dialog.showModal();
+      await new Promise(resolve => dialog.addEventListener("close", resolve, {once:true}));
+      if (dialog.returnValue !== "void") return;
+      await post(url, {confirm:true, keep_paid:data.settlement && el("keep-paid").checked});
+    } else if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
     await load();
   } catch (e) { fail(e); }
 }
