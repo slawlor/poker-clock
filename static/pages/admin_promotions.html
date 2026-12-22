@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Promotions — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <div class="row"><h1>Promotions</h1><a href="/promotions" target="_blank">Open TV board ↗</a><button onclick="location.reload()">Refresh</button></div>
+  <p class="muted">Keep promotion cash separate from chips in play. Only funds you publish appear on the TV board.</p>
+  <p id="promo-error" role="alert" class="error"></p>
+  <details class="card" id="new-fund" hidden>
+    <summary>New promotion</summary>
+    <form id="promo-create">
+      <div class="form-grid">
+        <div class="field"><label for="fund-name">Fund name</label><input required maxlength="80" id="fund-name" placeholder="Friday high hand"></div>
+        <div class="field"><label for="fund-kind">Promotion</label><select id="fund-kind">
+          <option value="high_hand">High hand</option><option value="bad_beat">Bad beat jackpot</option><option value="progressive">Progressive jackpot</option><option value="royal_flush">Royal flush</option><option value="splash_pot">Splash pot</option><option value="hot_seat">Hot seat</option><option value="attendance">Attendance draw</option><option value="target">Target bounty</option><option value="finale">Season finale</option><option value="custom">Custom</option>
+        </select></div>
+        <div class="field"><label for="prize">Fixed prize ($, blank for variable)</label><input id="prize" inputmode="decimal"></div>
+        <div class="field"><label for="reserve">Keep in reserve ($)</label><input id="reserve" inputmode="decimal"></div>
+      </div>
+      <div class="field"><label for="promo-rules">Eligibility, games and house rules</label><input id="promo-rules" maxlength="1000" placeholder="PLO5 · $20 minimum pot · 4 players dealt in"></div>
+      <div class="form-grid" id="high-settings">
+        <div class="field"><label for="deadline">First deadline (blank for one round)</label><input id="deadline" type="datetime-local"></div>
+        <div class="field"><label for="round-min">Repeat every (minutes)</label><input type="number" id="round-min" value="30" min="1" max="1440"></div>
+        <div class="field"><label for="min-rank">Minimum hand</label><select id="min-rank"><option>High card</option><option>Pair</option><option>Two pair</option><option>Trips</option><option>Straight</option><option>Flush</option><option>Full house</option><option>Quads</option><option>Straight flush</option></select></div>
+        <label class="check"><input type="checkbox" checked id="ties">Split ties (otherwise first wins)</label>
+      </div>
+      <div id="bad-settings" hidden>
+        <div class="row"><label>Loser % <input type="number" id="lose-pct" min="1" max="99" value="50"></label><label>Winner % <input type="number" id="win-pct" min="1" max="99" value="25"></label></div>
+        <p>The remaining percentage goes to other eligible players. The reserve stays in the fund.</p>
+      </div>
+      <button class="primary">Create fund</button>
+    </form>
+  </details>
+  <section class="card" id="promo-work" hidden>
+    <div class="row"><label>Manage <select id="fund" data-search="funds"></select></label><button id="publish"></button><button id="archive-fund">Archive</button></div>
+    <div id="promo-summary"></div>
+    <form id="contribute" class="row">
+      <input id="contribution" required inputmode="decimal" aria-label="Contribution in dollars" placeholder="Amount ($)">
+      <input id="contribution-source" required maxlength="300" aria-label="Source" placeholder="Opening balance, host, cash…">
+      <button>Record contribution</button>
+    </form>
+    <details id="allocation-panel"><summary>Allocate tournament promo money</summary>
+      <form id="allocate"><label>Tournament <select id="promo-event" data-search="tournaments"></select></label>
+      <p id="allocation-note"></p><div class="form-grid" id="slices"></div>
+      <button>Allocate new entries</button></form>
+    </details>
+    <form id="claim">
+      <h2>Enter a high hand</h2>
+      <div class="row"><select id="hand-player" aria-label="Player" data-search="players"></select>
+      <label>Table <input type="number" min="1" max="999" value="1" id="hand-table" required></label>
+      <input required maxlength="32" id="hand-cards" aria-label="Five cards" placeholder="AS KH QC JD TS">
+      <button>Post verified hand</button></div>
+      <p class="muted">Enter the best five cards, separated by spaces. Use T for ten. The host checks the hole cards and eligibility.</p>
+      <div id="leaders"></div>
+    </form>
+    <form id="award">
+      <h2>Reserve an award</h2>
+      <div id="round-choice"><label>Round to review <select id="award-round"></select></label></div>
+      <div id="recipients">
+        <div class="row" id="beat-pair"><label>Losing hand <select id="beat-loser" data-search="players"></select></label><label>Winning hand <select id="beat-winner" data-search="players"></select></label></div>
+        <p id="recipient-label"></p>
+        <div class="row" id="pool-source" hidden>
+          <select id="draw-session" aria-label="Cash session" data-search="sessions"></select>
+          <select id="ticket-mode" aria-label="Draw weighting"><option value="seat">Currently seated</option><option value="visit">One per visit</option><option value="hour">One per full seated hour</option></select>
+          <button type="button" id="load-pool">Load eligible players</button>
+        </div>
+        <div class="row"><select id="recipient" data-search="players" aria-label="Eligible player"></select><button type="button" id="add-recipient">Add player</button><button type="button" id="draw-player">Draw one</button></div>
+        <div id="chosen" class="row"></div>
+      </div>
+      <div class="row"><input id="award-amount" inputmode="decimal" required placeholder="Total award ($)" aria-label="Total award">
+      <input id="award-note" required maxlength="300" placeholder="Reason or qualifying hands" aria-label="Award reason"><button class="primary">Review award</button></div>
+    </form>
+    <h2>Cash payouts</h2><div id="promo-payouts" data-search="players"></div>
+  </section>
+  <details class="card"><summary>Journal and corrections</summary><div id="promo-history"></div></details>
+  <details class="card"><summary>Backup and restore</summary>
+    <p>Use the same roster and tournament IDs. Restore requires an empty journal. Public displays start off.</p>
+    <div class="row"><a href="/api/promotions/export">Export JSON</a><input id="promo-file" type="file" accept=".json"><button id="restore-promos">Preview restore</button></div>
+  </details>
+</main>
+<script src="/static/app.js"></script>

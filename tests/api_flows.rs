@@ -6839,3 +6839,105 @@ fn ledger_and_cash_retries_and_backdating() {
     buy["amount_cents"] = json!(5000);
     assert_eq!(s.json("POST", &entries, Some(buy)).0, 409);
 }
+
+#[test]
+fn promotion_funds_claims_payments_and_recovery() {
+    let s = Server::start(None);
+    let p = s.add_players(&["Ann", "Ben", "Cat"]);
+    let api = "/api/promotions";
+    let change =
+        |rev: usize, c: Value| s.post(api, json!({"revision":rev,"change":c}))["book"].clone();
+    let spec = s.get("/api/openapi.json");
+    let create = spec["components"]["schemas"]["PromoRequest"]["example"]["change"].clone();
+    change(0, create.clone());
+    change(
+        1,
+        json!({"action":"contribute","fund":1,"cents":10000,"note":"Seed"}),
+    );
+    let duplicate =
+        json!({"revision":1,"change":{"action":"contribute","fund":1,"cents":10000,"note":"Seed"}});
+    assert_eq!(s.json("POST", api, Some(duplicate)).0, 409);
+    for (i, cards) in ["AS KS QS JS TS", "AH KH QH JH TH"].iter().enumerate() {
+        change(
+            i + 2,
+            json!({"action":"claim","fund":1,"player":p[i],"cards":cards,"table":1}),
+        );
+    }
+    let board = "/api/promotions/board";
+    assert_eq!(s.get(board)["funds"], json!([]));
+    change(4, json!({"action":"publish","fund":1,"visible":true}));
+    let public = s.get(board);
+    assert_eq!(public["funds"][0]["cards"], "AS KS QS JS TS");
+    assert!(!public.to_string().contains("Ann"));
+    let award = json!({"action":"award","fund":1,"round":0,"cents":2500,"players":[p[0],p[1]],"note":"Tie"});
+    let preview = s.post(
+        "/api/promotions?preview=true",
+        json!({"revision":5,"change":award}),
+    );
+    assert_eq!(preview["shares"][1]["cents"], 1250);
+    let b = change(5, award);
+    assert_eq!(b["funds"][0]["available"], 7500);
+    change(6, json!({"action":"pay","award":6,"player":p[0]}));
+    let undo = json!({"action":"reverse","event":6,"reason":"Correction"});
+    assert_eq!(
+        s.json("POST", api, Some(json!({"revision":7,"change":undo})))
+            .0,
+        400
+    );
+    change(
+        7,
+        json!({"action":"reverse","event":7,"reason":"Cash recovered"}),
+    );
+    let b = change(8, undo);
+    assert_eq!(b["funds"][0]["available"], 10000);
+    let mut bb = create;
+    bb["rules"]["kind"] = json!("bad_beat");
+    bb["rules"]["prize_cents"] = json!(0);
+    change(9, bb);
+    let tid = s.post(
+        "/api/tournaments",
+        json!({"profile_id":1,"promo_cents":500,"buyin_cents":10000}),
+    )["tournament"]["id"]
+        .clone();
+    for id in &p {
+        s.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id":id}),
+        );
+    }
+    let split = json!({"action":"allocate","tournament_id":tid,"entries":3,"slices":[{"fund":1,"cents":100},{"fund":10,"cents":400}]});
+    let b = change(10, split.clone());
+    assert_eq!(b["funds"][1]["available"], 1200);
+    assert_eq!(
+        s.json("POST", api, Some(json!({"revision":11,"change":split})))
+            .0,
+        400
+    );
+    let b = change(
+        11,
+        json!({"action":"award","fund":10,"round":0,"cents":1199,"players":p,"note":"Verified"}),
+    );
+    let shares = &b["funds"][1]["awards"][0]["shares"];
+    assert_eq!(shares[0]["cents"], 599);
+    assert_eq!(shares[1]["cents"], 299);
+    assert_eq!(shares[2]["cents"], 301);
+    change(12, json!({"action":"reverse","event":12,"reason":"test"}));
+    change(13, json!({"action":"reverse","event":11,"reason":"test"}));
+    let backup = s.get("/api/promotions/export");
+    let dest = Server::start(None);
+    dest.add_players(&["Ann", "Ben", "Cat"]);
+    dest.post(
+        "/api/tournaments",
+        json!({"profile_id":1,"promo_cents":500,"buyin_cents":10000}),
+    );
+    for id in p {
+        dest.post("/api/tournaments/1/register", json!({"player_id":id}));
+    }
+    assert_eq!(
+        dest.post("/api/promotions/restore", backup.clone())["applied"],
+        false
+    );
+    dest.post("/api/promotions/restore?apply=true", backup);
+    assert_eq!(dest.get(board)["funds"], json!([]));
+    assert_eq!(dest.get(api)["book"]["funds"][0]["available"], 10000);
+}

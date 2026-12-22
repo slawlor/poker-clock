@@ -44,6 +44,41 @@ fn schemas(s: &mut Value) {
         json!({"error":text,"warnings":array(text.clone()),"requires_confirmation":flag}),
         &["error"],
     );
+    s["PromoRules"] = object(
+        json!({"name":text,"kind":choices(&["high_hand","bad_beat","progressive","royal_flush","splash_pot","hot_seat","attendance","target","finale","custom"]),"rules":text,"prize_cents":int,"reserve_cents":int,"first_end":int,"interval_minutes":int,"split_ties":flag,"minimum_rank":int,"loser_percent":int,"winner_percent":int}),
+        &[
+            "name",
+            "kind",
+            "rules",
+            "prize_cents",
+            "reserve_cents",
+            "first_end",
+            "interval_minutes",
+            "split_ties",
+            "minimum_rank",
+            "loser_percent",
+            "winner_percent",
+        ],
+    );
+    s["PromoChange"] = object(
+        json!({"action":choices(&["create","contribute","allocate","claim","award","pay","reverse","publish","archive"]),"rules":reference("PromoRules"),"fund":int,"cents":int,"note":text,"tournament_id":int,"entries":int,"slices":array(object(json!({"fund":int,"cents":int}),&["fund","cents"])),"player":int,"players":array(int.clone()),"table":int,"cards":text,"round":int,"award":int,"event":int,"reason":text,"visible":flag}),
+        &["action"],
+    );
+    s["PromoRequest"] = object(
+        json!({"revision":int,"change":reference("PromoChange")}),
+        &["revision", "change"],
+    );
+    s["PromoRequest"]["example"] = json!({"revision":0,"change":{"action":"create","rules":{"kind":"high_hand","name":"Friday best hand","rules":"Show both cards","prize_cents":2500,"reserve_cents":0,"first_end":0,"interval_minutes":30,"minimum_rank":0,"split_ties":true,"loser_percent":50,"winner_percent":25}}});
+    s["PromoBackup"] = object(
+        json!({"version":int,"players":row,"events":array(object(json!({"at":int,"change":reference("PromoChange")}),&["at","change"]))}),
+        &["version", "players", "events"],
+    );
+    s["PromoBook"] = object(json!({"now":int,"book":row}), &["now", "book"]);
+    s["PromoBoard"] = object(json!({"now":int,"funds":rows}), &["now", "funds"]);
+    s["PromoImport"] = object(
+        json!({"applied":flag,"funds":int,"events":int}),
+        &["applied", "funds", "events"],
+    );
     s["Ok"] = object(json!({"ok":flag}), &["ok"]);
     s["Login"] = object(
         json!({"pin":{"type":"string","format":"password","writeOnly":true}}),
@@ -392,10 +427,10 @@ fn schemas(s: &mut Value) {
         &[],
     );
     s["Cast"] = object(
-        json!({"device":text,"tournament_id":int,"tv":flag,"sound":flag,"voice":flag}),
+        json!({"device":text,"tournament_id":int,"tv":flag,"promotions":flag,"sound":flag,"voice":flag}),
         &["device"],
     );
-    s["Cast"]["oneOf"] = json!([{"required":["tournament_id"]},{"required":["tv"],"properties":{"tv":{"type":"boolean","enum":[true]}}}]);
+    s["Cast"]["oneOf"] = json!([{"required":["promotions"],"properties":{"promotions":{"type":"boolean","enum":[true]}}},{"required":["tournament_id"]},{"required":["tv"],"properties":{"tv":{"type":"boolean","enum":[true]}}}]);
     s["Cast"]["example"] =
         json!({"device":"device-id","tournament_id":1,"sound":true,"voice":false});
     s["Stop"] = object(json!({"device":text}), &[]);
@@ -468,6 +503,8 @@ fn parameters(path: &str, id: &str) -> Vec<Value> {
                 query(key, &flag);
             }
         }
+        "changePromo" => query("preview", &json!({"type":"boolean","default":false})),
+        "restorePromotions" => query("apply", &json!({"type":"boolean","default":false})),
         "dashboard" | "listSeasons" => query("today", &json!({"type":"string","format":"date"})),
         "listPlayers" => query("all", &choices(&["0", "1"])),
         "getSession" => query("counted_chips_cents", &int),
@@ -570,6 +607,15 @@ fn spec() -> Value {
     group!(ADMIN, "Server",
         get "/api/update" => "updateStatus","Check release status","","Update";
         post "/api/update/dismiss" => "dismissUpdate","Dismiss a release notification","Dismiss","Ok";
+    );
+    group!(PUBLIC,"Promotions",
+        get "/api/promotions/board" => "promotionBoard","Published promotion displays only","","PromoBoard";
+    );
+    group!(ADMIN,"Promotions",
+        get "/api/promotions" => "promotionBook","Read funds and their journal. Revision is the event count","","PromoBook";
+        post "/api/promotions" => "changePromo","Record one action at the reviewed revision. Amounts are integer cents","PromoRequest","PromoBook";
+        get "/api/promotions/export" => "exportPromotions","Download the promotion journal","","PromoBackup";
+        post "/api/promotions/restore" => "restorePromotions","Preview or restore into an empty journal","PromoBackup","PromoImport";
     );
     group!(ADMIN, "Data",
         get "/api/data/export" => "exportData","Export an archive. Supply id for season and omit it for all","","Archive";
@@ -747,7 +793,7 @@ fn spec() -> Value {
         post "/api/sounds" => "uploadSound","Upload raw MP3, WAV, Ogg or MP4 audio bytes","binary","Sound";
         delete "/api/sounds/{id}" => "deleteSound","Remove a sound and clear assignments","","Deleted";
         get "/api/cast/devices" => "listDevices","Discover Cast receivers","","Devices";
-        post "/api/cast/start" => "startCast","Cast by device ID with either tournament_id or tv=true","Cast","CastResult";
+        post "/api/cast/start" => "startCast","Cast a tournament, TV picker or promotion board","Cast","CastResult";
         post "/api/cast/stop" => "stopCast","Stop casting on the given or current device","Stop","CastResult";
     );
     doc

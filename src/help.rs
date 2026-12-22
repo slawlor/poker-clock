@@ -106,6 +106,11 @@ const CHAPTERS: &[Chapter] = &[
         file: "13-cash-games.md",
         markdown: include_str!("../docs/13-cash-games.md"),
     },
+    Chapter {
+        slug: "game-night",
+        file: "14-game-night.md",
+        markdown: include_str!("../docs/14-game-night.md"),
+    },
 ];
 
 /// Screenshots the chapters reference as `screenshots/<name>.png`.

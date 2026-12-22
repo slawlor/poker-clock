@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Promotions — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<style>
+body {height:100vh;height:100dvh;display:grid;place-items:center;text-align:center;background:radial-gradient(ellipse at top,#163f36,var(--bg) 72%)}
+#board {width:94vw}
+#board h1 {font-size:min(7vh,7vw);overflow-wrap:anywhere;line-height:1.1}
+#board strong {font-size:min(15vh,12vw);color:var(--accent2)}
+#board p {margin:1vh;font-size:min(5vh,5vw)}
+#board b {display:inline-block;background:white;color:#152223;font-size:min(10vh,8vw);border-radius:1vh;padding:1vh;margin:0.45vw}
+#board time {font-variant-numeric:tabular-nums;font-size:min(13vh,12vw)}
+</style>
+<div id="board">Loading promotions…</div>
+<script src="/static/app.js"></script>

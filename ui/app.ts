@@ -197,6 +197,7 @@ const NAV_LINKS: [string,string,keyof typeof FEATURE_DEFAULTS | null][] = [
   ["/admin/seasons", "Seasons", "seasons"],
   ["/admin/sounds", "Sounds", "tournaments"],
   ["/admin/cash", "Cash", "cash"],
+  ["/admin/promotions", "Promotions", null],
   ["/admin/credit", "Credit", "credit"],
   ["/admin/data", "Data", null],
   ["/admin", "Admin", null],
@@ -1080,7 +1081,7 @@ async function renderCastPicker(el: HTMLElement, opts: {tournamentId?: CastStart
     const open = (d.tournaments || []).filter(t => t.status !== "finished");
     $("-tournament").innerHTML =
       open.map(t => `<option value="${t.id}">${esc(t.name)} (${esc(t.status)})</option>`).join("") +
-      `<option value="tv">TV picker (/tv) — choose on the TV</option>`;
+      `<option value="promotions">Promotion board</option><option value="tv">TV picker (/tv) — choose on the TV</option>`;
   }
 
   async function loadDevices(refresh) {
@@ -1110,6 +1111,7 @@ async function renderCastPicker(el: HTMLElement, opts: {tournamentId?: CastStart
     if (!device) { fail(new Error("Choose a Cast device first.")); return; }
     const body: CastStart = { device, sound: $("-sound").checked, voice: $("-voice").checked };
     if (opts.tournamentId) body.tournament_id = opts.tournamentId;
+    else if ($("-tournament").value === "promotions") body.promotions = true;
     else if ($("-tournament").value === "tv") body.tv = true;
     else body.tournament_id = parseInt($("-tournament").value, 10);
     $("-start").disabled = true;
