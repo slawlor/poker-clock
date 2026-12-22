@@ -6688,6 +6688,32 @@ fn swagger_uses_admin_session_and_live_rest_examples() {
 }
 
 #[test]
+fn reactivate_preserves_profile_and_ledger() {
+    let s = Server::start_credit(None);
+    let player = s.post(
+        "/api/players",
+        json!({"name":"Ann","nickname":"Ace","email":"ann@example.com","notes":"Regular"}),
+    )["player"]
+        .clone();
+    let id = &player["id"];
+    let account = format!("/api/credit/players/{id}");
+    s.post(
+        &format!("{account}/transactions"),
+        json!({"kind":"deposit","amount_cents":2000}),
+    );
+    let path = format!("/api/players/{id}");
+    assert_eq!(s.json("DELETE", &path, None).0, 200);
+    assert_eq!(s.get("/api/players")["players"], json!([]));
+    assert_eq!(s.get("/api/players?all=1")["players"][0]["active"], false);
+    for _ in 0..2 {
+        assert_eq!(s.post(&format!("{path}/reactivate"), json!({}))["ok"], true);
+    }
+    assert_eq!(s.get("/api/players")["players"], json!([player]));
+    assert_eq!(s.get(&account)["balance_cents"], 2000);
+    assert_eq!(s.json("POST", "/api/players/999/reactivate", None).0, 404);
+}
+
+#[test]
 fn dashboard_uses_inclusive_local_season_dates() {
     let s = Server::start(None);
     for (name, start, end) in [

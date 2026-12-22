@@ -26,7 +26,8 @@ async function load() {
         ${players.map(p => {
             const c = cashStats && cashStats.get(p.id);
             return `<tr data-search-key="${esc(playerLabel(p))}" class="${p.active ? "" : "busted"}">
-          <td><a href="/players/${p.id}">${esc(p.name)}</a>${p.active ? "" : ' <span class="badge">inactive</span>'}</td>
+          <td><a href="/players/${p.id}">${esc(p.name)}</a>${p.active ? "" : ` <span class="badge">inactive</span>
+            <button class="small primary" onclick="setActive(${p.id}, true, this)">Reactivate</button>`}</td>
           <td>${esc(p.nickname)}</td>
           <td>${esc(p.email)}</td>
           <td>${p.payment_handle ? esc((p.payment_method ? p.payment_method + ": " : "") + p.payment_handle) : ""}</td>
@@ -34,7 +35,7 @@ async function load() {
           <td class="num ${c && c.net_cents >= 0 ? "pos" : "neg"}">${c ? money(c.net_cents) : "—"}</td>
           <td class="num">${c ? hourlyText(c.hourly_cents) : "—"}</td>` : ""}
           <td class="num"><button class="small" onclick="editPlayer(${p.id})">Edit</button></td>
-          <td class="num">${p.active ? `<button class="small danger" onclick="deactivate(${p.id})">Deactivate</button>` : ""}</td>
+          <td class="num">${p.active ? `<button class="small danger" onclick="setActive(${p.id}, false, this)">Deactivate</button>` : ""}</td>
         </tr>`;
         }).join("")}
       </table>`;
@@ -65,16 +66,28 @@ function resetForm() {
     document.getElementById("cancel").style.display = "none";
     document.getElementById("error").textContent = "";
 }
-async function deactivate(id) {
+async function setActive(id, active, button) {
     const p = players.find(x => x.id === id);
-    if (!confirm("Deactivate " + (p ? p.name : "player") + "? Their history is kept."))
+    if (!p || button.disabled)
         return;
+    if (!active && !confirm("Deactivate " + p.name + "? Their history is kept."))
+        return;
+    button.disabled = true;
     try {
-        await del("/api/players/" + id);
+        if (active)
+            await post(`/api/players/${id}/reactivate`);
+        else
+            await del(`/api/players/${id}`);
+        if (document.getElementById("f-id").value === String(id)) {
+            document.getElementById("f-active").checked = active;
+        }
         await load();
     }
     catch (e) {
         alert(errorMessage(e));
+    }
+    finally {
+        button.disabled = false;
     }
 }
 document.getElementById("cancel").addEventListener("click", resetForm);

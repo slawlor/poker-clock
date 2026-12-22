@@ -1449,6 +1449,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/api/players", post(api::create_player))
+        .route("/api/players/{id}/reactivate", post(api::reactivate_player))
         .route(
             "/api/players/{id}",
             put(api::update_player).delete(api::delete_player),

@@ -583,6 +583,7 @@ fn spec() -> Value {
     group!(ADMIN, "Players",
         post "/api/players" => "createPlayer","Create a player","PlayerInput","PlayerResult";
         put "/api/players/{id}" => "updatePlayer","Replace player details including contact and payment fields","PlayerInput","PlayerResult";
+        post "/api/players/{id}/reactivate" => "reactivatePlayer","Restore a player to the active roster without changing profile details or history","","Ok";
         delete "/api/players/{id}" => "deactivatePlayer","Deactivate a player and retain history","","Ok";
     );
     group!(PUBLIC, "Profiles",

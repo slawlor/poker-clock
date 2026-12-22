@@ -526,10 +526,20 @@ pub async fn update_player(
 }
 
 pub async fn delete_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    set_player_active(&state, id, false)
+}
+
+pub async fn reactivate_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    set_player_active(&state, id, true)
+}
+
+fn set_player_active(state: &AppState, id: i64, active: bool) -> ApiResult {
     let conn = state.lock_db();
-    // Deactivate rather than delete: history must survive.
     let n = conn
-        .execute("UPDATE players SET active = 0 WHERE id = ?1", params![id])
+        .execute(
+            "UPDATE players SET active = ?1 WHERE id = ?2",
+            params![active, id],
+        )
         .map_err(|e| internal(e.into()))?;
     if n == 0 {
         return Err(not_found("player not found"));

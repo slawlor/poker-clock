@@ -31,8 +31,10 @@ roster entry; **Edit** changes one. Each player has:
   PayPal.Me name or URL, Interac e-Transfer email/phone, or free
   text. Never shown on public pages.
 - **Active** flag — **Deactivate** removes a player from the active
-  roster without deleting their history. Deactivate rather than
-  delete: past results, points, and stats survive.
+  roster and keeps their results, points, stats and balances.
+  To bring a player back, go to **Admin → Players**, check **Show inactive**
+  above the roster, and click **Reactivate** next to their name. The same
+  profile will appear in tournament and cash game pickers again.
 
 > **Warning:** email addresses, notes and payment handles are
 > private. They travel in
