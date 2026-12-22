@@ -11,11 +11,12 @@ test("import preview distinguishes policy consent from historical payout confirm
   el("scope").value = "players";
   el("scope").options = [];
   el("file").files = [{name:"archive.json", text:async () => "{}"}];
-  const counts = {added:0, matched:0};
+  const counts = {added:0, matched:0, skipped:0};
   const report = {
     players:counts, profiles:counts, seasons:counts, tournaments:counts,
     sounds:counts, credit_transactions:counts, cash_sessions:counts,
-    cash_entries:counts, settlements:counts, skipped:[], conflicts:[],
+    cash_seats:counts, cash_entries:counts, settlements:counts,
+    skipped:[], notes:[], conflicts:[],
     credit_links:0, credit_warnings:[], legacy_bounties:[],
     credit_changes:[{field:"credit_limit_mode", before:"block", after:"warn"}]
   };
@@ -36,7 +37,7 @@ test("import preview distinguishes policy consent from historical payout confirm
   await el("apply").onclick();
   assert.equal(query.get("replace_credit_settings"),"true");
 
-  report.credit_transactions = {added:1,matched:0};
+  report.credit_transactions = {added:1,matched:0,skipped:0};
   report.legacy_bounties = [{name:"Old game",unawarded_cents:2500}];
   await el("inspect").onclick();
   assert.equal(el("replace-credit").checked,false);
