@@ -98,6 +98,21 @@ function lastDraw(t: ClockState) {
   return (winner?.name || "Player") + " drew " + money(draw.amount_cents);
 }
 
+// A date input holds a local calendar day. Converting to UTC first can
+// shift an evening tournament to tomorrow or a morning one to yesterday.
+function localDate(date = new Date()): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  return [date.getFullYear(), two(date.getMonth() + 1), two(date.getDate())].join("-");
+}
+
+function tournamentDate(t: Pick<TournamentSummary, "scheduled_at" | "finished_at">): string {
+  const scheduled = t.scheduled_at;
+  if (t.finished_at == null) return scheduled ? "Scheduled " + esc(scheduled) : "—";
+  const finished = localDate(new Date(t.finished_at * 1000));
+  return "Finished " + finished + (scheduled && scheduled !== finished
+    ? '<br><small class="muted">Scheduled ' + esc(scheduled) + '</small>' : "");
+}
+
 function pathId() {
   const parts = location.pathname.split("/").filter(Boolean);
   return parts[parts.length - 1];

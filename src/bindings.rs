@@ -64,6 +64,7 @@ fn declarations() -> String {
     declare!(
         serde_json::Value,
         api::Features,
+        api::TournamentSummary,
         api::cast::CastStart,
         api::settle::SettlementView,
         db::Player,

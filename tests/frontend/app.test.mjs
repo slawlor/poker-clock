@@ -407,3 +407,40 @@ test("regular eliminations skip attribution while bounty games ask who won", () 
   ctx.openBust(1);
   assert.doesNotMatch(list.innerHTML,/Nobody/);
 });
+
+test("tournament dates follow the host's local day and preserve the scheduled date", () => {
+  const original = process.env.TZ;
+  try {
+    process.env.TZ = "America/Toronto";
+    const evening = new Date("2026-12-22T00:57:07Z");
+    assert.equal(sandbox.localDate(evening), "2026-12-21");
+    assert.equal(sandbox.localDate(new Date("2026-12-22T05:00:00Z")), "2026-12-22");
+    assert.equal(sandbox.localDate(new Date("2026-07-01T03:59:59Z")), "2026-06-30");
+    const event = { scheduled_at: "2026-12-22", finished_at: evening.getTime() / 1000 };
+    assert.match(sandbox.tournamentDate(event), /Finished 2026-12-21.*Scheduled 2026-12-22/);
+    assert.equal(sandbox.tournamentDate({ ...event, finished_at: null }), "Scheduled 2026-12-22");
+    assert.equal(sandbox.tournamentDate({ ...event, scheduled_at: "2026-12-21" }), "Finished 2026-12-21");
+    assert.equal(sandbox.tournamentDate({ scheduled_at: "<test>" }), "Scheduled &lt;test&gt;");
+    process.env.TZ = "Asia/Tokyo";
+    assert.equal(sandbox.localDate(new Date("2026-12-31T15:01:00Z")), "2027-01-01");
+  } finally {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  }
+});
+
+test("the admin form sets the local date before loading profiles and preserves edits", async () => {
+  const fields = {};
+  const getElementById = id => fields[id] ??= { addEventListener() {}, selectedIndex: -1 };
+  const ctx = {
+    document: { getElementById }, nav: () => "", localDate: () => "2026-12-21",
+    loadFeatures: async () => ({seasons: false}),
+    api: async () => ({ profiles: [], tournaments: [] }),
+    showError: (_, error) => { throw error; },
+  };
+  vm.runInNewContext(script("pages/admin_tournaments"), ctx);
+  assert.equal(fields["f-date"].value, "2026-12-21");
+  fields["f-date"].value = "2027-01-09";
+  await ctx.loadForm();
+  assert.equal(fields["f-date"].value, "2027-01-09");
+});

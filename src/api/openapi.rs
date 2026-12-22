@@ -130,6 +130,8 @@ fn schemas(s: &mut Value) {
     tournament["id"] = int.clone();
     tournament["profile_id"] = nullable.clone();
     tournament["status"] = text.clone();
+    tournament["created_at"] = int.clone();
+    tournament["finished_at"] = nullable.clone();
     tournament["current_level"] = int.clone();
     tournament["entries"] = int.clone();
     tournament["players_remaining"] = int.clone();

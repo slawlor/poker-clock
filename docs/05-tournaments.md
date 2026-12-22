@@ -80,13 +80,19 @@ point — copy it and edit the copy rather than fighting the defaults.
 
 1. Go to **Admin → Tournaments → New tournament**.
 2. Pick a **Profile** first. Everything below fills in from it.
-3. Optionally pick a **Season**, set the **Date**, and give the event
+3. Optionally pick a **Season**, set the **Scheduled date**, and give the event
    a **Name** (blank uses the profile name).
 4. Adjust any per-event overrides: buy-in, stack, bounty, promo, house fee,
    extra-entry rules, late registration, tables, chip colours, and
    clock appearance.
 5. Expand **Blind structure** to review or edit the levels (below).
 6. Choose **Create tournament**. You land in the control room.
+
+The scheduled date defaults to today in your browser's time zone.
+Copying a tournament preserves its scheduled date. The tournament list
+also shows when you created each event. Finished events show the local
+finish date and the original schedule when the two differ, including
+games that ran past midnight.
 
 > **Warning:** choosing a different profile after making edits resets
 > those edits to the new profile's values. Pick the profile first,

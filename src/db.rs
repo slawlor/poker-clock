@@ -1563,7 +1563,10 @@ pub fn list_tournaments(conn: &Connection) -> Result<Vec<Tournament>> {
     let sql = tournament_sql(
         "",
         "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'paused' THEN 1 \
-         WHEN 'scheduled' THEN 2 ELSE 3 END, scheduled_at, id DESC",
+         WHEN 'scheduled' THEN 2 ELSE 3 END, \
+         CASE WHEN status IN ('running','paused','scheduled') THEN scheduled_at END, \
+         CASE WHEN status = 'finished' THEN COALESCE(finished_at, created_at) \
+              WHEN status = 'cancelled' THEN created_at END DESC, id DESC",
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], tournament_from_row)?;

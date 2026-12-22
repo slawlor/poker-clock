@@ -202,7 +202,7 @@ async function load() {
         <tr><th>Tournament</th><th>Date</th><th>Winner</th><th class="num">Entries</th><th class="num">Prize pool</th></tr>
         ${d.recent.map(t => `<tr>
           <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a> <span class="muted">${esc(t.game)}</span></td>
-          <td>${esc(t.scheduled_at || "—")}</td>
+          <td>${tournamentDate(t)}</td>
           <td>${esc(t.winner || "—")}</td>
           <td class="num">${t.entries}</td>
           <td class="num">${money(t.prize_pool_cents)}</td>
@@ -214,11 +214,10 @@ async function quickStart(profileId, button) {
   button.disabled = true;
   button.textContent = "Creating…";
   try {
-    const today = new Date().toLocaleDateString("en-CA");
     const d = await post("/api/tournaments", {
       profile_id: profileId,
       season_id: dashboardSeasonId,
-      scheduled_at: today,
+      scheduled_at: localDate(),
     });
     location.href = "/admin/tournaments/" + d.tournament.id;
   } catch (e) {

@@ -41,7 +41,7 @@ Promise.all([api("/api/players/" + id + "/stats"), loadFeatures()]).then(([d, fe
             <td><a href="/admin/tournaments/${h.tournament_id}">${esc(h.name)}</a>
                 <span class="muted">${esc(h.game)}</span>
                 ${h.status !== "finished" ? `<span class="badge ${esc(h.status)}">${esc(h.status)}</span>` : ""}</td>
-            <td>${esc(h.scheduled_at || "—")}</td>
+            <td>${tournamentDate(h)}</td>
             <td class="num">${h.finish_position || "—"}</td>
             ${features.seasons ? `<td class="num">${h.status === "finished" ? h.points : "—"}</td>` : ""}
             <td class="num">${money(h.spent_cents)}</td>

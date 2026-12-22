@@ -44,7 +44,7 @@ api("/api/seasons/" + id + "/standings").then(d => {
         <tr><th>Tournament</th><th>Date</th><th>Status</th><th></th></tr>
         ${d.tournaments.map(t => `<tr>
           <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a> <span class="muted">${esc(t.game)}</span></td>
-          <td>${esc(t.scheduled_at || "—")}</td>
+          <td>${tournamentDate(t)}</td>
           <td><span class="badge ${esc(t.status)}">${esc(t.status)}</span></td>
           <td class="num"><a href="/clock/${t.id}">clock</a></td>
         </tr>`).join("")}

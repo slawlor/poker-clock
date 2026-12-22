@@ -189,7 +189,7 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
                 );
                 recent.push(json!({
                     "id": t.id, "name": t.name, "game": t.settings.game,
-                    "scheduled_at": t.scheduled_at, "winner": winner,
+                    "scheduled_at": t.scheduled_at, "finished_at": t.finished_at, "winner": winner,
                     "entries": agg.entries(), "prize_pool_cents": pools.prize,
                     "house_fee_pool_cents": pools.house,
                 }));
@@ -214,14 +214,11 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
     // Movement since the season's most recent finished tournament:
     // positive = climbed that many places, null = first result.
     if let Some(s) = seasons.first() {
-        let latest: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM tournaments WHERE season_id = ?1 \
-                 AND status = 'finished' ORDER BY id DESC LIMIT 1",
-                params![s.id],
-                |r| r.get(0),
-            )
-            .ok();
+        // The same newest-first order drives recent results and movement.
+        let latest = tournaments
+            .iter()
+            .find(|t| t.status == "finished" && t.season_id == Some(s.id))
+            .map(|t| t.id);
         if let Some(latest_id) = latest {
             let before =
                 season_standings_excluding(&conn, s.id, Some(latest_id)).map_err(internal)?;
@@ -469,7 +466,7 @@ pub async fn player_stats(
                     (SELECT COALESCE(SUM(MIN(MAX(amount_cents,0),10000000000)),0) FROM entries e \
                      WHERE e.tournament_id = t.id AND e.player_id = ?1) AS spent, \
                     (SELECT COUNT(*) FROM entries e \
-                     WHERE e.tournament_id = t.id AND e.player_id = ?1 AND e.kind IN ('buyin','reentry','surrender')) AS entries \
+                     WHERE e.tournament_id = t.id AND e.player_id = ?1 AND e.kind IN ('buyin','reentry','surrender')) AS entries, t.finished_at \
              FROM results r JOIN tournaments t ON t.id = r.tournament_id \
              WHERE r.player_id = ?1 ORDER BY t.scheduled_at DESC, t.id DESC",
         )
@@ -489,6 +486,7 @@ pub async fn player_stats(
                     "points": if seasons_on { r.get::<_, f64>(9)? } else { 0.0 },
                     "spent_cents": r.get::<_, i64>(10)?,
                     "entries": r.get::<_, i64>(11)?,
+                    "finished_at": r.get::<_, Option<i64>>(12)?,
                 }))
             })
             .map_err(|e| internal(e.into()))?
@@ -1317,7 +1315,7 @@ pub async fn get_standings(
         .map(|t| {
             json!({
                 "id": t.id, "name": t.name, "game": t.settings.game,
-                "scheduled_at": t.scheduled_at, "status": t.status,
+                "scheduled_at": t.scheduled_at, "status": t.status, "finished_at": t.finished_at,
             })
         })
         .collect();
@@ -1491,6 +1489,26 @@ pub async fn season_standings_csv(
 // Tournaments
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct TournamentSummary<'a> {
+    id: i64,
+    name: &'a str,
+    game: &'a str,
+    scheduled_at: &'a str,
+    created_at: i64,
+    finished_at: Option<i64>,
+    status: &'a str,
+    season_id: Option<i64>,
+    profile_id: Option<i64>,
+    buyin_cents: i64,
+    bounty_cents: i64,
+    promo_cents: i64,
+    house_fee_cents: i64,
+    entries: i64,
+    players_remaining: i64,
+}
+
 pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
     let conn = state.lock_db();
     let tournaments = db::list_tournaments(&conn).map_err(internal)?;
@@ -1522,21 +1540,27 @@ pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
             counts.insert(id, (entries, remaining));
         }
     }
-    let out: Vec<Value> = tournaments
+    let out: Vec<_> = tournaments
         .iter()
         .map(|t| {
             let (entries, players_remaining) = counts.get(&t.id).copied().unwrap_or((0, 0));
-            json!({
-                "id": t.id, "name": t.name, "game": t.settings.game,
-                "scheduled_at": t.scheduled_at, "status": t.status,
-                "season_id": t.season_id, "profile_id": t.profile_id,
-                "buyin_cents": t.settings.buyin_cents,
-                "bounty_cents": t.settings.bounty_cents,
-                "promo_cents": t.settings.promo_cents,
-                "house_fee_cents": t.settings.house_fee_cents,
-                "entries": entries,
-                "players_remaining": players_remaining,
-            })
+            TournamentSummary {
+                id: t.id,
+                name: &t.name,
+                game: &t.settings.game,
+                scheduled_at: &t.scheduled_at,
+                created_at: t.created_at,
+                finished_at: t.finished_at,
+                status: &t.status,
+                season_id: t.season_id,
+                profile_id: t.profile_id,
+                buyin_cents: t.settings.buyin_cents,
+                bounty_cents: t.settings.bounty_cents,
+                promo_cents: t.settings.promo_cents,
+                house_fee_cents: t.settings.house_fee_cents,
+                entries,
+                players_remaining,
+            }
         })
         .collect();
     Ok(Json(json!({"tournaments": out})))
@@ -4790,6 +4814,38 @@ mod tests {
                 .brand,
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn tournament_overview_keeps_dates_distinct_and_limits_after_sorting() {
+        let app = app();
+        // The first event created finishes last. It must make the top eight.
+        let mut ids = Vec::new();
+        for day in 1..=9 {
+            let id = create(
+                &app,
+                json!({"profile_id":1,"scheduled_at":format!("2026-12-{day:02}")}),
+            )
+            .await;
+            ids.push(id);
+            let finished = if day == 1 { 100 } else { day };
+            app.lock_db().execute(
+                "UPDATE tournaments SET status='finished', created_at=1, finished_at=?1 WHERE id=?2",
+                params![finished,id],
+            ).unwrap();
+        }
+        let Json(d) = dashboard(State(app.clone())).await.unwrap();
+        let recent = d["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 8);
+        assert_eq!(recent[0]["id"], ids[0]);
+        assert_eq!(recent[0]["finished_at"], 100);
+        assert_eq!(recent[1]["id"], ids[8]);
+        assert_eq!(recent[7]["id"], ids[2]);
+        let Json(list) = list_tournaments(State(app)).await.unwrap();
+        let first = &list["tournaments"][0];
+        assert_eq!(first["scheduled_at"], "2026-12-01");
+        assert_eq!(first["created_at"], 1);
+        assert_eq!(first["finished_at"], 100);
     }
 
     #[tokio::test]

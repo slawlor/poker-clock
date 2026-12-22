@@ -2,6 +2,10 @@ import type {} from "../models";
 
 document.getElementById("nav").innerHTML = nav("Tournaments");
 
+// Set the default before fetching profiles so a slow response cannot
+// overwrite a date the host has already chosen.
+document.getElementById("f-date").value = localDate();
+
 async function loadForm() {
   // Seasons are a module: with them off /api/seasons 404s, so
   // only fetch (and show) the season picker when enabled —
@@ -22,7 +26,6 @@ async function loadForm() {
       `<option value="">No season</option>` + seasons.seasons.map(s =>
         `<option value="${s.id}">${esc(s.name)}</option>`).join("");
   }
-  document.getElementById("f-date").value = new Date().toISOString().slice(0, 10);
 }
 
 async function load() {
@@ -31,10 +34,11 @@ async function load() {
     ? "No tournaments yet."
     : `<table>
         <tr><th>Tournament</th><th>Date</th><th>Status</th><th class="num">Entries</th><th class="num">Left</th><th></th><th></th><th></th></tr>
-        ${d.tournaments.map(t => `<tr>
+        ${d.tournaments.map((t: TournamentSummary) => `<tr>
           <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a>
               <span class="muted">${esc(t.game)} · ${money(t.buyin_cents)}${t.bounty_cents ? " · " + money(t.bounty_cents) + " bounty" : ""}${t.promo_cents ? " · " + money(t.promo_cents) + " promo" : ""}${t.house_fee_cents ? " · " + money(t.house_fee_cents) + " house fee" : ""}</span></td>
-          <td>${esc(t.scheduled_at || "—")}</td>
+          <td>${tournamentDate(t)}
+            ${t.created_at == null ? "" : `<br><small class="muted">Created ${esc(new Date(t.created_at * 1000).toLocaleString())}</small>`}</td>
           <td><span class="badge ${esc(t.status)}">${esc(t.status)}</span></td>
           <td class="num">${t.entries}</td>
           <td class="num">${t.players_remaining}</td>
