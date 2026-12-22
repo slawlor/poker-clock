@@ -20,6 +20,8 @@ admin pages can be locked behind a PIN.
 > full-text search — no internet needed, and no admin PIN. Press
 > `/` or Ctrl-K to search.
 
+[Promotions and game night tools](14-game-night.md)
+
 ## Start here
 
 - **First game night in 10 minutes** —

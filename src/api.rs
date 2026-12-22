@@ -11,6 +11,7 @@ mod desk;
 pub mod mixed;
 pub mod openapi;
 pub mod payouts;
+pub mod promotions;
 pub mod settle;
 pub mod sounds;
 pub mod transfer;
@@ -1960,6 +1961,7 @@ pub async fn delete_tournament(State(state): State<AppState>, Path(id): Path<i64
     // keyed by the tournament) go with it; no orphaned
     // settlement rows pointing at a gone source.
     let tx = conn.transaction()?;
+    promotions::check_event_removal(&tx, id)?;
     settle::delete_checklists_for_tournament(&tx, id)?;
     tx.execute("DELETE FROM tournaments WHERE id = ?1", params![id])
         .map_err(|e| internal(e.into()))?;
@@ -2242,6 +2244,7 @@ pub async fn clock_control(
                 .map_err(|e| internal(e.into()))?;
             }
             "cancel" => {
+                promotions::check_event_removal(&conn, id)?;
                 conn.execute(
                     "UPDATE tournaments SET status='cancelled', level_ends_at=NULL, \
                      paused_remaining_secs=NULL, hand_for_hand=0 WHERE id=?1",

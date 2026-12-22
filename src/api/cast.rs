@@ -96,6 +96,8 @@ pub(crate) struct CastStart {
     tournament_id: Option<i64>,
     #[cfg_attr(test, ts(optional))]
     tv: Option<bool>,
+    #[cfg_attr(test, ts(optional))]
+    promotions: Option<bool>,
     sound: bool,
     voice: bool,
 }
@@ -129,16 +131,21 @@ pub async fn start(
     check_len(device_id, 200, "Device id")?;
     let tournament_id = request.tournament_id;
     let want_tv = request.tv.unwrap_or(false);
-    let path = match (tournament_id, want_tv) {
-        (Some(id), false) => {
+    let path = match (tournament_id, want_tv, request.promotions.unwrap_or(false)) {
+        (None, false, true) => "/promotions".to_string(),
+        (Some(id), false, false) => {
             let conn = state.lock_db();
             if db::get_tournament(&conn, id).map_err(internal)?.is_none() {
                 return Err(not_found("Tournament not found"));
             }
             format!("/clock/{id}")
         }
-        (None, true) => "/tv".to_string(),
-        _ => return Err(bad("Give exactly one of tournament_id or tv:true.")),
+        (None, true, false) => "/tv".to_string(),
+        _ => {
+            return Err(bad(
+                "Give exactly one of tournament_id, tv:true or promotions:true.",
+            ))
+        }
     };
     let path = path + request.audio_query();
     let device = resolve_device(&state, device_id).await?;

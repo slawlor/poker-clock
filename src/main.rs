@@ -1301,6 +1301,8 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     // Public routes: clock/dashboard/standings and read-only API.
     let public = Router::new()
         .route("/", get(pages::index))
+        .route("/promotions", get(pages::promotions))
+        .route("/api/promotions/board", get(api::promotions::board))
         .route("/tv", get(pages::tv))
         .route("/api/qr.svg", get(api::cast::qr_svg))
         .route("/clock/{id}", get(pages::clock))
@@ -1405,6 +1407,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         )
         .route("/admin", get(pages::admin_home))
         .route("/admin/data", get(pages::admin_data))
+        .route("/admin/promotions", get(pages::admin_promotions))
         .route("/admin/players", get(pages::admin_players))
         .route("/admin/profiles", get(pages::admin_profiles))
         .route("/admin/profiles/new", get(pages::admin_profile_edit))
@@ -1432,6 +1435,16 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
     // Protected API: mutations, check-in desk, data transfer.
     // 401 JSON without a session.
     let admin_api = Router::new()
+        .route(
+            "/api/promotions",
+            get(api::promotions::book).post(api::promotions::change),
+        )
+        .route("/api/promotions/export", get(api::promotions::export))
+        .route(
+            "/api/promotions/restore",
+            post(api::promotions::restore)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/openapi.json", get(api::openapi::document))
         .route("/api/data/export", get(api::transfer::export))
         .route(

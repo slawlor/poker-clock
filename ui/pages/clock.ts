@@ -148,7 +148,7 @@ function render() {
     `${t.players_remaining} of ${t.unique_players} players left`,
     `Average stack <b>${chips(t.average_stack)}</b>`,
     ...(t.bounty_cents > 0 ? [`Bounty pool <b>${money(t.bounty_pool_cents)}</b>`] : []),
-    ...(t.promo_cents > 0 ? [`Promo jackpot <b>${money(t.promo_pool_cents)}</b>`] : []),
+    ...(t.promo_cents > 0 ? [`Event promo <b>${money(t.promo_pool_cents)}</b>`] : []),
     ...(t.house_fee_cents > 0 ? [`House fees <b>${money(t.house_fee_pool_cents)}</b>`] : []),
   ];
   const tickerHtml = tickerBits.join('<span class="sep">♠</span>') + '<span class="sep">♠</span>';
@@ -209,7 +209,7 @@ function render() {
     ["Chips in play", chips(t.total_chips)],
     ["Prize pool", money(t.prize_pool_cents)],
     ...(t.bounty_cents > 0 ? [["Bounty pool", money(t.bounty_pool_cents)]] : []),
-    ...(t.promo_cents > 0 ? [["Promo jackpot", money(t.promo_pool_cents)]] : []),
+    ...(t.promo_cents > 0 ? [["Event promo", money(t.promo_pool_cents)]] : []),
     ...(t.house_fee_cents > 0 ? [["House fees", money(t.house_fee_pool_cents)]] : []),
   ];
   document.getElementById("info-rows").innerHTML = infoRows.map(([k, v]) =>

@@ -22,6 +22,8 @@ macro_rules! page {
 }
 
 page!(index, "index");
+page!(promotions, "promotions");
+page!(admin_promotions, "admin_promotions");
 page!(tv, "tv");
 page!(clock, "clock");
 page!(seat, "seat");
