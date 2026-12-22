@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Profiles — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <div class="row" style="justify-content:space-between">
+    <h1 style="margin-bottom:0">Tournament profiles</h1>
+    <a class="btn primary" href="/admin/profiles/new">New profile</a>
+  </div>
+  <p class="muted">Templates for creating tournaments. Editing a profile never changes tournaments already created from it.</p>
+  <div id="list" data-search="profiles">Loading…</div>
+</main>
+<script src="/static/app.js"></script>

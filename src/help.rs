@@ -646,7 +646,7 @@ pub async fn help_screenshot(Path(name): Path<String>) -> Response {
 pub async fn help_js() -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/help.js"),
+        include_str!("../ui/dist/help.js"),
     )
         .into_response()
 }

@@ -89,6 +89,73 @@ pub(crate) fn warning_response(warnings: Vec<String>) -> Response {
         .into_response()
 }
 
+// A retry must reference the exact same logical operation. Only commit a
+// receipt alongside a successful insert, never for a confirmation preview.
+struct Receipt {
+    key: String,
+    digest: Vec<u8>,
+    existing: Option<i64>,
+}
+
+impl Receipt {
+    fn lookup(
+        conn: &Connection,
+        scope: &str,
+        target: i64,
+        body: &Value,
+    ) -> Result<Option<Self>, ApiError> {
+        use sha2::{Digest, Sha256};
+        let Some(key) = body.get("operation_id") else {
+            return Ok(None);
+        };
+        let key = key
+            .as_str()
+            .filter(|k| {
+                !k.is_empty()
+                    && k.len() <= 128
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .ok_or_else(|| bad("Invalid operation_id"))?;
+        let mut payload = body.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("confirm");
+        }
+        let digest = Sha256::digest(
+            serde_json::to_vec(&(scope, target, payload)).map_err(|e| internal(e.into()))?,
+        )
+        .to_vec();
+        let saved: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT digest,row_id FROM money_operations WHERE operation_id=?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let existing = match saved {
+            Some((old, _)) if old != digest => {
+                return Err(conflict(
+                    "This operation ID was already used for a different entry.",
+                ))
+            }
+            Some((_, id)) => Some(id),
+            None => None,
+        };
+        Ok(Some(Self {
+            key: key.to_owned(),
+            digest,
+            existing,
+        }))
+    }
+    fn save(self, tx: &rusqlite::Transaction<'_>, row_id: i64) -> Result<(), ApiError> {
+        tx.execute(
+            "INSERT INTO money_operations(operation_id,digest,row_id) VALUES(?1,?2,?3)",
+            params![self.key, self.digest, row_id],
+        )?;
+        Ok(())
+    }
+}
+
 fn check_len(value: &str, max: usize, what: &str) -> Result<(), ApiError> {
     if limits::str_ok(value, max) {
         Ok(())
@@ -99,21 +166,32 @@ fn check_len(value: &str, max: usize, what: &str) -> Result<(), ApiError> {
 
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct Features {
+    pub tournaments: bool,
+    pub cash: bool,
+    pub credit: bool,
+    pub seasons: bool,
+    pub casting: bool,
+    pub mixed: bool,
+}
+
 /// GET /api/features — module switches for the frontend (same
 /// pattern as /api/tls). Public booleans only, no data. Seasons
 /// and casting report their effective state (off when tournaments
 /// are off), matching what the guard serves.
 pub async fn features(State(state): State<AppState>) -> ApiResult {
     let m = state.modules;
-    Ok(Json(json!({
-        "tournaments": m.tournaments,
-        "cash": m.cash,
-        "credit": m.credit,
-        "seasons": m.seasons_effective(),
-        "casting": m.casting_effective(),
+    Ok(Json(json!(Features {
+        tournaments: m.tournaments,
+        cash: m.cash,
+        credit: m.credit,
+        seasons: m.seasons_effective(),
+        casting: m.casting_effective(),
         // Not a module: mixed nights exist while both cash and
         // tournaments are on (see modules.rs).
-        "mixed": m.mixed_effective(),
+        mixed: m.mixed_effective(),
     })))
 }
 
@@ -134,13 +212,44 @@ pub async fn require_modules_enabled(
     next.run(request).await
 }
 
-pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
+fn local_today(q: &HashMap<String, String>) -> Result<jiff::civil::Date, ApiError> {
+    Ok(match q.get("today") {
+        Some(d) => d
+            .parse::<jiff::civil::Date>()
+            .map_err(|_| bad("Expected today as YYYY-MM-DD"))?,
+        None => jiff::tz::TimeZone::UTC
+            .to_datetime(jiff::Timestamp::from_second(db::now_secs()).unwrap())
+            .date(),
+    })
+}
+
+fn active_season(seasons: &[db::Season], today: jiff::civil::Date) -> Option<&db::Season> {
+    seasons
+        .iter()
+        .filter(|s| {
+            (s.starts_on.is_empty()
+                || s.starts_on
+                    .parse::<jiff::civil::Date>()
+                    .is_ok_and(|d| d <= today))
+                && (s.ends_on.is_empty()
+                    || s.ends_on
+                        .parse::<jiff::civil::Date>()
+                        .is_ok_and(|d| d >= today))
+        })
+        .min_by_key(|s| (s.name.to_lowercase(), s.id))
+}
+
+pub async fn dashboard(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let today = local_today(&q)?;
     let conn = state.lock_db();
     // The dashboard itself is core, but its contents belong to the
     // tournaments/seasons modules: a cash-only deployment gets an
     // empty tournament picture, not links into 404s.
     let tournaments = if state.modules.tournaments {
-        db::list_tournaments(&conn).map_err(internal)?
+        db::dashboard_tournaments(&conn).map_err(internal)?
     } else {
         Vec::new()
     };
@@ -178,7 +287,7 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
                 );
                 recent.push(json!({
                     "id": t.id, "name": t.name, "game": t.settings.game,
-                    "scheduled_at": t.scheduled_at, "winner": winner,
+                    "scheduled_at": t.scheduled_at, "finished_at": t.finished_at, "winner": winner,
                     "entries": agg.entries(), "prize_pool_cents": pools.prize,
                     "house_fee_pool_cents": pools.house,
                 }));
@@ -187,13 +296,13 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
         }
     }
 
-    // Current season = most recent by start date.
     let seasons = if state.modules.seasons_effective() {
         db::list_seasons(&conn).map_err(internal)?
     } else {
         Vec::new()
     };
-    let (season_json, mut standings) = match seasons.first() {
+    let current = active_season(&seasons, today);
+    let (season_json, mut standings) = match current {
         Some(s) => (
             json!({"id": s.id, "name": s.name}),
             season_standings(&conn, s.id).map_err(internal)?,
@@ -202,15 +311,16 @@ pub async fn dashboard(State(state): State<AppState>) -> ApiResult {
     };
     // Movement since the season's most recent finished tournament:
     // positive = climbed that many places, null = first result.
-    if let Some(s) = seasons.first() {
-        let latest: Option<i64> = conn
+    if let Some(s) = current {
+        // This season may have no events in the global recent eight.
+        let latest = conn
             .query_row(
-                "SELECT id FROM tournaments WHERE season_id = ?1 \
-                 AND status = 'finished' ORDER BY id DESC LIMIT 1",
-                params![s.id],
-                |r| r.get(0),
+                "SELECT id FROM tournaments WHERE season_id=? AND status='finished'
+            ORDER BY COALESCE(finished_at,created_at) DESC,id DESC LIMIT 1",
+                [s.id],
+                |r| r.get::<_, i64>(0),
             )
-            .ok();
+            .optional()?;
         if let Some(latest_id) = latest {
             let before =
                 season_standings_excluding(&conn, s.id, Some(latest_id)).map_err(internal)?;
@@ -416,10 +526,20 @@ pub async fn update_player(
 }
 
 pub async fn delete_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    set_player_active(&state, id, false)
+}
+
+pub async fn reactivate_player(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    set_player_active(&state, id, true)
+}
+
+fn set_player_active(state: &AppState, id: i64, active: bool) -> ApiResult {
     let conn = state.lock_db();
-    // Deactivate rather than delete: history must survive.
     let n = conn
-        .execute("UPDATE players SET active = 0 WHERE id = ?1", params![id])
+        .execute(
+            "UPDATE players SET active = ?1 WHERE id = ?2",
+            params![active, id],
+        )
         .map_err(|e| internal(e.into()))?;
     if n == 0 {
         return Err(not_found("player not found"));
@@ -458,7 +578,7 @@ pub async fn player_stats(
                     (SELECT COALESCE(SUM(MIN(MAX(amount_cents,0),10000000000)),0) FROM entries e \
                      WHERE e.tournament_id = t.id AND e.player_id = ?1) AS spent, \
                     (SELECT COUNT(*) FROM entries e \
-                     WHERE e.tournament_id = t.id AND e.player_id = ?1 AND e.kind IN ('buyin','reentry','surrender')) AS entries \
+                     WHERE e.tournament_id = t.id AND e.player_id = ?1 AND e.kind IN ('buyin','reentry','surrender')) AS entries, t.finished_at \
              FROM results r JOIN tournaments t ON t.id = r.tournament_id \
              WHERE r.player_id = ?1 ORDER BY t.scheduled_at DESC, t.id DESC",
         )
@@ -478,6 +598,7 @@ pub async fn player_stats(
                     "points": if seasons_on { r.get::<_, f64>(9)? } else { 0.0 },
                     "spent_cents": r.get::<_, i64>(10)?,
                     "entries": r.get::<_, i64>(11)?,
+                    "finished_at": r.get::<_, Option<i64>>(12)?,
                 }))
             })
             .map_err(|e| internal(e.into()))?
@@ -1037,10 +1158,17 @@ pub async fn delete_profile(State(state): State<AppState>, Path(id): Path<i64>) 
 // Seasons + standings
 // ---------------------------------------------------------------------------
 
-pub async fn list_seasons(State(state): State<AppState>) -> ApiResult {
+pub async fn list_seasons(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let today = local_today(&q)?;
     let conn = state.lock_db();
     let seasons = db::list_seasons(&conn).map_err(internal)?;
-    Ok(Json(json!({"seasons": seasons})))
+    let active_id = active_season(&seasons, today).map(|s| s.id);
+    Ok(Json(
+        json!({"seasons": seasons,"active_season_id":active_id}),
+    ))
 }
 
 fn write_season(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64, ApiError> {
@@ -1306,7 +1434,7 @@ pub async fn get_standings(
         .map(|t| {
             json!({
                 "id": t.id, "name": t.name, "game": t.settings.game,
-                "scheduled_at": t.scheduled_at, "status": t.status,
+                "scheduled_at": t.scheduled_at, "status": t.status, "finished_at": t.finished_at,
             })
         })
         .collect();
@@ -1340,6 +1468,16 @@ pub(crate) fn csv_field(value: &str) -> String {
     } else {
         value
     }
+}
+
+fn money_text(cents: i64) -> String {
+    let magnitude = cents.unsigned_abs();
+    format!(
+        "{}${}.{:02}",
+        if cents < 0 { "-" } else { "" },
+        magnitude / 100,
+        magnitude % 100
+    )
 }
 
 /// Cents as a plain decimal for spreadsheets: 12345 -> "123.45".
@@ -1392,36 +1530,29 @@ pub fn results_csv(conn: &Connection, tournament_id: i64) -> anyhow::Result<Opti
     if db::get_tournament(conn, tournament_id)?.is_none() {
         return Ok(None);
     }
-    let players = state::player_rows(conn, tournament_id)?;
-    let mut rows: Vec<&Value> = players.iter().collect();
+    let mut rows = state::player_rows(conn, tournament_id)?;
     rows.sort_by(|a, b| {
-        let finish = |p: &Value| p["finish_position"].as_i64().unwrap_or(i64::MAX);
-        finish(a).cmp(&finish(b)).then_with(|| {
-            a["name"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(b["name"].as_str().unwrap_or(""))
-        })
+        a.finish_position
+            .unwrap_or(i64::MAX)
+            .cmp(&b.finish_position.unwrap_or(i64::MAX))
+            .then_with(|| a.name.cmp(&b.name))
     });
     let mut out =
         String::from("finish,player,entries,spent,prize,bounties_won,bounty_amount,points,net\n");
     for p in rows {
-        let spent = p["spent_cents"].as_i64().unwrap_or(0);
-        let prize = p["payout_cents"].as_i64().unwrap_or(0);
-        let bounty = p["bounty_cents"].as_i64().unwrap_or(0);
+        let spent = p.spent_cents;
+        let prize = p.payout_cents;
+        let bounty = p.bounty_cents;
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{},{}\n",
-            p["finish_position"]
-                .as_i64()
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
-            csv_field(p["name"].as_str().unwrap_or("")),
-            p["entries"].as_i64().unwrap_or(0),
+            p.finish_position.map(|n| n.to_string()).unwrap_or_default(),
+            csv_field(&p.name),
+            p.entries,
             csv_money(spent),
             csv_money(prize),
-            p["bounties_won"].as_i64().unwrap_or(0),
+            p.bounties_won,
             csv_money(bounty),
-            p["points"].as_f64().unwrap_or(0.0),
+            p.points,
             csv_money(prize.saturating_add(bounty).saturating_sub(spent)),
         ));
     }
@@ -1487,6 +1618,26 @@ pub async fn season_standings_csv(
 // Tournaments
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct TournamentSummary<'a> {
+    id: i64,
+    name: &'a str,
+    game: &'a str,
+    scheduled_at: &'a str,
+    created_at: i64,
+    finished_at: Option<i64>,
+    status: &'a str,
+    season_id: Option<i64>,
+    profile_id: Option<i64>,
+    buyin_cents: i64,
+    bounty_cents: i64,
+    promo_cents: i64,
+    house_fee_cents: i64,
+    entries: i64,
+    players_remaining: i64,
+}
+
 pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
     let conn = state.lock_db();
     let tournaments = db::list_tournaments(&conn).map_err(internal)?;
@@ -1518,21 +1669,27 @@ pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
             counts.insert(id, (entries, remaining));
         }
     }
-    let out: Vec<Value> = tournaments
+    let out: Vec<_> = tournaments
         .iter()
         .map(|t| {
             let (entries, players_remaining) = counts.get(&t.id).copied().unwrap_or((0, 0));
-            json!({
-                "id": t.id, "name": t.name, "game": t.settings.game,
-                "scheduled_at": t.scheduled_at, "status": t.status,
-                "season_id": t.season_id, "profile_id": t.profile_id,
-                "buyin_cents": t.settings.buyin_cents,
-                "bounty_cents": t.settings.bounty_cents,
-                "promo_cents": t.settings.promo_cents,
-                "house_fee_cents": t.settings.house_fee_cents,
-                "entries": entries,
-                "players_remaining": players_remaining,
-            })
+            TournamentSummary {
+                id: t.id,
+                name: &t.name,
+                game: &t.settings.game,
+                scheduled_at: &t.scheduled_at,
+                created_at: t.created_at,
+                finished_at: t.finished_at,
+                status: &t.status,
+                season_id: t.season_id,
+                profile_id: t.profile_id,
+                buyin_cents: t.settings.buyin_cents,
+                bounty_cents: t.settings.bounty_cents,
+                promo_cents: t.settings.promo_cents,
+                house_fee_cents: t.settings.house_fee_cents,
+                entries,
+                players_remaining,
+            }
         })
         .collect();
     Ok(Json(json!({"tournaments": out})))
@@ -1729,7 +1886,11 @@ pub async fn get_tournament(State(state): State<AppState>, Path(id): Path<i64>) 
 pub async fn get_state(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
     let conn = state.lock_db();
     match state::tournament_state(&conn, id).map_err(internal)? {
-        Some(s) => Ok(Json(s)),
+        Some(mut s) => {
+            // Serialize HTTP and socket reads under the same database lock.
+            s["revision"] = json!(state.hub.current_revision(id));
+            Ok(Json(s))
+        }
         None => Err(not_found("tournament not found")),
     }
 }
@@ -3142,14 +3303,14 @@ pub async fn set_chip_counts(
 /// not part of the split.
 fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiError> {
     let players = state::player_rows(conn, t.id).map_err(internal)?;
-    let alive: Vec<&Value> = players.iter().filter(|p| p["alive"] == true).collect();
+    let alive: Vec<&state::Participant> = players.iter().filter(|p| p.alive).collect();
     if alive.len() < 2 {
         return Err(conflict("a deal needs at least two players still in"));
     }
     let missing: Vec<&str> = alive
         .iter()
-        .filter(|p| p["chip_count"].as_i64().unwrap_or(0) <= 0)
-        .map(|p| p["name"].as_str().unwrap_or("?"))
+        .filter(|p| p.chip_count <= 0)
+        .map(|p| p.name.as_str())
         .collect();
     if !missing.is_empty() {
         return Err(conflict(format!(
@@ -3157,10 +3318,7 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
             missing.join(", ")
         )));
     }
-    let stacks: Vec<i64> = alive
-        .iter()
-        .map(|p| p["chip_count"].as_i64().unwrap_or(0))
-        .collect();
+    let stacks: Vec<i64> = alive.iter().map(|p| p.chip_count).collect();
     let agg = state::aggregates(conn, t.id).map_err(internal)?;
     let prize_pool = money::pools(
         agg.total_amount_cents,
@@ -3207,8 +3365,8 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
         .enumerate()
         .map(|(i, p)| {
             json!({
-                "player_id": p["player_id"],
-                "name": p["name"],
+                "player_id": p.player_id,
+                "name": p.name,
                 "chips": stacks[i],
                 "icm_cents": icm_rounded[i],
                 "chip_chop_cents": chop_rounded[i],
@@ -3216,7 +3374,7 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
             })
         })
         .collect();
-    Ok(json!({
+    let mut proposal = json!({
         "remaining_pool_cents": remaining_pool,
         "remaining_payouts_cents": remaining,
         // Counted chips vs chips actually in play: a mismatch means the
@@ -3228,7 +3386,11 @@ fn deal_proposal(conn: &Connection, t: &db::Tournament) -> Result<Value, ApiErro
         "players": rows,
         "bounties_excluded": t.settings.bounty_cents > 0,
         "can_apply": !t.settings.options.progressive && !t.settings.options.mystery,
-    }))
+    });
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&(t.id, &proposal)).map_err(|e| internal(e.into()))?;
+    proposal["proposal_id"] = json!(crate::auth::hex(&Sha256::digest(bytes)));
+    Ok(proposal)
 }
 
 pub async fn get_deal(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {
@@ -3275,6 +3437,9 @@ pub async fn apply_deal(
             ));
         }
         let proposal = deal_proposal(&tx, &t)?;
+        if body["proposal_id"] != proposal["proposal_id"] {
+            return Err(conflict("Deal preview missing or changed. Recalculate and review the payouts before applying."));
+        }
         if proposal["chip_count_mismatch"] == true
             && body.get("confirm_chip_mismatch").and_then(|v| v.as_bool()) != Some(true)
         {
@@ -4139,9 +4304,13 @@ mod tests {
         assert!(a["even_cents"].as_i64().unwrap() < a["icm_cents"].as_i64().unwrap());
         assert_eq!(deal["can_apply"], true);
         // Apply ICM: positions by chips, payouts from the deal.
-        let Json(done) = apply_deal(State(app.clone()), Path(id), Json(json!({"method":"icm"})))
-            .await
-            .unwrap();
+        let Json(done) = apply_deal(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"method":"icm","proposal_id":deal["proposal_id"]})),
+        )
+        .await
+        .unwrap();
         assert_eq!(done["status"], "finished");
         let players = done["players"].as_array().unwrap();
         assert_eq!(players[0]["name"], "A");
@@ -4792,6 +4961,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tournament_overview_keeps_dates_distinct_and_limits_after_sorting() {
+        let app = app();
+        // The first event created finishes last. It must make the top eight.
+        let mut ids = Vec::new();
+        for day in 1..=9 {
+            let id = create(
+                &app,
+                json!({"profile_id":1,"scheduled_at":format!("2026-12-{day:02}")}),
+            )
+            .await;
+            ids.push(id);
+            let finished = if day == 1 { 100 } else { day };
+            app.lock_db().execute(
+                "UPDATE tournaments SET status='finished', created_at=1, finished_at=?1 WHERE id=?2",
+                params![finished,id],
+            ).unwrap();
+        }
+        let Json(d) = dashboard(State(app.clone()), Query(HashMap::new()))
+            .await
+            .unwrap();
+        let recent = d["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 8);
+        assert_eq!(recent[0]["id"], ids[0]);
+        assert_eq!(recent[0]["finished_at"], 100);
+        assert_eq!(recent[1]["id"], ids[8]);
+        assert_eq!(recent[7]["id"], ids[2]);
+        let Json(list) = list_tournaments(State(app)).await.unwrap();
+        let first = &list["tournaments"][0];
+        assert_eq!(first["scheduled_at"], "2026-12-01");
+        assert_eq!(first["created_at"], 1);
+        assert_eq!(first["finished_at"], 100);
+    }
+
+    #[tokio::test]
     async fn clock_layout_switches_live_and_dashboard_lists_profiles() {
         let app = app();
         let id = create(&app, json!({"profile_id": 1})).await;
@@ -4810,7 +5013,9 @@ mod tests {
         )
         .await
         .is_err());
-        let Json(dash) = dashboard(State(app.clone())).await.unwrap();
+        let Json(dash) = dashboard(State(app.clone()), Query(HashMap::new()))
+            .await
+            .unwrap();
         let profiles = dash["profiles"].as_array().unwrap();
         assert!(!profiles.is_empty());
         assert!(profiles[0]["buyin_cents"].as_i64().unwrap() > 0);
@@ -5055,10 +5260,15 @@ mod tests {
         )
         .await
         .unwrap();
+        let deal = get_deal(State(app.clone()), Path(id)).await.unwrap().0;
         assert!(
-            apply_deal(State(app.clone()), Path(id), Json(json!({"method":"icm"})))
-                .await
-                .is_err(),
+            apply_deal(
+                State(app.clone()),
+                Path(id),
+                Json(json!({"method":"icm","proposal_id":deal["proposal_id"]}))
+            )
+            .await
+            .is_err(),
             "duplicate 1st place must reject the deal"
         );
         let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
@@ -5393,18 +5603,20 @@ mod tests {
         assert_eq!(deal["chips_in_play"], 50000);
         assert_eq!(deal["total_chips"], 1000001);
         // Apply without override: refused, nothing written.
-        assert!(
-            apply_deal(State(app.clone()), Path(id), Json(json!({"method":"icm"})),)
-                .await
-                .is_err()
-        );
+        assert!(apply_deal(
+            State(app.clone()),
+            Path(id),
+            Json(json!({"method":"icm","proposal_id":deal["proposal_id"]})),
+        )
+        .await
+        .is_err());
         let state = get_state(State(app.clone()), Path(id)).await.unwrap().0;
         assert_eq!(state["players_remaining"], 2);
         // Explicit override applies and conserves the pool.
         let done = apply_deal(
             State(app.clone()),
             Path(id),
-            Json(json!({"method":"icm","confirm_chip_mismatch":true})),
+            Json(json!({"method":"icm","proposal_id":deal["proposal_id"],"confirm_chip_mismatch":true})),
         )
         .await
         .unwrap()

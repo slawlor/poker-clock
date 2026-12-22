@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Cash games — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+[hidden] { display: none !important; }
+tr.voided td { text-decoration: line-through; color: var(--muted); }
+</style>
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Cash games</h1>
+  <p class="muted">Open cash sessions: seats and a waitlist, buy-ins,
+    top-ups and cash-outs on one ledger, with a balancing chip count
+    before you close. Entries can be edited or voided (never deleted),
+    and every total recomputes from the ledger. The session timer,
+    each player's seated time and hourly rate run live; a session can
+    optionally count toward a season. Admin-only — nothing
+    here shows on the clock or public pages.</p>
+  <p class="error" id="error"></p>
+
+  <section class="card">
+    <h2 style="margin-top:0">Sessions</h2>
+    <div id="sessions" data-search="sessions" class="muted" style="overflow:auto">Loading…</div>
+    <h2>New session</h2>
+    <div class="form-grid">
+      <div class="field"><label for="new-name">Name</label>
+        <input id="new-name" maxlength="200" placeholder="Friday cash game"></div>
+      <div class="field"><label for="new-stakes">Stakes label</label>
+        <input id="new-stakes" maxlength="50" placeholder="1/2 NLHE"></div>
+      <div class="field"><label for="new-sb">Small blind ($)</label>
+        <input id="new-sb" type="number" step="0.01" min="0" placeholder="1.00"></div>
+      <div class="field"><label for="new-bb">Big blind ($)</label>
+        <input id="new-bb" type="number" step="0.01" min="0" placeholder="2.00"></div>
+      <div class="field"><label for="new-min">Min buy-in ($, blank = none)</label>
+        <input id="new-min" type="number" step="0.01" min="0" placeholder="50"></div>
+      <div class="field"><label for="new-max">Max buy-in ($, blank = none)</label>
+        <input id="new-max" type="number" step="0.01" min="0" placeholder="300"></div>
+      <div class="field"><label for="new-seats">Seats</label>
+        <input id="new-seats" type="number" min="2" max="20" value="9"></div>
+      <div class="field"><label for="new-notes">Notes (optional)</label>
+        <input id="new-notes" maxlength="500"></div>
+      <div class="field" id="new-season-field" hidden><label for="new-season">Season (optional)</label>
+        <select id="new-season" data-search="seasons"></select></div>
+    </div>
+    <button class="primary" onclick="createSession()">Open session</button>
+  </section>
+
+  <section class="card" id="detail-card" hidden>
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0" id="detail-title">Session</h2>
+      <span class="row">
+        <a class="btn small" id="entries-csv">Ledger CSV</a>
+        <a class="btn small" id="summary-csv">Summary CSV</a>
+        <button id="close-btn" onclick="closeSession()">Close session</button>
+        <button id="reopen-btn" onclick="reopenSession()" hidden>Reopen</button>
+        <button id="delete-btn" class="danger" onclick="deleteSession()">Delete</button>
+      </span>
+    </div>
+    <p id="detail-meta" class="muted"></p>
+    <div class="chips" id="detail-totals"></div>
+
+    <h2>Balancing</h2>
+    <p class="muted" id="balancing-text"></p>
+    <div class="form-grid">
+      <div class="field"><label for="counted">Chips still on table, counted value ($)</label>
+        <input id="counted" type="number" step="0.01" min="0" placeholder="0.00"></div>
+    </div>
+    <button onclick="checkBalancing()">Check count</button>
+
+    <div id="open-tools">
+      <h2>Seats</h2>
+      <div id="seats" data-search="players" data-search-column="1" class="muted" style="overflow:auto">—</div>
+      <h2>Waitlist</h2>
+      <div id="waitlist" data-search="players" data-search-column="1" class="muted" style="overflow:auto">—</div>
+      <div class="form-grid" style="margin-top:1rem">
+        <div class="field"><label for="add-player">Add player</label>
+          <select id="add-player" data-search="players"></select></div>
+        <div class="field"><label for="add-seat">Seat (blank = next free / waitlist)</label>
+          <input id="add-seat" type="number" min="1" max="20"></div>
+      </div>
+      <div class="check">
+        <input type="checkbox" id="add-waitlist" onchange="el('add-seat').disabled = this.checked">
+        <label for="add-waitlist">Waitlist even if a seat is free</label>
+      </div>
+      <button class="primary" onclick="addSeat()">Add</button>
+
+      <h2 id="entry-title">Record entry</h2>
+      <div class="form-grid">
+        <div class="field"><label for="entry-player">Player</label>
+          <select id="entry-player" data-search="players"></select></div>
+        <div class="field"><label for="entry-kind">Kind</label>
+          <select id="entry-kind">
+            <option value="buyin">Buy-in</option>
+            <option value="topup">Top-up</option>
+            <option value="cashout">Cash out (counted value)</option>
+            <option value="adjustment">Adjustment (signed, corrects net)</option>
+          </select></div>
+        <div class="field"><label for="entry-amount">Amount ($)</label>
+          <input id="entry-amount" type="number" step="0.01" placeholder="100.00"></div>
+        <div class="field"><label for="entry-chips">Chip count (optional, for cash-outs)</label>
+          <input id="entry-chips" type="number" min="0" step="1"></div>
+        <div class="field"><label for="entry-note">Note (optional)</label>
+          <input id="entry-note" maxlength="500"></div>
+      </div>
+      <div class="row">
+        <button class="primary" id="entry-save" onclick="saveEntry()">Record</button>
+        <button id="entry-cancel" onclick="cancelEdit()" hidden>Cancel edit</button>
+      </div>
+    </div>
+
+    <h2>Players</h2>
+    <div id="players" data-search="players" class="muted" style="overflow:auto">—</div>
+
+    <div id="mixed-box" hidden>
+      <h2>Mixed night</h2>
+      <div id="mixed-body" class="muted">Loading…</div>
+    </div>
+
+    <details>
+      <summary>Optional · Settle deferred payments</summary>
+      <div id="cash-settle"></div>
+    </details>
+    <h2>Ledger</h2>
+    <div id="entries" data-search="players" data-search-column="1" class="muted" style="overflow:auto">—</div>
+
+    <h2>Session settings</h2>
+    <div class="form-grid">
+      <div class="field"><label for="edit-name">Name</label>
+        <input id="edit-name" maxlength="200"></div>
+      <div class="field"><label for="edit-stakes">Stakes label</label>
+        <input id="edit-stakes" maxlength="50"></div>
+      <div class="field"><label for="edit-sb">Small blind ($)</label>
+        <input id="edit-sb" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="edit-bb">Big blind ($)</label>
+        <input id="edit-bb" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="edit-min">Min buy-in ($, 0 = none)</label>
+        <input id="edit-min" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="edit-max">Max buy-in ($, 0 = none)</label>
+        <input id="edit-max" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="edit-seats">Seats</label>
+        <input id="edit-seats" type="number" min="2" max="20"></div>
+      <div class="field"><label for="edit-notes">Notes</label>
+        <input id="edit-notes" maxlength="500"></div>
+      <div class="field" id="edit-season-field" hidden><label for="edit-season">Season (optional)</label>
+        <select id="edit-season" data-search="seasons"></select></div>
+    </div>
+    <button onclick="saveSession()">Save settings</button>
+  </section>
+</main>
+<script src="/static/app.js"></script>

@@ -144,6 +144,23 @@ pub async fn import(
     Ok(Json(report))
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct StarterReport {
+    pub source: String,
+    pub applied: bool,
+    pub records: BTreeMap<String, StarterCounts>,
+    pub credit_changes_cents: BTreeMap<i64, i64>,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct StarterCounts {
+    pub added: usize,
+    pub matched: usize,
+    pub ids: BTreeMap<String, i64>,
+}
+
 fn load(
     conn: &Connection,
     source: &str,
@@ -152,7 +169,7 @@ fn load(
     cancelled: &AtomicBool,
 ) -> Result<Value, ApiError> {
     let tx = conn.unchecked_transaction()?;
-    let mut report = json!({"applied":apply,"source":source,"records":{}});
+    let mut records = BTreeMap::new();
     let mut changes = BTreeMap::new();
     let mut credited = HashMap::new();
     for section in SECTIONS {
@@ -189,6 +206,16 @@ fn load(
                 if stored != digest.as_slice() {
                     return Err(context(conflict(format!("Source key {external} already imported with different content. Review it in Admin."))));
                 }
+                let lookup = match section {
+                    "players" => "SELECT 1 FROM players WHERE id=?1",
+                    "profiles" => "SELECT 1 FROM profiles WHERE id=?1",
+                    "seasons" => "SELECT 1 FROM seasons WHERE id=?1",
+                    "credit" => "SELECT 1 FROM credit_transactions WHERE id=?1",
+                    _ => unreachable!(),
+                };
+                if !tx.prepare_cached(lookup)?.exists([id])? {
+                    return Err(context(conflict(format!("Previously imported record {external} was deleted. Review the source key before retrying."))));
+                }
                 matched += 1;
                 ids.insert(external, id);
                 continue;
@@ -212,9 +239,15 @@ fn load(
             ids.insert(external, id);
             added += 1;
         }
-        report["records"][section] = json!({"added":added,"matched":matched,"ids":ids});
+        records.insert(
+            section.to_owned(),
+            StarterCounts {
+                added,
+                matched,
+                ids,
+            },
+        );
     }
-    report["credit_changes_cents"] = json!(changes);
     if cancelled.load(Ordering::Relaxed) {
         return Err(conflict("Cancelled bootstrap"));
     }
@@ -223,7 +256,12 @@ fn load(
     } else {
         tx.rollback()?;
     }
-    Ok(report)
+    Ok(json!(StarterReport {
+        source: source.to_owned(),
+        applied: apply,
+        records,
+        credit_changes_cents: changes
+    }))
 }
 
 fn named_record(

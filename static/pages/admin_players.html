@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Players — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Players</h1>
+  <section class="card">
+    <h2 style="margin-top:0" id="form-title">Add player</h2>
+    <form id="form">
+      <input type="hidden" id="f-id">
+      <div class="form-grid">
+        <div class="field"><label>Name *</label><input id="f-name" required></div>
+        <div class="field"><label>Nickname</label><input id="f-nickname"></div>
+        <div class="field"><label>Email</label><input id="f-email" type="email"></div>
+        <div class="field"><label>Notes</label><input id="f-notes"></div>
+        <div class="field"><label>Payment method (settle-up, admin-only)</label>
+          <select id="f-payment-method">
+            <option value="">None</option>
+            <option value="paypal">PayPal.Me</option>
+            <option value="interac">Interac e-Transfer</option>
+            <option value="other">Other</option>
+          </select></div>
+        <div class="field"><label>Payment handle</label>
+          <input id="f-payment-handle" placeholder="paypal.me/name, email or phone"></div>
+      </div>
+      <div class="check"><input type="checkbox" id="f-active" checked><label for="f-active">Active</label></div>
+      <p class="error" id="error"></p>
+      <div class="row">
+        <button class="primary" type="submit" id="submit">Add player</button>
+        <button type="button" id="cancel" style="display:none">Cancel edit</button>
+      </div>
+    </form>
+  </section>
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Roster</h2>
+      <label class="check" style="margin:0"><input type="checkbox" id="show-inactive"> Show inactive</label>
+    </div>
+    <div id="list" data-search="players" class="muted">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>

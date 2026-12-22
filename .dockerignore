@@ -5,6 +5,8 @@
 !src/**
 !static/
 !static/**
+!ui/dist/
+!ui/dist/**
 !docs/
 !docs/*.md
 !docs/screenshots/

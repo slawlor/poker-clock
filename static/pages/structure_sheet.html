@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Structure sheet — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+  .sheet { max-width: 760px; margin: 0 auto; }
+  .sheet h1 { margin-bottom: 0.2rem; }
+  .sheet table { width: 100%; border-collapse: collapse; }
+  .sheet th, .sheet td { padding: 0.35rem 0.6rem; text-align: right; }
+  .sheet th:first-child, .sheet td:first-child { text-align: left; }
+  .sheet tr.break-row td { font-style: italic; opacity: 0.75; }
+  .breakdown { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.8rem; margin: 1rem 0; }
+  .breakdown .stat { text-align: center; }
+  @media print {
+    body { background: white !important; color: black !important; }
+    .no-print, #nav { display: none !important; }
+    .sheet { max-width: none; }
+    .card { border: 1px solid #999 !important; background: white !important; color: black !important; box-shadow: none !important; }
+    .muted { color: #444 !important; }
+    a { color: black !important; text-decoration: none; }
+  }
+</style>
+</head>
+<body>
+<div id="nav" class="no-print"></div>
+<main class="sheet">
+  <div id="content">Loading…</div>
+  <p class="no-print"><button class="primary" onclick="window.print()">🖨 Print structure sheet</button></p>
+</main>
+<script src="/static/app.js"></script>

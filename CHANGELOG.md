@@ -1,6 +1,16 @@
 # Changelog
 
-## v0.8.0 — Unreleased
+## Unreleased
+
+- Search long player lists and pickers when more than ten choices are
+  available. Tournament registration and bounty knockouts support name
+  and nickname searches.
+- Skip the eliminator prompt in games without bounties. Busts still
+  update the remaining field and can be undone.
+- Write the browser UI in TypeScript and generate shared types from Rust
+  with `ts-rs`. The distributed binary still embeds the compiled UI.
+
+## v0.8.0 — 2026-12-22
 
 - Explore the REST API in Swagger UI at `/admin/api/` or download the
   OpenAPI 3.0.3 definition from `/api/openapi.json`. Both use the existing

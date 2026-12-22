@@ -1,10 +1,9 @@
 //! Poker tournament clock: single binary, SQLite, web UI + WebSocket clock.
 
-// The live-state json! literal in state.rs outgrew the default limit.
-#![recursion_limit = "256"]
-
 mod api;
 mod auth;
+#[cfg(test)]
+mod bindings;
 mod cash;
 mod cast;
 mod config;
@@ -1450,6 +1449,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/api/players", post(api::create_player))
+        .route("/api/players/{id}/reactivate", post(api::reactivate_player))
         .route(
             "/api/players/{id}",
             put(api::update_player).delete(api::delete_player),
@@ -1876,8 +1876,10 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
                 handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
             });
         }
-        // axum-server 0.9: from_tcp_rustls is fallible (socket options).
-        let served = axum_server::from_tcp_rustls(listener, setup.config)?
+        let acceptor =
+            axum_server::tls_rustls::RustlsAcceptor::new(setup.config).acceptor(tls::RedirectHttp);
+        let served = axum_server::from_tcp(listener)?
+            .acceptor(acceptor)
             .handle(handle)
             .serve(https_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await;

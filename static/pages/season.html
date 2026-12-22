@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Season standings — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1 id="title">Season</h1>
+  <p class="muted" id="subtitle"></p>
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin-top:0">Standings</h2>
+      <a class="btn small" id="standings-csv">Standings CSV</a>
+    </div>
+    <div id="standings" data-search="players" data-search-column="1" class="muted">Loading…</div>
+  </section>
+  <section class="card">
+    <h2 style="margin-top:0">Tournaments</h2>
+    <div id="tournaments" data-search="tournaments" class="muted">Loading…</div>
+  </section>
+  <section class="card" id="cash-card" hidden>
+    <h2 style="margin-top:0">Cash games <span class="muted">(admin-only)</span></h2>
+    <div id="cash" class="muted" style="overflow:auto">Loading…</div>
+  </section>
+</main>
+<script src="/static/app.js"></script>

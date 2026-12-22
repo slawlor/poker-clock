@@ -35,8 +35,9 @@ control room becomes a one-thumb remote:
   view while you scroll, with summary chips under it.
 - **Stack-sorted player cards** with big actions for rebuys,
   re-entries, add-ons and busts.
-- A **bust-out bottom sheet**: tap Bust, then pick who busted them
-  (that is how bounties get collected).
+- **Bust out** records a regular elimination in one tap. In a bounty
+  event, pick the player who won the bounty in the bottom sheet.
+  Search appears when more than ten players are eligible.
 - A **12-second undo strip** after a bust, so a mis-tap is one tap
   to take back.
 - A **bottom thumb bar** for the main clock controls, where your
@@ -125,6 +126,11 @@ With `--tls`, both ports serve at once, split by who is connecting:
 
 - **Phones/tablets (installable app):** `https://<host>:3000` —
   HTTPS is what unlocks the install prompt and offline shell.
+  If you open `http://pokerclock.local:3000/clock/5` on the TLS port,
+  the browser redirects to HTTPS with the same path and query. Use
+  HTTPS directly for sensitive links and API writes. The initial HTTP
+  request travels in clear text, and the server rejects HTTP writes
+  on this port.
   Admin pages, login and mutations live here.
 - **TV displays:** `http://<host>:3001/clock/<tournament-id>` —
   plain HTTP on `--http-port` (default `3001`; `--http-port 0`

@@ -8,6 +8,8 @@ description = "Poker tournament clock with players, seasons, points, bounties, r
 license = "MIT"
 
 [dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 # 0.41+ fixes RUSTSEC-2026-0459 (bundled SQLite), but
@@ -64,11 +66,13 @@ ureq = { version = "3", default-features = false, features = [
 # event transform, never passed through.
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 utoipa-swagger-ui = { version = "10.0.2", default-features = false, features = ["axum", "vendored"] }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [dev-dependencies]
 yasna = "0.6"
 serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
 
 # Windows Service Control Manager protocol (dispatcher, control
 # handler, registration, failure actions). Hand-rolling the SCM

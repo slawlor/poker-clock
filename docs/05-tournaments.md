@@ -80,13 +80,19 @@ point — copy it and edit the copy rather than fighting the defaults.
 
 1. Go to **Admin → Tournaments → New tournament**.
 2. Pick a **Profile** first. Everything below fills in from it.
-3. Optionally pick a **Season**, set the **Date**, and give the event
+3. Optionally pick a **Season**, set the **Scheduled date**, and give the event
    a **Name** (blank uses the profile name).
 4. Adjust any per-event overrides: buy-in, stack, bounty, promo, house fee,
    extra-entry rules, late registration, tables, chip colours, and
    clock appearance.
 5. Expand **Blind structure** to review or edit the levels (below).
 6. Choose **Create tournament**. You land in the control room.
+
+The scheduled date defaults to today in your browser's time zone.
+Copying a tournament preserves its scheduled date. The tournament list
+also shows when you created each event. Finished events show the local
+finish date and the original schedule when the two differ, including
+games that ran past midnight.
 
 > **Warning:** choosing a different profile after making edits resets
 > those edits to the new profile's values. Pick the profile first,
@@ -287,6 +293,16 @@ starting value. The last survivor collects their own bounty.
 
 ## Late registration
 
+**Finding players.** With more than ten choices, select **Search players**
+next to the roster, type part of a name or nickname, then choose the
+match. The search ignores case and accents. Tap **Register (buy-in)**,
+**Check in** or **Waitlist** to complete the action. Long player lists
+also have a search field. Filtering leaves totals and finish order intact.
+
+In a regular tournament, **Bust** records the elimination immediately.
+Use **Undo last bust** to correct a mistake. In bounty events, choose who
+won the bounty. With more than ten candidates, filter that list too.
+
 **Late registration** controls first buy-ins only; re-entry and
 rebuy windows are separate. All scheduled (not yet started) events
 accept players. Choose one of:
@@ -394,6 +410,12 @@ When the remaining players want to chop, record stacks first:
    - **Even** — equal shares.
 4. Press **Apply ICM & finalize** (or chip chop / even) to set
    finish positions by chip count and lock the chosen payouts.
+   If the proposal has changed, recalculate and review it again.
+   Finished clocks show the locked payouts.
+
+API clients must send the `proposal_id` from `GET /api/tournaments/{id}/deal`
+alongside `method` in `POST /api/tournaments/{id}/deal/apply`. A missing
+or stale ID returns HTTP 409. Review the new split before retrying.
 
 > **Warning — money:** with progressive or mystery bounties the
 > calculator is a guide only — unsettled heads and envelopes cannot

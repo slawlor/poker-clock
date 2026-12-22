@@ -6,6 +6,7 @@
 use crate::limits;
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct GenerateParams {
@@ -48,6 +49,7 @@ impl Default for GenerateParams {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct GeneratedLevel {
     pub small_blind: i64,
@@ -57,6 +59,7 @@ pub struct GeneratedLevel {
     pub is_break: bool,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 pub struct ColourUp {
     pub value: i64,
@@ -64,6 +67,7 @@ pub struct ColourUp {
     pub remove_after_level: i64,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 pub struct Generated {
     pub levels: Vec<GeneratedLevel>,
@@ -331,6 +335,7 @@ pub fn generate(params: &GenerateParams) -> Result<Generated, String> {
 // breakdown, field-wide chip totals, and a generated blind structure.
 // ---------------------------------------------------------------------
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct PlanChip {
@@ -340,6 +345,7 @@ pub struct PlanChip {
     pub inventory: Option<i64>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct PlanParams {
@@ -396,6 +402,7 @@ impl Default for PlanParams {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 pub struct PlannedChip {
     pub value: i64,
@@ -408,6 +415,7 @@ pub struct PlannedChip {
     pub shortfall: i64,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {
     pub chips: Vec<PlannedChip>,

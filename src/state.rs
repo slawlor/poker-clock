@@ -6,6 +6,7 @@ use crate::money;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -278,19 +279,20 @@ impl AppState {
     }
 }
 
-fn level_json(l: &Level, play_level_no: i64) -> Value {
-    json!({
-        "level_no": l.level_no,
-        // Play-level number (breaks don't count): the "Level N" players see,
-        // and what rebuy/re-entry "through level" windows refer to. For a
-        // break row this is the play level it follows.
-        "play_level_no": play_level_no,
-        "small_blind": l.small_blind,
-        "big_blind": l.big_blind,
-        "ante": l.ante,
-        "duration_secs": l.duration_secs,
-        "is_break": l.is_break,
-    })
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct BlindLevel<'a> {
+    #[serde(flatten)]
+    pub level: &'a Level,
+    pub play_level_no: i64,
+}
+
+fn live_level(level: &Level, play_level_no: i64) -> BlindLevel<'_> {
+    // Breaks carry the number of the preceding play level.
+    BlindLevel {
+        level,
+        play_level_no,
+    }
 }
 
 /// Play-level number for each row of a structure, parallel to `levels`.
@@ -453,6 +455,90 @@ pub fn remaining_prizes(
     )
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct Payout {
+    pub place: usize,
+    pub amount_cents: i64,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct MysteryDraw {
+    pub player_id: i64,
+    pub amount_cents: i64,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct MysteryPool {
+    pub remaining: BTreeMap<i64, i64>,
+    pub last: Option<MysteryDraw>,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct ClockState<'a> {
+    pub id: i64,
+    pub name: &'a str,
+    pub options: &'a db::Options,
+    pub arrival_revision: i64,
+    pub game: &'a str,
+    pub status: &'a str,
+    pub scheduled_at: &'a str,
+    pub season_id: Option<i64>,
+    pub server_now: i64,
+    pub current_level: Option<BlindLevel<'a>>,
+    pub next_level: Option<BlindLevel<'a>>,
+    pub next_play_level: Option<BlindLevel<'a>>,
+    pub current_play_level: i64,
+    pub hand_for_hand: bool,
+    pub clock_notice: Option<&'a str>,
+    pub branding_updated_at: i64,
+    pub h4h_hands: i64,
+    pub seconds_remaining: i64,
+    pub level_ends_at: Option<i64>,
+    pub players_remaining: i64,
+    pub unique_players: i64,
+    pub total_entries: i64,
+    pub buyins: i64,
+    pub reentries: i64,
+    pub surrenders: i64,
+    pub surrendered_bounty_cents: i64,
+    pub rebuys: i64,
+    pub addons: i64,
+    pub prize_pool_cents: i64,
+    pub mystery: Option<MysteryPool>,
+    pub bounty_pool_cents: i64,
+    pub bounty_cents: i64,
+    pub promo_pool_cents: i64,
+    pub promo_cents: i64,
+    pub house_fee_pool_cents: i64,
+    pub house_fee_cents: i64,
+    pub buyin_cents: i64,
+    pub starting_stack: i64,
+    pub total_chips: i64,
+    pub average_stack: i64,
+    pub counted_chips: i64,
+    pub counted_players: i64,
+    pub payouts: Vec<Payout>,
+    pub places_paid: usize,
+    pub registration_open: bool,
+    pub registration_until_level: i64,
+    pub rebuy_open: bool,
+    pub reentry_open: bool,
+    pub reentry_enabled: bool,
+    pub addon_enabled: bool,
+    pub levels: Vec<BlindLevel<'a>>,
+    pub players: Vec<Participant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub undo_token: Option<String>,
+}
+
 pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
     let levels = db::tournament_levels(conn, t.id)?;
     let agg = aggregates(conn, t.id)?;
@@ -509,17 +595,37 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         t.settings.options.surrender_bounty,
     );
     let (prize_pool, bounty_pool, promo_pool) = (pools.prize, pools.bounty, pools.promo);
-    let percents = money::payout_percents(
-        &t.settings.payout_structure,
-        agg.entries(),
-        agg.unique_players,
-    );
-    let payout_amounts = money::compute_payouts(prize_pool, &percents);
-    let payouts: Vec<Value> = payout_amounts
-        .iter()
-        .enumerate()
-        .map(|(i, amt)| json!({"place": i + 1, "amount_cents": amt}))
-        .collect();
+    let players = player_rows(conn, t.id)?;
+    // A deal can change both the number of paid places and their amounts.
+    let payouts: Vec<Payout> = if t.status == "finished" {
+        let mut paid = players
+            .iter()
+            .filter(|p| p.payout_cents > 0)
+            .filter_map(|p| {
+                Some(Payout {
+                    place: usize::try_from(p.finish_position?).ok()?,
+                    amount_cents: p.payout_cents,
+                })
+            })
+            .collect::<Vec<_>>();
+        paid.sort_by_key(|p| p.place);
+        paid
+    } else {
+        let percents = money::payout_percents(
+            &t.settings.payout_structure,
+            agg.entries(),
+            agg.unique_players,
+        );
+        let payout_amounts = money::compute_payouts(prize_pool, &percents);
+        payout_amounts
+            .iter()
+            .enumerate()
+            .map(|(i, amt)| Payout {
+                place: i + 1,
+                amount_cents: *amt,
+            })
+            .collect()
+    };
 
     let average_stack = if agg.players_remaining > 0 {
         agg.total_chips / agg.players_remaining
@@ -527,13 +633,11 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         0
     };
 
-    // Players table for the control room / clock sidebar.
-    let players = player_rows(conn, t.id)?;
     // Recorded chip counts (0 = not recorded) for deal making.
     let counted: Vec<i64> = players
         .iter()
-        .filter(|p| p["alive"] == true && p["chip_count"].as_i64().unwrap_or(0) > 0)
-        .map(|p| p["chip_count"].as_i64().unwrap_or(0))
+        .filter(|p| p.alive && p.chip_count > 0)
+        .map(|p| p.chip_count)
         .collect();
     let counted_chips: i64 = counted.iter().fold(0i64, |acc, c| acc.saturating_add(*c));
     let counted_players = counted.len() as i64;
@@ -544,74 +648,123 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         if t.status == "finished" {
             remaining.clear();
         }
-        Some(
-            json!({"remaining":remaining,"last":draws.last().map(|(hunter,amount)|json!({"player_id":hunter,"amount_cents":amount}))}),
-        )
+        Some(MysteryPool {
+            remaining,
+            last: draws.last().map(|&(player_id, amount_cents)| MysteryDraw {
+                player_id,
+                amount_cents,
+            }),
+        })
     } else {
         None
     };
 
-    Ok(json!({
-        "id": t.id,
-        "name": t.name,
-        "options":t.settings.options,
-        "arrival_revision":conn.query_row("SELECT arrival_revision FROM tournaments WHERE id=?1",[t.id],|r|r.get::<_,i64>(0))?,
-        "game": t.settings.game,
-        "status": t.status,
-        "scheduled_at": t.scheduled_at,
-        "season_id": t.season_id,
-        "server_now": now,
-        "current_level": current.map(|l| level_json(l, play_no_of(l))),
-        "next_level": next.map(|l| level_json(l, play_no_of(l))),
-        "next_play_level": next_play.map(|l| level_json(l, play_no_of(l))),
-        "current_play_level": play_level,
-        "hand_for_hand": t.hand_for_hand != 0,
-        "clock_notice": if t.clock_notice.is_empty() { Value::Null } else { json!(t.clock_notice) },
-        "branding_updated_at": conn.query_row(
-            "SELECT COALESCE(MAX(updated_at),0) FROM branding", [], |r| r.get::<_,i64>(0))?,
-        "h4h_hands": t.h4h_hands,
-        "seconds_remaining": seconds_remaining,
-        "level_ends_at": effective_ends,
-        "players_remaining": agg.players_remaining,
-        "unique_players": agg.unique_players,
-        "total_entries": agg.entries(),
-        "buyins": agg.buyins,
-        "reentries": agg.reentries,
-        "surrenders": agg.surrenders,
-        "surrendered_bounty_cents": agg.surrendered_bounty_cents,
-        "rebuys": agg.rebuys,
-        "addons": agg.addons,
-        "prize_pool_cents": prize_pool,
-        "mystery": mystery,
-        "bounty_pool_cents": bounty_pool,
-        "bounty_cents": t.settings.bounty_cents,
-        "promo_pool_cents": promo_pool,
-        "promo_cents": t.settings.promo_cents,
-        "house_fee_pool_cents": pools.house,
-        "house_fee_cents": t.settings.house_fee_cents,
-        "buyin_cents": t.settings.buyin_cents,
-        "starting_stack": t.settings.starting_stack,
-        "total_chips": agg.total_chips,
-        "average_stack": average_stack,
-        "counted_chips": counted_chips,
-        "counted_players": counted_players,
-        "payouts": payouts,
-        "places_paid": payouts.len(),
-        "registration_open": registration_open(t, play_level),
-        "registration_until_level": t.settings.registration_until_level,
-        "rebuy_open": window_open(t.settings.rebuy_enabled, t.settings.rebuy_until_level, play_level),
-        "reentry_open": window_open(t.settings.reentry_enabled, t.settings.reentry_until_level, play_level),
-        "reentry_enabled": t.settings.reentry_enabled,
-        "addon_enabled": t.settings.addon_enabled,
-        "levels": levels.iter().zip(&play_nos).map(|(l, n)| level_json(l, *n)).collect::<Vec<_>>(),
-        "players": players,
-    }))
+    Ok(serde_json::to_value(ClockState {
+        id: t.id,
+        name: &t.name,
+        options: &t.settings.options,
+        arrival_revision: conn.query_row(
+            "SELECT arrival_revision FROM tournaments WHERE id=?1",
+            [t.id],
+            |r| r.get::<_, i64>(0),
+        )?,
+        game: &t.settings.game,
+        status: &t.status,
+        scheduled_at: &t.scheduled_at,
+        season_id: t.season_id,
+        server_now: now,
+        current_level: current.map(|l| live_level(l, play_no_of(l))),
+        next_level: next.map(|l| live_level(l, play_no_of(l))),
+        next_play_level: next_play.map(|l| live_level(l, play_no_of(l))),
+        current_play_level: play_level,
+        hand_for_hand: t.hand_for_hand != 0,
+        clock_notice: (!t.clock_notice.is_empty()).then_some(t.clock_notice.as_str()),
+        branding_updated_at: conn.query_row(
+            "SELECT COALESCE(MAX(updated_at),0) FROM branding",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?,
+        h4h_hands: t.h4h_hands,
+        seconds_remaining,
+        level_ends_at: effective_ends,
+        players_remaining: agg.players_remaining,
+        unique_players: agg.unique_players,
+        total_entries: agg.entries(),
+        buyins: agg.buyins,
+        reentries: agg.reentries,
+        surrenders: agg.surrenders,
+        surrendered_bounty_cents: agg.surrendered_bounty_cents,
+        rebuys: agg.rebuys,
+        addons: agg.addons,
+        prize_pool_cents: prize_pool,
+        mystery,
+        bounty_pool_cents: bounty_pool,
+        bounty_cents: t.settings.bounty_cents,
+        promo_pool_cents: promo_pool,
+        promo_cents: t.settings.promo_cents,
+        house_fee_pool_cents: pools.house,
+        house_fee_cents: t.settings.house_fee_cents,
+        buyin_cents: t.settings.buyin_cents,
+        starting_stack: t.settings.starting_stack,
+        total_chips: agg.total_chips,
+        average_stack,
+        counted_chips,
+        counted_players,
+        places_paid: payouts.len(),
+        payouts,
+        registration_open: registration_open(t, play_level),
+        registration_until_level: t.settings.registration_until_level,
+        rebuy_open: window_open(
+            t.settings.rebuy_enabled,
+            t.settings.rebuy_until_level,
+            play_level,
+        ),
+        reentry_open: window_open(
+            t.settings.reentry_enabled,
+            t.settings.reentry_until_level,
+            play_level,
+        ),
+        reentry_enabled: t.settings.reentry_enabled,
+        addon_enabled: t.settings.addon_enabled,
+        levels: levels
+            .iter()
+            .zip(&play_nos)
+            .map(|(l, n)| live_level(l, *n))
+            .collect::<Vec<_>>(),
+        players,
+        revision: None,
+        undo_token: None,
+    })?)
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct Participant {
+    pub player_id: i64,
+    pub name: String,
+    pub nickname: String,
+    pub alive: bool,
+    pub finish_position: Option<i64>,
+    pub payout_cents: i64,
+    pub bounty_cents: i64,
+    pub points: f64,
+    pub eliminated_by_player_id: Option<i64>,
+    pub seat: i64,
+    pub head_cents: i64,
+    pub chip_count: i64,
+    pub entries: i64,
+    pub spent_cents: i64,
+    pub reentries: i64,
+    pub rebuys: i64,
+    pub addons: i64,
+    pub surrenders: i64,
+    pub bounties_won: i64,
 }
 
 /// Per-player rows for a tournament: alive, entries, spent, bounties, result.
 /// One query (was 3 per player) — this runs under the global DB lock
 /// for every state/dashboard/broadcast computation.
-pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> {
+pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Participant>> {
     let sql = format!(
         "SELECT r.player_id, p.name, p.nickname, r.alive, r.finish_position, \
                 r.payout_cents, r.bounty_cents, r.points, r.eliminated_by_player_id, \
@@ -644,27 +797,27 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Value>> 
         let points: f64 = r.get(7)?;
         let points = if points.is_finite() { points } else { 0.0 };
         let bounties_live_cents: i64 = r.get(19)?;
-        Ok(json!({
-            "player_id": r.get::<_, i64>(0)?,
-            "name": r.get::<_, String>(1)?,
-            "nickname": r.get::<_, String>(2)?,
-            "alive": r.get::<_, i64>(3)? != 0,
-            "finish_position": r.get::<_, Option<i64>>(4)?,
-            "payout_cents": r.get::<_, i64>(5)?,
-            "bounty_cents": bounty_won.max(bounties_live_cents),
-            "points": points,
-            "eliminated_by_player_id": r.get::<_, Option<i64>>(8)?,
-            "seat": r.get::<_, i64>(9)?,
-            "head_cents": r.get::<_, i64>(10)?,
-            "chip_count": r.get::<_, i64>(11)?,
-            "entries": r.get::<_, i64>(12)?,
-            "spent_cents": r.get::<_, i64>(13)?,
-            "reentries": r.get::<_, i64>(14)?,
-            "rebuys": r.get::<_, i64>(15)?,
-            "addons": r.get::<_, i64>(16)?,
-            "surrenders": r.get::<_, i64>(17)?,
-            "bounties_won": r.get::<_, i64>(18)?,
-        }))
+        Ok(Participant {
+            player_id: r.get::<_, i64>(0)?,
+            name: r.get::<_, String>(1)?,
+            nickname: r.get::<_, String>(2)?,
+            alive: r.get::<_, i64>(3)? != 0,
+            finish_position: r.get::<_, Option<i64>>(4)?,
+            payout_cents: r.get::<_, i64>(5)?,
+            bounty_cents: bounty_won.max(bounties_live_cents),
+            points,
+            eliminated_by_player_id: r.get::<_, Option<i64>>(8)?,
+            seat: r.get::<_, i64>(9)?,
+            head_cents: r.get::<_, i64>(10)?,
+            chip_count: r.get::<_, i64>(11)?,
+            entries: r.get::<_, i64>(12)?,
+            spent_cents: r.get::<_, i64>(13)?,
+            reentries: r.get::<_, i64>(14)?,
+            rebuys: r.get::<_, i64>(15)?,
+            addons: r.get::<_, i64>(16)?,
+            surrenders: r.get::<_, i64>(17)?,
+            bounties_won: r.get::<_, i64>(18)?,
+        })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }

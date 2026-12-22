@@ -87,32 +87,29 @@ async fn resolve_device(state: &AppState, id: &str) -> Result<CastDeviceInfo, Ap
     })
 }
 
-fn body_device_id(body: &Value) -> Result<String, ApiError> {
-    let id = body
-        .get("device")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| bad("Choose a Cast device first."))?;
-    check_len(id, 200, "Device id")?;
-    Ok(id.to_string())
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct CastStart {
+    device: String,
+    #[cfg_attr(test, ts(optional))]
+    tournament_id: Option<i64>,
+    #[cfg_attr(test, ts(optional))]
+    tv: Option<bool>,
+    sound: bool,
+    voice: bool,
 }
 
-// Only forward the two per-display preferences, never arbitrary URL input.
-fn audio_query(body: &Value) -> Result<String, ApiError> {
-    let mut query = String::new();
-    for key in ["sound", "voice"] {
-        match body.get(key) {
-            None | Some(Value::Bool(false)) => {}
-            Some(Value::Bool(true)) => {
-                query.push(if query.is_empty() { '?' } else { '&' });
-                query.push_str(key);
-                query.push_str("=1");
-            }
-            _ => return Err(bad(format!("{key} must be true or false"))),
+impl CastStart {
+    // Only forward the two per-display preferences, never arbitrary URL input.
+    fn audio_query(&self) -> &'static str {
+        match (self.sound, self.voice) {
+            (false, false) => "",
+            (true, false) => "?sound=1",
+            (false, true) => "?voice=1",
+            (true, true) => "?sound=1&voice=1",
         }
     }
-    Ok(query)
 }
 
 /// POST /api/cast/start {device, tournament_id|tv, sound?, voice?}
@@ -123,9 +120,15 @@ pub async fn start(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let device_id = body_device_id(&body)?;
-    let tournament_id = body.get("tournament_id").and_then(Value::as_i64);
-    let want_tv = body.get("tv").and_then(Value::as_bool).unwrap_or(false);
+    let request: CastStart =
+        serde_json::from_value(body).map_err(|e| bad(format!("Invalid Cast request: {e}")))?;
+    let device_id = request.device.trim();
+    if device_id.is_empty() {
+        return Err(bad("Choose a Cast device first."));
+    }
+    check_len(device_id, 200, "Device id")?;
+    let tournament_id = request.tournament_id;
+    let want_tv = request.tv.unwrap_or(false);
     let path = match (tournament_id, want_tv) {
         (Some(id), false) => {
             let conn = state.lock_db();
@@ -137,8 +140,8 @@ pub async fn start(
         (None, true) => "/tv".to_string(),
         _ => return Err(bad("Give exactly one of tournament_id or tv:true.")),
     };
-    let path = path + &audio_query(&body)?;
-    let device = resolve_device(&state, &device_id).await?;
+    let path = path + request.audio_query();
+    let device = resolve_device(&state, device_id).await?;
     if device.video == Some(false) {
         return Err(bad(format!(
             "{} is an audio-only device (no video output), so it cannot show the clock. \
@@ -329,17 +332,18 @@ mod tests {
 
     #[test]
     fn cast_audio_is_opt_in_and_independent() {
-        assert_eq!(audio_query(&json!({})).unwrap(), "");
-        assert_eq!(audio_query(&json!({"sound":true})).unwrap(), "?sound=1");
+        let audio_query = |v| serde_json::from_value::<CastStart>(v).map(|r| r.audio_query());
+        assert_eq!(audio_query(json!({})).unwrap(), "");
+        assert_eq!(audio_query(json!({"sound":true})).unwrap(), "?sound=1");
         assert_eq!(
-            audio_query(&json!({"sound":false,"voice":true})).unwrap(),
+            audio_query(json!({"sound":false,"voice":true})).unwrap(),
             "?voice=1"
         );
         assert_eq!(
-            audio_query(&json!({"sound":true,"voice":true})).unwrap(),
+            audio_query(json!({"sound":true,"voice":true})).unwrap(),
             "?sound=1&voice=1"
         );
-        assert!(audio_query(&json!({"voice":"yes"})).is_err());
+        assert!(audio_query(json!({"voice":"yes"})).is_err());
     }
 
     #[test]

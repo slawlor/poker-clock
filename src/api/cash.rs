@@ -34,6 +34,26 @@
 use super::*;
 use crate::cash::{self, EntryAmounts, Totals};
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(serde::Serialize)]
+pub(crate) struct CashPlayer {
+    pub player_id: i64,
+    pub name: String,
+    pub nickname: String,
+    pub active: bool,
+    pub seat_status: Option<String>,
+    pub seat_no: Option<i64>,
+    pub waitlist_pos: Option<i64>,
+    pub in_cents: i64,
+    pub out_cents: i64,
+    pub adjustment_cents: i64,
+    pub net_cents: i64,
+    pub entry_count: usize,
+    pub voided_entry_count: usize,
+    pub seated_secs: i64,
+    pub hourly_cents: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CashSessionRow {
     pub portable_id: String,
@@ -145,10 +165,21 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CashEntryRow> {
 }
 
 pub fn load_sessions(conn: &Connection) -> Result<Vec<CashSessionRow>, ApiError> {
+    load_sessions_for(conn, None)
+}
+fn load_sessions_for(
+    conn: &Connection,
+    player: Option<i64>,
+) -> Result<Vec<CashSessionRow>, ApiError> {
+    let filter = if player.is_some() {
+        "WHERE id IN (SELECT session_id FROM cash_entries WHERE player_id=?1 UNION SELECT session_id FROM cash_seats WHERE player_id=?1)"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {SESSION_COLS} FROM cash_sessions ORDER BY opened_at DESC, id DESC"
+        "SELECT {SESSION_COLS} FROM cash_sessions {filter} ORDER BY opened_at DESC, id DESC"
     ))?;
-    let rows = stmt.query_map([], session_from_row)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(player), session_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -186,10 +217,21 @@ pub fn load_seats(conn: &Connection, session_id: i64) -> Result<Vec<CashSeatRow>
 }
 
 pub fn load_all_seats(conn: &Connection) -> Result<Vec<CashSeatRow>, ApiError> {
+    load_all_seats_for(conn, None)
+}
+fn load_all_seats_for(
+    conn: &Connection,
+    player: Option<i64>,
+) -> Result<Vec<CashSeatRow>, ApiError> {
+    let filter = if player.is_some() {
+        "WHERE player_id=?1"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {SEAT_COLS} FROM cash_seats ORDER BY session_id, id"
+        "SELECT {SEAT_COLS} FROM cash_seats {filter} ORDER BY session_id, id"
     ))?;
-    let rows = stmt.query_map([], seat_from_row)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(player), seat_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -203,10 +245,21 @@ pub fn load_entries(conn: &Connection, session_id: i64) -> Result<Vec<CashEntryR
 }
 
 pub fn load_all_entries(conn: &Connection) -> Result<Vec<CashEntryRow>, ApiError> {
+    load_all_entries_for(conn, None)
+}
+fn load_all_entries_for(
+    conn: &Connection,
+    player: Option<i64>,
+) -> Result<Vec<CashEntryRow>, ApiError> {
+    let filter = if player.is_some() {
+        "WHERE player_id=?1"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT {ENTRY_COLS} FROM cash_entries ORDER BY session_id, created_at, id"
+        "SELECT {ENTRY_COLS} FROM cash_entries {filter} ORDER BY session_id, created_at, id"
     ))?;
-    let rows = stmt.query_map([], entry_from_row)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(player), entry_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -478,7 +531,7 @@ pub(crate) fn detail_view(
             .or_default()
             .push((seat.joined_at, seat.left_at));
     }
-    let player_views: Vec<Value> = player_ids
+    let player_views: Vec<CashPlayer> = player_ids
         .iter()
         .map(|id| {
             let t = rollup.get(id).copied().unwrap_or_default();
@@ -487,23 +540,26 @@ pub(crate) fn detail_view(
                 .get(id)
                 .map(|rows| cash::seated_secs(rows.iter().copied(), end_cap))
                 .unwrap_or(0);
-            json!({
-                "player_id": id,
-                "name": player_name(*id),
-                "nickname": players.get(id).map(|p| p.nickname.clone()).unwrap_or_default(),
-                "active": players.get(id).map(|p| p.active).unwrap_or(false),
-                "seat_status": seat.map(|s| s.status.clone()),
-                "seat_no": seat.and_then(|s| s.seat_no),
-                "waitlist_pos": seat.and_then(|s| s.waitlist_pos),
-                "in_cents": t.in_cents,
-                "out_cents": t.out_cents,
-                "adjustment_cents": t.adjustment_cents,
-                "net_cents": t.net_cents(),
-                "entry_count": entry_counts.get(id).copied().unwrap_or(0),
-                "voided_entry_count": voided_counts.get(id).copied().unwrap_or(0),
-                "seated_secs": seated_secs,
-                "hourly_cents": cash::hourly_cents(t.net_cents(), seated_secs),
-            })
+            CashPlayer {
+                player_id: *id,
+                name: player_name(*id),
+                nickname: players
+                    .get(id)
+                    .map(|p| p.nickname.clone())
+                    .unwrap_or_default(),
+                active: players.get(id).map(|p| p.active).unwrap_or(false),
+                seat_status: seat.map(|s| s.status.clone()),
+                seat_no: seat.and_then(|s| s.seat_no),
+                waitlist_pos: seat.and_then(|s| s.waitlist_pos),
+                in_cents: t.in_cents,
+                out_cents: t.out_cents,
+                adjustment_cents: t.adjustment_cents,
+                net_cents: t.net_cents(),
+                entry_count: entry_counts.get(id).copied().unwrap_or(0),
+                voided_entry_count: voided_counts.get(id).copied().unwrap_or(0),
+                seated_secs,
+                hourly_cents: cash::hourly_cents(t.net_cents(), seated_secs),
+            }
         })
         .collect();
 
@@ -1152,30 +1208,33 @@ pub(crate) fn entry_warnings(
     };
     if kind == "buyin" && session.min_buyin_cents > 0 && amount < session.min_buyin_cents {
         warnings.push(format!(
-            "Buy-in of {} cents is below the session minimum of {} cents.",
-            amount, session.min_buyin_cents
+            "Buy-in of {} is below the session minimum of {}.",
+            money_text(amount),
+            money_text(session.min_buyin_cents)
         ));
     }
     if matches!(kind, "buyin" | "topup") && session.max_buyin_cents > 0 {
         if amount > session.max_buyin_cents {
             warnings.push(format!(
-                "{label} of {amount} cents is above the session maximum of {} cents.",
-                session.max_buyin_cents
+                "{label} of {} is above the session maximum of {}.",
+                money_text(amount),
+                money_text(session.max_buyin_cents)
             ));
         } else if cumulative_in_before <= session.max_buyin_cents
             && cumulative_in_before.saturating_add(amount) > session.max_buyin_cents
         {
             warnings.push(format!(
-                "This takes the player's total in to {} cents, above the session maximum buy-in of {} cents.",
-                cumulative_in_before.saturating_add(amount),
-                session.max_buyin_cents
+                "This takes the player's total in to {}, above the session maximum buy-in of {}.",
+                money_text(cumulative_in_before.saturating_add(amount)),
+                money_text(session.max_buyin_cents)
             ));
         }
     }
     if kind == "cashout" && amount > money_on_table_excluding_this {
         warnings.push(format!(
-            "Cash-out of {amount} cents is more than the {} cents on the table (bought in minus already cashed out) — no stack can be worth more than all the chips in play. Check for a missing buy-in or a typo.",
-            money_on_table_excluding_this
+            "Cash-out of {} exceeds the {} on the table. Check for a missing buy-in or a typo.",
+            money_text(amount),
+            money_text(money_on_table_excluding_this)
         ));
     }
     warnings
@@ -1191,8 +1250,12 @@ pub async fn create_entry(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    let conn = state.lock_db();
+    let mut conn = state.lock_db();
     let session = ensure_session(&conn, id)?;
+    let receipt = Receipt::lookup(&conn, "cash", id, &body)?;
+    if receipt.as_ref().and_then(|r| r.existing).is_some() {
+        return Ok(Json(detail_view(&conn, &session, None)?).into_response());
+    }
     ensure_open(&session)?;
     let player_id = body["player_id"]
         .as_i64()
@@ -1258,8 +1321,9 @@ pub async fn create_entry(
         return Ok(warning_response(warnings));
     }
 
-    insert_entry_row(
-        &conn,
+    let tx = conn.transaction()?;
+    let row_id = insert_entry_row(
+        &tx,
         &CashEntryRow {
             id: 0,
             session_id: id,
@@ -1276,6 +1340,10 @@ pub async fn create_entry(
         id,
         player_id,
     )?;
+    if let Some(r) = receipt {
+        r.save(&tx, row_id)?;
+    }
+    tx.commit()?;
     Ok(Json(detail_view(&conn, &session, None)?).into_response())
 }
 
@@ -1469,25 +1537,23 @@ pub async fn close_session(
 
     let mut warnings = Vec::new();
     if discrepancy != 0 {
-        warnings.push(if counted.is_some() {
+        let bought = money_text(totals.in_cents);
+        let paid = money_text(totals.out_cents);
+        warnings.push(if let Some(count) = counted {
             format!(
-                "The chip count does not balance: {} cents {} (bought in {}, \
-                 cashed out {}, counted {}).",
-                discrepancy.unsigned_abs(),
+                "The chip count is {} {}. Bought in {bought}, cashed out {paid}, counted {}.",
+                money_text(discrepancy.saturating_abs()),
                 if discrepancy < 0 { "short" } else { "over" },
-                totals.in_cents,
-                totals.out_cents,
-                counted.unwrap_or(0)
+                money_text(count)
             )
         } else {
-            format!(
-                "Money is still on the table or unaccounted for: {} cents \
-                 (bought in {}, cashed out {}). Cash everyone out or enter \
-                 a chip count, or confirm to close anyway.",
-                totals.money_on_table_cents(),
-                totals.in_cents,
-                totals.out_cents
-            )
+            let remaining = totals.money_on_table_cents();
+            let summary = if remaining < 0 {
+                format!("Cash-outs exceed buy-ins by {}.",money_text(remaining.saturating_abs()))
+            } else {
+                format!("{} is still on the table or unaccounted for.",money_text(remaining))
+            };
+            format!("{summary} Bought in {bought}, cashed out {paid}. Cash everyone out or enter a chip count before closing.")
         });
     }
     if !seated.is_empty() || counted.is_some_and(|c| c > 0) {
@@ -1535,13 +1601,8 @@ pub async fn close_session(
             ));
         } else {
             warnings.push(format!(
-                "{who} {unallocated} cents of counted chips / money on the \
-                 table has not been allocated to per-player cash-outs. \
-                 Closing now leaves settle-up with a {residual_cents} cent \
-                 residual that nobody in particular owes or is owed (the \
-                 host would have to absorb it); record each player's \
-                 cash-out first for a settle-ready close. Confirming marks \
-                 {marks_left} players left at the close time."
+                "{who} {} remains unallocated. Closing now leaves a residual balance of {} for the host to reconcile. Record each player's cash-out first. Confirming marks {marks_left} players left at the close time.",
+                money_text(unallocated), money_text(residual_cents)
             ));
         }
     }
@@ -1682,14 +1743,15 @@ impl PlayerSessionCash {
 /// large database.
 fn player_session_cash(
     conn: &Connection,
+    player: Option<i64>,
     now: i64,
 ) -> Result<HashMap<i64, Vec<PlayerSessionCash>>, ApiError> {
-    let sessions = load_sessions(conn)?;
+    let sessions = load_sessions_for(conn, player)?;
     // session -> player -> ledger totals, plus who has a
     // counting (non-voided) entry there.
     let mut totals: HashMap<i64, HashMap<i64, Totals>> = HashMap::new();
     let mut counting: std::collections::HashSet<(i64, i64)> = Default::default();
-    for entry in load_all_entries(conn)? {
+    for entry in load_all_entries_for(conn, player)? {
         totals
             .entry(entry.session_id)
             .or_default()
@@ -1707,7 +1769,7 @@ fn player_session_cash(
     let mut stints: StintsBySession = HashMap::new();
     let mut seat_players: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut seen_seat_players: std::collections::HashSet<(i64, i64)> = Default::default();
-    for seat in load_all_seats(conn)? {
+    for seat in load_all_seats_for(conn, player)? {
         if seen_seat_players.insert((seat.session_id, seat.player_id)) {
             seat_players
                 .entry(seat.session_id)
@@ -1803,7 +1865,7 @@ fn cash_summary(rows: &[PlayerSessionCash]) -> Value {
 /// One player's cash history for the player stats endpoint.
 /// Admin-only data: the caller gates on admin + cash module.
 pub fn player_cash_view(conn: &Connection, player_id: i64) -> Result<Value, ApiError> {
-    let all = player_session_cash(conn, db::now_secs())?;
+    let all = player_session_cash(conn, Some(player_id), db::now_secs())?;
     let rows = all.get(&player_id).map(Vec::as_slice).unwrap_or(&[]);
     let mut history: Vec<&PlayerSessionCash> = rows.iter().filter(|r| r.played).collect();
     history.sort_by(|a, b| {
@@ -1820,7 +1882,7 @@ pub fn player_cash_view(conn: &Connection, player_id: i64) -> Result<Value, ApiE
 /// route (cash module), like every cash endpoint.
 pub async fn list_player_stats(State(state): State<AppState>) -> ApiResult {
     let conn = state.lock_db();
-    let all = player_session_cash(&conn, db::now_secs())?;
+    let all = player_session_cash(&conn, None, db::now_secs())?;
     let mut players: Vec<Value> = all
         .iter()
         .filter_map(|(player_id, rows)| {
@@ -1847,7 +1909,7 @@ pub fn season_cash_view(conn: &Connection, season_id: i64) -> Result<Value, ApiE
         .into_iter()
         .filter(|s| s.season_id == Some(season_id))
         .collect();
-    let all = player_session_cash(conn, now)?;
+    let all = player_session_cash(conn, None, now)?;
     let names: HashMap<i64, String> = db::list_players(conn, true)
         .map_err(internal)?
         .into_iter()

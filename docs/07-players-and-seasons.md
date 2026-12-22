@@ -31,8 +31,10 @@ roster entry; **Edit** changes one. Each player has:
   PayPal.Me name or URL, Interac e-Transfer email/phone, or free
   text. Never shown on public pages.
 - **Active** flag — **Deactivate** removes a player from the active
-  roster without deleting their history. Deactivate rather than
-  delete: past results, points, and stats survive.
+  roster and keeps their results, points, stats and balances.
+  To bring a player back, go to **Admin → Players**, check **Show inactive**
+  above the roster, and click **Reactivate** next to their name. The same
+  profile will appear in tournament and cash game pickers again.
 
 > **Warning:** email addresses, notes and payment handles are
 > private. They travel in
@@ -76,8 +78,9 @@ one under **Admin → Seasons → New season** with a name, optional
 start/end dates, an optional points formula (below), and an
 optional best-N limit.
 
-Attach a tournament to a season when you create it (**Season
-(optional)** on the new-tournament form). Points are computed and
+The **Season (optional)** picker defaults to the first active season
+alphabetically. Choose **None** to leave the tournament unassigned.
+When no season is active, **None** is already selected. Points are computed and
 locked when a tournament is finalized, and the season standings
 update immediately. Tournaments with no season still record points
 on each player's stats page; they just do not feed a standings
@@ -138,6 +141,12 @@ Ties on points break in this order:
 1. More wins.
 2. More top-3 finishes.
 3. More total money won (prizes plus bounties).
+
+The new-tournament form, dashboard and Quick Start use the browser's local date. Both season
+boundaries are inclusive. A blank boundary leaves that end open. If several
+seasons match, the first name alphabetically wins, ignoring case. When none
+match, Quick Start leaves the tournament unassigned. API clients can supply
+`GET /api/dashboard?today=2026-12-22`. The default date is UTC.
 
 The dashboard's season card shows the same standings with movement
 arrows — each player's rank change since the most recent finished

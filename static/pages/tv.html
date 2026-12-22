@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>TV — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+  /* Kiosk picker: readable across the room, operable with a TV
+     remote (Tab / arrow keys move focus, Enter opens). */
+  main { max-width: 1100px; }
+  h1 { font-size: 2.6rem; margin: 1.2rem 0 0.4rem; }
+  .tv-sub { font-size: 1.25rem; }
+  .tv-list { display: grid; gap: 1rem; margin: 1.6rem 0; }
+  .tv-item {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 1.2rem; flex-wrap: wrap; text-decoration: none; color: var(--text);
+    background: var(--panel2); border: 2px solid var(--border);
+    border-radius: 16px; padding: 1.3rem 1.6rem;
+  }
+  .tv-item:focus, .tv-item:hover { border-color: var(--accent); outline: none; }
+  .tv-name { font-size: 2rem; font-weight: 800; line-height: 1.15; }
+  .tv-meta { font-size: 1.2rem; color: var(--muted); margin-top: 0.35rem;
+    font-variant-numeric: tabular-nums; }
+  .tv-go { font-size: 1.3rem; font-weight: 700; color: var(--accent); white-space: nowrap; }
+  .tv-empty { font-size: 1.4rem; color: var(--muted); margin: 2rem 0; }
+  .tv-qr {
+    display: flex; gap: 1.4rem; align-items: center; flex-wrap: wrap;
+    margin-top: 2rem; padding-top: 1.4rem; border-top: 1px solid var(--border);
+  }
+  .tv-qr img { width: 180px; height: 180px; background: #fff; border-radius: 12px; padding: 8px; }
+  .tv-qr p { font-size: 1.2rem; color: var(--muted); max-width: 34rem; margin: 0; }
+  .tv-qr code { color: var(--text); font-size: 1.15rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>♠ Poker Clock <span class="muted" style="font-size:0.55em;font-weight:400">— home game manager</span></h1>
+  <p class="muted tv-sub">Pick a tournament to put its clock on this screen.</p>
+  <p class="error" id="error"></p>
+  <div class="tv-list" id="list" data-search="tournaments"><p class="tv-empty">Loading…</p></div>
+  <div class="tv-qr">
+    <img id="qr" alt="QR code linking to this page">
+    <p>On another screen? Scan to open this picker there, or type
+      <code id="tv-url"></code> into its browser.</p>
+  </div>
+</main>
+<script src="/static/app.js"></script>

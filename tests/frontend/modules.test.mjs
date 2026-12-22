@@ -5,21 +5,16 @@
 // shape that the audit found missing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const read = (path) => readFileSync(join(root, path), "utf8");
+import { pageSource, script } from "./assets.mjs";
 
 test("new tournament form gates the seasons fetch and field", () => {
-  const page = read("static/admin_tournaments.html");
+  const page = pageSource("admin_tournaments");
   // The season picker starts hidden and is only shown/fetched
   // when the seasons module is enabled; an unconditional
   // /api/seasons fetch 404s with seasons off and used to break
   // the whole form.
   assert.match(page, /id="season-field" hidden/);
-  assert.match(page, /features\.seasons \? api\("\/api\/seasons"\)/);
+  assert.match(page, /features\.seasons \? api\("\/api\/seasons\?today=" \+ localDate\(\)\)/);
   assert.doesNotMatch(
     page,
     /Promise\.all\(\[api\("\/api\/profiles"\), api\("\/api\/seasons"\)\]\)/,
@@ -31,7 +26,7 @@ test("new tournament form gates the seasons fetch and field", () => {
 });
 
 test("player page hides tournament cards and points by module", () => {
-  const page = read("static/player.html");
+  const page = pageSource("player");
   assert.match(page, /id="summary-card" hidden/);
   assert.match(page, /id="history-card" hidden/);
   assert.match(page, /loadFeatures\(\)/);
@@ -40,19 +35,19 @@ test("player page hides tournament cards and points by module", () => {
 });
 
 test("cash-only dashboard shows a cash card", () => {
-  const page = read("static/index.html");
+  const page = pageSource("index");
   assert.match(page, /id="cash-card" hidden/);
   assert.match(page, /api\("\/api\/cash\/sessions"\)/);
 });
 
 test("data page drops export scopes for disabled modules", () => {
-  const page = read("static/admin_data.html");
+  const page = pageSource("admin_data");
   assert.match(page, /scopeModules/);
   assert.match(page, /loadFeatures\(\)\.then\(features => \{/);
 });
 
 test("feature fetch failure falls back to defaults, not {}", () => {
-  const app = read("static/app.js");
+  const app = script("app");
   assert.match(app, /FEATURE_DEFAULTS/);
   assert.match(
     app,

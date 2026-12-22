@@ -1,14 +1,12 @@
-// Unit tests for the pure helpers in static/app.js, loaded in a vm
+// Unit tests for the pure helpers in ui/app.ts, loaded in a vm
 // context with just enough DOM stubbed for the file's top-level code
 // (favicon link, service-worker registration guard, install prompt).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { script } from "./assets.mjs";
 import vm from "node:vm";
 
-const appJs = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "static", "app.js");
+const appJs = script("app");
 const sandbox = {
   console,
   document: {
@@ -26,7 +24,7 @@ sandbox.window = {
   navigator: sandbox.navigator,
 };
 vm.createContext(sandbox);
-vm.runInContext(readFileSync(appJs, "utf8"), sandbox, { filename: "app.js" });
+vm.runInContext(appJs, sandbox, { filename: "app.js" });
 
 const {
   esc, money, chips, mmss, hms, blindsText, dollarsToCents, centsToDollars,
@@ -90,7 +88,10 @@ test("blindsText covers breaks and antes", () => {
 test("dollars/cents conversion", () => {
   assert.equal(dollarsToCents("12.34"), 1234);
   assert.equal(dollarsToCents(""), 0);
-  assert.equal(dollarsToCents("abc"), 0);
+  assert.equal(dollarsToCents("-10.1"), -1010);
+  for (const bad of ["abc","10abc","1,000.00","25,50","1.005","1e5","$100"]) {
+    assert.throws(() => dollarsToCents(bad));
+  }
   assert.equal(centsToDollars(1234), "12.34");
 });
 
@@ -311,19 +312,173 @@ test("Cast picker sends the selected TV audio settings for either target", async
     ...sandbox,
     document: {...sandbox.document, getElementById:id => el(id.replace(/^cast-[^-]+-/, ""))},
   };
-  vm.runInNewContext(readFileSync(appJs, "utf8"),ctx);
+  vm.runInNewContext(appJs,ctx);
   ctx.api = async () => ({devices:[{id:"screen",name:"TV"}],tournaments:[]});
   let sent;
   ctx.post = async (url, body) => { sent = {url,...body}; return {url:"test"}; };
-  await ctx.renderCastPicker({}, {tournamentId:7});
+  const root = {querySelectorAll: () => []};
+  await ctx.renderCastPicker(root, {tournamentId:7});
   el("device").value = "screen";
   el("sound").checked = true;
   el("voice").checked = false;
   await el("start").onclick();
   assert.deepEqual(sent,{url:"/api/cast/start",device:"screen",tournament_id:7,sound:true,voice:false});
-  await ctx.renderCastPicker({});
+  await ctx.renderCastPicker(root);
   el("tournament").value = "tv";
   el("voice").checked = true;
   await el("start").onclick();
   assert.deepEqual(sent,{url:"/api/cast/start",device:"screen",tv:true,sound:true,voice:true});
+});
+
+test("search matches accents, partial names and nicknames in any order", () => {
+  const name = sandbox.playerLabel({name:"Zoë Martínez", nickname:"Pocket Aces"});
+  assert.equal(sandbox.searchMatches(name," ACES  zoe  mart"), true);
+  assert.equal(sandbox.searchMatches(name,"ace bob"), false);
+  assert.equal(sandbox.seatMatches({name:"José"}, "jose"), true);
+});
+
+test("list search respects the ten-item cutoff and survives replacement rows", () => {
+  let refresh, bar;
+  const ctx = {
+    ...sandbox,
+    document:{...sandbox.document, createElement:() => ({
+      setAttribute(){}, append(input,count){ this.input=input; this.count=count; }
+    })},
+    MutationObserver: class { constructor(fn){ refresh=fn; } observe(){} }
+  };
+  vm.runInNewContext(appJs,ctx);
+  const row = i => ({dataset:{searchKey:"Player " + i},querySelector:()=>null});
+  let rows = Array.from({length:10},(_,i)=>row(i));
+  const scrollBox = {scrollTop:400};
+  const target = {dataset:{search:"players"}, before(node){bar=node;},
+    querySelectorAll:selector => selector === "table" ? [{parentElement:scrollBox}] : rows};
+  ctx.initSearch({querySelectorAll:()=>[target]});
+  assert.equal(bar.hidden,true);
+  rows.push(row(10));
+  refresh();
+  assert.equal(bar.hidden,false);
+  bar.input.value="10";
+  bar.input.oninput();
+  assert.equal(scrollBox.scrollTop,0);
+  assert.equal(bar.count.textContent,"1 of 11");
+  rows = rows.map((_,i)=>row(i));
+  refresh();
+  assert.equal(rows[0].hidden,true);
+  assert.equal(rows[10].hidden,false);
+  rows.pop();
+  refresh();
+  assert.equal(bar.hidden,true);
+  assert.equal(rows.some(r=>r.hidden),false);
+});
+
+test("a long select excludes empty and disabled choices and keeps the existing value", () => {
+  let refresh, find;
+  const ctx = {...sandbox,MutationObserver:class {constructor(fn){refresh=fn;} observe(){}}};
+  vm.runInNewContext(appJs,ctx);
+  const select = {
+    tagName:"SELECT",dataset:{search:"players"},value:"4",after(button){find=button;},
+    options:[{value:""},{value:"inactive",disabled:true},...Array.from({length:10},(_,i)=>({value:String(i)}))]
+  };
+  ctx.initSearch({querySelectorAll:()=>[select]});
+  assert.equal(find.hidden,true);
+  select.options.push({value:"10"});
+  refresh();
+  assert.equal(find.hidden,false);
+  select.disabled=true;
+  refresh();
+  assert.equal(find.hidden,true);
+  assert.equal(select.value,"4");
+});
+
+test("regular eliminations skip attribution while bounty games ask who won", () => {
+  const control = script("pages/admin_control");
+  const code = control.slice(control.indexOf("function openBust("),control.indexOf("function closeBust("));
+  let recorded, opened=false;
+  const list = {};
+  const ctx = {...sandbox, state:{players:[{player_id:1,name:"Pat",alive:true},
+      {player_id:2,name:"Alex",nickname:"Ace",alive:true}],options:{},bounty_cents:0},
+    document:{querySelector:()=>null,getElementById:id=>id==="hunter-list"?list:{showModal(){opened=true;}}},
+    confirmBust:hunter=>{recorded=[ctx.bustVictim,hunter];}};
+  vm.runInNewContext(code,ctx);
+  ctx.openBust(1);
+  assert.deepEqual(recorded,[1,null]);
+  assert.equal(opened,false);
+  ctx.state.bounty_cents=500;
+  ctx.openBust(1);
+  assert.equal(opened,true);
+  assert.match(list.innerHTML,/Alex \(Ace\)/);
+  assert.doesNotMatch(list.innerHTML,/Pat/);
+  assert.match(list.innerHTML,/Nobody/);
+  ctx.state.options.progressive=true;
+  ctx.openBust(1);
+  assert.doesNotMatch(list.innerHTML,/Nobody/);
+});
+
+test("tournament dates follow the host's local day and preserve the scheduled date", () => {
+  const original = process.env.TZ;
+  try {
+    process.env.TZ = "America/Toronto";
+    const evening = new Date("2026-12-22T00:57:07Z");
+    assert.equal(sandbox.localDate(evening), "2026-12-21");
+    assert.equal(sandbox.localDate(new Date("2026-12-22T05:00:00Z")), "2026-12-22");
+    assert.equal(sandbox.localDate(new Date("2026-07-01T03:59:59Z")), "2026-06-30");
+    const event = { scheduled_at: "2026-12-22", finished_at: evening.getTime() / 1000 };
+    assert.match(sandbox.tournamentDate(event), /Finished 2026-12-21.*Scheduled 2026-12-22/);
+    assert.equal(sandbox.tournamentDate({ ...event, finished_at: null }), "Scheduled 2026-12-22");
+    assert.equal(sandbox.tournamentDate({ ...event, scheduled_at: "2026-12-21" }), "Finished 2026-12-21");
+    assert.equal(sandbox.tournamentDate({ scheduled_at: "<test>" }), "Scheduled &lt;test&gt;");
+    process.env.TZ = "Asia/Tokyo";
+    assert.equal(sandbox.localDate(new Date("2026-12-31T15:01:00Z")), "2027-01-01");
+  } finally {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  }
+});
+
+test("the admin form sets the local date before loading profiles and preserves edits", async () => {
+  const fields = {};
+  const getElementById = id => fields[id] ??= { addEventListener() {}, selectedIndex: -1 };
+  const ctx = {
+    document: { getElementById }, nav: () => "", localDate: () => "2026-12-21",
+    loadFeatures: async () => ({seasons: false}),
+    api: async () => ({ profiles: [], tournaments: [] }),
+    showError: (_, error) => { throw error; },
+  };
+  vm.runInNewContext(script("pages/admin_tournaments"), ctx);
+  assert.equal(fields["f-date"].value, "2026-12-21");
+  fields["f-date"].value = "2027-01-09";
+  await ctx.loadForm();
+  assert.equal(fields["f-date"].value, "2027-01-09");
+});
+
+test("money requests suppress double-clicks and reuse the receipt after a lost response", async () => {
+  const requests = [];
+  const {promise, reject} = Promise.withResolvers();
+  const context = {...sandbox, crypto:globalThis.crypto, fetch:async (path, init) => {
+    requests.push(JSON.parse(init.body));
+    if (requests.length === 1) return promise;
+    return {ok:true, json:async () => ({transaction_id:4})};
+  }};
+  vm.runInNewContext(appJs, context);
+  const send = () => context.submitMoney("/txns", {amount_cents:123}, () => true);
+  const first = send();
+  await send();
+  assert.equal(requests.length, 1);
+  reject(Error("lost response"));
+  await assert.rejects(first, /lost/);
+  await send();
+  await send();
+  assert.match(requests[0].operation_id, /^[0-9a-f]{32}$/);
+  assert.equal(requests[0].operation_id, requests[1].operation_id);
+  assert.notEqual(requests[1].operation_id, requests[2].operation_id);
+});
+
+test("a confirmation arriving after switching players cannot resubmit", async () => {
+  let current = true;
+  const context = {...sandbox, crypto:globalThis.crypto, fetch:async () => {
+    current = false;
+    return {ok:false, status:409, json:async () => ({requires_confirmation:true,warnings:["limit"]})};
+  }, confirm:() => assert.fail("stale confirmation")};
+  vm.runInNewContext(appJs, context);
+  await context.submitMoney("/txns", {amount_cents:123}, () => current);
 });

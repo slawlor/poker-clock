@@ -594,6 +594,11 @@ your own risk (see the security note below).
 
 - **Phones/tablets (installable app):** `https://<host>:3000` —
   HTTPS is what unlocks the install prompt and offline shell.
+  If you open `http://pokerclock.local:3000/clock/5` on the TLS port,
+  the browser redirects to HTTPS with the same path and query. Use
+  HTTPS directly for sensitive links and API writes. The initial HTTP
+  request travels in clear text, and the server rejects HTTP writes
+  on this port.
 - **TV displays:** `http://<host>:3001/clock/<tournament-id>` — plain
   HTTP on `--http-port` (default 3001; `0` disables it). TV browsers
   (Fire TV Silk, Google TV) can't click through self-signed warnings
@@ -1058,7 +1063,10 @@ Single Rust binary ([axum](https://github.com/tokio-rs/axum) + tokio,
 - `src/auth.rs` — admin PIN sessions, CSRF and HTTP-admin guards
 - `src/api.rs` — JSON API, standings
 - `src/pages.rs` — embedded HTML pages + clock WebSocket
-- `static/` — pages/CSS/JS, embedded at compile time via `include_str!`
+- `ui/` — TypeScript page scripts, shared UI helpers and service worker
+- `src/bindings.rs` — generates shared TypeScript declarations from Rust with `ts-rs`
+- `static/` — page markup, CSS, icons and the web manifest
+- `ui/dist/` — compiled JavaScript embedded by Rust
 
 The clock is server-authoritative: level end times are stored as Unix
 timestamps, screens render the countdown locally from the server's clock,
@@ -1071,9 +1079,37 @@ and a background task advances levels and broadcasts state every second
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo build
-cargo test
-node --test tests/frontend/*.test.mjs
+cargo test --locked
 ```
+
+### Editing the UI
+
+Normal Cargo and Docker builds use the checked-in assets. For UI development,
+use Node 24 and run `npm ci --ignore-scripts` once. Edit page logic in
+`ui/pages/`, shared scripts in `ui/`, markup in `static/pages/` and styles
+in `static/app.css`. Each HTML file pairs with a TypeScript file of the same
+name. For example, `static/pages/clock.html` pairs with `ui/pages/clock.ts`.
+
+The UI build writes compiled scripts to `ui/dist/`. The `page!` macro in
+`src/pages.rs` appends each page's script and closing body and HTML tags at
+compile time. Rebuild the binary to embed changes.
+
+Define shared request and response types in Rust. Derive
+`#[cfg_attr(test, derive(ts_rs::TS))]` on the wire types and add new types
+to the list in `src/bindings.rs`. Use the generated types directly in the UI.
+Keep browser-specific declarations in `ui/models.d.ts`.
+
+```sh
+npm run bindings  # after changing Rust contracts
+npm run build     # type-check and refresh browser assets and DOM declarations
+npm run check     # verify the checked-in assets without writing files
+npm test
+cargo build --locked
+```
+
+Commit the generated files alongside their sources. The Rust tests compare
+`ui/backend.d.ts` with the Rust declarations. The frontend CI job checks
+the generated assets and tests the scripts the browser receives.
 
 `cargo test` runs the unit tests plus the API flow tests in
 `tests/api_flows.rs`, which spawn the real binary on an ephemeral port
@@ -1081,8 +1117,8 @@ with an in-memory database and drive full tournament lifecycles over
 HTTP (bounty/PKO/mystery flows, hand-for-hand, ICM deals, logo
 upload/export/import, structure generation, admin PIN, season
 standings), asserting pools, payouts and points at each step.
-The frontend tests syntax-check every script in `static/` and
-unit-test the pure helpers in `static/app.js`.
+The frontend tests syntax-check every compiled script in `ui/dist/` and
+exercise the shared helpers and page behavior.
 
 CI (`.github/workflows/ci.yml`) checks pushes and pull requests to
 `main`: unit/API/CLI/frontend tests, cargo audit, real service-manager

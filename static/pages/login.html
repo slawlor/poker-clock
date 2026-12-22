@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Admin login — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main style="max-width:380px;margin-top:12vh">
+  <section class="card">
+    <h1 style="margin-top:0">♠️ Admin</h1>
+    <form id="form">
+      <div class="field">
+        <label for="pin">Admin PIN</label>
+        <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" autofocus>
+      </div>
+      <p class="error" id="error"></p>
+      <button class="primary" type="submit" style="width:100%">Unlock</button>
+    </form>
+  </section>
+</main>
+<script src="/static/app.js"></script>

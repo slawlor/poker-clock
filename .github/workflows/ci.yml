@@ -108,11 +108,12 @@ jobs:
         with:
           node-version: '24.24.0'
           package-manager-cache: false
-      # No npm dependencies: node:test + vm compile checks only
-      # (see tests/frontend/). Covers static/*.js and every inline
-      # <script> block, plus unit tests for the pure helpers.
+      - name: Install pinned TypeScript compiler
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Type-check the UI and verify embedded assets
+        run: npm run check
       - name: Syntax-check and unit-test the frontend
-        run: node --test tests/frontend/*.test.mjs
+        run: npm test
 
   docs:
     # The manual under docs/ cross-links chapters and heading
@@ -444,8 +445,10 @@ jobs:
             nfpm_sha256: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde
           - platform: windows-x86_64
             runner: windows-latest
+          # Hosted arm64 jobs can expire without acquiring a runner.
+          # Cross-build on Intel for CI, keep native execution on release tags.
           - platform: macos-arm64
-            runner: macos-15
+            runner: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-15' || 'macos-15-intel' }}
           - platform: macos-x86_64
             runner: macos-15-intel
     steps:
@@ -463,15 +466,31 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ matrix.platform }}
       - name: Build optimized executable
-        run: cargo build --release --locked
-      - name: Verify native macOS architecture and version
+        shell: bash
+        run: |
+          if [[ "${{ matrix.platform }}" == macos-arm64 && "$RUNNER_ARCH" == X64 ]]; then
+            rustup target add aarch64-apple-darwin
+            cargo build --release --locked --target aarch64-apple-darwin
+            mkdir -p target/release
+            cp target/aarch64-apple-darwin/release/poker-clock target/release/
+          else
+            cargo build --release --locked
+          fi
+      - name: Verify macOS architecture and native version
         if: runner.os == 'macOS'
         run: |
           binary=target/release/poker-clock
           test "macos-$(lipo -archs "$binary")" = "${{ matrix.platform }}"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          test "$("$binary" --version)" = "poker-clock $version"
+          if [[ "${{ matrix.platform }}" == "macos-$(uname -m)" ]]; then
+            test "$("$binary" --version)" = "poker-clock $version"
+          else
+            test "$GITHUB_REF_TYPE" != tag
+            test "${{ matrix.platform }}" = macos-arm64
+            codesign --verify --strict "$binary"
+          fi
       - name: Package executable, README and license
         shell: bash
         run: |

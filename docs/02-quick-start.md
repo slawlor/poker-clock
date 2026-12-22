@@ -162,7 +162,10 @@ You are now in the **control room** for the tournament
 (`/admin/tournaments/<id>`). Register each player as they buy in,
 under **Register player**:
 
-- **Returning player:** pick them from the dropdown.
+- **Returning player** — pick them from the dropdown. With more than
+  ten eligible players, **Search players** lets you find a name or
+  nickname and select the right person. Selecting a name leaves the
+  buy-in, check-in or waitlist decision to you.
 - **New player:** type their name in the
   **…or quick-add new player name** field. They are added to the
   roster and registered in one step — no separate roster setup
@@ -252,10 +255,10 @@ finish positions are recorded automatically as players bust, and
 the payout table depends on getting them right.
 
 1. Tap **Bust** (or **Bust out**) on the player's card.
-2. Pick who busted them. In a bounty tournament this collects the
-   bounty; in a plain tournament it is still worth recording, and
-   **Nobody / split pot / unknown** is there when there is no
-   single hunter.
+2. For a regular tournament, that records the elimination immediately.
+   For a bounty, pick the player who earned it. Search by name or
+   nickname when more than ten players are eligible. Fixed bounties
+   also allow **Nobody / split pot / unknown**.
 3. Made a mistake? **↩ Undo last bust** reverses the most recent
    bust.
 

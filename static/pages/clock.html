@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Tournament Clock</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+  :root {
+    --bg: #0a0e13; --panel: #12181f; --border: #232d3a;
+    --text: #f2f6fb; --muted: #a7b6c6; --accent: #2fbf71;
+    --warn: #f5c542; --danger: #ff5a52; --info: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    overflow: auto;
+  }
+  body.idle { cursor: none; }
+  .wrap {
+    min-height: 100vh; display: grid;
+    grid-template-rows: auto auto 1fr auto;
+    padding: 2.2vh 3vw; gap: 1.4vh;
+  }
+  /* ---------- header (hero) ---------- */
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+  .brandrow { display: flex; align-items: center; gap: 1rem; min-width: 0; }
+  #logo { height: clamp(2.6rem, 7vh, 5rem); width: auto; max-width: 22vw; object-fit: contain; }
+  .logo-tile {
+    width: clamp(2.6rem, 7vh, 5rem); height: clamp(2.6rem, 7vh, 5rem); flex: none;
+    border-radius: 22%; background: var(--accent); color: #0d1117;
+    display: grid; place-items: center; font-weight: 900;
+    font-size: clamp(1.5rem, 4vh, 2.8rem);
+  }
+  #brand {
+    color: var(--accent); font-size: clamp(0.8rem, 1.3vw, 1.2rem);
+    letter-spacing: 0.3em; text-transform: uppercase; font-weight: 700;
+  }
+  .tname { font-size: clamp(1.4rem, 3.2vw, 2.6rem); font-weight: 800; overflow-wrap: anywhere; }
+  .tname .game { color: var(--muted); font-weight: 600; }
+  .topright { display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; justify-content: flex-end; }
+  #wall-clock { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #wall-clock span { display: block; color: var(--muted); text-transform: uppercase; letter-spacing: 0.2em; font-size: 0.72rem; }
+  #current-time { font-size: clamp(1.1rem, 2vw, 1.9rem); font-weight: 700; }
+  #sound, #voice {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 999px; padding: 0.5rem 0.9rem; cursor: pointer; white-space: nowrap;
+    font-family: inherit;
+  }
+  #voice.wanted { border-color: var(--warn); color: var(--warn); }
+  .status {
+    font-size: clamp(0.95rem, 1.8vw, 1.4rem); font-weight: 800; letter-spacing: 0.14em;
+    text-transform: uppercase; padding: 0.3rem 1.1rem; border-radius: 999px;
+    border: 2px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .status.running { color: var(--accent); border-color: var(--accent); }
+  .status.paused, .status.bubble { color: var(--warn); border-color: var(--warn); }
+  .status.final-minute, .status.handforhand {
+    color: #fff; background: var(--danger); border-color: var(--danger);
+  }
+  .status.break { color: var(--info); border-color: var(--info); }
+
+  /* ---------- scorebug (broadcast) ---------- */
+  .scorebug { display: none; }
+  body[data-layout="broadcast"] .top { display: none; }
+  body[data-layout="broadcast"] .scorebug {
+    display: flex; align-items: stretch; gap: 0; overflow: hidden;
+    border: 1px solid var(--border); border-radius: 14px; background: var(--panel);
+  }
+  .bug-brand {
+    display: flex; align-items: center; gap: 0.8rem; padding: 0.6rem 1.2rem;
+    background: var(--accent); color: #0d1117; font-weight: 800;
+    font-size: clamp(1rem, 2vw, 1.6rem); max-width: 38vw;
+  }
+  .bug-brand img { height: clamp(2rem, 5.5vh, 3.6rem); width: auto; max-width: 10vw; object-fit: contain; }
+  .bug-brand .logo-tile { background: #0d1117; color: var(--accent); width: clamp(2rem,5.5vh,3.6rem); height: clamp(2rem,5.5vh,3.6rem); font-size: clamp(1.1rem,3vh,2rem); }
+  .bug-brand .bug-name { overflow-wrap: anywhere; line-height: 1.1; }
+  .bug-brand .bug-sub { font-size: 0.62em; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; opacity: 0.75; }
+  .bug-stats { display: flex; flex: 1; }
+  .bug-stat {
+    flex: 1; text-align: center; padding: 0.5rem 0.4rem;
+    border-left: 1px solid var(--border); align-self: center;
+  }
+  .bug-stat b { display: block; font-size: clamp(1.2rem, 2.6vw, 2.2rem); font-variant-numeric: tabular-nums; }
+  .bug-stat span { color: var(--muted); font-size: 0.72rem; letter-spacing: 0.22em; text-transform: uppercase; font-weight: 700; }
+  .bug-live {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 0.35rem; padding: 0.5rem 1rem; border-left: 1px solid var(--border);
+  }
+  .live-dot { display: flex; align-items: center; gap: 0.45rem; font-weight: 800; letter-spacing: 0.2em; font-size: 0.85rem; }
+  .live-dot i { width: 0.7rem; height: 0.7rem; border-radius: 50%; background: var(--danger); animation: pulse 1.6s infinite; }
+  .live-dot.off i { background: var(--muted); animation: none; }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+  .bug-live .row-btns { display: flex; gap: 0.4rem; }
+  .bug-live button {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 999px; padding: 0.2rem 0.7rem; cursor: pointer; font-family: inherit; font-size: 0.82rem;
+  }
+
+  /* ---------- state banner ---------- */
+  .banner {
+    display: none; text-align: center; font-weight: 800;
+    font-size: clamp(1.3rem, 3.4vw, 2.6rem); letter-spacing: 0.08em;
+    text-transform: uppercase; border-radius: 14px; padding: 0.5rem 1rem;
+  }
+  .banner.show { display: block; }
+  .banner.danger { background: var(--danger); color: #fff; }
+  .banner.warn { background: var(--warn); color: #171205; }
+  .banner.info { background: var(--info); color: #06121f; }
+
+  /* ---------- main ---------- */
+  .mid { display: grid; grid-template-columns: 1fr 340px; gap: 3vw; min-height: 0; }
+  @media (max-width: 900px) { .mid { grid-template-columns: 1fr; } .side { display: none; } }
+  .main { display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; }
+  .level {
+    display: flex; align-items: center; gap: 1rem; color: var(--muted);
+    font-size: clamp(1.2rem, 2.8vw, 2.2rem); font-weight: 700;
+    letter-spacing: 0.34em; text-transform: uppercase;
+  }
+  .level::before, .level::after { content: ""; height: 1px; width: 3.5rem; background: var(--border); }
+  body[data-layout="broadcast"] .level {
+    background: var(--accent); color: #0d1117; padding: 0.25rem 1.6rem;
+    transform: skewX(-12deg); letter-spacing: 0.22em;
+  }
+  body[data-layout="broadcast"] .level::before,
+  body[data-layout="broadcast"] .level::after { display: none; }
+  .countdown {
+    color: var(--timer, var(--text));
+    font-size: min(21vw, 28vh); font-weight: 800; line-height: 1.02;
+    font-variant-numeric: tabular-nums; letter-spacing: -0.02em;
+  }
+  .countdown.low { color: var(--warn); }
+  .countdown.critical { color: var(--danger); }
+  .countdown.on-break { color: var(--info); }
+  .progress {
+    width: min(82%, 900px); height: clamp(6px, 1vh, 12px); border-radius: 999px;
+    background: var(--border); overflow: hidden; margin-top: 1vh;
+  }
+  .progress i {
+    display: block; height: 100%; width: 0; border-radius: 999px;
+    background: var(--accent); transition: width 0.9s linear;
+  }
+  .progress.warn i { background: var(--warn); }
+  .progress.critical i { background: var(--danger); }
+  .progress.on-break i { background: var(--info); }
+  .segments { display: none; }
+  body[data-layout="broadcast"] .progress { display: none; }
+  body[data-layout="broadcast"] .segments {
+    display: flex; gap: 4px; width: min(82%, 900px); margin-top: 1vh;
+  }
+  .segments i { flex: 1; height: clamp(8px, 1.4vh, 16px); border-radius: 3px; background: var(--border); }
+  .segments i.done { background: var(--accent); }
+  .segments.warn i.done { background: var(--warn); }
+  .segments.critical i.done { background: var(--danger); }
+  .segments.on-break i.done { background: var(--info); }
+  .blinds-row {
+    display: flex; align-items: center; justify-content: center; gap: 0.5em;
+    margin-top: 2vh; font-size: clamp(2.2rem, 6vw, 4.6rem); font-weight: 800;
+    font-variant-numeric: tabular-nums;
+  }
+  .blinds-row .slash { color: var(--muted); font-weight: 400; }
+  .ante-chip {
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+    border: 1px solid var(--warn); color: var(--warn);
+    font-size: 0.32em; font-weight: 800; letter-spacing: 0.12em;
+    border-radius: 999px; padding: 0.45em 0.95em; white-space: nowrap;
+  }
+  .break-note { font-size: clamp(1.4rem, 3vw, 2.4rem); color: var(--info); font-weight: 800; }
+  .next { font-size: clamp(1.1rem, 2.2vw, 1.7rem); color: var(--muted); margin-top: 1.6vh; }
+  .next b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .statusline { font-size: clamp(1rem, 1.9vw, 1.45rem); color: var(--muted); margin-top: 0.7vh; }
+  .statusline .closed { color: var(--danger); font-weight: 700; }
+  .statusline .open { color: var(--accent); font-weight: 700; }
+  .statusline .bubble { color: var(--warn); font-weight: 800; }
+  .statusline .break-soon { color: var(--warn); font-weight: 700; }
+  #milestones, #chip-info {
+    font-size: clamp(0.95rem, 1.6vw, 1.4rem); margin-top: 0.6rem; color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  #seat-qr {
+    display: flex; align-items: center; gap: 1rem; margin-top: 1.2vh;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 0.7rem 1rem; text-align: left;
+  }
+  #seat-qr img { width: clamp(72px, 11vh, 128px); height: clamp(72px, 11vh, 128px);
+    background: #fff; border-radius: 10px; padding: 6px; }
+  #seat-qr b { display: block; font-size: clamp(1.05rem, 2vw, 1.5rem); }
+  #seat-qr span { color: var(--muted); font-size: clamp(0.9rem, 1.6vw, 1.2rem); }
+  #chip-info { color: var(--warn); }
+
+  /* ---------- side panel / rail ---------- */
+  .side {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+    padding: 1.2rem 1.3rem; overflow-y: auto; min-height: 0;
+  }
+  .side h3 {
+    margin: 0 0 0.7rem; font-size: 0.85rem; text-transform: uppercase;
+    letter-spacing: 0.28em; color: var(--muted);
+  }
+  .side section + section { margin-top: 1.4rem; }
+  .side table { width: 100%; border-collapse: collapse; font-size: 1.15rem; }
+  .side td { padding: 0.36rem 0; border-bottom: 1px solid var(--border); }
+  .side tr:last-child td { border-bottom: none; }
+  .side td.amt { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .side tr.first td { font-size: 1.25rem; }
+  .side tr.first td.amt { color: var(--accent); }
+  .side tr.busted td { color: var(--muted); }
+  .side tr.current td { color: var(--accent); font-weight: 700; }
+  .panel-dots { display: flex; gap: 0.45rem; margin-bottom: 0.9rem; }
+  .panel-dots button {
+    width: 0.6rem; height: 0.6rem; border-radius: 999px; border: none;
+    background: var(--border); cursor: pointer; padding: 0;
+    transition: width 0.25s ease;
+  }
+  .panel-dots button.on { background: var(--accent); width: 1.7rem; }
+  .side .info-row {
+    display: flex; justify-content: space-between; gap: 1rem;
+    padding: 0.45rem 0; border-bottom: 1px solid var(--border); font-size: 1.1rem;
+  }
+  .side .info-row b { font-variant-numeric: tabular-nums; text-align: right; }
+  .fade { animation: fade 0.45s ease; }
+  @keyframes fade { from { opacity: 0; transform: translateY(6px); } }
+
+  /* On TVs the QR shares the rail with the scrolling panel. Reserve the
+     bottom strip even when the optional banner is absent. */
+  @media (min-width: 901px) {
+    .wrap { height: 100vh; grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto auto minmax(0, 1fr) auto; }
+    .bottom, .ticker { grid-row: 4; }
+    .mid { grid-row: 3; grid-template-columns: minmax(0, 1fr) clamp(270px, 26vw, 380px);
+      grid-template-rows: minmax(0, 1fr) auto; row-gap: 0; }
+    .main { grid-row: 1 / 3; min-width: 0; min-height: 0; }
+    .side, #seat-qr { grid-column: 2; min-width: 0; }
+    #seat-qr { gap: .7rem; padding: .6rem; }
+    #seat-qr span { font-size: clamp(.85rem, 1.5vh, 1.1rem); }
+    #seat-qr b { font-size: clamp(1rem, 2vh, 1.4rem); }
+    .blinds-row { font-size: min(5.6vw, 8.6vh, 4.6rem); }
+  }
+  @media (min-width: 901px) and (max-height: 800px) {
+    html { font-size: min(16px, 2.15vh); }
+    .blinds-row { margin-top: 1vh; }
+    #milestones, #chip-info { margin-top: .5vh; }
+    .banner { font-size: 3.2vh; }
+  }
+
+  /* ---------- bottom strip (hero) ---------- */
+  .bottom { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1rem; align-self: start; }
+  @media (max-width: 900px) { .bottom { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); } }
+  .stat {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 0.9rem 0.6rem; text-align: center;
+  }
+  .stat .v { font-size: clamp(1.4rem, 2.8vw, 2.3rem); font-weight: 800; font-variant-numeric: tabular-nums; }
+  .stat .k { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.2em; margin-top: 0.15rem; font-weight: 700; }
+  .stat.hot .v { color: var(--accent); }
+
+  /* ---------- ticker (broadcast) ---------- */
+  .ticker { display: none; }
+  body[data-layout="broadcast"] .bottom { display: none; }
+  body[data-layout="broadcast"] .ticker {
+    display: block; overflow: hidden; border: 1px solid var(--border);
+    border-radius: 12px; background: var(--panel); padding: 0.7rem 0;
+    font-size: clamp(1rem, 1.9vw, 1.5rem); font-weight: 600;
+    font-variant-numeric: tabular-nums; white-space: nowrap; align-self: start;
+  }
+  .ticker-track { display: inline-block; animation: tick 40s linear infinite; }
+  .ticker:hover .ticker-track { animation-play-state: paused; }
+  @keyframes tick { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+  .ticker .sep { color: var(--accent); margin: 0 1.2rem; }
+  .ticker b { color: var(--accent); }
+
+  .conn { position: fixed; bottom: 10px; right: 14px; color: var(--muted); font-size: 0.85rem; }
+  .conn.bad { color: var(--danger); font-weight: 700; }
+
+  body[data-theme="felt"] { --panel:#104638; --border:#286353; --muted:#b8d6c6; }
+  body[data-theme="plum"] { --panel:#351944; --border:#563264; --muted:#d8c2e4; }
+  body[data-theme="light"] { --panel:#ffffff; --text:#131b2a; --border:#ced5df; --muted:#465066; --warn:#9a5100; --danger:#bb1731; --info:#0b5cad; }
+  @media (max-height: 800px) {
+    .stat { padding: 0.45rem; }
+    .next { margin-top: 0.5rem; }
+    .countdown { font-size: min(20vw, 22vh); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ticker-track, .live-dot i, .fade { animation: none !important; }
+    .progress i { transition: none; }
+  }
+</style>
+</head>
+<body data-layout="hero">
+<div class="wrap">
+  <div class="top">
+    <div class="brandrow">
+      <img id="logo" src="/api/branding/logo" alt="" style="display:none"
+        onload="this.style.display='';document.getElementById('logo-tile').style.display='none'"
+        onerror="this.remove()">
+      <div class="logo-tile" id="logo-tile" aria-hidden="true">♠</div>
+      <div><div id="brand"></div><div class="tname" id="tname">Loading…</div></div>
+    </div>
+    <div class="topright">
+      <div id="wall-clock" hidden><span>Current time</span><time id="current-time"></time></div>
+      <button id="sound" onclick="toggleSound()">Sound off</button>
+      <button id="voice" onclick="toggleVoice()">Voice off</button>
+      <div class="status" id="status">—</div>
+    </div>
+  </div>
+
+  <div class="scorebug">
+    <div class="bug-brand">
+      <img src="/api/branding/logo" alt="" style="display:none"
+        onload="this.style.display='';document.getElementById('bug-tile').style.display='none'"
+        onerror="this.remove()">
+      <div class="logo-tile" id="bug-tile" aria-hidden="true">♠</div>
+      <div>
+        <div class="bug-sub" id="bug-brand"></div>
+        <div class="bug-name" id="bug-name">Loading…</div>
+      </div>
+    </div>
+    <div class="bug-stats">
+      <div class="bug-stat"><b id="bug-pool">—</b><span>Prize pool</span></div>
+      <div class="bug-stat"><b id="bug-players">—</b><span>Players</span></div>
+      <div class="bug-stat"><b id="bug-avg">—</b><span>Avg stack</span></div>
+      <div class="bug-stat"><b id="bug-blinds">—</b><span>Blinds</span></div>
+    </div>
+    <div class="bug-live">
+      <div class="live-dot off" id="live-dot"><i></i><span id="live-label">—</span></div>
+      <div class="row-btns">
+        <button id="bug-sound" onclick="toggleSound()">Sound off</button>
+        <button id="bug-voice" onclick="toggleVoice()">Voice off</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="banner" id="banner" role="status"></div>
+
+  <div class="mid">
+    <div class="main">
+      <div class="level" id="level">Level —</div>
+      <div class="countdown" id="countdown">--:--</div>
+      <div class="progress" id="progress"><i id="progress-fill"></i></div>
+      <div class="segments" id="segments"></div>
+      <div id="break-note" class="break-note" style="display:none"></div>
+      <div class="blinds-row" id="blinds-row">
+        <span id="blinds">—</span>
+        <span class="ante-chip" id="ante" style="display:none"></span>
+      </div>
+      <div class="next" id="next"></div>
+      <div class="statusline" id="statusline"></div>
+      <div id="milestones"></div>
+      <div id="chip-info"></div>
+    </div>
+    <aside class="side" id="side">
+      <div class="panel-dots" id="panel-dots" style="display:none"></div>
+      <section data-panel="payouts">
+        <h3>Payouts</h3>
+        <table id="payouts"><tbody></tbody></table>
+      </section>
+      <section data-panel="leaders" style="display:none">
+        <h3>Chip leaders</h3>
+        <table id="chip-leaders"><tbody></tbody></table>
+      </section>
+      <section data-panel="bounties" style="display:none">
+        <h3>Bounty leaders</h3>
+        <table id="bounty-leaders"><tbody></tbody></table>
+      </section>
+      <section data-panel="structure" style="display:none">
+        <h3>Structure ahead</h3>
+        <table id="structure-ahead"><tbody></tbody></table>
+      </section>
+      <section data-panel="players" style="display:none">
+        <h3>Players</h3>
+        <table id="players"><tbody></tbody></table>
+      </section>
+      <section data-panel="info" style="display:none">
+        <h3>Tournament info</h3>
+        <div id="info-rows"></div>
+      </section>
+    </aside>
+      <div id="seat-qr" style="display:none">
+        <img id="seat-qr-img" alt="QR code linking to seat lookup">
+        <div><b>Find your seat</b>
+          <span>Scan, type your name, get your table and seat.</span></div>
+      </div>
+  </div>
+
+  <div class="bottom">
+    <div class="stat"><div class="v" id="s-players">—</div><div class="k">Players left</div></div>
+    <div class="stat"><div class="v" id="s-avg">—</div><div class="k">Average stack</div></div>
+    <div class="stat hot"><div class="v" id="s-pool">—</div><div class="k">Prize pool</div></div>
+    <div class="stat" id="s-bounty-wrap"><div class="v" id="s-bounty">—</div><div class="k" id="bounty-label">Bounty pool</div></div>
+    <div class="stat"><div class="v" id="s-break">—</div><div class="k">Next break</div></div>
+  </div>
+  <div class="ticker" id="ticker"><div class="ticker-track" id="ticker-track"></div></div>
+</div>
+<div class="conn" id="conn"></div>
+<script src="/static/app.js"></script>

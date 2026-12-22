@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Credit — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+[hidden] { display: none !important; }
+@media (max-width: 860px) {
+  .credit-table th:nth-child(4), .credit-table td:nth-child(4),
+  .credit-table th:nth-child(5), .credit-table td:nth-child(5) { display: none; }
+}
+</style>
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Host credit</h1>
+  <p class="muted">The player bank: deposits held for players, withdrawals,
+    borrowing when a player is short on cash, and repayments. A negative
+    balance is money the player owes the host. Admin-only — nothing here
+    shows on the clock or public pages. Corrections are offsetting
+    adjustment entries; ledger rows are never deleted.</p>
+  <p class="error" id="error"></p>
+  <div class="chips" id="totals"></div>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Accounts</h2>
+      <span class="row">
+        <a class="btn small" id="download-all">Download all statements (.txt)</a>
+      </span>
+    </div>
+    <div id="accounts" data-search="players" class="muted" style="overflow:auto;margin-top:0.6rem">Loading…</div>
+  </section>
+
+  <section class="card" id="detail-card" hidden>
+    <h2 style="margin-top:0" id="detail-title">Player</h2>
+    <p id="detail-summary" class="muted"></p>
+    <div class="form-grid">
+      <div class="field"><label for="txn-kind">Transaction</label>
+        <select id="txn-kind">
+          <option value="deposit">Deposit (player gives host cash)</option>
+          <option value="withdrawal">Withdraw from deposit</option>
+          <option value="borrow">Borrow (player owes host)</option>
+          <option value="repayment">Paid back</option>
+          <option value="adjustment">Adjustment (signed)</option>
+        </select></div>
+      <div class="field"><label for="txn-amount">Amount</label>
+        <input id="txn-amount" type="number" step="0.01" placeholder="100.00"></div>
+      <div class="field"><label for="txn-when">When (blank = now)</label>
+        <input id="txn-when" type="datetime-local"></div>
+      <div class="field"><label for="txn-note">Note (optional)</label>
+        <input id="txn-note" maxlength="500"></div>
+    </div>
+    <div class="row">
+      <button class="primary" id="record-txn" onclick="recordTxn()">Record</button>
+      <button id="post-interest" onclick="postInterest()" hidden>Post accrued interest</button>
+      <a class="btn" id="statement-download">Statement .txt</a>
+      <button onclick="copyStatement()">Copy statement</button>
+      <a class="btn" id="statement-mail" hidden>Email statement</a>
+    </div>
+    <p id="statement-status" role="status" class="muted"></p>
+    <textarea id="statement-text" aria-label="Statement to copy" readonly hidden rows="10" style="width:100%"></textarea>
+    <div class="form-grid" style="margin-top:1rem">
+      <div class="field"><label for="acct-limit">Credit limit (blank = host default)</label>
+        <input id="acct-limit" type="number" step="0.01" min="0"></div>
+    </div>
+    <button onclick="saveAccount()">Save account settings</button>
+    <h2>Import an existing statement</h2>
+    <p class="muted">Seed this player's ledger from a statement .txt in the
+      usual format. Only works while the account has no transactions;
+      running balances are validated and the import is all-or-nothing.</p>
+    <div class="row">
+      <input type="file" id="import-file" accept=".txt,text/plain" style="max-width:20rem">
+      <button onclick="importStatement()">Import statement</button>
+    </div>
+    <h2>History</h2>
+    <div id="history" class="muted" style="overflow:auto">—</div>
+  </section>
+
+  <section class="card">
+    <h2 style="margin-top:0">Credit policy</h2>
+    <div class="form-grid">
+      <div class="field"><label for="set-host">Host name (statements)</label>
+        <input id="set-host" maxlength="200"></div>
+      <div class="field"><label for="set-currency">Currency symbol</label>
+        <input id="set-currency" maxlength="8"></div>
+      <div class="field"><label for="set-recent">Transactions on a statement</label>
+        <input id="set-recent" type="number" min="1" max="200"></div>
+      <div class="field"><label for="set-grace">Grace period (days)</label>
+        <input id="set-grace" type="number" min="0"></div>
+      <div class="field"><label for="set-rate">Interest (% per year, 0 = off)</label>
+        <input id="set-rate" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="set-default-limit">Default credit limit (blank = none)</label>
+        <input id="set-default-limit" type="number" step="0.01" min="0"></div>
+      <div class="field"><label for="set-limit-mode">Over-limit borrows</label>
+        <select id="set-limit-mode">
+          <option value="warn">Warn, allow with confirmation</option>
+          <option value="block">Block</option>
+        </select></div>
+    </div>
+    <div class="check">
+      <input type="checkbox" id="set-same-night">
+      <label for="set-same-night">Remind borrowers to repay the same night at cash-out</label>
+    </div>
+    <div class="field"><label for="set-instructions">Payment instructions (on statements when money is owed; {host}, {player}, {amount} placeholders)</label>
+      <textarea id="set-instructions" rows="3" maxlength="5000"></textarea></div>
+    <button class="primary" onclick="saveSettings()">Save policy</button>
+  </section>
+</main>
+<dialog class="modal" id="void-dialog" aria-labelledby="void-title" style="color:var(--text);max-width:min(90vw,32rem)">
+  <form method="dialog">
+    <h2 id="void-title">Confirm ledger correction</h2>
+    <p id="void-warning"></p>
+    <label id="void-payment"><input type="checkbox" id="keep-paid"> Paid outside the ledger. Keep this transfer marked paid.</label>
+    <div class="row">
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="void" class="danger">Confirm reversal</button>
+    </div>
+  </form>
+</dialog>
+<script src="/static/app.js"></script>

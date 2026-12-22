@@ -1,16 +1,11 @@
-// The structure planner UI lives in static/structure.js; these checks
+// The structure planner UI lives in ui/structure.ts; these checks
 // pin the guided flow (plan -> preview -> explicit apply) so a refactor
 // cannot silently drop it back to a levels-only generator.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { script } from "./assets.mjs";
 
-const structure = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "..", "..", "static", "structure.js"),
-  "utf8",
-);
+const structure = script("structure");
 
 test("planner asks players, duration, depth and denomination source", () => {
   for (const id of [
