@@ -62,8 +62,12 @@ document.getElementById("qr").src =
   "/api/qr.svg?path=" + encodeURIComponent("/tv") + "&scheme=" + scheme;
 document.getElementById("tv-url").textContent = location.host + "/tv";
 
+// Carry only the requested audio options to the selected clock.
+const prefs = new URLSearchParams(location.search);
+const audioFlags = ["sound", "voice"].filter(key => prefs.get(key) === "1")
+  .map(key => key + "=1").join("&amp;");
 function tvItem(t, meta) {
-  return `<a class="tv-item" href="/clock/${t.id}">
+  return `<a class="tv-item" href="/clock/${t.id}${audioFlags ? "?" + audioFlags : ""}">
     <span>
       <span class="tv-name">${esc(t.name)}</span>
       <span class="badge ${esc(t.status)}">${esc(t.status)}</span>

@@ -34,6 +34,14 @@
   seats by session in one pass instead of filtering every row
   per session under the lock.
 
+- **HTTPS admin saves.** HTTP/2 requests now use the destination scheme
+  and authority for origin checks. Browsers can save credit policies and
+  other settings even when they omit the HTTP/1.1 Host header.
+- **Casting.** Support receivers with X.509 v1 certificates while still
+  checking TLS handshake signatures. Cast errors show the public URL to
+  open directly in the TV browser. Choose sound and voice independently
+  at cast time on receivers that support autoplay.
+
 - **Cash edges and extras (Dec 21 audit fixes).** Closing a cash
   session with players still seated or chips counted on the
   table now asks for confirmation specifically — naming who is

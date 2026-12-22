@@ -165,11 +165,10 @@ the master gates:
 - **Sound off / on** — tones and custom clips.
 - **Voice off / on** — spoken announcements.
 
-Both start **off on every reload**; each screen needs one tap to
-enable them. This is a browser autoplay rule, not a setting you can
-override from the control room — plan on tapping the TV once when
-you open the clock. The per-event modes (below) decide *what* would
-play; the gates decide whether *this* screen plays it. A voice-only
+Both start off by default. A Cast request or a clock link with
+`?sound=1&voice=1` asks the screen to enable both on load. Omit either
+option to leave it off. The browser may require a tap to allow playback.
+The per-event modes below decide what plays on each enabled channel. A voice-only
 event is silent on a screen with Sound on but Voice off.
 
 ## Tones
@@ -190,7 +189,7 @@ bubble, in the money, heads-up, hand-for-hand, and the winner.
 
 - Enable **Voice announcements** in the profile, at setup, or live
   in the control room to highlight the **Voice** button on every
-  screen as a reminder. Each screen still needs its one tap.
+  screen as a reminder. This setting alone does not enable playback.
 - **Voice rate** (0.5–2.0×) is set with the profile.
 
 ## Custom event sounds
@@ -266,6 +265,14 @@ at the tournament's clock page. **Stop casting** ends the
 receiver session. Casting again — same or different tournament —
 closes and relaunches the receiver, which is the reliable way to
 make the TV load the new page.
+
+Select **Sound on TV** for tones and custom clips and **Voice on TV**
+for speech before pressing **Cast to TV**. The choices apply only to
+that display, including when you choose a tournament through the TV picker.
+Cast again to change the options. If the receiver blocks autoplay, use
+the remote to select **Enable sound** or **Enable voice**. Some receivers
+lack speech synthesis or remote input. In that case open the clock in
+the TV browser or enable audio on a second screen.
 
 Things to know:
 

@@ -310,7 +310,7 @@ pub async fn require_admin_page(
 /// same host, any port; a sibling subdomain) always get the cookie.
 /// Browsers always send `Origin` on POST/PUT/DELETE fetches and form
 /// posts, and simple requests cannot forge it, so: when `Origin` (or
-/// `Referer` as fallback) is present its authority must match `Host`,
+/// `Referer` as fallback) is present its authority must match the request,
 /// and `Sec-Fetch-Site: cross-site`/`same-site` is refused outright.
 /// Requests with neither header (curl, scripts) are unaffected.
 pub async fn csrf_guard(request: Request, next: Next) -> Response {
@@ -329,15 +329,10 @@ pub async fn csrf_guard(request: Request, next: Next) -> Response {
         .get(header::ORIGIN)
         .or_else(|| headers.get(header::REFERER))
         .and_then(|v| v.to_str().ok());
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    // Header-less API clients are allowed. A browser-supplied origin
+    // must be verifiable against the destination the server received.
     let cross_origin = matches!(fetch_site, "cross-site" | "same-site")
-        || match (origin, host) {
-            (Some(origin), Some(host)) => !origin_matches_host(origin, host),
-            // An Origin we cannot check against a Host is not one of
-            // our pages; a missing Origin is a non-browser client.
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
+        || origin.is_some_and(|origin| !request_origin_matches(&request, origin));
     if cross_origin {
         return (
             StatusCode::FORBIDDEN,
@@ -346,6 +341,34 @@ pub async fn csrf_guard(request: Request, next: Next) -> Response {
             .into_response();
     }
     next.run(request).await
+}
+
+fn request_origin_matches(request: &Request, origin: &str) -> bool {
+    // HTTP/2 carries :scheme and :authority in the URI. Browsers normally
+    // omit Host, and a separate Host header must not override :authority.
+    if request.version() == axum::http::Version::HTTP_2 {
+        let Ok(source) = origin.parse::<axum::http::Uri>() else {
+            return false;
+        };
+        let target = request.uri();
+        let default_port = match target.scheme_str() {
+            Some("https") => 443,
+            Some("http") => 80,
+            _ => return false,
+        };
+        return source.scheme() == target.scheme()
+            && source
+                .host()
+                .zip(target.host())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && source.port_u16().unwrap_or(default_port)
+                == target.port_u16().unwrap_or(default_port);
+    }
+    request
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| origin_matches_host(origin, host))
 }
 
 /// Does an `Origin`/`Referer` value (`scheme://authority[/path]`)
@@ -587,6 +610,39 @@ mod tests {
             hex(&mac),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+    }
+
+    #[test]
+    fn http2_credit_save_uses_uri_authority_without_host() {
+        let mut request = Request::builder()
+            .method(Method::PUT)
+            .version(axum::http::Version::HTTP_2)
+            .uri("https://clock.local:3000/api/credit/settings")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(request_origin_matches(&request, "https://CLOCK.local:3000"));
+        assert!(request_origin_matches(
+            &request,
+            "https://clock.local:3000/admin/credit"
+        ));
+        for other in [
+            "http://clock.local:3000",
+            "https://clock.local",
+            "https://clock.local:3001",
+            "null",
+        ] {
+            assert!(!request_origin_matches(&request, other));
+        }
+        request
+            .headers_mut()
+            .insert(header::HOST, "other.local".parse().unwrap());
+        assert!(!request_origin_matches(&request, "https://other.local"));
+        *request.uri_mut() = "https://clock.local/".parse().unwrap();
+        assert!(request_origin_matches(&request, "https://clock.local:443"));
+        assert!(!request_origin_matches(
+            &request,
+            "https://clock.local:3000"
+        ));
     }
 
     #[test]

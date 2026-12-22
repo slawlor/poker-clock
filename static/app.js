@@ -961,6 +961,13 @@ async function renderCastPicker(el, opts = {}) {
       ${opts.tournamentId ? "" : `<select id="${uid}-tournament" style="flex:2;min-width:180px" aria-label="Tournament to cast"></select>`}
       <select id="${uid}-device" style="flex:2;min-width:180px" aria-label="Cast device"></select>
       <button class="small" id="${uid}-refresh">Refresh devices</button>
+    </div>
+    <div class="row" style="margin:0.8rem 0">
+      <label class="check"><input type="checkbox" id="${uid}-sound"> Sound on TV</label>
+      <label class="check"><input type="checkbox" id="${uid}-voice"> Voice on TV</label>
+    </div>
+    <p class="muted">Some TVs require a remote click to enable audio or lack voice support.</p>
+    <div class="row">
       <button class="primary" id="${uid}-start">Cast to TV</button>
       <button id="${uid}-stop">Stop casting</button>
     </div>
@@ -1004,7 +1011,7 @@ async function renderCastPicker(el, opts = {}) {
     $("-error").textContent = "";
     const device = $("-device").value;
     if (!device) { fail(new Error("Choose a Cast device first.")); return; }
-    const body = { device };
+    const body = { device, sound: $("-sound").checked, voice: $("-voice").checked };
     if (opts.tournamentId) body.tournament_id = opts.tournamentId;
     else if ($("-tournament").value === "tv") body.tv = true;
     else body.tournament_id = parseInt($("-tournament").value, 10);
