@@ -6692,6 +6692,7 @@ fn dashboard_uses_inclusive_local_season_dates() {
     let s = Server::start(None);
     for (name, start, end) in [
         ("Year", "2026-01-01", "2026-12-31"),
+        ("autumn", "2026-09-01", "2026-12-12"),
         ("Winter", "2026-12-01", "2026-12-22"),
         ("Future", "2027-02-01", ""),
     ] {
@@ -6701,16 +6702,22 @@ fn dashboard_uses_inclusive_local_season_dates() {
         );
     }
     for (day, season) in [
-        ("2026-12-01", "Winter"),
+        ("2026-12-01", "autumn"),
         ("2026-12-22", "Winter"),
         ("2026-12-23", "Year"),
         ("2027-02-02", "Future"),
     ] {
+        let current = s.get(&format!("/api/dashboard?today={day}"))["season"].clone();
+        assert_eq!(current["name"], season);
         assert_eq!(
-            s.get(&format!("/api/dashboard?today={day}"))["season"]["name"],
-            season
+            s.get(&format!("/api/seasons?today={day}"))["active_season_id"],
+            current["id"]
         );
     }
+    assert_eq!(
+        s.get("/api/seasons?today=2027-01-01")["active_season_id"],
+        json!(null)
+    );
     assert!(s.get("/api/dashboard?today=2027-01-01")["season"].is_null());
     assert_eq!(
         s.json("GET", "/api/dashboard?today=2027-02-29", None).0,

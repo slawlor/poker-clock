@@ -130,16 +130,16 @@ function showReport(report, {apply, copy, replace}) {
   const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
   const importable = added || report.branding || report.credit_links || report.payout_updates;
   el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>
-    <table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th><th class="num">Skipped</th></tr>
-    ${Object.entries(categories).map(([key,title])=>`<tr><td>${title}</td><td class="num">${report[key].added}</td><td class="num">${report[key].matched}</td><td class="num">${report[key].skipped || 0}</td></tr>`).join("")}</table>
+    <div><table><tr><th>Records</th><th class="num">${apply ? "Added" : "To add"}</th><th class="num">Matched</th><th class="num">Skipped</th></tr>
+    ${Object.entries(categories).map(([key,title])=>`<tr><td>${title}</td><td class="num">${report[key].added}</td><td class="num">${report[key].matched}</td><td class="num">${report[key].skipped || 0}</td></tr>`).join("")}</table></div>
     <p>${report.entries} entries · ${report.results} results · ${report.bounties} knockouts · ${report.arrivals} arrivals</p>
     ${report.paused ? `<p>${report.paused} running clock${report.paused === 1 ? "" : "s"} ${apply ? "imported" : "will import"} paused.</p>` : ""}
     ${report.branding ? `<p>Club logo ${apply ? "replaced" : "will be replaced"}.</p>` : ""}
     ${report.credit_links ? `<p>${report.credit_links} credit transactions ${apply ? "linked" : "to link"} to tournaments.</p>` : ""}
     ${report.credit_warnings.map(text => `<p>${esc(text)}</p>`).join("")}
     ${report.credit_changes.length ? `<h3>Credit settings · ${replace ? "replaced" : "keep local by default"}</h3>
-      <table><tr><th>Setting</th><th>Local</th><th>File</th></tr>
-      ${report.credit_changes.map(c => `<tr><td>${esc(c.player || "Host")} · ${esc(c.field.replaceAll("_"," "))}</td><td>${esc(c.before ?? "Default")}</td><td>${esc(c.after ?? "Default")}</td></tr>`).join("")}</table>` : ""}
+      <div><table><tr><th>Setting</th><th>Local</th><th>File</th></tr>
+      ${report.credit_changes.map(c => `<tr><td>${esc(c.player || "Host")} · ${esc(c.field.replaceAll("_"," "))}</td><td>${esc(c.before ?? "Default")}</td><td>${esc(c.after ?? "Default")}</td></tr>`).join("")}</table></div>` : ""}
     ${report.legacy_bounties.map(row => `<p>Historical fixed bounties · ${esc(row.name)} · ${money(row.unawarded_cents)} unawarded</p>`).join("")}
     <p class="muted">Identical roster details, templates and seasons are reused. Changed details create separate records.</p>
     ${report.skipped.length ? `<p>Skipped: ${report.skipped.map(esc).join(", ")}</p>` : ""}

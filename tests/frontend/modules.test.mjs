@@ -14,7 +14,7 @@ test("new tournament form gates the seasons fetch and field", () => {
   // /api/seasons fetch 404s with seasons off and used to break
   // the whole form.
   assert.match(page, /id="season-field" hidden/);
-  assert.match(page, /features\.seasons \? api\("\/api\/seasons"\)/);
+  assert.match(page, /features\.seasons \? api\("\/api\/seasons\?today=" \+ localDate\(\)\)/);
   assert.doesNotMatch(
     page,
     /Promise\.all\(\[api\("\/api\/profiles"\), api\("\/api\/seasons"\)\]\)/,

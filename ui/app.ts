@@ -1193,7 +1193,7 @@ function findOption(select: HTMLSelectElement) {
   function renderOptions() {
     if (!select.isConnected || select.disabled) return dialog.close();
     const matches = Array.from(select.options).filter(o =>
-      o.value && !o.disabled && searchMatches(o.text, input.value));
+      (o.value || o.hasAttribute("data-searchable")) && !o.disabled && searchMatches(o.text, input.value));
     count.textContent = matches.length ? String(matches.length) : "No matches";
     // Bound the work on a phone, but search the entire roster.
     results.replaceChildren(...matches.slice(0, 50).map(option => {
@@ -1275,6 +1275,7 @@ function initSearch(root: ParentNode = document) {
     input.oninput = () => {
       filter();
       target.scrollTop = 0;
+      for (const table of target.querySelectorAll("table")) table.parentElement.scrollTop = 0;
     };
     new MutationObserver(refresh).observe(target, {childList:true});
     refresh();

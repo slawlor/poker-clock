@@ -212,18 +212,38 @@ pub async fn require_modules_enabled(
     next.run(request).await
 }
 
-pub async fn dashboard(
-    State(state): State<AppState>,
-    Query(q): Query<HashMap<String, String>>,
-) -> ApiResult {
-    let today = match q.get("today") {
+fn local_today(q: &HashMap<String, String>) -> Result<jiff::civil::Date, ApiError> {
+    Ok(match q.get("today") {
         Some(d) => d
             .parse::<jiff::civil::Date>()
             .map_err(|_| bad("Expected today as YYYY-MM-DD"))?,
         None => jiff::tz::TimeZone::UTC
             .to_datetime(jiff::Timestamp::from_second(db::now_secs()).unwrap())
             .date(),
-    };
+    })
+}
+
+fn active_season(seasons: &[db::Season], today: jiff::civil::Date) -> Option<&db::Season> {
+    seasons
+        .iter()
+        .filter(|s| {
+            (s.starts_on.is_empty()
+                || s.starts_on
+                    .parse::<jiff::civil::Date>()
+                    .is_ok_and(|d| d <= today))
+                && (s.ends_on.is_empty()
+                    || s.ends_on
+                        .parse::<jiff::civil::Date>()
+                        .is_ok_and(|d| d >= today))
+        })
+        .min_by_key(|s| (s.name.to_lowercase(), s.id))
+}
+
+pub async fn dashboard(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let today = local_today(&q)?;
     let conn = state.lock_db();
     // The dashboard itself is core, but its contents belong to the
     // tournaments/seasons modules: a cash-only deployment gets an
@@ -276,22 +296,12 @@ pub async fn dashboard(
         }
     }
 
-    // Newest start wins among seasons covering the caller's calendar date.
     let seasons = if state.modules.seasons_effective() {
         db::list_seasons(&conn).map_err(internal)?
     } else {
         Vec::new()
     };
-    let current = seasons.iter().find(|s| {
-        (s.starts_on.is_empty()
-            || s.starts_on
-                .parse::<jiff::civil::Date>()
-                .is_ok_and(|d| d <= today))
-            && (s.ends_on.is_empty()
-                || s.ends_on
-                    .parse::<jiff::civil::Date>()
-                    .is_ok_and(|d| d >= today))
-    });
+    let current = active_season(&seasons, today);
     let (season_json, mut standings) = match current {
         Some(s) => (
             json!({"id": s.id, "name": s.name}),
@@ -1138,10 +1148,17 @@ pub async fn delete_profile(State(state): State<AppState>, Path(id): Path<i64>) 
 // Seasons + standings
 // ---------------------------------------------------------------------------
 
-pub async fn list_seasons(State(state): State<AppState>) -> ApiResult {
+pub async fn list_seasons(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let today = local_today(&q)?;
     let conn = state.lock_db();
     let seasons = db::list_seasons(&conn).map_err(internal)?;
-    Ok(Json(json!({"seasons": seasons})))
+    let active_id = active_season(&seasons, today).map(|s| s.id);
+    Ok(Json(
+        json!({"seasons": seasons,"active_season_id":active_id}),
+    ))
 }
 
 fn write_season(conn: &Connection, id: Option<i64>, body: &Value) -> Result<i64, ApiError> {

@@ -143,14 +143,14 @@ function renderChipCounts(t) {
         ["finished", "cancelled"].includes(t.status) ? "none" : "";
     document.getElementById("chip-counts").innerHTML = alive.length === 0
         ? "No players still in."
-        : `<table><tr><th>Player</th><th class="num">Chip count</th><th class="num">Share</th></tr>` +
+        : `<div><table><tr><th>Player</th><th class="num">Chip count</th><th class="num">Share</th></tr>` +
             alive.map(p => `<tr>
         <td>${esc(p.name)}</td>
         <td class="num"><input type="number" min="0" step="100" style="width:8rem;text-align:right"
           id="chips-${p.player_id}" value="${esc(drafts.get(p.player_id)?.value ?? (p.chip_count || ""))}" placeholder="—"></td>
         <td class="num">${p.chip_count && t.counted_chips
                 ? (100 * p.chip_count / t.counted_chips).toFixed(1) + "%" : "—"}</td>
-      </tr>`).join("") + `</table>` +
+      </tr>`).join("") + `</table></div>` +
             (t.counted_players ? `<p class="muted">Counted: ${chips(t.counted_chips)} chips across ` +
                 `${t.counted_players} of ${alive.length} players still in` +
                 (t.total_chips ? ` (chips in play: ${chips(t.total_chips)})` : "") + `.</p>` : "");
@@ -188,11 +188,11 @@ async function showDeal() {
                         `${chips(d.chips_in_play)} chips are in play — re-record the counts, ` +
                         `or confirm the mismatch when applying.</p>`
                     : "") +
-                `<table><tr><th>Player</th><th class="num">Chips</th><th class="num">ICM</th>` +
+                `<div><table><tr><th>Player</th><th class="num">Chips</th><th class="num">ICM</th>` +
                 `<th class="num">Chip chop</th><th class="num">Even</th></tr>` +
                 d.players.map(p => `<tr><td>${esc(p.name)}</td><td class="num">${chips(p.chips)}</td>` +
                     `<td class="num">${money(p.icm_cents)}</td><td class="num">${money(p.chip_chop_cents)}</td>` +
-                    `<td class="num">${money(p.even_cents)}</td></tr>`).join("") + `</table>` +
+                    `<td class="num">${money(p.even_cents)}</td></tr>`).join("") + `</table></div>` +
                 (d.can_apply
                     ? `<div class="row" style="margin-top:0.8rem">
              <button class="small primary" onclick="applyDeal('icm')">Apply ICM &amp; finalize</button>

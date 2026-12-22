@@ -113,6 +113,7 @@ fn schemas(s: &mut Value) {
         );
         s[&format!("{name}List")] = object(json!({(key):array(reference(name))}), &[key]);
     }
+    s["SeasonList"]["properties"]["active_season_id"] = nullable.clone();
     s["PlayerInput"]["example"] = json!({"name":"Alex Morgan","nickname":"Ace"});
     s["ProfileInput"]["example"] = json!({"name":"Friday PLO","game":"PLO","buyin_cents":10000,"starting_stack":20000,
         "levels":[{"small_blind":100,"big_blind":100,"ante":0,"duration_secs":1200},{"small_blind":200,"big_blind":200,"ante":0,"duration_secs":1200}]});
@@ -467,7 +468,7 @@ fn parameters(path: &str, id: &str) -> Vec<Value> {
                 query(key, &flag);
             }
         }
-        "dashboard" => query("today", &json!({"type":"string","format":"date"})),
+        "dashboard" | "listSeasons" => query("today", &json!({"type":"string","format":"date"})),
         "listPlayers" => query("all", &choices(&["0", "1"])),
         "getSession" => query("counted_chips_cents", &int),
         "listDevices" => query("refresh", &flag),

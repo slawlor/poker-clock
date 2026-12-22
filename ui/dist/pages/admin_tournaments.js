@@ -10,7 +10,7 @@ async function loadForm() {
     const features = await loadFeatures();
     const [profiles, seasons] = await Promise.all([
         api("/api/profiles"),
-        features.seasons ? api("/api/seasons") : Promise.resolve({ seasons: [] }),
+        features.seasons ? api("/api/seasons?today=" + localDate()) : Promise.resolve({ seasons: [] }),
     ]);
     document.getElementById("f-profile").innerHTML = profiles.profiles.map(p => `<option value="${p.id}">${esc(p.name)} — ${money(p.buyin_cents)} ${esc(p.game)}</option>`).join("");
     const selector = document.getElementById("f-profile");
@@ -19,8 +19,10 @@ async function loadForm() {
         selector.dispatchEvent(new Event("change"));
     if (features.seasons) {
         document.getElementById("season-field").hidden = false;
-        document.getElementById("f-season").innerHTML =
-            `<option value="">No season</option>` + seasons.seasons.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+        const picker = document.getElementById("f-season");
+        picker.innerHTML =
+            `<option value="" data-searchable>None</option>` + seasons.seasons.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+        picker.value = String(seasons.active_season_id ?? "");
     }
 }
 async function load() {

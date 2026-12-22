@@ -48,7 +48,7 @@ api("/api/seasons/" + id + "/standings").then(d => {
     if (d.cash && d.cash.sessions.length > 0) {
         document.getElementById("cash-card").hidden = false;
         document.getElementById("cash").innerHTML =
-            `<table>
+            `<div data-search="sessions"><table>
         <tr><th>Session</th><th>Status</th><th class="num">Duration</th>
             <th class="num">Players</th><th class="num">In</th>
             <th class="num">Out</th><th class="num">On table</th></tr>
@@ -62,7 +62,7 @@ api("/api/seasons/" + id + "/standings").then(d => {
           <td class="num">${money(s.totals.out_cents)}</td>
           <td class="num">${money(s.totals.money_on_table_cents)}</td>
         </tr>`).join("")}
-      </table>` +
+      </table></div>` +
                 (d.cash.players.length === 0 ? "" :
                     `<h3>Cash net by player</h3><div data-search="players">
        <table>

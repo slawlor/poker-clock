@@ -349,7 +349,9 @@ test("list search respects the ten-item cutoff and survives replacement rows", (
   vm.runInNewContext(appJs,ctx);
   const row = i => ({dataset:{searchKey:"Player " + i},querySelector:()=>null});
   let rows = Array.from({length:10},(_,i)=>row(i));
-  const target = {dataset:{search:"players"}, before(node){bar=node;},querySelectorAll:()=>rows};
+  const scrollBox = {scrollTop:400};
+  const target = {dataset:{search:"players"}, before(node){bar=node;},
+    querySelectorAll:selector => selector === "table" ? [{parentElement:scrollBox}] : rows};
   ctx.initSearch({querySelectorAll:()=>[target]});
   assert.equal(bar.hidden,true);
   rows.push(row(10));
@@ -357,6 +359,7 @@ test("list search respects the ten-item cutoff and survives replacement rows", (
   assert.equal(bar.hidden,false);
   bar.input.value="10";
   bar.input.oninput();
+  assert.equal(scrollBox.scrollTop,0);
   assert.equal(bar.count.textContent,"1 of 11");
   rows = rows.map((_,i)=>row(i));
   refresh();
