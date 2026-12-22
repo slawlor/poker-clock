@@ -218,11 +218,11 @@ pub async fn dashboard(
 ) -> ApiResult {
     let today = match q.get("today") {
         Some(d) => d
-            .parse::<chrono::NaiveDate>()
+            .parse::<jiff::civil::Date>()
             .map_err(|_| bad("Expected today as YYYY-MM-DD"))?,
-        None => chrono::DateTime::from_timestamp(db::now_secs(), 0)
-            .unwrap()
-            .date_naive(),
+        None => jiff::tz::TimeZone::UTC
+            .to_datetime(jiff::Timestamp::from_second(db::now_secs()).unwrap())
+            .date(),
     };
     let conn = state.lock_db();
     // The dashboard itself is core, but its contents belong to the
@@ -285,11 +285,11 @@ pub async fn dashboard(
     let current = seasons.iter().find(|s| {
         (s.starts_on.is_empty()
             || s.starts_on
-                .parse::<chrono::NaiveDate>()
+                .parse::<jiff::civil::Date>()
                 .is_ok_and(|d| d <= today))
             && (s.ends_on.is_empty()
                 || s.ends_on
-                    .parse::<chrono::NaiveDate>()
+                    .parse::<jiff::civil::Date>()
                     .is_ok_and(|d| d >= today))
     });
     let (season_json, mut standings) = match current {

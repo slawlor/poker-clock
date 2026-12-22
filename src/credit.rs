@@ -366,10 +366,10 @@ pub fn accrued_interest_with_ageing(
 // ---------------------------------------------------------------------------
 // Keep fixed-offset statements readable. Named zones use ISO timestamps
 // with each row's own offset, including the repeated hour at DST fall-back.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum StatementZone {
     Fixed(i64),
-    Named(chrono_tz::Tz),
+    Named(jiff::tz::TimeZone),
 }
 
 impl From<i64> for StatementZone {
@@ -379,26 +379,39 @@ impl From<i64> for StatementZone {
 }
 
 fn format_datetime(epoch: i64, zone: impl Into<StatementZone>) -> String {
-    let Some(date) = chrono::DateTime::from_timestamp(epoch, 0) else {
+    let (offset, named) = match zone.into() {
+        StatementZone::Fixed(minutes) => (minutes * 60, None),
+        StatementZone::Named(tz) => (0, Some(tz)),
+    };
+    let Some(stamp) = epoch
+        .checked_add(offset)
+        .and_then(|t| jiff::Timestamp::from_second(t).ok())
+    else {
         return "Invalid date".into();
     };
-    match zone.into() {
-        StatementZone::Fixed(minutes) => (date + chrono::Duration::minutes(minutes))
-            .format("%Y-%m-%d %I:%M %p")
+    match named {
+        Some(tz) => stamp
+            .to_zoned_datetime(tz)
+            .strftime("%Y-%m-%dT%H:%M:%S%:z")
             .to_string(),
-        StatementZone::Named(tz) => date
-            .with_timezone(&tz)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        None => stamp.strftime("%Y-%m-%d %I:%M %p").to_string(),
     }
 }
 
 fn parse_datetime(s: &str, zone: impl Into<StatementZone>) -> Option<i64> {
-    use chrono::TimeZone;
-    let local = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %I:%M %p").ok()?;
-    match zone.into() {
-        StatementZone::Fixed(minutes) => Some(local.and_utc().timestamp() - minutes * 60),
-        StatementZone::Named(tz) => Some(tz.from_local_datetime(&local).single()?.timestamp()),
-    }
+    let local = jiff::civil::DateTime::strptime("%Y-%m-%d %I:%M %p", s).ok()?;
+    let tz = match zone.into() {
+        StatementZone::Fixed(minutes) => jiff::tz::TimeZone::fixed(
+            jiff::tz::Offset::from_seconds((minutes * 60).try_into().ok()?).ok()?,
+        ),
+        StatementZone::Named(tz) => tz,
+    };
+    Some(
+        tz.to_ambiguous_timestamp(local)
+            .unambiguous()
+            .ok()?
+            .as_second(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -503,7 +516,7 @@ pub fn statement(
         };
         out += &format!(
             "{:<21}   {:<15}    {:>11}   {:>11}        {:>14}\n",
-            format_datetime(txn.created_at, zone),
+            format_datetime(txn.created_at, zone.clone()),
             kind_label(&txn.kind),
             withdrawals,
             deposits,
@@ -719,9 +732,10 @@ pub fn parse_statement(
                 .split_once(' ')
                 .ok_or_else(|| at("Missing transaction"))?;
             (
-                chrono::DateTime::parse_from_rfc3339(stamp)
+                stamp
+                    .parse::<jiff::Timestamp>()
                     .map_err(|_| at("Invalid ISO timestamp"))?
-                    .timestamp(),
+                    .as_second(),
                 rest,
             )
         } else {
@@ -729,7 +743,7 @@ pub fn parse_statement(
                 .get(..19)
                 .ok_or_else(|| at("Invalid transaction date"))?;
             (
-                parse_datetime(stamp, zone).ok_or_else(|| {
+                parse_datetime(stamp, zone.clone()).ok_or_else(|| {
                     at("Invalid or ambiguous local date. Use an ISO timestamp with offset.")
                 })?,
                 &line[19..],
@@ -798,7 +812,7 @@ pub fn parse_statement(
         if running != bal {
             return Err(format!(
                 "Running balance mismatch at {}: statement says {bal} cents, transactions add up to {running} cents",
-                format_datetime(created_at, zone)
+                format_datetime(created_at, zone.clone())
             ));
         }
         txns.push(CreditTxn {
@@ -921,7 +935,7 @@ mod tests {
 
     #[test]
     fn statement_dates_preserve_dst_offsets() {
-        let zone = StatementZone::Named(chrono_tz::America::Toronto);
+        let zone = StatementZone::Named(jiff::tz::TimeZone::get("America/Toronto").unwrap());
         let instants = [
             "2026-07-01T00:30:00-04:00",
             "2026-11-01T01:30:00-04:00",
@@ -931,10 +945,10 @@ mod tests {
             txn(
                 "deposit",
                 100,
-                chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp(),
+                s.parse::<jiff::Timestamp>().unwrap().as_second(),
             )
         });
-        let text = statement("Jo", &txns, &CreditSettings::default(), zone);
+        let text = statement("Jo", &txns, &CreditSettings::default(), zone.clone());
         for stamp in instants {
             assert!(text.contains(stamp));
         }
@@ -943,8 +957,8 @@ mod tests {
             assert_eq!(a.created_at, b.created_at);
         }
         assert!(parse_statement("CURRENT BALANCE: $100.00 owed to Host", 0).is_err());
-        assert!(parse_statement(&text.replace("2026-07-01", "2026-02-31"), zone).is_err());
-        assert!(parse_statement(&text.replace(instants[0], "missing"), zone).is_err());
+        assert!(parse_statement(&text.replace("2026-07-01", "2026-02-31"), zone.clone()).is_err());
+        assert!(parse_statement(&text.replace(instants[0], "missing"), zone.clone()).is_err());
         assert!(parse_datetime("2026-11-01 01:30 AM", zone).is_none());
     }
 

@@ -665,8 +665,7 @@ pub async fn post_interest(State(state): State<AppState>, Path(player_id): Path<
 
 fn parse_zone(name: Option<&str>, offset: i64) -> Result<credit::StatementZone, ApiError> {
     if let Some(name) = name.filter(|s| !s.is_empty()) {
-        return name
-            .parse()
+        return jiff::tz::TimeZone::get(name)
             .map(credit::StatementZone::Named)
             .map_err(|_| bad("Unknown time zone"));
     }
@@ -768,6 +767,7 @@ pub async fn statements_all(
 ) -> Result<Response, ApiError> {
     let conn = state.lock_db();
     let settings = load_settings(&conn)?;
+    let zone = statement_zone(&query)?;
     let include_all = query.get("all").map(|v| v == "1").unwrap_or(false);
     let mut all_txns = load_all_txns(&conn)?;
     let mut out = String::new();
@@ -777,7 +777,7 @@ pub async fn statements_all(
             continue;
         }
         out += &format!("===== {} =====\n\n", statement_filename(&player.name));
-        out += &credit::statement(&player.name, &txns, &settings, statement_zone(&query)?);
+        out += &credit::statement(&player.name, &txns, &settings, zone.clone());
         out += "\n\n";
     }
     if out.is_empty() {
