@@ -1470,6 +1470,16 @@ pub(crate) fn csv_field(value: &str) -> String {
     }
 }
 
+fn money_text(cents: i64) -> String {
+    let magnitude = cents.unsigned_abs();
+    format!(
+        "{}${}.{:02}",
+        if cents < 0 { "-" } else { "" },
+        magnitude / 100,
+        magnitude % 100
+    )
+}
+
 /// Cents as a plain decimal for spreadsheets: 12345 -> "123.45".
 pub(crate) fn csv_money(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };

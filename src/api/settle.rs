@@ -655,16 +655,6 @@ fn mixed_source(conn: &Connection, session_id: i64) -> Result<Source, ApiError> 
     })
 }
 
-fn money_text(cents: i64) -> String {
-    let magnitude = cents.unsigned_abs();
-    format!(
-        "{}${}.{:02}",
-        if cents < 0 { "-" } else { "" },
-        magnitude / 100,
-        magnitude % 100
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Options, checklist identity and overlap
 // ---------------------------------------------------------------------------

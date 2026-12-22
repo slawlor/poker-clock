@@ -2251,6 +2251,23 @@ fn cash_edges_range_cashout_close_and_reopen() {
         json!({"player_id": dan, "kind": "cashout", "amount_cents": 10000}),
     );
 
+    let close = format!("/api/cash/sessions/{sid}/close");
+    for (body, expected) in [
+        (json!({}), "$440.00 is still on the table"),
+        (json!({"counted_chips_cents":43975}), "$0.25 short"),
+        (json!({"counted_chips_cents":44001}), "$0.01 over"),
+    ] {
+        let (status, v) = server.json("POST", &close, Some(body));
+        assert_eq!(status, 409);
+        let warnings = v["warnings"].to_string();
+        assert!(
+            warnings.contains(expected) && warnings.contains("-$440.00"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains(" cents"), "{warnings}");
+        assert_eq!(v["money_on_table_cents"], 44000);
+    }
+
     // M7: counted chips balance the aggregate (44000 on table)
     // but Ann is still seated and stacks are unallocated:
     // close asks specifically, naming the residual, and the
