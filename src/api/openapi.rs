@@ -187,6 +187,10 @@ fn schemas(s: &mut Value) {
         }
         s[&input] = object(props.clone(), &required);
         props["id"] = int.clone();
+        if name == "Player" {
+            // Response/export identity only; never accepted as input.
+            props["portable_id"] = text.clone();
+        }
         if name == "Season" {
             props["points_formula"]["nullable"] = json!(true);
         }

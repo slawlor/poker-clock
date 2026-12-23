@@ -129,7 +129,11 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             payment_method TEXT NOT NULL DEFAULT '',
             payment_handle TEXT NOT NULL DEFAULT '',
             active INTEGER NOT NULL DEFAULT 1,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            -- Portable identity for export/import matching, so a
+            -- player edited (or renamed) after exporting still
+            -- matches on re-import instead of duplicating.
+            portable_id TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS profiles (
@@ -371,6 +375,14 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         UPDATE tournaments SET arrival_revision=arrival_revision+1 WHERE id=OLD.tournament_id; END;")?;
     add_column_if_missing(conn, "players", "payment_method")?;
     add_column_if_missing(conn, "players", "payment_handle")?;
+    // Portable player identity, like cash_sessions.portable_id:
+    // backfill existing rows once; new rows generate theirs at
+    // insert, and this also repairs any row inserted without one.
+    add_column_if_missing(conn, "players", "portable_id")?;
+    conn.execute_batch(
+        "UPDATE players SET portable_id=lower(hex(randomblob(16))) WHERE portable_id='';
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_players_portable ON players(portable_id) WHERE portable_id!='';",
+    )?;
     if modules.cash
         || modules.tournaments
         || (modules.credit && conn.table_exists(None, "settlements")?)
@@ -776,6 +788,10 @@ pub struct Player {
     pub payment_handle: String,
     pub active: bool,
     pub created_at: i64,
+    /// Stable identity across exports/imports (see transfer.rs);
+    /// absent in exports from before it existed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub portable_id: String,
 }
 
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -1384,7 +1400,7 @@ pub fn get_player(conn: &Connection, id: i64) -> Result<Option<Player>> {
 }
 
 pub const PLAYER_COLS: &str =
-    "id,name,nickname,email,notes,payment_method,payment_handle,active,created_at";
+    "id,name,nickname,email,notes,payment_method,payment_handle,active,created_at,portable_id";
 pub fn player_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Player> {
     Ok(Player {
         id: r.get(0)?,
@@ -1396,6 +1412,7 @@ pub fn player_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Player> {
         payment_handle: r.get(6)?,
         active: r.get::<_, i64>(7)? != 0,
         created_at: r.get(8)?,
+        portable_id: r.get(9)?,
     })
 }
 

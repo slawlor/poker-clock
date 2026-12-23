@@ -75,7 +75,13 @@ function newNight(copy = false) {
     const n = selected.night;
     const d = new Date(n.starts_at * 1000);
     d.setDate(d.getDate() + 7);
-    choose({ id: null, revision: 0, repeats: [], night: { ...n, starts_at: d.getTime() / 1000, guests: n.guests.map(g => ({ ...g, response: "invited" })), tournament_id: null, published: false, offset: 0, hands: 0 } });
+    // The copy drops the tournament link, and level rotation
+    // requires one — keeping the mode would make the copy
+    // unsaveable as-is. Fall back to manual and say so.
+    const level = n.mode === "level";
+    choose({ id: null, revision: 0, repeats: [], night: { ...n, starts_at: d.getTime() / 1000, guests: n.guests.map(g => ({ ...g, response: "invited" })), tournament_id: null, published: false, offset: 0, hands: 0, mode: level ? "manual" : n.mode } });
+    if (level)
+        el("night-error").textContent = "Level rotation needs a linked tournament, so this copy uses manual rotation. Link a tournament and switch back if you want level rotation.";
     selected = null;
     el("recurrence").hidden = false;
     el("repeat-last").disabled = true;

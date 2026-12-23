@@ -369,8 +369,9 @@ QR endpoint the [/tv picker](#the-tv-kiosk-picker) uses — and the
 page reads `GET /api/tournaments/<tournament-id>/seats`, which
 serves names, nicknames and table/seat only. The seats page
 and API gate with the tournaments module; the QR endpoint
-itself is core (it only ever encodes a local path on this
-host) and stays up with every module off.
+itself is core (it encodes a local path on the host the screen
+used to reach this server, and refuses public IP addresses in
+that host) and stays up with every module off.
 
 ## Colour semantics
 

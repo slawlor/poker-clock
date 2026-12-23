@@ -29,7 +29,12 @@ type Player = { id: number, name: string, nickname: string, email: string, notes
  * Admin-only settle-up payment handle (see settle.rs);
  * absent in exports from before settle-up existed.
  */
-payment_method: string, payment_handle: string, active: boolean, created_at: number, };
+payment_method: string, payment_handle: string, active: boolean, created_at: number,
+/**
+ * Stable identity across exports/imports (see transfer.rs);
+ * absent in exports from before it existed.
+ */
+portable_id?: string, };
 type Level = { level_no: number, small_blind: number, big_blind: number, ante: number, duration_secs: number, is_break: boolean, };
 type Denomination = { value: number, color: string,
 /**

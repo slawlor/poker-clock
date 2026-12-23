@@ -80,3 +80,24 @@ test("recap promotion line matches the reserve-adjusted board amount", () => {
   assert.equal(promoAvailable({available:1000,rules:{reserve_cents:2500}}), 0);
   assert.equal(promoAvailable({available:1000,rules:{reserve_cents:0}}), 1000);
 });
+
+test("copying a level-rotation night produces a saveable manual copy with a warning", () => {
+  const context = tools();
+  context.fields["night-form"] = {reset(){}};
+  context.fields["recap-options"] = {querySelectorAll:()=>[]};
+  const night = mode => `selected={id:1,revision:1,night:{label:"Friday",starts_at:1800000000,` +
+    `invitation:"",guests:[],tournament_id:5,published:true,games:["PLO"],mode:"${mode}",` +
+    `interval:2,offset:3,hands:0}}; dirty=false; newNight(true);`;
+  // Level rotation needs a linked tournament, which the copy
+  // drops, so the copy must not keep the level mode (the server
+  // would reject the save) and must say what changed.
+  vm.runInContext(night("level"), context);
+  assert.equal(context.fields["rotation-mode"].value, "manual");
+  assert.equal(context.fields["link-event"].value, "");
+  assert.match(context.fields["night-error"].textContent, /level rotation/i);
+  assert.match(context.fields["night-error"].textContent, /manual/i);
+  // Other modes copy as-is, with no warning.
+  vm.runInContext(night("hands"), context);
+  assert.equal(context.fields["rotation-mode"].value, "hands");
+  assert.equal(context.fields["night-error"].textContent, "");
+});
