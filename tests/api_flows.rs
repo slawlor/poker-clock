@@ -7184,6 +7184,106 @@ fn promotion_funds_claims_payments_and_recovery() {
 }
 
 #[test]
+fn promotion_draws_are_server_recorded_and_linked_to_awards() {
+    let s = Server::start(None);
+    let p = s.add_players(&["Ann", "Ben", "Cat"]);
+    let api = "/api/promotions";
+    let change =
+        |rev: usize, c: Value| s.post(api, json!({"revision":rev,"change":c}))["book"].clone();
+    change(
+        0,
+        json!({"action":"create","rules":{"name":"Hot seat","kind":"hot_seat","rules":"","prize_cents":0,"reserve_cents":0,"first_end":0,"interval_minutes":30,"split_ties":true,"minimum_rank":0,"loser_percent":50,"winner_percent":25}}),
+    );
+    change(
+        1,
+        json!({"action":"contribute","fund":1,"cents":10000,"note":"Seed"}),
+    );
+    // A mistyped preview flag must not silently commit.
+    let mistyped =
+        json!({"revision":2,"change":{"action":"contribute","fund":1,"cents":500,"note":"Oops"}});
+    assert_eq!(
+        s.json("POST", "/api/promotions?preview=yes", Some(mistyped))
+            .0,
+        400
+    );
+    assert_eq!(s.get(api)["book"]["events"].as_array().unwrap().len(), 2);
+    // Draws cannot be previewed: an unrecorded draw is a silent redraw.
+    let draw = json!({"action":"draw","fund":1,"entrants":[
+        {"player":p[0],"tickets":3},{"player":p[1],"tickets":1},{"player":p[2],"tickets":2}]});
+    assert_eq!(
+        s.json(
+            "POST",
+            "/api/promotions?preview=true",
+            Some(json!({"revision":2,"change":draw.clone()}))
+        )
+        .0,
+        400
+    );
+    assert_eq!(s.get(api)["book"]["events"].as_array().unwrap().len(), 2);
+    // The server picks and records the winner; a client-supplied winner
+    // (here not even an entrant) is ignored.
+    let mut rigged = draw.clone();
+    rigged["winner"] = json!(999);
+    let b = change(2, rigged);
+    let recorded = &b["events"][2]["change"];
+    assert_eq!(recorded["action"], "draw");
+    assert_eq!(recorded["entrants"].as_array().unwrap().len(), 3);
+    let winner = recorded["winner"].as_i64().unwrap();
+    assert!(p.contains(&winner), "winner {winner} must be an entrant");
+    // An award linked to the draw must pay the recorded winner, once.
+    let loser = p.iter().copied().find(|id| *id != winner).unwrap();
+    let wrong = json!({"revision":3,"change":{"action":"award","fund":1,"round":0,"cents":2500,"players":[loser],"note":"Draw #3","draw":3}});
+    assert_eq!(s.json("POST", api, Some(wrong)).0, 400);
+    let b = change(
+        3,
+        json!({"action":"award","fund":1,"round":0,"cents":2500,"players":[winner],"note":"Draw #3","draw":3}),
+    );
+    assert_eq!(b["funds"][0]["available"], 7500);
+    let again = json!({"revision":4,"change":{"action":"award","fund":1,"round":0,"cents":100,"players":[winner],"note":"Draw #3 again","draw":3}});
+    assert_eq!(s.json("POST", api, Some(again)).0, 400);
+    // A draw and active allocation must coexist in the same v3 backup.
+    s.post(
+        "/api/tournaments",
+        json!({"profile_id":1,"buyin_cents":10000,"promo_cents":500}),
+    );
+    s.post("/api/tournaments/1/register", json!({"player_id":p[0]}));
+    change(
+        4,
+        json!({"action":"allocate","tournament_id":1,"entries":1,"slices":[{"fund":1,"cents":500}]}),
+    );
+    let backup = s.get("/api/promotions/export");
+    assert_eq!(backup["version"], 3);
+    let dest = Server::start(None);
+    dest.post(
+        "/api/data/import?apply=true",
+        s.get("/api/data/export?scope=all"),
+    );
+    let mut mismatch = backup.clone();
+    mismatch["tournaments"]["1"]["name"] = json!("Other");
+    assert_eq!(
+        dest.json("POST", "/api/promotions/restore?apply=true", Some(mismatch))
+            .0,
+        400
+    );
+    assert_eq!(
+        dest.post("/api/promotions/restore", backup.clone())["applied"],
+        false
+    );
+    dest.post("/api/promotions/restore?apply=true", backup);
+    let restored = dest.get(api);
+    assert_eq!(restored["book"]["events"][2]["change"]["winner"], winner);
+    assert_eq!(restored["book"]["funds"][0]["available"], 8000);
+    // A version 2 journal without draws still restores.
+    let legacy = Server::start(None);
+    legacy.add_players(&["Ann"]);
+    let v2 = json!({"version":2,"players":{},"tournaments":{},"events":[
+        {"at":1,"change":{"action":"create","rules":{"name":"Old","kind":"custom","rules":"","prize_cents":0,"reserve_cents":0,"first_end":0,"interval_minutes":30,"split_ties":true,"minimum_rank":0,"loser_percent":50,"winner_percent":25}}},
+        {"at":2,"change":{"action":"contribute","fund":1,"cents":700,"note":"Seed"}}]});
+    legacy.post("/api/promotions/restore?apply=true", v2);
+    assert_eq!(legacy.get(api)["book"]["funds"][0]["available"], 700);
+}
+
+#[test]
 fn cash_drawer_snapshot_guards_and_correction_history() {
     let s = Server::start(None);
     let p = s.add_players(&["Ann"])[0];

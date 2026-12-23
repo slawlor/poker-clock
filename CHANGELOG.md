@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Promotion draws are made by the server and recorded in the journal
+  with their entrants, ticket weights and winner, so redraws are
+  visible in the history. An award can reference its draw and must
+  pay the recorded winner. Journals with draws export as version 3;
+  older files still restore.
+- Timed high hand claims must name their round, a mistyped
+  `?preview=`/`?apply=` value is rejected instead of committing, and
+  the game night recap shows the same reserve-adjusted promotion
+  amount as the TV board.
 - Harden casting against spoofed discovery answers: only devices
   at a private/LAN address on the Cast port (8009) are listed or
   dialed, the picker shows each device's address next to its

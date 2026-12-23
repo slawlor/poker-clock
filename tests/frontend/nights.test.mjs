@@ -74,6 +74,13 @@ test("a recap omits the next private night unless the host chooses it", async ()
   assert.match(context.preview,/Private group/);
 });
 
+test("recap promotion line matches the reserve-adjusted board amount", () => {
+  const {promoAvailable} = tools();
+  assert.equal(promoAvailable({available:10000,rules:{reserve_cents:2500}}), 7500);
+  assert.equal(promoAvailable({available:1000,rules:{reserve_cents:2500}}), 0);
+  assert.equal(promoAvailable({available:1000,rules:{reserve_cents:0}}), 1000);
+});
+
 test("copying a level-rotation night produces a saveable manual copy with a warning", () => {
   const context = tools();
   context.fields["night-form"] = {reset(){}};

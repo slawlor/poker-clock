@@ -75,6 +75,7 @@ fn declarations() -> String {
         api::drawer::DrawerMovement,
         api::promotions::PromoRules,
         api::promotions::PromoSlice,
+        api::promotions::PromoEntrant,
         api::promotions::PromoAction,
         api::promotions::PromoEvent,
         api::promotions::PromoClaim,
