@@ -2,11 +2,17 @@
 
 ## Unreleased
 
+- Keep players with distinct portable IDs separate during import, even if
+  their contact details match. Reject conflicting settlement postings,
+  one-sided credit reversals and future-dated credit records.
+- Preserve paid mixed checklists after unlinking cash sessions and prevent
+  settling the same cash game again under another tournament.
+
 - Promotion draws are made by the server and recorded in the journal
   with their entrants, ticket weights and winner, so redraws are
   visible in the history. An award can reference its draw and must
   pay the recorded winner. Journals with draws export as version 3;
-  older files still restore.
+  older files with active allocations require at least version 2.
 - Timed high hand claims must name their round, a mistyped
   `?preview=`/`?apply=` value is rejected instead of committing, and
   the game night recap shows the same reserve-adjusted promotion

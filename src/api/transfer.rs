@@ -4143,8 +4143,30 @@ fn merge_settlements(
             }
         }
     }
+    // Transactions merge before checklists. Skipping a conflicting
+    // checklist must not commit its independent ledger postings.
+    let check_skipped = |group: &Group| -> Result<(), ApiError> {
+        for row in &group.rows {
+            if let (Some(a), Some(b)) = (row.credit_repayment_txn_id, row.credit_withdrawal_txn_id)
+            {
+                let accounted: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM settlements
+                         WHERE credit_repayment_txn_id=?1 AND credit_withdrawal_txn_id=?2)
+                     OR (EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?1)
+                     AND EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?2))",
+                    params![a, b],
+                    |r| r.get(0),
+                )?;
+                if !accounted {
+                    return Err(bad("A conflicting checklist has separate credit postings. Reconcile the ledgers before importing."));
+                }
+            }
+        }
+        Ok(())
+    };
     for group in groups {
         if overlaps(&group, &local_sources) || overlaps(&group, &accepted) {
+            check_skipped(&group)?;
             report.settlements.skipped += group.rows.len();
             report.notes.push(format!(
                 "Settle-up checklist for {} {} in the file overlaps a different \
@@ -4167,6 +4189,7 @@ fn merge_settlements(
                 .unwrap_or_default()
                 != incoming_transfers
         {
+            check_skipped(&group)?;
             report.settlements.skipped += group.rows.len();
             report.notes.push(format!(
                 "Settle-up checklist for {} {} in the file differs from the \
@@ -4562,14 +4585,16 @@ fn import_validated(
     if !credit_txns.is_empty() && (modules.cash || modules.tournaments) {
         // A players-only import can bring in a reversal without
         // carrying the settlement itself. Check local pairs as well.
-        let split:bool=tx.query_row(
+        let split: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM settlements s
              WHERE s.credit_recorded_at IS NOT NULL
                AND s.credit_repayment_txn_id IS NOT NULL
                AND s.credit_withdrawal_txn_id IS NOT NULL
                AND EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=s.credit_repayment_txn_id)
                 != EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=s.credit_withdrawal_txn_id))",
-            [], |r|r.get(0))?;
+            [],
+            |r| r.get(0),
+        )?;
         if split {
             return Err(bad("Only one side of a local settlement was reversed. Reconcile both ledger entries before importing."));
         }
@@ -5473,6 +5498,68 @@ mod tests {
             created_at: 1_700_000_000 + id,
             recorded_at: 1_700_000_000 + id,
         }
+    }
+
+    #[test]
+    fn distinct_portable_ids_survive_same_details_rename_and_repeat_import() {
+        let dest = app();
+        let db = dest.lock_db();
+        insert_player(&db, &json!({"name":"Ann"})).unwrap();
+        let file = || {
+            let mut archive = credit_archive(vec![credit_txn(1, "deposit", 10000)]);
+            archive.players.truncate(1);
+            archive.players[0].portable_id = "a".repeat(32);
+            archive
+        };
+        let preview = import_data_with_credit(&db, file(), false, true).unwrap();
+        assert_eq!(preview.players.added, 1);
+        assert!(preview
+            .notes
+            .iter()
+            .any(|n| n.contains("distinct portable IDs")));
+        import_data_with_credit(&db, file(), true, true).unwrap();
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM credit_transactions WHERE player_id=1"
+            ),
+            0
+        );
+        db.execute("UPDATE players SET name='Renamed' WHERE id=1", [])
+            .unwrap();
+        let replay = import_data_with_credit(&db, file(), true, true).unwrap();
+        assert_eq!(replay.players.added, 0);
+        assert_eq!(replay.credit_transactions.added, 0);
+        assert_eq!(
+            count(&db, "SELECT SUM(amount_cents) FROM credit_transactions"),
+            10000
+        );
+    }
+
+    #[test]
+    fn archive_credit_dates_follow_live_clock_tolerance() {
+        let dest = app();
+        let db = dest.lock_db();
+        for field in ["effective", "recorded", "interest"] {
+            let mut txn = credit_txn(1, "deposit", 5000);
+            let future = db::now_secs() + 86400;
+            match field {
+                "effective" => txn.created_at = future,
+                "recorded" => txn.recorded_at = future,
+                _ => {
+                    txn.kind = "interest".into();
+                    txn.amount_cents = -5000;
+                    txn.created_at = future;
+                    txn.interest_through_at = Some(future);
+                }
+            }
+            assert!(import_data_with_credit(&db, credit_archive(vec![txn]), true, true).is_err());
+        }
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM players"), 0);
+        let mut txn = credit_txn(1, "deposit", 5000);
+        txn.created_at = db::now_secs() + 60;
+        txn.recorded_at = txn.created_at;
+        import_data_with_credit(&db, credit_archive(vec![txn]), true, true).unwrap();
     }
 
     #[test]
@@ -6497,6 +6584,24 @@ mod tests {
             assert_eq!(count(&db, "SELECT COUNT(*) FROM settlements"), 0);
             assert_eq!(count(&db, "SELECT COUNT(*) FROM credit_transactions"), 0);
         }
+        // A single reversal cannot release half the recording, even
+        // when the destination is empty or receives just the ledger.
+        let half = || {
+            let mut data = pair("repayment", 2, 5000, "withdrawal", 1, -5000);
+            let mut reversal = credit_txn(43, "adjustment", -5000);
+            reversal.player_id = 2;
+            reversal.reverses_id = Some(41);
+            data.credit.as_mut().unwrap().transactions.push(reversal);
+            data
+        };
+        let empty = app();
+        for apply in [false, true] {
+            assert!(import_data_with_credit(&empty.lock_db(), half(), apply, true).is_err());
+        }
+        assert_eq!(
+            count(&empty.lock_db(), "SELECT COUNT(*) FROM credit_transactions"),
+            0
+        );
         // The pair record-credit actually writes imports cleanly
         // and keeps its recorded state.
         let dest = app();
@@ -6508,6 +6613,38 @@ mod tests {
         )
         .unwrap();
         let db = dest.lock_db();
+        let mut divergent = pair("repayment", 2, 5100, "withdrawal", 1, -5100);
+        divergent.settlements[0].amount_cents = 5100;
+        let err = import_data_with_credit(&db, divergent, true, true)
+            .err()
+            .unwrap();
+        assert!(err.1.contains("separate credit postings"), "{}", err.1);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM credit_transactions"), 2);
+        let mut partial = half();
+        partial.settlements.clear();
+        partial.settlement_checklists.clear();
+        partial.cash = None;
+        assert!(import_data_with_credit(&db, partial, true, true).is_err());
+        for apply in [false, true] {
+            let mut second = pair("repayment", 2, 5000, "withdrawal", 1, -5000);
+            for txn in &mut second.credit.as_mut().unwrap().transactions {
+                txn.created_at += 60;
+                txn.recorded_at += 60;
+            }
+            let error = import_data_with_credit(&db, second, apply, true)
+                .err()
+                .unwrap();
+            assert!(error.1.contains("independently"), "{}", error.1);
+            assert_eq!(count(&db, "SELECT COUNT(*) FROM credit_transactions"), 2);
+        }
+        let replay = import_data_with_credit(
+            &db,
+            pair("repayment", 2, 5000, "withdrawal", 1, -5000),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(replay.credit_transactions.added, 0);
         assert_eq!(
             count(
                 &db,
