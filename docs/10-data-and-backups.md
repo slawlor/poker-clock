@@ -378,10 +378,17 @@ How records are matched:
 
 - **IDs are remapped.** File IDs never collide with local IDs;
   references inside the file are rewritten to the new local IDs.
-- **Matching records are reused.** Players whose details match
-  (creation time excluded), and matching templates and seasons,
-  are reused instead of duplicated. Different details create
-  separate records.
+- **Matching records are reused.** Players carry a portable
+  identity in the file, so a player edited or renamed after
+  exporting still matches on re-import — the local details are
+  kept and the preview notes the difference. Older files without
+  that identity match players by identical details (creation time
+  excluded), or by name, nickname and creation time when that is
+  unambiguous. Matching templates and seasons are likewise
+  reused instead of duplicated. Genuinely different people who
+  share a name stay separate records; an import that would
+  duplicate credit entries under a same-name second record is
+  refused instead of doubling the ledger.
 - **Identical tournaments match.** The name, scheduled date and creation
   time identify the event. Differences in cash payout marks alone do
   not create a new event. A newer payout revision updates that player's
@@ -424,7 +431,10 @@ How records are matched:
   with the module enabled). Otherwise the mark is cleared in the
   file — and on import, for older files — so the transfer can be
   recorded on the importing installation instead of claiming a
-  ledger entry that is not there. Exports likewise omit disabled modules' data,
+  ledger entry that is not there. When the ledger does travel,
+  the recorded pair must match the transfer (payer repayment,
+  recipient withdrawal, same amount); a file pointing the mark at
+  unrelated ledger entries is refused. Exports likewise omit disabled modules' data,
   so an all-data export from a cash-only deployment carries no
   tournament history. With the
   module on, credit settings, accounts and transactions are

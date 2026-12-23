@@ -2711,8 +2711,11 @@ fn cash_extras_stats_csv_season_link_and_gating() {
     assert!(summary_csv.starts_with(
         "\u{feff}player,seat_status,in,out,adjustments,net,seated_hours,seated_secs,hourly,entries,voided_entries\n"
     ), "{summary_csv:?}");
+    // Ann was still seated at the close in the legacy file; the
+    // import ends the stint there, so she reads left with the
+    // same seated time.
     assert!(
-        summary_csv.contains("Ann,seated,100.00,160.00,0.00,60.00,3.00,10800,20.00,2,0"),
+        summary_csv.contains("Ann,left,100.00,160.00,0.00,60.00,3.00,10800,20.00,2,0"),
         "{summary_csv}"
     );
     assert!(

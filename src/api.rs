@@ -468,8 +468,8 @@ fn insert_player(conn: &Connection, body: &Value) -> Result<i64, ApiError> {
     let (name, nickname, email, notes, method, handle, active) = player_fields(body);
     validate_player_fields(&name, &nickname, &email, &notes, &method, &handle)?;
     conn.execute(
-        "INSERT INTO players (name,nickname,email,notes,payment_method,payment_handle,active,created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        "INSERT INTO players (name,nickname,email,notes,payment_method,payment_handle,active,created_at,portable_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,lower(hex(randomblob(16))))",
         params![name,nickname,email,notes,method,handle,active,db::now_secs()],
     )?;
     Ok(conn.last_insert_rowid())
@@ -2398,7 +2398,8 @@ fn resolve_player(conn: &Connection, id: i64, body: &Value) -> Result<i64, ApiEr
             Some(pid) => pid,
             None => {
                 conn.execute(
-                    "INSERT INTO players (name, created_at) VALUES (?1, ?2)",
+                    "INSERT INTO players (name, created_at, portable_id) \
+                     VALUES (?1, ?2, lower(hex(randomblob(16))))",
                     params![name, db::now_secs()],
                 )
                 .map_err(|e| internal(e.into()))?;
