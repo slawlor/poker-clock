@@ -525,6 +525,13 @@ document.getElementById("level-form").onsubmit = async ev => {
   } catch (e) { showError(document.getElementById("edit-error"),e); }
 };
 
+function renderRegistration(t: ClockState) {
+  document.getElementById("register-card").style.display = t.registration_open ? "" : "none";
+  const count = document.getElementById("registration-count");
+  const label = `${t.unique_players} registered · ${t.total_entries} ${t.total_entries === 1 ? "entry" : "entries"}`;
+  if (count.textContent !== label) count.textContent = label;
+}
+
 function render() {
   if (!state) return;
   const t = state;
@@ -590,7 +597,7 @@ function render() {
     const prizes = Object.entries(t.mystery.remaining).map(([amount, count]) => count + " × " + money(Number(amount)));
     pool.textContent = [lastDraw(t), prizes.length ? "Remaining prizes · " + prizes.join(" · ") : ""].filter(Boolean).join("  /  ");
   }
-  document.getElementById("register-card").style.display = t.registration_open ? "" : "none";
+  renderRegistration(t);
   document.getElementById("undo-btn").style.display = live ? "" : "none";
   document.getElementById("finalize-btn").style.display = live ? "" : "none";
   document.getElementById("settle-card").style.display =
