@@ -257,7 +257,7 @@ async function init() {
     for (const f of promos.book.funds) {
         if (!f.visible)
             continue;
-        options.push(f.rules.name + " remaining · " + money(f.available));
+        options.push(f.rules.name + " available · " + money(promoAvailable(f)));
         for (const a of f.awards.slice(-10))
             options.push(f.rules.name + " #" + a.event + " · " + a.shares.map(s => nameOf(s.player) + " " + money(s.cents)).join(", "));
     }
@@ -266,6 +266,11 @@ async function init() {
     setInterval(updateRotation, 5000);
 }
 init().catch(fail);
+// Matches the TV board: the reserve stays in the fund, so only the
+// amount above it can be awarded.
+function promoAvailable(f) {
+    return Math.max(0, f.available - f.rules.reserve_cents);
+}
 // These tools work in hundredths of a unit and never post transactions.
 function amount(value) {
     const n = dollarsToCents(value);
