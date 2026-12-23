@@ -20,9 +20,13 @@ admin pages can be locked behind a PIN.
 > full-text search — no internet needed, and no admin PIN. Press
 > `/` or Ctrl-K to search.
 
-[Promotions and game night tools](14-game-night.md)
-
 ## Start here
+
+- [Schedule a game](14-game-night.md#schedule-a-game), collect RSVPs and
+  set up a mixed-game rotation.
+- [Run a high hand or jackpot](14-game-night.md#promotions), publish
+  the leading hand on TV and record awards.
+- [Count the drawer](14-game-night.md#cash-count) after cash-outs.
 
 - **First game night in 10 minutes** —
   [Quick start](02-quick-start.md): run `poker-clock run`, scan
@@ -92,6 +96,9 @@ admin pages can be locked behind a PIN.
     waitlist, buy-ins, top-ups, cash-outs, per-player nets, the
     balancing check before closing, and settle-up for cash and
     tournaments.
+14. [Promotions and game night tools](14-game-night.md) — shared funds,
+    payouts, chip and drawer counts, invitations, game rotations,
+    pot calculators and results.
 
 ## Conventions
 

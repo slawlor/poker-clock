@@ -69,6 +69,11 @@ stack, with no rebuys or add-ons, unless noted.
 | Drawmaha $100 | $100 / $0 / $0, equal blinds, no ante | 25,000 |
 | Christmas Progressive Bounty | $37 / $24 progressive / $39 promo | 25,000 |
 
+To put the promo portion into named funds, use
+[Admin → Promotions](14-game-night.md#promotions). For example, allocate
+$24 per entry to a jackpot, $10 to high hands and $5 to a season prize.
+Repeat after late entries. The allocated money already came from the buy-in.
+
 The Christmas profile's $39 promo portion is $24 + $10 + $5 of
 side-promo slices riding in the promo portion; it runs 18-minute
 levels with no antes. Treat every seeded profile as a starting

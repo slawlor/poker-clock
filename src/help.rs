@@ -116,6 +116,30 @@ const CHAPTERS: &[Chapter] = &[
 /// Screenshots the chapters reference as `screenshots/<name>.png`.
 const SCREENSHOTS: &[(&str, &[u8])] = &[
     (
+        "chip-count.png",
+        include_bytes!("../docs/screenshots/chip-count.png"),
+    ),
+    (
+        "drawer.png",
+        include_bytes!("../docs/screenshots/drawer.png"),
+    ),
+    (
+        "game-night.png",
+        include_bytes!("../docs/screenshots/game-night.png"),
+    ),
+    (
+        "pot-tools.png",
+        include_bytes!("../docs/screenshots/pot-tools.png"),
+    ),
+    (
+        "promotion-board.png",
+        include_bytes!("../docs/screenshots/promotion-board.png"),
+    ),
+    (
+        "promotions.png",
+        include_bytes!("../docs/screenshots/promotions.png"),
+    ),
+    (
         "bust-sheet-mobile.png",
         include_bytes!("../docs/screenshots/bust-sheet-mobile.png"),
     ),
@@ -1024,9 +1048,10 @@ mod tests {
     fn screenshots_referenced_by_chapters_are_embedded() {
         let manual = manual();
         for rendered in &manual.chapters {
-            for name in SCREENSHOTS.iter().map(|(n, _)| *n) {
-                let _ = name;
-            }
+            assert!(
+                !rendered.html.contains("/docs/screenshots/"),
+                "a screenshot fell back to GitHub instead of offline help"
+            );
             let mut rest = rendered.html.as_str();
             while let Some(pos) = rest.find("/help/screenshots/") {
                 rest = &rest[pos + "/help/screenshots/".len()..];

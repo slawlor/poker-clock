@@ -185,6 +185,10 @@ name,nickname,email,notes,active,created_at
 - CSV transfers roster information only — no results, seasons, or
   tournaments.
 
+Use the roster to [invite guests](14-game-night.md#schedule-a-game).
+A yes reply does not count toward attendance, results or season points.
+Enter the player in the tournament when they buy in.
+
 For the full import/export story — all-data JSON, per-record
 exports, preview and conflict handling, and backups — see
 [Data and backups](10-data-and-backups.md).

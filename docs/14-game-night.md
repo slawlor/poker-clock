@@ -8,6 +8,20 @@ For a tournament with $5 set aside per entry, use **Allocate tournament promo mo
 
 For cash games, collect promotion money **outside the chips in play** and enter a contribution with its source. Do not remove chips from a pot or use player adjustments to fund a promotion. A splash pot is a manual prize paid separately to the winner.
 
+### Example for a Friday high hand
+
+Create **Friday best hand** with a $25 prize, a $0 reserve and a first
+deadline 30 minutes from now. Set the interval to 30 minutes. Record a
+$100 opening balance. At table 1, Maya shows aces full of kings.
+Choose Maya, enter `AS AH AD KS KH`, and select **Post verified hand**.
+
+![Host view with the $100 fund and Maya’s full house at table 1](screenshots/promotions.png)
+
+If the hand holds, review round 1 after the deadline. Confirming a $25
+award leaves $75 available and $25 due. Hand over $25 and mark it paid.
+Now $75 remains and nothing is due. A tie split between two players pays
+$12.50 each.
+
 ### Verify a winner
 
 - **High hand.** Leave the deadline empty for a single contest. Otherwise choose a first deadline in your browser's local time and a repeat interval. Server deadlines keep running during breaks. Enter the best five cards with spaces, for example `AS KS QS JS TS`. C, D, H and S represent clubs, diamonds, hearts and spades. The host checks the board, hole cards, eligibility and any special game rules before submitting. The server ranks submitted hands, compares kickers and handles a low ace. Ties split or go to the first claim according to setup. Review completed rounds manually. Money stays in the fund until awarded.
@@ -22,6 +36,8 @@ Use **Roll balance into another fund** to carry the entire balance, including th
 
 Choose **Publish on TV** to show the fund name, prize or available amount, leading cards, tables and countdown at `/promotions`. Neither the roster nor the private journal appears there. Choose Promotion board in the admin Cast picker. Leave sensitive details out of fund names.
 
+![Public board showing the hand, table, countdown and $25 prize](screenshots/promotion-board.png)
+
 In Swagger, read `GET /api/promotions` and use the number of events as `revision` on `POST /api/promotions`. Preview an action with `?preview=true`. Refresh after conflicts. The dedicated promotion JSON export is separate from the general data file. Preview and restore only into an empty journal with matching player IDs, names and tournament records. Restoring leaves public displays off. Use a SQLite backup for a complete copy.
 
 ## Cash count
@@ -32,11 +48,20 @@ In Swagger, read `GET /api/promotions` and use the number of events as `revision
 
 Save a reviewed count to keep a snapshot. If a source amount changes, review again. Snapshots do not post money or close sessions. The latest 50 are displayed. The SQLite backup includes all snapshots and corrections.
 
+For example, start with a $100 float. Three $100 buy-ins bring the
+expected drawer to $400. Leave an opening promotion balance held
+elsewhere unchecked. After a $217 cash-out from this drawer, the next
+count using the same opening float should show $183.
+
+![Friday drawer review with $100 opening cash, $300 collected and a balanced $400 count](screenshots/drawer.png)
+
 ## Schedule a game
 
 Open **Admin → Game night**. Pick a local start time, add invitation details and select guests. Set **Weekly games including first** to make up to 52 dates. Each copy keeps the local start time across daylight saving changes in the browser's time zone. Copies start with everyone invited, no tournament link and publishing off. Edit each date independently. Use **Copy lineup for next week** to make one more date from an existing night.
 
 Use **Prepare invitation**, review the text and share it in your usual chat. Record replies in the guest list and save. The host manages replies. No messages go out automatically and RSVPs never create registrations, seats or buy-ins.
+
+![Two guests confirmed, one tentative and one invited for an eight-hand mixed rotation](screenshots/game-night.png)
 
 ### Mixed games
 
@@ -55,8 +80,43 @@ Use dollars or chips consistently. For a pot-limit raise, include all bets alrea
 
 For side pots, enter total contributions for the hand, including blinds and folded bets. Mark folds. With 100, 75, 50 and a folded 25 the main pot is 175, the side pot is 50, and 25 goes back uncalled. The tools run locally and never change game records.
 
+![Pot-limit calculation and side pots with a folded player and a $25 uncalled return](screenshots/pot-tools.png)
+
 ### Share results
 
 Save the night and finalize any linked tournament. Choose the published promotion balances or awards to include, then **Prepare recap**. Check the dates, names, prize amounts and next game before sharing. Edit the text freely. Use Copy or the device share sheet. On browsers that restrict clipboard access, select and copy the text manually.
 
 In Swagger use `GET /api/nights` and `POST /api/nights`. Create with a null ID and revision zero. Supply Unix seconds for the start and any additional dates in `repeats`. Edit with the saved ID, current revision and empty repeats. A conflict requires a refresh. Only the published rotation is available through `GET /api/nights/{id}/rotation`.
+
+## Try the API on a disposable server
+
+Start the [local test server](10-data-and-backups.md#rest-api-and-swagger-ui)
+on port 3100 with `--ephemeral` and no PIN. The following shell commands
+use curl and jq. The preview reads the Swagger example for a $25 high
+hand. It requires an empty journal and leaves it empty.
+
+```sh
+BASE=http://127.0.0.1:3100
+curl -fsS "$BASE/api/openapi.json" |
+  jq '.components.schemas.PromoRequest.example' |
+  curl -fsS --json @- "$BASE/api/promotions?preview=true" |
+  jq '.book.funds[0].rules | {name, prize_cents}'
+curl -fsS "$BASE/api/promotions" | jq '.book.events | length'
+```
+
+Expect `prize_cents` to be `2500` and the saved event count to be `0`.
+To create a private game night starting in one hour, run the next block
+in the same shell. This writes one plan and sends no invitations.
+
+```sh
+jq -n '{revision:0, repeats:[], night:{
+  label:"Friday mix", starts_at:((now|floor)+3600),
+  invitation:"Bring chips and a snack", guests:[], published:false,
+  games:["PLO","PLO5","Drawmaha"], mode:"hands", interval:8,
+  hands:0, offset:0
+}}' | curl -fsS --json @- "$BASE/api/nights"
+curl -fsS "$BASE/api/nights" | jq '.nights[0] | {id,revision,night}'
+```
+
+Only publish game descriptions you want visible on the LAN. Stop the
+test server to discard these records.

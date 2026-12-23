@@ -177,6 +177,19 @@ as current), excludes the closed gap from elapsed/seated time,
 and starts with nobody seated. A closed session's name, notes and
 tournament link can still be edited.
 
+## Counting a stack and the drawer
+
+Open **Count chips by denomination**. For example, 12 quarters, 24 ones,
+18 fives and four $25 chips make 58 chips worth $217.
+Choose **Fill cash-out**, verify the name and record the payment.
+For a count of all live stacks instead, choose **Use for table count**.
+
+![Denomination counts totaling 58 chips and $217 above the seated players](screenshots/chip-count.png)
+
+Use [Reconcile cash drawer](14-game-night.md#cash-count) for the physical
+cash held by the host. Each saved count stands on its own. Use **Change
+history** to check edited or voided entries when a count looks wrong.
+
 ## Settle up
 
 If players bought chips with cash, use **Cash out** to record the full

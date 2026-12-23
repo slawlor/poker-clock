@@ -9,6 +9,10 @@ Running a cash game instead of (or alongside) a tournament? The
 same server does both: see [Cash games](13-cash-games.md) for seats,
 buy-ins, chip redemptions and closing the table.
 
+Planning ahead? [Create a game night](14-game-night.md#schedule-a-game)
+to invite the group. Record each buy-in when the player arrives.
+For a prize across games, [set up a promotion](14-game-night.md#promotions).
+
 This chapter assumes you have already installed Poker Clock — see
 [Installation](01-installation.md). It uses `run` mode, the
 one-time foreground mode built for exactly this. If you would

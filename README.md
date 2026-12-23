@@ -21,6 +21,21 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
 
 [Get started](#running) · [Tournament setup](#tournament-setup-and-late-registration) · [Import and export](#portable-imports-and-exports)
 
+## A Friday game on one server
+
+The examples below follow the current `main` branch. The game night tools
+arrived after v0.8.0. [Build from source](#build-from-source) to try them
+before the next release.
+
+1. [Invite the group](docs/14-game-night.md#schedule-a-game) and rotate
+   PLO, PLO5 and Drawmaha every eight hands. RSVPs stay separate from buy-ins.
+2. [Run a $25 high hand](docs/14-game-night.md#verify-a-winner) every
+   half hour. Verify the hand on your phone and show the cards and timer on TV.
+3. [Count stacks and cash](docs/14-game-night.md#cash-count), mark prizes
+   paid and [share an editable recap](docs/14-game-night.md#share-results).
+
+![Public high hand board with a $25 prize, aces full of kings at table 1 and time remaining](docs/screenshots/promotion-board.png)
+
 ## Features
 
 - **[Game night tools](docs/14-game-night.md)** include recurring invitations,
@@ -743,6 +758,11 @@ computed from the imported results. Treat files as private because they
 include player emails, notes and — when the optional credit module is
 enabled — (in all-data/players exports) the credit ledger. The admin
 PIN stays outside the file.
+
+For **game nights, RSVPs, drawer counts and cash correction history**,
+use a [SQLite backup](#sqlite-backup). Promotions have a
+[separate JSON export](docs/14-game-night.md#tv-and-data). Use the
+SQLite backup to keep everything together.
 
 Choose a file and **Preview import** to see additions and matches. The
 preview merges into a scratch copy of the database, so it never blocks
