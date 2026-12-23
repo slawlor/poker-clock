@@ -871,6 +871,244 @@ fn merge<T: Serialize>(
     Ok(ids)
 }
 
+/// Merge the roster. A player edited after exporting must still
+/// match on re-import of the stale file: exact-content matching
+/// alone inserted them as a duplicate, and their credit rows
+/// then re-inserted under the duplicate, doubling the ledger
+/// (H1, Dec 23 audit). Matching passes, each consuming local
+/// records once so distinct people who share a name (or even
+/// every roster field) survive:
+///
+/// 1. portable identity — survives any field change, renames
+///    included (exports from before it existed carry none);
+/// 2. exact roster content, creation time and portable identity
+///    excluded (the historical behaviour, CSV rosters included);
+/// 3. legacy identity for old files: normalized name, nickname
+///    and creation time, only when that identity is unambiguous
+///    on both sides and the portable identities do not prove
+///    the two records are different people.
+///
+/// Local details always win over the file's. A remaining player
+/// who would be inserted beside a same-name local player while
+/// carrying credit rows identical to that player's is refused:
+/// that is the stale-file double-credit shape with no identity
+/// left to match on, and importing it would create money.
+fn merge_players(
+    tx: &Connection,
+    incoming: &[db::Player],
+    credit: Option<&CreditExport>,
+    report: &mut Report,
+) -> Result<IdMap, ApiError> {
+    fn normalized(value: &str) -> String {
+        value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+    fn content(player: &db::Player) -> String {
+        json!([
+            player.name,
+            player.nickname,
+            player.email,
+            player.notes,
+            player.payment_method,
+            player.payment_handle,
+            player.active
+        ])
+        .to_string()
+    }
+    let local = db::list_players(tx, true).map_err(internal)?;
+    let mut ids = IdMap::new();
+    let mut consumed: HashSet<i64> = HashSet::new();
+    let mut remaining: Vec<&db::Player> = Vec::new();
+    // Players matched by identity whose file details differ from
+    // the local record kept, for one aggregated preview note.
+    let mut kept_local: Vec<String> = Vec::new();
+    for player in incoming {
+        if player.id <= 0 || ids.contains_key(&player.id) {
+            return Err(bad("Duplicate or invalid record ID"));
+        }
+        ids.insert(player.id, 0);
+        remaining.push(player);
+    }
+    let mut take = |ids: &mut IdMap,
+                    consumed: &mut HashSet<i64>,
+                    player: &db::Player,
+                    matched: &db::Player,
+                    by_identity: bool| {
+        consumed.insert(matched.id);
+        ids.insert(player.id, matched.id);
+        report.players.matched += 1;
+        if by_identity && content(player) != content(matched) {
+            kept_local.push(matched.name.clone());
+        }
+    };
+    // Pass 1: portable identity.
+    let portable: HashMap<&str, &db::Player> = local
+        .iter()
+        .filter(|p| !p.portable_id.is_empty())
+        .map(|p| (p.portable_id.as_str(), p))
+        .collect();
+    remaining.retain(|player| {
+        match portable
+            .get(player.portable_id.as_str())
+            .filter(|_| !player.portable_id.is_empty())
+            .filter(|matched| !consumed.contains(&matched.id))
+        {
+            Some(matched) => {
+                take(&mut ids, &mut consumed, player, matched, true);
+                false
+            }
+            None => true,
+        }
+    });
+    // Pass 2: exact roster content.
+    let mut by_content: HashMap<String, Vec<&db::Player>> = HashMap::new();
+    for player in local.iter().filter(|p| !consumed.contains(&p.id)) {
+        by_content.entry(content(player)).or_default().push(player);
+    }
+    remaining.retain(|player| match by_content.get_mut(&content(player)) {
+        Some(matches) if !matches.is_empty() => {
+            let pos = matches.iter().position(|m| m.id == player.id).unwrap_or(0);
+            let matched = matches.swap_remove(pos);
+            take(&mut ids, &mut consumed, player, matched, false);
+            false
+        }
+        _ => true,
+    });
+    // Pass 3: legacy identity, unambiguous on both sides.
+    let identity = |player: &db::Player| {
+        (
+            normalized(&player.name),
+            normalized(&player.nickname),
+            player.created_at,
+        )
+    };
+    let mut incoming_counts: HashMap<_, usize> = HashMap::new();
+    for player in &remaining {
+        if player.created_at > 0 {
+            *incoming_counts.entry(identity(player)).or_default() += 1;
+        }
+    }
+    let mut local_by_identity: HashMap<_, Vec<&db::Player>> = HashMap::new();
+    for player in local.iter().filter(|p| !consumed.contains(&p.id)) {
+        if player.created_at > 0 {
+            local_by_identity
+                .entry(identity(player))
+                .or_default()
+                .push(player);
+        }
+    }
+    remaining.retain(|player| {
+        if player.created_at <= 0 || incoming_counts.get(&identity(player)) != Some(&1) {
+            return true;
+        }
+        match local_by_identity.get(&identity(player)) {
+            Some(matches) if matches.len() == 1 => {
+                let matched = matches[0];
+                // Two known, different portable identities are
+                // two different people, however alike the rest.
+                if !player.portable_id.is_empty()
+                    && !matched.portable_id.is_empty()
+                    && player.portable_id != matched.portable_id
+                {
+                    return true;
+                }
+                take(&mut ids, &mut consumed, player, matched, true);
+                false
+            }
+            _ => true,
+        }
+    });
+    if !kept_local.is_empty() {
+        let examples = kept_local
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        report.notes.push(format!(
+            "{} player(s) in the file matched an existing player despite \
+             different details ({examples}); kept the local details",
+            kept_local.len()
+        ));
+    }
+    // Double-credit guard for whoever is left: identical credit
+    // rows already held by a same-name local player mean this
+    // insert would duplicate that ledger under a second record.
+    if let Some(credit) = credit {
+        if !remaining.is_empty() && !credit.transactions.is_empty() {
+            let name_key =
+                |player: &db::Player| (normalized(&player.name), normalized(&player.nickname));
+            let local_txns = super::credit::load_all_txns(tx)?;
+            let mut held: HashMap<_, HashSet<_>> = HashMap::new();
+            for player in &local {
+                if let Some(rows) = local_txns.get(&player.id) {
+                    held.entry(name_key(player))
+                        .or_default()
+                        .extend(rows.iter().map(|row| {
+                            (
+                                row.kind.clone(),
+                                row.amount_cents,
+                                row.created_at,
+                                row.note.clone(),
+                            )
+                        }));
+                }
+            }
+            let mut incoming_txns: HashMap<i64, Vec<_>> = HashMap::new();
+            for txn in &credit.transactions {
+                incoming_txns.entry(txn.player_id).or_default().push((
+                    txn.kind.clone(),
+                    txn.amount_cents,
+                    txn.created_at,
+                    txn.note.clone(),
+                ));
+            }
+            for player in &remaining {
+                let duplicates = incoming_txns.get(&player.id).is_some_and(|rows| {
+                    held.get(&name_key(player))
+                        .is_some_and(|existing| rows.iter().any(|row| existing.contains(row)))
+                });
+                if duplicates {
+                    return Err(bad(format!(
+                        "Player “{}” in the file looks like the existing player \
+                         with that name, and importing would duplicate credit \
+                         ledger entries. If they are the same person, import a \
+                         fresh export; if they are different people, give one \
+                         of them a distinct nickname first.",
+                        player.name
+                    )));
+                }
+            }
+        }
+    }
+    for player in remaining {
+        if player.name.trim().is_empty() {
+            return Err(bad("Player name is required"));
+        }
+        tx.execute(
+            "INSERT INTO players (name,nickname,email,notes,payment_method,payment_handle,active,created_at,portable_id) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,COALESCE(NULLIF(?9,''),lower(hex(randomblob(16)))))",
+            params![
+                player.name,
+                player.nickname,
+                player.email,
+                player.notes,
+                player.payment_method,
+                player.payment_handle,
+                player.active,
+                player.created_at,
+                player.portable_id
+            ],
+        )?;
+        report.players.added += 1;
+        ids.insert(player.id, tx.last_insert_rowid());
+    }
+    Ok(ids)
+}
+
 impl Event {
     fn restore(
         &mut self,
@@ -1150,9 +1388,17 @@ fn validate_archive(
         return Err(bad("The file contains too many records"));
     }
     let mut player_ids = HashSet::new();
+    let mut player_portable_ids = HashSet::new();
     for p in &data.players {
         if p.id <= 0
             || !player_ids.insert(p.id)
+            || (!p.portable_id.is_empty()
+                && (p.portable_id.len() != 32
+                    || !p
+                        .portable_id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    || !player_portable_ids.insert(&p.portable_id)))
             || p.name.trim().is_empty()
             || !limits::timestamp_ok(p.created_at)
         {
@@ -1549,6 +1795,29 @@ fn validate_archive(
             Some(tid) => tid == source_id && tournament_ids.contains(&source_id),
             None => cash_session_ids.contains(&source_id),
         };
+        // The recorded pair, when the credit section travels with
+        // the file, must be the pair record-credit writes for
+        // this transfer: a repayment of +amount from the payer
+        // and a withdrawal of -amount from the recipient. A pair
+        // pointing at unrelated rows would arrive paid+recorded
+        // and stranded (M2, Dec 23 audit). A pair whose rows do
+        // not travel is not an error: the recorded mark is
+        // cleared at merge time instead.
+        let credit_txns_by_id: std::collections::HashMap<i64, &CreditTxnExport> = if modules.credit
+        {
+            data.credit
+                .as_ref()
+                .map(|credit| {
+                    credit
+                        .transactions
+                        .iter()
+                        .map(|txn| (txn.id, txn))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
         let mut settlement_ids = HashSet::new();
         for row in &data.settlements {
             let source_enabled = match row.source_kind.as_str() {
@@ -1572,7 +1841,24 @@ fn validate_archive(
             };
             let credit_pair_ok = match (row.credit_repayment_txn_id, row.credit_withdrawal_txn_id) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a > 0 && b > 0 && a != b && row.credit_recorded_at.is_some(),
+                (Some(a), Some(b)) => {
+                    a > 0
+                        && b > 0
+                        && a != b
+                        && row.credit_recorded_at.is_some()
+                        && match (credit_txns_by_id.get(&a), credit_txns_by_id.get(&b)) {
+                            (Some(repayment), Some(withdrawal)) => {
+                                repayment.player_id == row.from_player_id
+                                    && repayment.kind == "repayment"
+                                    && repayment.amount_cents == row.amount_cents
+                                    && withdrawal.player_id == row.to_player_id
+                                    && withdrawal.kind == "withdrawal"
+                                    && row.amount_cents.checked_neg()
+                                        == Some(withdrawal.amount_cents)
+                            }
+                            _ => true,
+                        }
+                }
                 _ => false,
             };
             if row.id <= 0
@@ -2833,6 +3119,12 @@ fn merge_cash(
         .collect();
     let mut consumed_sessions: HashSet<_> = session_ids.values().copied().collect();
     let mut pending_closes = std::collections::BTreeMap::new();
+    // Sessions inserted by this import already closed: the
+    // pre-existing-session seat guard below cannot see them, so
+    // active seat rows for them are refused here too (archive
+    // validation rejects them first; this keeps the invariant
+    // if a caller ever bypasses it).
+    let mut inserted_closed: HashSet<i64> = HashSet::new();
     let mut closing_seats = HashSet::new();
     let mut divergent = HashSet::new();
     // Reserve exact legacy matches before matching edited legacy sessions.
@@ -2944,6 +3236,9 @@ fn merge_cash(
             .and_then(|id| tournaments.get(&id).copied());
         let season_id = session.season_id.and_then(|id| seasons.get(&id).copied());
         let id = super::cash::insert_session_row(tx, &row, tournament_id, season_id)?;
+        if session.status == "closed" {
+            inserted_closed.insert(id);
+        }
         session_ids.insert(session.id, id);
         report.cash_sessions.added += 1;
     }
@@ -3121,7 +3416,9 @@ fn merge_cash(
             report.cash_seats.skipped += 1;
             continue;
         }
-        if local_session.is_some_and(|s| s.status == "closed") {
+        if local_session.is_some_and(|s| s.status == "closed")
+            || (inserted_closed.contains(&session_id) && seat.status != "left")
+        {
             return Err(bad(
                 "Reopen the closed cash session before merging new seats",
             ));
@@ -3857,6 +4154,25 @@ fn merge_settlements(
             }
             if let (Some(a), Some(b)) = (row.credit_repayment_txn_id, row.credit_withdrawal_txn_id)
             {
+                // The resolved pair must be this transfer's pair
+                // (player, kind and amount on both sides, as
+                // reverse_credit_recording verifies), never
+                // unrelated ledger rows a crafted file pointed at.
+                let pair_matches: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM credit_transactions \
+                      WHERE id=?1 AND player_id=?2 AND kind='repayment' \
+                        AND amount_cents=?3) \
+                     AND EXISTS(SELECT 1 FROM credit_transactions \
+                      WHERE id=?4 AND player_id=?5 AND kind='withdrawal' \
+                        AND amount_cents=-?3)",
+                    params![a, row.from_player_id, row.amount_cents, b, row.to_player_id],
+                    |r| r.get(0),
+                )?;
+                if !pair_matches {
+                    return Err(bad(
+                        "A settle-up transfer's credit ledger pair does not match the transfer. Check the file before importing.",
+                    ));
+                }
                 let reversed: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?1)
                     AND EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?2)",
@@ -4031,18 +4347,15 @@ fn import_validated(
                 .into(),
         );
     }
-    let players = merge(
+    let players = merge_players(
+        &tx,
         &data.players,
-        db::list_players(&tx, true).map_err(internal)?,
-        &mut report.players,
-        |p| {
-            if p.name.trim().is_empty() {
-                return Err(bad("Player name is required"));
-            }
-            tx.execute("INSERT INTO players (name,nickname,email,notes,payment_method,payment_handle,active,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![p.name,p.nickname,p.email,p.notes,p.payment_method,p.payment_handle,p.active,p.created_at])?;
-            Ok(tx.last_insert_rowid())
+        if modules.credit {
+            data.credit.as_ref()
+        } else {
+            None
         },
+        &mut report,
     )?;
     // Disabled modules' sections are skipped with a note; the
     // rest of the file still lands (the credit behaviour,
@@ -4131,6 +4444,31 @@ fn import_validated(
     if !credit_txns.is_empty() && (modules.cash || modules.tournaments) {
         // Imported reversals may have just completed a local pair.
         db::detach_voided_recordings(&tx)?;
+    }
+    // Legacy archives can carry seated/waitlisted rows in a
+    // closed session (closing ends every stint now, close_rows).
+    // Normalize them to left at the close, as a live close
+    // would have, so an imported closed session never keeps
+    // seated players; seated time is unchanged (it already
+    // capped at closed_at).
+    if modules.cash {
+        if let Some(cash) = &mut data.cash {
+            let closed_at: HashMap<i64, i64> = cash
+                .sessions
+                .iter()
+                .filter(|session| session.status == "closed")
+                .filter_map(|session| session.closed_at.map(|at| (session.id, at)))
+                .collect();
+            for seat in &mut cash.seats {
+                if seat.status != "left" {
+                    if let Some(&at) = closed_at.get(&seat.session_id) {
+                        seat.status = "left".into();
+                        seat.waitlist_pos = None;
+                        seat.left_at = Some(at.max(seat.joined_at));
+                    }
+                }
+            }
+        }
     }
     let mut cash_sessions = IdMap::new();
     if let Some(cash) = &data.cash {
@@ -4960,6 +5298,7 @@ mod tests {
                     payment_handle: String::new(),
                     active: true,
                     created_at: 1_700_000_000,
+                    portable_id: String::new(),
                 },
                 db::Player {
                     id: 8,
@@ -4971,6 +5310,7 @@ mod tests {
                     payment_handle: String::new(),
                     active: true,
                     created_at: 1_700_000_000,
+                    portable_id: String::new(),
                 },
             ],
             seasons: vec![],
@@ -5834,5 +6174,270 @@ mod tests {
             "conflict noted: {:?}",
             report.notes
         );
+    }
+
+    #[test]
+    fn player_field_change_reimport_does_not_duplicate_or_double_credit() {
+        // H1 (Dec 23 audit): export, add a payment handle locally,
+        // then re-import the stale file. The player must match the
+        // edited local record, not arrive as a duplicate carrying a
+        // second copy of the deposit.
+        let dest = app();
+        let db = dest.lock_db();
+        let deposit = credit_txn(1, "deposit", 5_000);
+        import_data_with_credit(&db, credit_archive(vec![deposit]), true, true).unwrap();
+        db.execute(
+            "UPDATE players SET payment_method='interac', payment_handle='ann@example.com' \
+             WHERE name='Ann'",
+            [],
+        )
+        .unwrap();
+        let deposit = credit_txn(1, "deposit", 5_000);
+        let report =
+            import_data_with_credit(&db, credit_archive(vec![deposit]), true, true).unwrap();
+        assert_eq!(report.players.added, 0, "edited player not duplicated");
+        assert_eq!(report.credit_transactions.added, 0, "deposit not doubled");
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM players WHERE name='Ann'"),
+            1
+        );
+        let ann = db::list_players(&db, true)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "Ann")
+            .unwrap();
+        assert_eq!(ann.payment_handle, "ann@example.com", "local details kept");
+        assert_eq!(
+            crate::credit::balance(&super::credit::load_txns(&db, ann.id).unwrap()),
+            5_000
+        );
+    }
+
+    #[test]
+    fn player_rename_reimport_does_not_duplicate_or_double_credit() {
+        // The portable identity survives even a rename: a player
+        // renamed (and given a payment handle) after exporting
+        // still matches on re-import of the stale file.
+        let app = app();
+        {
+            let db = app.lock_db();
+            // Created through the real insert path, so the row
+            // carries its portable identity like a live roster.
+            insert_player(&db, &json!({"name": "Ann", "nickname": "Ace"})).unwrap();
+            db.execute_batch(
+                "INSERT INTO credit_transactions(player_id, kind, amount_cents, note, \
+                     created_at, recorded_at) VALUES (1, 'deposit', 5000, 'buy-in money', 1000, 1000);",
+            )
+            .unwrap();
+        }
+        let data = archive_snapshot(
+            &app.lock_db(),
+            Selection {
+                scope: "all".into(),
+                id: None,
+            },
+            crate::modules::Modules {
+                credit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_archive();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        {
+            let db = app.lock_db();
+            db.execute_batch(
+                "UPDATE players SET name='Anne', payment_method='interac', \
+                 payment_handle='anne@example.com' WHERE id=1;",
+            )
+            .unwrap();
+        }
+        let report = import_data_with_credit(&app.lock_db(), read(&bytes), true, true).unwrap();
+        assert_eq!(report.players.added, 0, "renamed player not duplicated");
+        assert_eq!(report.credit_transactions.added, 0, "deposit not doubled");
+        let db = app.lock_db();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM players"), 1);
+        assert_eq!(
+            crate::credit::balance(&super::credit::load_txns(&db, 1).unwrap()),
+            5_000
+        );
+    }
+
+    #[test]
+    fn distinct_same_name_player_still_imports_as_separate_record() {
+        // Two different people can share a name. A same-name player
+        // with a different creation time and no ledger rows in
+        // common is a separate record, not a match.
+        let dest = app();
+        let db = dest.lock_db();
+        let deposit = credit_txn(1, "deposit", 5_000);
+        import_data_with_credit(&db, credit_archive(vec![deposit]), true, true).unwrap();
+        let mut other = credit_archive(vec![]);
+        other.players.retain(|p| p.name == "Ann");
+        other.players[0].id = 9;
+        other.players[0].email = "other-ann@example.com".into();
+        other.players[0].created_at += 86_400;
+        let report = import_data_with_credit(&db, other, true, true).unwrap();
+        assert_eq!(report.players.added, 1, "distinct Ann added");
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM players WHERE name='Ann'"),
+            2
+        );
+    }
+
+    #[test]
+    fn same_name_player_carrying_duplicate_credit_is_refused() {
+        // No identity left to match on (different details and
+        // creation time), but the file's Ann carries a deposit
+        // identical to the local Ann's: inserting her would
+        // double that ledger entry, so the import is refused
+        // with the way out named.
+        let dest = app();
+        let db = dest.lock_db();
+        let deposit = credit_txn(1, "deposit", 5_000);
+        import_data_with_credit(&db, credit_archive(vec![deposit]), true, true).unwrap();
+        let mut stale = credit_archive(vec![credit_txn(1, "deposit", 5_000)]);
+        stale.players.retain(|p| p.name == "Ann");
+        stale.players[0].email = "ann@example.com".into();
+        stale.players[0].created_at += 86_400;
+        let Err(err) = import_data_with_credit(&db, stale, true, true) else {
+            panic!("duplicate-credit import must be refused");
+        };
+        assert!(
+            err.1.contains("duplicate credit"),
+            "refusal explains itself: {}",
+            err.1
+        );
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM players WHERE name='Ann'"),
+            1
+        );
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM credit_transactions"), 1);
+    }
+
+    #[test]
+    fn imported_credit_pair_must_match_the_transfer() {
+        // M2 (Dec 23 audit): a crafted archive pointing a
+        // transfer's recorded pair at unrelated ledger rows must
+        // be rejected, not arrive paid+recorded and stranded.
+        // The transfer is Ben (2) paying Ann (1) 5000.
+        let from = app();
+        seed_cash_night(&from.lock_db());
+        let bytes = file(&from, "all", None);
+        let with_pair = |repayment: CreditTxnExport, withdrawal: CreditTxnExport| {
+            let mut archive = read(&bytes);
+            archive.settlements[0].paid_at = Some(2200);
+            archive.settlements[0].credit_recorded_at = Some(2200);
+            archive.settlements[0].credit_repayment_txn_id = Some(41);
+            archive.settlements[0].credit_withdrawal_txn_id = Some(42);
+            archive.credit = Some(CreditExport {
+                settings: crate::credit::CreditSettings::default(),
+                accounts: vec![],
+                transactions: vec![repayment, withdrawal],
+            });
+            archive
+        };
+        let pair = |rep_kind: &str,
+                    rep_player: i64,
+                    rep_amount: i64,
+                    wd_kind: &str,
+                    wd_player: i64,
+                    wd_amount: i64| {
+            let mut repayment = credit_txn(41, rep_kind, rep_amount);
+            repayment.player_id = rep_player;
+            let mut withdrawal = credit_txn(42, wd_kind, wd_amount);
+            withdrawal.player_id = wd_player;
+            with_pair(repayment, withdrawal)
+        };
+        // Unrelated deposits, wrong amounts, wrong kinds and
+        // swapped players are all crafted pairs.
+        for archive in [
+            pair("deposit", 2, 700, "deposit", 1, 900),
+            pair("repayment", 2, 700, "withdrawal", 1, -900),
+            pair("adjustment", 2, 5_000, "adjustment", 1, -5_000),
+            pair("repayment", 1, 5_000, "withdrawal", 2, -5_000),
+        ] {
+            let dest = app();
+            assert!(
+                import_data_with_credit(&dest.lock_db(), archive, true, true).is_err(),
+                "mismatched credit pair must be rejected"
+            );
+            let db = dest.lock_db();
+            assert_eq!(count(&db, "SELECT COUNT(*) FROM settlements"), 0);
+            assert_eq!(count(&db, "SELECT COUNT(*) FROM credit_transactions"), 0);
+        }
+        // The pair record-credit actually writes imports cleanly
+        // and keeps its recorded state.
+        let dest = app();
+        import_data_with_credit(
+            &dest.lock_db(),
+            pair("repayment", 2, 5_000, "withdrawal", 1, -5_000),
+            true,
+            true,
+        )
+        .unwrap();
+        let db = dest.lock_db();
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM settlements \
+                 WHERE credit_recorded_at IS NOT NULL \
+                   AND credit_repayment_txn_id IS NOT NULL \
+                   AND credit_withdrawal_txn_id IS NOT NULL"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn closed_session_import_has_no_seated_players() {
+        // Legacy archives carry seated/waitlisted rows in a
+        // closed session. Import ends those stints at the close,
+        // as a live close does, instead of keeping players
+        // seated in a closed session.
+        let from = app();
+        seed_cash_night(&from.lock_db());
+        let bytes = file(&from, "all", None);
+        for waitlist in [false, true] {
+            let mut archive = read(&bytes);
+            let cash = archive.cash.as_mut().unwrap();
+            cash.sessions[0].status = "closed".into();
+            cash.sessions[0].closed_at = Some(3000);
+            cash.sessions[0].counted_chips_cents = Some(0);
+            cash.sessions[0].close_discrepancy_cents = Some(0);
+            if waitlist {
+                cash.seats[0].status = "waitlist".into();
+                cash.seats[0].seat_no = None;
+                cash.seats[0].waitlist_pos = Some(1);
+                cash.seats[1].status = "left".into();
+                cash.seats[1].left_at = Some(3000);
+                // A waitlisted player has no ledger entries.
+                cash.entries.retain(|entry| entry.player_id != 1);
+            }
+            let dest = app();
+            import_data(&dest.lock_db(), archive, true).unwrap();
+            let db = dest.lock_db();
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT COUNT(*) FROM cash_seats WHERE status != 'left'"
+                ),
+                0,
+                "no active seats in the imported closed session"
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT COUNT(*) FROM cash_seats \
+                     WHERE left_at = 3000 AND waitlist_pos IS NULL"
+                ),
+                2,
+                "stints ended at the close"
+            );
+            assert_eq!(
+                count(&db, "SELECT COUNT(*) FROM cash_entries"),
+                if waitlist { 2 } else { 4 }
+            );
+        }
     }
 }

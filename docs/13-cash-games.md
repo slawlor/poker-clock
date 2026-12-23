@@ -368,7 +368,12 @@ never-reopened/unedited), and merge by content and identity on
 import — re-importing the same file never doubles the ledger,
 and re-importing a stale file taken before an edit, void, leave
 or close keeps the current local version (noted in the preview)
-instead of resurrecting the old row. While the module is
+instead of resurrecting the old row. Players match by portable
+identity too, so editing a player's details (or renaming them)
+after exporting does not duplicate them — or their credit
+entries — when the stale file comes back. Seated or waitlisted
+rows a legacy file carries in a closed session are ended at
+the close on import, as a live close leaves them. While the module is
 disabled, exports omit cash data and imports skip it with a note
 in the report. Settle-up checklists (paid marks and
 empty-checklist markers included) travel with their session or
