@@ -1057,7 +1057,7 @@ pub async fn restore(
         }
     }
     let linked = linked_tournaments(&tx, &b)?;
-    check(data.version==2 || linked.is_empty(),
+    check(data.version != 1 || linked.is_empty(),
         "Re-export this version 1 journal on the original server after upgrading to verify its linked tournaments")?;
     check(data.tournaments==linked,"Linked tournaments differ. Restore the matching records before importing the promotion journal.")?;
     // A backup cannot opt the destination into public display.

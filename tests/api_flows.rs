@@ -7017,11 +7017,30 @@ fn promotion_draws_are_server_recorded_and_linked_to_awards() {
     assert_eq!(b["funds"][0]["available"], 7500);
     let again = json!({"revision":4,"change":{"action":"award","fund":1,"round":0,"cents":100,"players":[winner],"note":"Draw #3 again","draw":3}});
     assert_eq!(s.json("POST", api, Some(again)).0, 400);
-    // Export carries the draw at version 3 and restores with it intact.
+    // A draw and active allocation must coexist in the same v3 backup.
+    s.post(
+        "/api/tournaments",
+        json!({"profile_id":1,"buyin_cents":10000,"promo_cents":500}),
+    );
+    s.post("/api/tournaments/1/register", json!({"player_id":p[0]}));
+    change(
+        4,
+        json!({"action":"allocate","tournament_id":1,"entries":1,"slices":[{"fund":1,"cents":500}]}),
+    );
     let backup = s.get("/api/promotions/export");
     assert_eq!(backup["version"], 3);
     let dest = Server::start(None);
-    dest.add_players(&["Ann", "Ben", "Cat"]);
+    dest.post(
+        "/api/data/import?apply=true",
+        s.get("/api/data/export?scope=all"),
+    );
+    let mut mismatch = backup.clone();
+    mismatch["tournaments"]["1"]["name"] = json!("Other");
+    assert_eq!(
+        dest.json("POST", "/api/promotions/restore?apply=true", Some(mismatch))
+            .0,
+        400
+    );
     assert_eq!(
         dest.post("/api/promotions/restore", backup.clone())["applied"],
         false
@@ -7029,7 +7048,7 @@ fn promotion_draws_are_server_recorded_and_linked_to_awards() {
     dest.post("/api/promotions/restore?apply=true", backup);
     let restored = dest.get(api);
     assert_eq!(restored["book"]["events"][2]["change"]["winner"], winner);
-    assert_eq!(restored["book"]["funds"][0]["available"], 7500);
+    assert_eq!(restored["book"]["funds"][0]["available"], 8000);
     // A version 2 journal without draws still restores.
     let legacy = Server::start(None);
     legacy.add_players(&["Ann"]);
