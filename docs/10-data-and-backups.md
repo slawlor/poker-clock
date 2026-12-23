@@ -7,6 +7,11 @@ to back it up and restore it, how to move records between
 installations with JSON import/export, the CSV downloads, Docker
 volumes, database upgrades, and deleting your data.
 
+Use a SQLite backup to preserve game nights, RSVPs, drawer snapshots
+and correction history. The general JSON export omits these records and
+the promotion journal. Promotions have a separate export and restore
+workflow described in [Game night tools](14-game-night.md).
+
 > **Warning:** backups and export files contain player emails,
 > notes and — when the optional credit module is enabled — the
 > credit ledger. Treat them as private: store them somewhere only

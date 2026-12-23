@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Game night — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main style="text-align:center;padding:8vh 4vw">
+  <p class="muted">NOW PLAYING</p>
+  <h1 id="game-now" style="font-size:min(10vw,12vh);overflow-wrap:anywhere;color:var(--accent)">Loading…</h1>
+  <h2 id="game-next" style="font-size:min(6vw,6vh);overflow-wrap:anywhere"></h2>
+  <p id="game-remaining" style="font-size:min(8vw,9vh);font-variant-numeric:tabular-nums"></p>
+</main>
+<script src="/static/app.js"></script>

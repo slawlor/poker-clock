@@ -100,6 +100,34 @@ fn schemas(s: &mut Value) {
         json!({"review":text,"snapshot":row}),
         &["review", "snapshot"],
     );
+    s["GameNight"] = object(
+        json!({"label":text,"starts_at":int,"invitation":text,"guests":array(object(json!({"player_id":int,"response":choices(&["invited","yes","maybe","no"])}),&["player_id","response"])),"tournament_id":nullable,"published":flag,"games":array(text.clone()),"mode":choices(&["level","manual","orbit","hands","minutes"]),"interval":int,"offset":int,"hands":int}),
+        &[
+            "label",
+            "starts_at",
+            "invitation",
+            "guests",
+            "published",
+            "games",
+            "mode",
+            "interval",
+            "offset",
+            "hands",
+        ],
+    );
+    s["NightRequest"] = object(
+        json!({"id":nullable,"revision":int,"night":reference("GameNight"),"repeats":array(int.clone())}),
+        &["night", "revision", "repeats"],
+    );
+    s["NightId"] = object(json!({"id":int}), &["id"]);
+    s["Nights"] = object(
+        json!({"nights":array(reference("NightRequest"))}),
+        &["nights"],
+    );
+    s["Rotation"] = object(
+        json!({"now":int,"rotation":object(json!({"current":text,"next":text,"id":int,"change_at":nullable}),&["current","next","id"])}),
+        &["now", "rotation"],
+    );
     s["Ok"] = object(json!({"ok":flag}), &["ok"]);
     s["Login"] = object(
         json!({"pin":{"type":"string","format":"password","writeOnly":true}}),
@@ -628,6 +656,13 @@ fn spec() -> Value {
     group!(ADMIN, "Server",
         get "/api/update" => "updateStatus","Check release status","","Update";
         post "/api/update/dismiss" => "dismissUpdate","Dismiss a release notification","Dismiss","Ok";
+    );
+    group!(PUBLIC, "Game nights",
+        get "/api/nights/{id}/rotation" => "gameRotation","Read a published game rotation","","Rotation";
+    );
+    group!(ADMIN, "Game nights",
+        get "/api/nights" => "listNights","Private event plans and guest responses","","Nights";
+        post "/api/nights" => "saveNight","Create a night with extra occurrence timestamps or edit one at the listed revision","NightRequest","NightId";
     );
     group!(PUBLIC,"Promotions",
         get "/api/promotions/board" => "promotionBoard","Published promotion displays only","","PromoBoard";

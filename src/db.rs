@@ -315,6 +315,14 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
 
         -- Small key/value store for server bookkeeping that is not
         -- game data (currently the update-check cache, src/updates.rs).
+        CREATE TABLE IF NOT EXISTS game_nights(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            revision INTEGER NOT NULL DEFAULT 1,
+            plan TEXT NOT NULL,
+            tournament_id INTEGER,
+            published INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_rotation_event ON game_nights(tournament_id) WHERE published=1;
         CREATE TABLE IF NOT EXISTS app_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL

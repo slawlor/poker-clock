@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Game night — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <div class="row"><h1>Game night</h1><a href="#pot-tools">Pot calculators</a><a href="#recap">Recap</a></div>
+  <p id="night-error" role="alert" class="error"></p>
+  <section class="card">
+    <div class="row"><label>Night <select id="night-select" data-search="nights"></select></label>
+      <button onclick="newNight()">New</button><button id="repeat-last" onclick="newNight(true)">Copy lineup for next week</button></div>
+    <div id="live-mix" hidden>
+      <h2 id="mix-current"></h2>
+      <div class="row"><button onclick="advance(-1)">Previous game</button><button onclick="advance(1)" id="advance-game">Next game</button>
+        <button onclick="hand(1)" id="hand-plus">Hand dealt</button><button onclick="hand(-1)" id="hand-minus">Undo hand</button>
+        <a id="mix-tv" target="_blank">Open TV ↗</a></div>
+    </div>
+  </section>
+  <form class="card" id="night-form">
+    <div class="form-grid">
+      <div class="field"><label for="night-label">Game name</label><input required maxlength="100" id="night-label"></div>
+      <div class="field"><label for="night-date">Start (local time)</label><input required type="datetime-local" id="night-date"></div>
+      <div class="field" id="recurrence"><label for="occurrences">Weekly games including first</label><input type="number" min="1" max="52" value="1" id="occurrences"></div>
+      <div class="field" id="tournament-link"><label for="link-event">Link tournament</label><select id="link-event" data-search="tournaments"></select></div>
+    </div>
+    <div class="field"><label for="invite">Invitation details</label><textarea id="invite" rows="2" maxlength="1200" placeholder="Location, stakes, food and house rules"></textarea></div>
+    <h2>Guest list</h2>
+    <p class="muted">Record replies from your group chat. No seats or buy-ins are created.</p>
+    <div class="row"><select id="guest" data-search="players" aria-label="Guest"></select><button type="button" onclick="addGuest()">Invite to list</button><strong id="rsvp-count"></strong></div>
+    <div id="guest-list" data-search="guests"></div>
+    <h2>Game rotation</h2>
+    <div class="form-grid">
+      <div class="field"><label for="night-games">One game per line, including short rules</label><textarea rows="5" id="night-games" required>NLHE
+PLO
+PLO5
+Drawmaha</textarea></div>
+      <div class="field"><label for="rotation-mode">Advance by</label><select id="rotation-mode">
+        <option value="manual">Manual</option><option value="orbit">Orbit (press at button return)</option>
+        <option value="hands">Hands dealt</option><option value="minutes">Minutes from start</option><option value="level">Tournament play levels</option>
+      </select>
+      <label for="interval">Hands, minutes or levels per game</label><input type="number" required id="interval" value="1" min="1" max="10000"></div>
+    </div>
+    <p class="muted">Display only. The linked tournament keeps its blind structure. Publish only information appropriate for the TV.</p>
+    <label class="check"><input type="checkbox" id="mix-publish"> Publish games on TV and the linked clock</label>
+    <div class="row"><button class="primary" id="night-save">Save night</button>
+      <button type="button" onclick="inviteText()">Prepare invitation</button></div>
+  </form>
+  <section class="card" id="recap">
+    <h2>Share with the group</h2>
+    <p>Preview and edit before sharing. Recaps use public tournament results and the promotion rounds you select.</p>
+    <div id="recap-options"></div>
+    <div class="row"><button onclick="recap()">Prepare recap</button><button onclick="copyNight()">Copy text</button><button id="share-night" onclick="shareNight()">Share</button></div>
+    <textarea rows="7" style="width:100%" id="message" aria-label="Message preview"></textarea>
+    <p id="copy-status" role="status"></p>
+  </section>
+  <section id="pot-tools" class="card">
+    <h2>Pot-limit raise</h2>
+    <p>Use the pot on the table now, including existing bets and your own chips already committed. Use dollars or tournament chips consistently.</p>
+    <div class="form-grid">
+      <label>Pot before your action <input inputmode="decimal" id="pot-size"></label>
+      <label>Amount to call <input inputmode="decimal" id="pot-call"></label>
+      <label>Your bet already in this street <input inputmode="decimal" id="pot-in"></label>
+      <label>Stack behind (optional) <input inputmode="decimal" id="pot-stack"></label>
+    </div>
+    <p id="pot-answer" aria-live="polite"></p>
+    <h2>Side pots</h2>
+    <p>Enter each player's total contribution for the entire hand. Include folded bets. Use seat labels or names.</p>
+    <div id="pot-seats"></div>
+    <div class="row"><button onclick="addPotSeat()">Add player</button><button onclick="clearPots()">Reset hand</button></div>
+    <div id="pots" aria-live="polite"></div>
+  </section>
+</main>
+<script src="/static/app.js"></script>

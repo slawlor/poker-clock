@@ -10,6 +10,7 @@ pub mod credit;
 mod desk;
 pub mod drawer;
 pub mod mixed;
+pub mod nights;
 pub mod openapi;
 pub mod payouts;
 pub mod promotions;
@@ -1963,6 +1964,12 @@ pub async fn delete_tournament(State(state): State<AppState>, Path(id): Path<i64
     // settlement rows pointing at a gone source.
     let tx = conn.transaction()?;
     promotions::check_event_removal(&tx, id)?;
+    tx.execute(
+        "UPDATE game_nights SET tournament_id=NULL,published=0,revision=revision+1,
+         plan=json_set(plan,'$.tournament_id',NULL,'$.published',json('false'),'$.mode','manual')
+         WHERE tournament_id=?1",
+        [id],
+    )?;
     settle::delete_checklists_for_tournament(&tx, id)?;
     tx.execute("DELETE FROM tournaments WHERE id = ?1", params![id])
         .map_err(|e| internal(e.into()))?;
