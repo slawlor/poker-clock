@@ -330,6 +330,16 @@ works whether or not casting is enabled (it only needs the
 tournaments module), and it is also a cast target: Admin home can
 cast the picker itself and let whoever holds the remote choose.
 
+## Other TV screens
+
+- Choose **Promotion board** in the Cast picker or open `/promotions`.
+  Publish each fund separately. The screen cycles through published funds
+  every 12 seconds. [Set up a high hand](14-game-night.md#tv-and-data).
+- For a [mixed game](14-game-night.md#mixed-games), use **Open TV** on
+  the saved night. Link a tournament to show the games on its clock as
+  well. Rotation changes the game label while the existing blind schedule
+  continues.
+
 ## Seat-lookup QR code
 
 While automatic seating is on and the event is scheduled or live,

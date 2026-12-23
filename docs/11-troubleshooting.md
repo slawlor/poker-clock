@@ -493,6 +493,20 @@ reasons:
 Running clocks arrive paused with the time left at export — resume
 them from the control room. See [Data and backups](10-data-and-backups.md).
 
+## Game night checks
+
+- **No published promotions** means the TV has no visible funds. In
+  **Admin → Promotions**, select the fund and choose **Publish on TV**.
+  After a journal restore, publish again.
+- **Missing high hand award button.** A timed round needs a qualifying
+  claim and must reach its deadline. Check the server clock and review
+  the completed round. The next timer can run during review.
+- **Drawer short or over.** Check the counted float, marked payouts and
+  full cash-outs. Check whether the float already includes a contribution.
+  [Reconcile the drawer](14-game-night.md#cash-count) again before saving.
+- **Conflicting edit.** Refresh the host page and check the latest journal
+  or guest list before retrying. Another screen may already have saved it.
+
 ## Where are the logs?
 
 Diagnostics go to **stderr**; stdout stays clean for the listening
