@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Copying a game night whose rotation follows tournament levels
+  now produces a saveable manual-rotation copy and says what
+  changed, instead of a copy the server rejects. TV/seat QR
+  codes refuse public IP addresses in the request host.
 - Search long player lists and pickers when more than ten choices are
   available. Tournament registration and bounty knockouts support name
   and nickname searches.
