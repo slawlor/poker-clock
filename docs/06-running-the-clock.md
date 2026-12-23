@@ -284,6 +284,12 @@ Things to know:
   Wi-Fi, client isolation, and multicast filtering all hide
   devices; the picker then reports that no devices answered.
   Audio-only devices (speakers) are listed but cannot be picked.
+  Only devices at a private/LAN address on the Cast port (8009)
+  are listed — a discovery answer pointing anywhere else is
+  ignored — and the picker shows each device's address next to
+  its name, since any LAN host can advertise a familiar name.
+  If two addresses claim to be the same TV, both are listed;
+  pick the address you recognize.
 - **A third-party receiver.** DashCast is not Google's or this
   project's app; it is a small public receiver that displays a
   web page full-screen. The server sends it only the clock URL

@@ -33,6 +33,10 @@ fn current_view(current: &Option<CurrentCast>) -> Value {
         Some(current) => json!({
             "device_id": current.device_id,
             "device_name": current.device_name,
+            // The endpoint is rendered next to the (spoofable)
+            // name so the host can see which address is casting.
+            "host": current.host.to_string(),
+            "port": current.port,
             "tournament_id": current.tournament_id,
             "url": current.url,
             "started_at": current.started_at,
@@ -164,33 +168,31 @@ pub async fn start(
     })?;
     let url = cast::clock_url(origin, device.host, &path, db::now_secs())
         .map_err(|err| bad(format!("{err:#}")))?;
+    // The blocking task records the cast in state itself (and
+    // serializes against other cast operations): if this
+    // request times out at the HTTP guard while the launch is
+    // still running, the task outlives it and the recorded
+    // state still ends up matching what the TV is playing.
+    let cast_state = state.cast.clone();
     let target = device.clone();
     let cast_url = url.clone();
-    let connection = tokio::task::spawn_blocking(move || cast::start_cast(&target, &cast_url))
-        .await
-        .map_err(|err| internal(anyhow::anyhow!("cast task failed: {err}")))?
-        .map_err(|err| {
-            let browser_url = url
-                .rsplit_once(['?', '&'])
-                .map_or(url.as_str(), |(base, _)| base);
-            ApiError(
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "Could not cast to {}: {err:#}. You can open {browser_url} in the TV browser.",
-                    device.name
-                ),
-            )
-        })?;
-    let current = CurrentCast {
-        device_id: device.id.clone(),
-        device_name: device.name.clone(),
-        host: device.host,
-        port: device.port,
-        tournament_id,
-        url: url.clone(),
-        started_at: db::now_secs(),
-    };
-    state.cast.started(current.clone(), connection);
+    let current = tokio::task::spawn_blocking(move || {
+        cast_state.run_start(&target, &cast_url, tournament_id)
+    })
+    .await
+    .map_err(|err| internal(anyhow::anyhow!("cast task failed: {err}")))?
+    .map_err(|err| {
+        let browser_url = url
+            .rsplit_once(['?', '&'])
+            .map_or(url.as_str(), |(base, _)| base);
+        ApiError(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Could not cast to {}: {err:#}. You can open {browser_url} in the TV browser.",
+                device.name
+            ),
+        )
+    })?;
     Ok(Json(json!({
         "ok": true,
         "device": device_view(&device),
@@ -235,16 +237,21 @@ pub async fn stop(
             }
         },
     };
-    let note = tokio::task::spawn_blocking(move || cast::stop_cast(host, port))
-        .await
-        .map_err(|err| internal(anyhow::anyhow!("cast task failed: {err}")))?
-        .map_err(|err| {
-            ApiError(
-                StatusCode::BAD_GATEWAY,
-                format!("Could not stop casting: {err:#}"),
-            )
-        })?;
-    state.cast.stopped(device_id.as_deref());
+    // As with start, the blocking task clears the recorded
+    // state itself, so a guard timeout cannot leave the server
+    // reporting a cast that was actually stopped (or vice
+    // versa).
+    let cast_state = state.cast.clone();
+    let note =
+        tokio::task::spawn_blocking(move || cast_state.run_stop(host, port, device_id.as_deref()))
+            .await
+            .map_err(|err| internal(anyhow::anyhow!("cast task failed: {err}")))?
+            .map_err(|err| {
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Could not stop casting: {err:#}"),
+                )
+            })?;
     Ok(Json(json!({
         "ok": true,
         "note": note,
