@@ -1028,9 +1028,21 @@ async function settleCopyRecap(prefix) {
 // does the casting; this only renders the choices and status.
 // ---------------------------------------------------------------------------
 
+// Name/model are mDNS TXT — any LAN host can advertise itself as
+// "Living Room TV" — so the endpoint is always shown: it is the
+// only part of the label a spoof cannot make look like the real
+// TV's address.
+function castEndpoint(host, port) {
+  if (!host) return "";
+  const shown = host.includes(":") ? `[${host}]` : host;
+  return port ? `${shown}:${port}` : shown;
+}
+
 function castDeviceLabel(device) {
   let label = device.name;
   if (device.model && device.model !== device.name) label += " (" + device.model + ")";
+  const endpoint = castEndpoint(device.host, device.port);
+  if (endpoint) label += " — " + endpoint;
   if (device.video === false) label += " — audio only";
   return label;
 }
@@ -1038,7 +1050,8 @@ function castDeviceLabel(device) {
 function castCurrentText(current) {
   if (!current) return "Not casting.";
   const what = current.tournament_id ? "the clock" : "the TV picker";
-  return `Casting ${what} to ${current.device_name}.`;
+  const endpoint = castEndpoint(current.host, current.port);
+  return `Casting ${what} to ${current.device_name}${endpoint ? ` (${endpoint})` : ""}.`;
 }
 
 // Render into `el`. opts.tournamentId fixes the target (control

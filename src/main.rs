@@ -777,6 +777,24 @@ fn acquire_tls_setup_lock(tls_dir: &std::path::Path) -> anyhow::Result<std::fs::
     }
 }
 
+/// Per-route handler budget for `request_guard`. Cast start/stop
+/// get a raised budget: a legitimate start (connect + status +
+/// stop-wait + a 30s DashCast launch, plus stopping the previous
+/// device) can exceed the default 60s, and the user should get
+/// the real result instead of a 408 for a cast that succeeded.
+/// (State correctness does not depend on this — cast operations
+/// record their result from the blocking task — it only keeps
+/// the response honest.) Discovery stays on the default budget:
+/// it is a 1.5s browse.
+fn request_budget(path: &str) -> std::time::Duration {
+    match path {
+        "/api/data/import" | "/api/data/bootstrap" => std::time::Duration::from_secs(300),
+        "/api/data/export" => std::time::Duration::from_secs(120),
+        "/api/cast/start" | "/api/cast/stop" => std::time::Duration::from_secs(150),
+        _ => std::time::Duration::from_secs(60),
+    }
+}
+
 /// Bound in-flight requests and handler time. Without this, slow or
 /// numerous clients could queue unboundedly behind the global DB
 /// mutex and starve the clock engine. Excess load gets a fast 503;
@@ -797,11 +815,7 @@ async fn request_guard(
         )
             .into_response();
     };
-    let budget = match request.uri().path() {
-        "/api/data/import" | "/api/data/bootstrap" => std::time::Duration::from_secs(300),
-        "/api/data/export" => std::time::Duration::from_secs(120),
-        _ => std::time::Duration::from_secs(60),
-    };
+    let budget = request_budget(request.uri().path());
     match tokio::time::timeout(budget, next.run(request)).await {
         Ok(response) => response,
         Err(_) => (
@@ -1969,6 +1983,19 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         parse_cli_from(std::iter::once("poker-clock").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn cast_operations_outlive_the_default_request_budget() {
+        // A legitimate cast start can exceed 60s (launch alone
+        // may take 30s); the guard must not 408 it. Discovery is
+        // a short browse and stays on the default budget.
+        use std::time::Duration;
+        assert_eq!(request_budget("/api/cast/start"), Duration::from_secs(150));
+        assert_eq!(request_budget("/api/cast/stop"), Duration::from_secs(150));
+        assert_eq!(request_budget("/api/cast/devices"), Duration::from_secs(60));
+        assert_eq!(request_budget("/api/data/import"), Duration::from_secs(300));
+        assert_eq!(request_budget("/api/clock"), Duration::from_secs(60));
     }
 
     #[test]
