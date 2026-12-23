@@ -79,6 +79,27 @@ fn schemas(s: &mut Value) {
         json!({"applied":flag,"funds":int,"events":int}),
         &["applied", "funds", "events"],
     );
+    s["DrawerCount"] = object(
+        json!({"opening_cents":int,"counted_cents":int,"other_cents":int,"label":text,"note":text,"sessions":array(int.clone()),"tournaments":array(int.clone()),"promotions":array(int.clone()),"review":text}),
+        &[
+            "label",
+            "opening_cents",
+            "counted_cents",
+            "other_cents",
+            "note",
+            "sessions",
+            "tournaments",
+            "promotions",
+        ],
+    );
+    s["DrawerHistory"] = object(
+        json!({"history":rows,"promotions":row}),
+        &["history", "promotions"],
+    );
+    s["DrawerReview"] = object(
+        json!({"review":text,"snapshot":row}),
+        &["review", "snapshot"],
+    );
     s["Ok"] = object(json!({"ok":flag}), &["ok"]);
     s["Login"] = object(
         json!({"pin":{"type":"string","format":"password","writeOnly":true}}),
@@ -684,6 +705,8 @@ fn spec() -> Value {
         post "/api/tournaments/{id}/deal/apply" => "applyDeal","Finalize with the selected deal","Deal","State";
     );
     group!(ADMIN, "Cash games",
+        get "/api/cash/drawer" => "drawerHistory","Read recent counts and eligible promotion movements","","DrawerHistory";
+        post "/api/cash/drawer" => "countDrawer","Preview the selected cash movements. Repeat with the returned review string to save a snapshot","DrawerCount","DrawerReview";
         get "/api/cash/sessions" => "listSessions","List cash sessions","","Sessions";
         post "/api/cash/sessions" => "createSession","Open a cash game","NewSession","Session";
         get "/api/cash/sessions/{id}" => "getSession","Show seats, entries and balancing","","Session";

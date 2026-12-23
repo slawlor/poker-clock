@@ -64,6 +64,8 @@ fn declarations() -> String {
     declare!(
         serde_json::Value,
         api::Features,
+        api::drawer::DrawerCount,
+        api::drawer::DrawerMovement,
         api::promotions::PromoRules,
         api::promotions::PromoSlice,
         api::promotions::PromoAction,

@@ -8,6 +8,7 @@ pub mod cash;
 pub mod cast;
 pub mod credit;
 mod desk;
+pub mod drawer;
 pub mod mixed;
 pub mod openapi;
 pub mod payouts;

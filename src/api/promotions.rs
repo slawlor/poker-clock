@@ -852,6 +852,50 @@ pub async fn restore(
     ))
 }
 
+/// Only external contributions and marked payments move physical cash.
+/// Entry allocations are already included in tournament collections.
+pub(super) fn drawer_movements(
+    conn: &Connection,
+) -> Result<BTreeMap<i64, drawer::DrawerMovement>, ApiError> {
+    let b = read(conn)?;
+    let mut out = BTreeMap::new();
+    for (i, e) in b.events.iter().enumerate() {
+        let id = i as i64 + 1;
+        if let PromoAction::Contribute { fund, cents, note } = &e.change {
+            if !b.reversed.contains(&id) {
+                out.insert(
+                    id,
+                    drawer::DrawerMovement {
+                        label: format!("Fund #{fund} · {note}"),
+                        incoming: *cents,
+                        outgoing: 0,
+                    },
+                );
+            }
+        }
+    }
+    for f in b.funds {
+        for award in f.awards {
+            for share in award.shares {
+                if let Some(id) = share.payment {
+                    out.insert(
+                        id,
+                        drawer::DrawerMovement {
+                            label: format!(
+                                "{} · Award #{} · Player #{}",
+                                f.rules.name, award.event, share.player
+                            ),
+                            outgoing: share.cents,
+                            incoming: 0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

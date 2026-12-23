@@ -1415,6 +1415,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/admin/seasons", get(pages::admin_seasons))
         .route("/admin/sounds", get(pages::admin_sounds))
         .route("/admin/credit", get(pages::admin_credit))
+        .route("/admin/cash/drawer", get(pages::drawer))
         .route("/admin/cash", get(pages::admin_cash))
         .route("/admin/tournaments", get(pages::admin_tournaments))
         .route("/admin/tournaments/{id}", get(pages::admin_control))
@@ -1560,6 +1561,10 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route(
             "/api/tournaments/{id}/credit",
             get(api::credit::tournament_credit),
+        )
+        .route(
+            "/api/cash/drawer",
+            get(api::drawer::history).post(api::drawer::count),
         )
         .route(
             "/api/cash/sessions",

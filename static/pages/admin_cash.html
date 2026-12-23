@@ -20,7 +20,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
 <body>
 <div id="nav"></div>
 <main>
-  <h1>Cash games</h1>
+  <div class="row"><h1>Cash games</h1><a href="/admin/cash/drawer">Reconcile cash drawer</a></div>
   <p class="muted">Open cash sessions: seats and a waitlist, buy-ins,
     top-ups and cash-outs on one ledger, with a balancing chip count
     before you close. Entries can be edited or voided (never deleted),
@@ -78,6 +78,13 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
         <input id="counted" type="number" step="0.01" min="0" placeholder="0.00"></div>
     </div>
     <button onclick="checkBalancing()">Check count</button>
+    <details id="chip-tool">
+      <summary>Count chips by denomination</summary>
+      <p>Enter chip values in dollars and the number of each colour.</p>
+      <div id="chip-rows"></div>
+      <div class="row"><button onclick="addChipRow()">Add colour</button><button onclick="clearChipCount()">Clear counts</button><strong id="chip-sum"></strong></div>
+      <div class="row"><button onclick="useChipCount(false)">Use for table count</button><button id="chip-cashout" onclick="useChipCount(true)">Fill cash-out</button></div>
+    </details>
 
     <div id="open-tools">
       <h2>Seats</h2>
@@ -97,6 +104,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
       <button class="primary" onclick="addSeat()">Add</button>
 
       <h2 id="entry-title">Record entry</h2>
+      <div id="quick-amounts" class="row"></div>
       <div class="form-grid">
         <div class="field"><label for="entry-player">Player</label>
           <select id="entry-player" data-search="players"></select></div>
@@ -133,6 +141,7 @@ tr.voided td { text-decoration: line-through; color: var(--muted); }
       <div id="cash-settle"></div>
     </details>
     <h2>Ledger</h2>
+    <details><summary>Change history</summary><div id="corrections"></div></details>
     <div id="entries" data-search="players" data-search-column="1" class="muted" style="overflow:auto">—</div>
 
     <h2>Session settings</h2>
