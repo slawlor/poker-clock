@@ -7093,3 +7093,189 @@ fn rollovers_move_reserves_without_double_counting_drawer_cash() {
     let archived = change(6, json!({"action":"archive","fund":1}));
     assert_eq!(archived["funds"][0]["archived"], true);
 }
+
+#[test]
+fn new_admin_routes_require_pin() {
+    // Regression (Dec 23 audit): the promotions (#55), drawer
+    // (#56) and game-night (#57) admin routes, plus player
+    // reactivation (#54), shipped without PIN-auth tests. With a
+    // PIN set every one must 401 unauthenticated — reads included,
+    // since the book/night list/drawer history carry private
+    // names, invitations and cash counts — and the unauthenticated
+    // writes must not mutate anything.
+    let mut s = Server::start(Some("4242"));
+    let night = json!({"id":null,"revision":0,"night":{"label":"Friday","starts_at":1800000000_i64,
+        "invitation":"private address","guests":[],"tournament_id":null,"published":false,
+        "games":["PLO"],"mode":"manual","interval":1,"offset":0,"hands":0},"repeats":[]});
+    let drawer = json!({"label":"Friday","opening_cents":50000,"counted_cents":50000,
+        "other_cents":0,"note":"","sessions":[],"tournaments":[],"promotions":[]});
+    let promo =
+        json!({"revision":0,"change":{"action":"contribute","fund":1,"cents":10000,"note":"Seed"}});
+    for (method, path, body) in [
+        ("GET", "/api/promotions", None),
+        ("POST", "/api/promotions", Some(promo.clone())),
+        ("POST", "/api/promotions?preview=true", Some(promo)),
+        ("GET", "/api/promotions/export", None),
+        ("POST", "/api/promotions/restore", Some(json!({}))),
+        (
+            "POST",
+            "/api/promotions/restore?apply=true",
+            Some(json!({})),
+        ),
+        ("GET", "/api/nights", None),
+        ("POST", "/api/nights", Some(night)),
+        ("GET", "/api/cash/drawer", None),
+        ("POST", "/api/cash/drawer", Some(drawer)),
+        ("POST", "/api/players/1/reactivate", Some(json!({}))),
+    ] {
+        let (status, _) = s.json(method, path, body);
+        assert_eq!(status, 401, "{method} {path} requires admin");
+    }
+    // The matching admin pages redirect to login like the rest.
+    for path in ["/admin/promotions", "/admin/nights", "/admin/cash/drawer"] {
+        let (status, headers, _) = s.raw("GET", path, None, "text/html");
+        assert_eq!(status, 303, "GET {path} redirects to login");
+        assert!(headers["location"].ends_with("/admin/login"), "{path}");
+    }
+    // Their public counterparts stay public: the opt-in board and
+    // rotation display carry no private fields (an unpublished or
+    // unknown rotation is a plain 404, never a 401).
+    for path in ["/promotions", "/rotation/1"] {
+        let (status, _, _) = s.raw("GET", path, None, "text/html");
+        assert_eq!(status, 200, "GET {path} is public");
+    }
+    assert_eq!(s.get("/api/promotions/board")["funds"], json!([]));
+    assert_eq!(s.json("GET", "/api/nights/1/rotation", None).0, 404);
+
+    // After login the same reads work, and nothing the
+    // unauthenticated writes attempted was recorded.
+    let (status, headers, _) = s.raw(
+        "POST",
+        "/admin/login",
+        Some(br#"{"pin":"4242"}"#),
+        "application/json",
+    );
+    assert_eq!(status, 200);
+    s.cookie = Some(headers["set-cookie"].split(';').next().unwrap().to_string());
+    assert_eq!(s.get("/api/promotions")["book"]["events"], json!([]));
+    assert_eq!(s.get("/api/nights")["nights"], json!([]));
+    assert_eq!(s.get("/api/cash/drawer")["history"], json!([]));
+}
+
+#[test]
+fn negative_amounts_rejected_on_promotion_and_drawer_routes() {
+    // Regression (Dec 23 audit): no negative-amount tests for the
+    // new money routes. Every promotion action that moves money
+    // must reject a negative (or zero) amount without recording
+    // an event, including via a crafted restore file.
+    let s = Server::start(None);
+    let ann = s.add_players(&["Ann"])[0];
+    let api = "/api/promotions";
+    let create = s.get("/api/openapi.json")["components"]["schemas"]["PromoRequest"]["example"]
+        ["change"]
+        .clone();
+    let change = |rev: usize, c: Value| s.post(api, json!({"revision":rev,"change":c}));
+    change(0, create.clone());
+    change(1, create.clone());
+    change(
+        2,
+        json!({"action":"contribute","fund":1,"cents":10000,"note":"Seed"}),
+    );
+    // A tournament whose promo slice a negative allocation could
+    // otherwise hide inside (slices still sum to the promo amount).
+    let tid = s.post(
+        "/api/tournaments",
+        json!({"profile_id":1,"promo_cents":500,"buyin_cents":10000}),
+    )["tournament"]["id"]
+        .clone();
+    s.post(
+        &format!("/api/tournaments/{tid}/register"),
+        json!({"player_id":ann}),
+    );
+    let mut bad_prize = create.clone();
+    bad_prize["rules"]["prize_cents"] = json!(-2500);
+    let mut bad_reserve = create;
+    bad_reserve["rules"]["reserve_cents"] = json!(-1);
+    for bad in [
+        json!({"action":"contribute","fund":1,"cents":-1,"note":"Seed"}),
+        json!({"action":"contribute","fund":1,"cents":0,"note":"Seed"}),
+        json!({"action":"award","fund":1,"round":0,"cents":-2500,"players":[ann],"note":"Tie"}),
+        json!({"action":"rollover","fund":1,"destination":2,"cents":-10000}),
+        json!({"action":"allocate","tournament_id":tid,"entries":1,
+               "slices":[{"fund":1,"cents":-100},{"fund":2,"cents":600}]}),
+        bad_prize,
+        bad_reserve,
+    ] {
+        let (status, v) = s.json("POST", api, Some(json!({"revision":3,"change":bad})));
+        assert_eq!(status, 400, "{v}");
+        let book = &s.get(api)["book"];
+        assert_eq!(
+            book["events"].as_array().unwrap().len(),
+            3,
+            "no event recorded"
+        );
+        assert_eq!(book["funds"][0]["available"], 10000, "balance untouched");
+    }
+    // The same negative contribution smuggled through a restore
+    // file is rejected on replay, and the destination stays empty.
+    let mut backup = s.get("/api/promotions/export");
+    backup["events"][2]["change"]["cents"] = json!(-10000);
+    let dest = Server::start(None);
+    let (status, v) = dest.json("POST", "/api/promotions/restore?apply=true", Some(backup));
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(dest.get(api)["book"]["events"], json!([]));
+
+    // Drawer: opening/counted are physical counts and cannot be
+    // negative. `other_cents` is deliberately signed (cash taken
+    // out), but a negative one still needs its reason.
+    let drawer = "/api/cash/drawer";
+    let count = |opening: i64, counted: i64, other: i64, note: &str| {
+        s.json(
+            "POST",
+            drawer,
+            Some(
+                json!({"label":"Friday","opening_cents":opening,"counted_cents":counted,
+                        "other_cents":other,"note":note,"sessions":[],"tournaments":[],
+                        "promotions":[]}),
+            ),
+        )
+    };
+    assert_eq!(count(-1, 50000, 0, "").0, 400, "negative opening");
+    assert_eq!(count(50000, -1, 0, "").0, 400, "negative counted");
+    assert_eq!(count(50000, 49500, -500, "").0, 400, "other needs a reason");
+    let (status, preview) = count(50000, 49500, -500, "Paid the cleaner");
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["snapshot"]["expected_cents"], 49500);
+    assert_eq!(preview["snapshot"]["difference_cents"], 0);
+    assert_eq!(
+        s.get(drawer)["history"],
+        json!([]),
+        "preview records nothing"
+    );
+}
+
+#[test]
+fn qr_svg_refuses_public_ip_host() {
+    // The QR endpoint encodes the request's Host, so a public IP
+    // literal must not turn it into a QR minter for arbitrary
+    // addresses; LAN/loopback hosts (how screens actually reach
+    // it) keep working.
+    let s = Server::start(None);
+    for (host, expected) in [
+        ("8.8.8.8", 400),
+        ("8.8.8.8:3000", 400),
+        ("[2606:4700:4700::1111]:8443", 400),
+        ("192.168.1.10:3000", 200),
+        ("127.0.0.1:3000", 200),
+        ("pokerclock.local:3000", 200),
+    ] {
+        let (status, _, _) = s.raw_headers(
+            "GET",
+            "/api/qr.svg?path=/tv",
+            None,
+            "image/svg+xml",
+            &[("Host", host)],
+        );
+        assert_eq!(status, expected, "Host {host}");
+    }
+}

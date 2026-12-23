@@ -495,7 +495,10 @@ Use **Optional · Settle deferred payments** only when the group
 agreed to exchange money at the end. Both modes calculate each
 player's net (`payout + bounties − total entry costs`).
 
-- **Fewest transfers** calculates payments between players.
+- **Fewest transfers** calculates payments between players:
+  provably the shortest list for up to 18 players with a
+  nonzero net, and a shortest-found list (exact-match/subset
+  shortcuts plus greedy pairing) for larger fields.
 - **Host is the bank** routes each net payment through the host.
   With the figures above it would show $250 in profit, so it would
   give the wrong amount for a cash buy-in.

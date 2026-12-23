@@ -11,8 +11,12 @@
 //!
 //! `GET /api/qr.svg?path=/tv` is public and core (not gated by
 //! the casting module): the /tv kiosk shows a QR to itself, and
-//! later seat-lookup QRs reuse it. It only ever encodes a local
-//! path on this server's own host — no arbitrary URLs.
+//! later seat-lookup QRs reuse it. It encodes a local path on
+//! the host the requesting screen used (the request's Host /
+//! :authority, validated by `valid_host_header`) — the path can
+//! never point at an arbitrary site, and IP-literal hosts must
+//! be local addresses, but a hostname is echoed as sent because
+//! reverse-proxy deployments legitimately use a public name.
 
 use super::*;
 use crate::cast::{self, CastDeviceInfo, CurrentCast};
@@ -260,8 +264,9 @@ pub async fn stop(
 }
 
 /// A QR target must be a local path: absolute, no authority
-/// (`//host`), no backslashes or controls, bounded length. The
-/// endpoint therefore cannot mint QRs for arbitrary sites.
+/// (`//host`), no backslashes or controls, bounded length, so
+/// the path half of the QR can never leave this server. The
+/// host half is the request's own Host (see `valid_host_header`).
 fn valid_qr_path(path: &str) -> bool {
     path.starts_with('/')
         && !path.starts_with("//")
@@ -273,7 +278,13 @@ fn valid_qr_path(path: &str) -> bool {
 
 /// Host header values we are willing to echo into a QR code:
 /// hostnames, IPv4, bracketed IPv6, optional port. Anything else
-/// (spaces, slashes, userinfo tricks) is refused.
+/// (spaces, slashes, userinfo tricks, malformed ports/labels) is
+/// refused, and an IP literal must be a local address — screens
+/// reach this server over the LAN, loopback or a tunnel, so a
+/// public IP in Host is someone minting QRs for another address.
+/// Hostnames are echoed as sent: a reverse proxy with a real
+/// domain name is a documented deployment, and its name cannot
+/// be told apart from a spoofed one here.
 fn qr_host<'a>(
     version: axum::http::Version,
     uri: &'a axum::http::Uri,
@@ -290,11 +301,81 @@ fn qr_host<'a>(
 }
 
 fn valid_host_header(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 255
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '_'))
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    // Bracketed IPv6, with an optional :port after the bracket.
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        return valid_port_suffix(tail)
+            && addr
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| local_ipv6(&ip));
+    }
+    let (name, tail) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if tail.is_some_and(|port| !valid_port(port)) || name.is_empty() {
+        return false;
+    }
+    // A dotted all-numeric name is an IPv4 literal (or a malformed
+    // one a browser might still resolve as an address): it must
+    // parse and be local. Same for a bare hex number, which
+    // browsers also accept as an IPv4 address.
+    if name.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || name
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| local_ipv4(&ip));
+    }
+    // Hostname: dot-separated labels of letters, digits, hyphens
+    // and underscores (some LAN names use them), none empty or
+    // starting/ending with a hyphen. A trailing dot (FQDN form)
+    // is fine.
+    let name = name.strip_suffix('.').unwrap_or(name);
+    !name.is_empty()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        })
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
+}
+
+fn valid_port_suffix(tail: &str) -> bool {
+    tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port)
+}
+
+/// Addresses a screen can legitimately use to reach this server:
+/// loopback, private, link-local, and the CGNAT range Tailscale
+/// assigns from.
+fn local_ipv4(ip: &std::net::Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+}
+
+/// Loopback, unique-local (fc00::/7) and link-local (fe80::/10).
+fn local_ipv6(ip: &std::net::Ipv6Addr) -> bool {
+    ip.is_loopback()
+        || (ip.segments()[0] & 0xfe00) == 0xfc00
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
 /// GET /api/qr.svg?path=/tv[&scheme=http|https] — QR code (SVG)
@@ -398,11 +479,34 @@ mod tests {
     #[test]
     fn host_header_validation() {
         assert!(valid_host_header("192.168.1.10:3001"));
+        assert!(valid_host_header("10.0.0.5"));
+        assert!(valid_host_header("172.16.0.5:8443"));
+        assert!(valid_host_header("100.64.1.2:3000")); // Tailscale CGNAT
         assert!(valid_host_header("pokerclock.local:3000"));
+        assert!(valid_host_header("pokerclock"));
+        assert!(valid_host_header("clock.example.com.")); // reverse proxy FQDN
         assert!(valid_host_header("[::1]:3000"));
+        assert!(valid_host_header("[fd7a:115c:a1e0::1]:3000"));
+        assert!(valid_host_header("[fe80::1]"));
+        // Public IP literals are refused: no minting QRs for
+        // arbitrary addresses through a spoofed Host.
+        assert!(!valid_host_header("8.8.8.8"));
+        assert!(!valid_host_header("8.8.8.8:3000"));
+        assert!(!valid_host_header("203.0.113.7:3000"));
+        assert!(!valid_host_header("[2606:4700:4700::1111]:8443"));
+        assert!(!valid_host_header("999.1.1.1"));
+        assert!(!valid_host_header("0x7f000001"));
         assert!(!valid_host_header("evil.com@192.168.1.10"));
         assert!(!valid_host_header("a b"));
         assert!(!valid_host_header("a/b"));
         assert!(!valid_host_header(""));
+        assert!(!valid_host_header("a..b"));
+        assert!(!valid_host_header("-bad.local"));
+        assert!(!valid_host_header("bad-.local"));
+        assert!(!valid_host_header("pokerclock.local:0"));
+        assert!(!valid_host_header("pokerclock.local:99999"));
+        assert!(!valid_host_header("pokerclock.local:80:90"));
+        assert!(!valid_host_header("[::1]x"));
+        assert!(!valid_host_header("::1"));
     }
 }
