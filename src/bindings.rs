@@ -28,6 +28,9 @@ struct CashEntryInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     expected_amount_cents: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    revision: Option<i64>,
     chips: Option<i64>,
     note: String,
     confirm: bool,
@@ -80,6 +83,7 @@ fn declarations() -> String {
         api::promotions::PromoFund,
         api::promotions::PromoBook,
         api::promotions::PromoBoard,
+        api::promotions::PromoTournament,
         api::promotions::PromoBackup,
         api::promotions::PromoRequest,
         api::TournamentSummary,
@@ -189,6 +193,7 @@ async fn form_submissions_match_handlers() {
         kind: "buyin".into(),
         amount_cents: 2500,
         expected_amount_cents: None,
+        revision: None,
         chips: None,
         note: "first".into(),
         confirm: false,

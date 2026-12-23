@@ -190,6 +190,10 @@ Use [Reconcile cash drawer](14-game-night.md#cash-count) for the physical
 cash held by the host. Each saved count stands on its own. Use **Change
 history** to check edited or voided entries when a count looks wrong.
 
+For API edits or voids, send the entry's `revision` from the session
+detail. A 409 means another screen changed the entry. Reload and check
+the amount, chips and note before submitting again.
+
 ## Settle up
 
 If players bought chips with cash, use **Cash out** to record the full

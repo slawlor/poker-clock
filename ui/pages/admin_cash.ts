@@ -6,7 +6,7 @@ let selected = null;
 let detail = null;
 let sessionGeneration = 0;
 let editingEntry = null;
-let editingAmountCents = null;
+let editingRevision: number | null = null;
 let roster = [];
 
 function fail(e) { showError(el("error"), e); }
@@ -357,7 +357,7 @@ function editEntry(entryId) {
   const entry = detail.entries.find(e => e.id === entryId);
   if (!entry) return;
   editingEntry = entryId;
-  editingAmountCents = entry.amount_cents;
+  editingRevision = entry.revision;
   el("entry-title").textContent = `Edit ${kindLabel(entry.kind).toLowerCase()} — ${entry.name}`;
   el("entry-player").value = entry.player_id;
   el("entry-player").disabled = true;
@@ -373,7 +373,7 @@ function editEntry(entryId) {
 
 function cancelEdit() {
   editingEntry = null;
-  editingAmountCents = null;
+  editingRevision = null;
   el("entry-title").textContent = "Record entry";
   el("entry-player").disabled = false;
   el("entry-kind").disabled = false;
@@ -397,7 +397,7 @@ async function saveEntry() {
       note: el("entry-note").value.trim(),
       confirm: false,
     };
-    if (edit) body.expected_amount_cents = editingAmountCents;
+    if (edit) body.revision = editingRevision;
     const data = await submitMoney(edit ? path + "/" + edit : path, body,
       () => generation === sessionGeneration && edit === editingEntry,
       edit ? "PATCH" : "POST", el("entry-save"));
@@ -412,10 +412,11 @@ async function saveEntry() {
 }
 
 async function voidEntry(entryId) {
-  if (!confirm("Void this entry? It stops counting everywhere; the row stays in the ledger.")) return;
+  const entry = detail?.entries.find(e => e.id === entryId);
+  if (!entry || !confirm("Void this entry? It stops counting everywhere; the row stays in the ledger.")) return;
   el("error").textContent = "";
   try {
-    await post(`/api/cash/sessions/${selected}/entries/${entryId}/void`, {});
+    await post(`/api/cash/sessions/${selected}/entries/${entryId}/void`, {revision: entry.revision});
     await refresh();
   } catch (e) { fail(e); }
 }

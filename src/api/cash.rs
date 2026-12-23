@@ -586,10 +586,30 @@ pub(crate) fn detail_view(
     let mut view = session_view(session);
     view["seats_list"] = json!(seated.iter().map(|s| seat_view(s)).collect::<Vec<_>>());
     view["waitlist"] = json!(waitlist.iter().map(|s| seat_view(s)).collect::<Vec<_>>());
+    let mut revisions = std::collections::HashMap::new();
+    let mut history = conn.prepare(
+        "SELECT entry_id,changed_at,before_cents,after_cents,before_chips,after_chips,
+                before_note,after_note,voided,id
+         FROM cash_corrections WHERE session_id=?1 ORDER BY id DESC",
+    )?;
+    let corrections = history
+        .query_map([session.id], |r| {
+            let entry_id: i64 = r.get(0)?;
+            revisions.entry(entry_id).or_insert(r.get::<_, i64>(9)?);
+            Ok(json!({
+                "entry_id":entry_id,"at":r.get::<_,i64>(1)?,
+                "before":r.get::<_,i64>(2)?,"after":r.get::<_,i64>(3)?,
+                "before_chips":r.get::<_,Option<i64>>(4)?,"after_chips":r.get::<_,Option<i64>>(5)?,
+                "before_note":r.get::<_,String>(6)?,"after_note":r.get::<_,String>(7)?,
+                "voided":r.get::<_,bool>(8)?
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     view["entries"] = json!(entries
         .iter()
         .map(|e| json!({
             "id": e.id,
+            "revision": revisions.get(&e.id).copied().unwrap_or(0),
             "player_id": e.player_id,
             "name": player_name(e.player_id),
             "kind": e.kind,
@@ -602,18 +622,6 @@ pub(crate) fn detail_view(
             "original_amount_cents": e.original_amount_cents,
         }))
         .collect::<Vec<_>>());
-    let mut history=conn.prepare("SELECT entry_id,changed_at,before_cents,after_cents,before_chips,after_chips,before_note,after_note,voided FROM cash_corrections WHERE session_id=?1 ORDER BY id DESC")?;
-    let corrections = history
-        .query_map([session.id], |r| {
-            Ok(json!({
-                "entry_id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,
-                "before":r.get::<_,i64>(2)?,"after":r.get::<_,i64>(3)?,
-                "before_chips":r.get::<_,Option<i64>>(4)?,"after_chips":r.get::<_,Option<i64>>(5)?,
-                "before_note":r.get::<_,String>(6)?,"after_note":r.get::<_,String>(7)?,
-                "voided":r.get::<_,bool>(8)?
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     view["corrections"] = json!(corrections);
     view["players"] = json!(player_views);
     view["totals"] = totals_view(&totals);
@@ -1375,6 +1383,29 @@ fn ensure_entry(
     row.ok_or_else(|| not_found("Entry not found"))
 }
 
+// A correction ID distinguishes even same-second edits and changes to
+// chip counts or notes. Keep amount-only clients working as before.
+fn check_revision(
+    conn: &Connection,
+    session: i64,
+    entry: i64,
+    body: &Value,
+) -> Result<(), ApiError> {
+    if let Some(expected) = body.get("revision") {
+        let current: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(id),0) FROM cash_corrections WHERE session_id=?1 AND entry_id=?2",
+            params![session, entry],
+            |r| r.get(0),
+        )?;
+        if expected.as_i64() != Some(current) {
+            return Err(conflict(
+                "This entry changed. Refresh and review it before editing or voiding.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Edit an entry's amount, chip count or note. Totals recompute
 /// from the ledger on the next read, so an edit is the whole
 /// fix — but it is not a side door around the range/cash-out
@@ -1394,6 +1425,7 @@ pub async fn update_entry(
     let session = ensure_session(&conn, id)?;
     ensure_open(&session)?;
     let entry = ensure_entry(&conn, id, entry_id)?;
+    check_revision(&conn, id, entry_id, &body)?;
     if entry.voided_at.is_some() {
         return Err(conflict(
             "A voided entry cannot be edited; record a new entry instead",
@@ -1483,6 +1515,7 @@ pub async fn void_entry(
     let session = ensure_session(&conn, id)?;
     ensure_open(&session)?;
     let entry = ensure_entry(&conn, id, entry_id)?;
+    check_revision(&conn, id, entry_id, &body)?;
     if entry.voided_at.is_some() {
         return Err(conflict("That entry has already been voided"));
     }
