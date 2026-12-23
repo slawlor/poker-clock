@@ -38,7 +38,7 @@ Choose **Publish on TV** to show the fund name, prize or available amount, leadi
 
 ![Public board showing the hand, table, countdown and $25 prize](screenshots/promotion-board.png)
 
-In Swagger, read `GET /api/promotions` and use the number of events as `revision` on `POST /api/promotions`. Preview an action with `?preview=true`. Refresh after conflicts. The dedicated promotion JSON export is separate from the general data file. Preview and restore only into an empty journal with matching player IDs, names and tournament records. Restoring leaves public displays off. Use a SQLite backup for a complete copy.
+In Swagger, read `GET /api/promotions` and use the number of events as `revision` on `POST /api/promotions`. Preview an action with `?preview=true`. Refresh after conflicts. The dedicated promotion JSON export is separate from the general data file. Preview and restore only into an empty journal with matching player IDs, names and tournament records. For active allocations, version 2 verifies the tournament ID, name, creation time, game and buy-in in addition to the entry count and promo fee. If an older version 1 file includes active allocations, upgrade the original server and export again. Files without active allocations still work. Restoring leaves public displays off. Use a SQLite backup for a complete copy.
 
 ## Cash count
 

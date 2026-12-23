@@ -6922,6 +6922,7 @@ fn promotion_funds_claims_payments_and_recovery() {
     assert_eq!(shares[0]["cents"], 599);
     assert_eq!(shares[1]["cents"], 299);
     assert_eq!(shares[2]["cents"], 301);
+    let allocated = s.get("/api/promotions/export");
     change(12, json!({"action":"reverse","event":12,"reason":"test"}));
     change(13, json!({"action":"reverse","event":11,"reason":"test"}));
     let backup = s.get("/api/promotions/export");
@@ -6934,6 +6935,18 @@ fn promotion_funds_claims_payments_and_recovery() {
     for id in p {
         dest.post("/api/tournaments/1/register", json!({"player_id":id}));
     }
+    let restore = "/api/promotions/restore";
+    let mut matched = allocated.clone();
+    matched["tournaments"]["1"]["created_at"] =
+        dest.get("/api/tournaments")["tournaments"][0]["created_at"].clone();
+    assert_eq!(dest.post(restore, matched.clone())["applied"], false);
+    matched["tournaments"]["1"]["name"] = json!("A different event");
+    assert_eq!(
+        dest.json("POST", "/api/promotions/restore?apply=true", Some(matched))
+            .0,
+        400
+    );
+    assert_eq!(dest.get(api)["book"]["events"], json!([]));
     assert_eq!(
         dest.post("/api/promotions/restore", backup.clone())["applied"],
         false
@@ -6967,6 +6980,34 @@ fn cash_drawer_snapshot_guards_and_correction_history() {
     );
     assert_eq!(status, 200);
     assert_eq!(changed["corrections"][0]["before"], 10000);
+    let revision = &changed["entries"][0]["revision"];
+    let edit_path = format!("{path}/entries/{id}");
+    let (status, updated) = s.json(
+        "PATCH",
+        &edit_path,
+        Some(json!({"revision":revision,"chips":50})),
+    );
+    assert_eq!(status, 200);
+    assert_ne!(updated["entries"][0]["revision"], *revision);
+    assert_eq!(
+        s.json(
+            "PATCH",
+            &edit_path,
+            Some(json!({"revision":revision,"note":"outdated"}))
+        )
+        .0,
+        409
+    );
+    assert_eq!(
+        s.json(
+            "POST",
+            &format!("{edit_path}/void"),
+            Some(json!({"revision":revision}))
+        )
+        .0,
+        409
+    );
+    assert_eq!(s.get(&path)["entries"][0]["chips"], 50);
     assert_eq!(s.json("POST", drawer, Some(req.clone())).0, 409);
     req["review"] = Value::Null;
     let second = s.post(drawer, req.clone());

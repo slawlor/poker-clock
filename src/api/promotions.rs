@@ -119,10 +119,21 @@ pub struct PromoFund {
     awards: Vec<PromoAward>,
 }
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct PromoTournament {
+    name: String,
+    created_at: i64,
+    game: String,
+    buyin_cents: i64,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PromoBackup {
     version: u8,
     players: BTreeMap<i64, String>,
+    #[serde(default)]
+    tournaments: BTreeMap<i64, PromoTournament>,
     events: Vec<PromoEvent>,
 }
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -771,9 +782,41 @@ pub async fn board(State(state): State<AppState>) -> ApiResult {
     Ok(Json(json!({"now":now,"funds":funds})))
 }
 
+// A numeric ID and matching fee alone can refer to an unrelated local
+// tournament. Reversed allocations may refer to events since deleted.
+fn linked_tournaments(
+    conn: &Connection,
+    book: &PromoBook,
+) -> Result<BTreeMap<i64, PromoTournament>, ApiError> {
+    let reversed: HashSet<i64> = book.reversed.iter().copied().collect();
+    let mut linked = BTreeMap::new();
+    for (i, event) in book.events.iter().enumerate() {
+        if let PromoAction::Allocate { tournament_id, .. } = event.change {
+            if reversed.contains(&(i as i64 + 1)) || linked.contains_key(&tournament_id) {
+                continue;
+            }
+            let t = db::get_tournament(conn, tournament_id)
+                .map_err(internal)?
+                .ok_or_else(|| not_found("Missing tournament for promotion allocation"))?;
+            linked.insert(
+                tournament_id,
+                PromoTournament {
+                    name: t.name,
+                    created_at: t.created_at,
+                    game: t.settings.game,
+                    buyin_cents: t.settings.buyin_cents,
+                },
+            );
+        }
+    }
+    Ok(linked)
+}
+
 pub async fn export(State(state): State<AppState>) -> Result<Response, ApiError> {
     let conn = state.lock_db();
-    let events = read(&conn)?.events;
+    let book = read(&conn)?;
+    let tournaments = linked_tournaments(&conn, &book)?;
+    let events = book.events;
     let mut players = BTreeMap::new();
     for e in &events {
         for &id in participants(&e.change) {
@@ -792,8 +835,9 @@ pub async fn export(State(state): State<AppState>) -> Result<Response, ApiError>
             "attachment; filename=promotions.json",
         )],
         Json(PromoBackup {
-            version: 1,
+            version: 2,
             players,
+            tournaments,
             events,
         }),
     )
@@ -806,7 +850,7 @@ pub async fn restore(
     Json(data): Json<PromoBackup>,
 ) -> ApiResult {
     check(
-        data.version == 1 && data.events.len() <= 100_000,
+        matches!(data.version, 1 | 2) && data.events.len() <= 100_000,
         "Unsupported promotion file",
     )?;
     let mut conn = state.lock_db();
@@ -838,6 +882,10 @@ pub async fn restore(
             validate(&tx, &e.change, state.modules.tournaments, true)?;
         }
     }
+    let linked = linked_tournaments(&tx, &b)?;
+    check(data.version==2 || linked.is_empty(),
+        "Re-export this version 1 journal on the original server after upgrading to verify its linked tournaments")?;
+    check(data.tournaments==linked,"Linked tournaments differ. Restore the matching records before importing the promotion journal.")?;
     // A backup cannot opt the destination into public display.
     for f in &mut b.funds {
         f.visible = false;

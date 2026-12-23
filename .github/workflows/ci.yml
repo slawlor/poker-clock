@@ -403,7 +403,7 @@ jobs:
           # Signing config without a transparency log, so the dry
           # run leaves no Rekor entry for a dummy file. Pinned to a
           # commit, not the floating main branch.
-          curl -fsSL https://raw.githubusercontent.com/sigstore/root-signing/1fb07e625cccfd56d89fe7b081cbd562bfd2ca4a/targets/signing_config.v0.2.json \
+          curl -fsSL --retry 4 --retry-max-time 120 --connect-timeout 15 --max-time 60 https://raw.githubusercontent.com/sigstore/root-signing/1fb07e625cccfd56d89fe7b081cbd562bfd2ca4a/targets/signing_config.v0.2.json \
             | jq 'del(.rekorTlogUrls)' > /tmp/signing-config.json
           cosign sign-blob --yes --signing-config /tmp/signing-config.json \
             --bundle /tmp/SHA256SUMS.sigstore.json /tmp/SHA256SUMS
@@ -509,7 +509,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           tarball="nfpm_${NFPM_VERSION}_Linux_${{ matrix.nfpm_arch }}.tar.gz"
-          curl -fsSL -o "/tmp/$tarball" \
+          curl -fsSL --retry 4 --retry-max-time 120 --connect-timeout 15 --max-time 60 -o "/tmp/$tarball" \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/$tarball"
           echo "${{ matrix.nfpm_sha256 }}  /tmp/$tarball" | sha256sum -c -
           tar -xzf "/tmp/$tarball" -C /tmp nfpm

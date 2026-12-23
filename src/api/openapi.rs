@@ -70,7 +70,7 @@ fn schemas(s: &mut Value) {
     );
     s["PromoRequest"]["example"] = json!({"revision":0,"change":{"action":"create","rules":{"kind":"high_hand","name":"Friday best hand","rules":"Show both cards","prize_cents":2500,"reserve_cents":0,"first_end":0,"interval_minutes":30,"minimum_rank":0,"split_ties":true,"loser_percent":50,"winner_percent":25}}});
     s["PromoBackup"] = object(
-        json!({"version":int,"players":row,"events":array(object(json!({"at":int,"change":reference("PromoChange")}),&["at","change"]))}),
+        json!({"version":int,"players":row,"tournaments":{"type":"object","additionalProperties":object(json!({"name":text,"game":text,"created_at":int,"buyin_cents":int}),&["name","game","created_at","buyin_cents"])},"events":array(object(json!({"at":int,"change":reference("PromoChange")}),&["at","change"]))}),
         &["version", "players", "events"],
     );
     s["PromoBook"] = object(json!({"now":int,"book":row}), &["now", "book"]);
@@ -391,10 +391,10 @@ fn schemas(s: &mut Value) {
         &["player_id", "kind", "amount_cents"],
     );
     s["EditEntry"] = object(
-        json!({"expected_amount_cents":int,"amount_cents":int,"note":text,"chips":nullable,"confirm":confirm}),
+        json!({"revision":int,"expected_amount_cents":int,"amount_cents":int,"note":text,"chips":nullable,"confirm":confirm}),
         &[],
     );
-    s["VoidEntry"] = object(json!({"note":text}), &[]);
+    s["VoidEntry"] = object(json!({"revision":int,"note":text}), &[]);
     s["Close"] = object(
         json!({"counted_chips_cents":nullable,"confirm":confirm}),
         &[],
@@ -751,8 +751,8 @@ fn spec() -> Value {
         post "/api/cash/sessions/{id}/seats/{seat}/admit" => "admitSeat","Admit a waiting player by seat record ID","Admit","Session";
         delete "/api/cash/sessions/{id}/seats/{seat}" => "removeSeat","Remove a seated or waiting player","","Session";
         post "/api/cash/sessions/{id}/entries" => "createEntry","Record a buy-in, top-up, cash-out or adjustment","CashEntry","Session";
-        patch "/api/cash/sessions/{id}/entries/{entry}" => "updateEntry","Correct an entry. Supply expected_amount_cents to detect concurrent edits","EditEntry","Session";
-        post "/api/cash/sessions/{id}/entries/{entry}/void" => "voidEntry","Void a cash entry","VoidEntry","Session";
+        patch "/api/cash/sessions/{id}/entries/{entry}" => "updateEntry","Correct an entry. Supply the entry revision to detect concurrent changes to amounts, chips or notes","EditEntry","Session";
+        post "/api/cash/sessions/{id}/entries/{entry}/void" => "voidEntry","Void a cash entry at its reviewed revision","VoidEntry","Session";
         post "/api/cash/sessions/{id}/close" => "closeSession","Reconcile and close a session","Close","Session";
         post "/api/cash/sessions/{id}/reopen" => "reopenSession","Reopen a cash session","","Session";
         get "/api/cash/players/stats" => "cashStats","Read player cash history summaries","","CashStats";
