@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Harden casting against spoofed discovery answers: only devices
+  at a private/LAN address on the Cast port (8009) are listed or
+  dialed, the picker shows each device's address next to its
+  name, and duplicate claims to the same TV are all listed
+  instead of the first answer winning. Slow cast starts no
+  longer report "not casting" while the TV is playing, cast
+  operations are serialized, and a device dripping bytes cannot
+  stall a cast indefinitely.
 - Copying a game night whose rotation follows tournament levels
   now produces a saveable manual-rotation copy and says what
   changed, instead of a copy the server rejects. TV/seat QR

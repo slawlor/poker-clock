@@ -286,23 +286,28 @@ test("eventSoundPlan applies mode channels and screen master gates", () => {
 });
 
 test("cast picker labels", () => {
+  // The endpoint is always rendered: name/model are
+  // attacker-controlled mDNS TXT, so the host:port is what lets
+  // the host spot a spoofed "Living Room TV".
   assert.equal(
-    castDeviceLabel({ name: "Living Room TV", model: "Chromecast", video: true }),
-    "Living Room TV (Chromecast)");
+    castDeviceLabel({ name: "Living Room TV", model: "Chromecast", video: true, host: "192.168.1.50", port: 8009 }),
+    "Living Room TV (Chromecast) — 192.168.1.50:8009");
   assert.equal(
-    castDeviceLabel({ name: "Chromecast", model: "Chromecast", video: true }),
-    "Chromecast");
+    castDeviceLabel({ name: "Chromecast", model: "Chromecast", video: true, host: "10.0.0.7", port: 8009 }),
+    "Chromecast — 10.0.0.7:8009");
   assert.equal(
-    castDeviceLabel({ name: "Kitchen", model: "Google Home Mini", video: false }),
-    "Kitchen (Google Home Mini) — audio only");
-  assert.equal(castDeviceLabel({ name: "Den", model: null, video: null }), "Den");
+    castDeviceLabel({ name: "Kitchen", model: "Google Home Mini", video: false, host: "192.168.1.51", port: 8009 }),
+    "Kitchen (Google Home Mini) — 192.168.1.51:8009 — audio only");
+  assert.equal(
+    castDeviceLabel({ name: "Den", model: null, video: null, host: "fd00::5", port: 8009 }),
+    "Den — [fd00::5]:8009");
   assert.equal(castCurrentText(null), "Not casting.");
   assert.equal(
-    castCurrentText({ device_name: "Living Room TV", tournament_id: 3 }),
-    "Casting the clock to Living Room TV.");
+    castCurrentText({ device_name: "Living Room TV", tournament_id: 3, host: "192.168.1.50", port: 8009 }),
+    "Casting the clock to Living Room TV (192.168.1.50:8009).");
   assert.equal(
-    castCurrentText({ device_name: "Living Room TV", tournament_id: null }),
-    "Casting the TV picker to Living Room TV.");
+    castCurrentText({ device_name: "Living Room TV", tournament_id: null, host: "192.168.1.50", port: 8009 }),
+    "Casting the TV picker to Living Room TV (192.168.1.50:8009).");
 });
 
 test("Cast picker sends the selected TV audio settings for either target", async () => {
