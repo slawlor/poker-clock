@@ -5,6 +5,7 @@ let book: PromoBook, players: Player[] = [], events: TournamentSummary[] = [];
 let offset = 0, busy = false;
 let chosen: number[] = [];
 let weights=new Map<number,number>();
+let pendingDraw:number|null=null;
 const fund = () => book.funds.find(f => f.id === Number(el("fund").value));
 const playerName = (id:number) => players.find(p => p.id === id)?.name || "Player #" + id;
 const now = () => Math.floor(Date.now()/1000 + offset);
@@ -36,7 +37,7 @@ function loadBook(data,selected:number) {
   el("promo-history").innerHTML=book.events.length ? `<table><tr><th>Ref</th><th>When</th><th>Action</th><th>Details</th><th></th></tr>`+
     book.events.map(({change:c,at},i)=>{
       const reversed=book.reversed.includes(i+1);
-      const undo=["contribute","rollover","claim","allocate","award","pay"].includes(c.action);
+      const undo=["contribute","rollover","claim","allocate","award","draw","pay"].includes(c.action);
       return `<tr><td>#${i+1}</td><td>${esc(new Date(at*1000).toLocaleString())}</td><td>${c.action}</td><td style="overflow-wrap:anywhere">${esc(describe(c))}</td><td>${reversed?"Reversed":undo?`<button onclick="reversePromo(${i+1})">Reverse</button>`:""}</td></tr>`;
     }).reverse().join("")+"</table>" : "No activity yet.";
   if(open.length) renderFund();
@@ -50,6 +51,7 @@ function describe(c:PromoAction){
     case "allocate":return "Event #"+c.tournament_id+" through entry "+c.entries+" · "+c.slices.map(s=>label(s.fund)+" "+money(s.cents)+"/entry").join(", ");
     case "claim":return label(c.fund)+" · "+playerName(c.player)+" · "+c.cards+" · T"+c.table;
     case "award":return label(c.fund)+" · "+money(c.cents)+" · "+c.players.map(playerName).join(", ")+" · "+c.note;
+    case "draw":return label(c.fund)+" · "+c.entrants.map(e=>playerName(e.player)+" ("+e.tickets+")").join(", ")+" → "+(c.winner?playerName(c.winner):"?");
     case "pay":return "Award #"+c.award+" · "+playerName(c.player);
     case "reverse":return "#"+c.event+" · "+c.reason;
     case "publish":return label(c.fund)+(c.visible?" shown":" hidden");
@@ -85,20 +87,33 @@ function settings(){
 function renderChosen(){
   el("chosen").innerHTML=chosen.map(p=>`<button type="button" class="small" onclick="removeRecipient(${p})">${esc(playerName(p))} (${weights.get(p)||1}) ×</button>`).join("");
 }
-function removeRecipient(id:number){chosen=chosen.filter(p=>p!==id);renderChosen()}
+function removeRecipient(id:number){chosen=chosen.filter(p=>p!==id);pendingDraw=null;renderChosen()}
 el("add-recipient").onclick=()=>{
   const id=Number(el("recipient").value);
   if(id&&!chosen.includes(id))chosen.push(id);
+  pendingDraw=null;
   renderChosen();
 };
-el("draw-player").onclick=()=>{
+el("draw-player").onclick=async()=>{
+  if(busy || !book)return;
   if(!chosen.length)return fail(Error("Add eligible players before drawing."));
-  const n=chosen.reduce((s,id)=>s+(weights.get(id)||1),0), rand=new Uint32Array(1);
-  do {crypto.getRandomValues(rand)}while(rand[0]>=Math.floor(2**32/n)*n);
-  let ticket=rand[0]%n;
-  const winner=chosen.find(id=>(ticket-=weights.get(id)||1)<0);
-  el("award-note").value="Draw from "+n+" tickets";
-  chosen=[winner];renderChosen();
+  const entrants=chosen.map(id=>({player:id,tickets:weights.get(id)||1}));
+  const amount=el("award-amount").value;
+  const tickets=entrants.reduce((sum,e)=>sum+e.tickets,0);
+  busy=true;
+  el("promo-error").textContent="";
+  try{
+    // The server draws and journals entrants, tickets and winner, so
+    // every draw (including a redraw) stays in the history.
+    const result=await post("/api/promotions",{revision:book.events.length,change:{action:"draw",fund:fund().id,entrants}});
+    const drawn=result.book.events[result.book.events.length-1].change;
+    loadBook(result,fund().id);
+    pendingDraw=result.book.events.length;
+    weights=new Map(entrants.map(e=>[e.player,e.tickets]));
+    chosen=[drawn.winner];renderChosen();
+    if(amount)el("award-amount").value=amount;
+    el("award-note").value="Draw #"+pendingDraw+" from "+tickets+" tickets";
+  }catch(e){fail(e)}finally{busy=false}
 };
 let shownPeriod=-1;
 let claimRound:number | null = null;
@@ -145,13 +160,13 @@ el("load-pool").onclick=async()=>{
       const count=mode==="hour"?Math.floor(p.seated_secs/3600):mode==="visit"?Number(p.seated_secs>0 || p.seat_status==="seated"):Number(p.seat_status==="seated");
       if(count)tickets.set(p.player_id,count);
     }
-    weights=tickets;chosen=[...tickets.keys()];renderChosen();
+    weights=tickets;chosen=[...tickets.keys()];pendingDraw=null;renderChosen();
   }catch(e){fail(e)}
 };
 function renderFund(){
   const f=fund(),r=f.rules;
   for(const id of ["award","claim","contribute"]) (el(id) as HTMLFormElement).reset();
-  weights.clear();chosen=[];renderChosen();
+  weights.clear();chosen=[];pendingDraw=null;renderChosen();
   const shares=f.awards.flatMap(a=>a.shares);
   const total=(paid:boolean)=>shares.filter(s=>!!s.payment===paid).reduce((sum,s)=>sum+s.cents,0);
   el("promo-summary").innerHTML=`<p>${esc(r.kind.replaceAll("_"," "))} · ${esc(r.rules)}</p>
@@ -201,7 +216,7 @@ submit("claim",()=>({action:"claim",round:claimRound??shownPeriod,fund:fund().id
 submit("award",()=>{
   const f=fund(),round=Number(el("award-round").value);
   const ids=f.rules.kind==="high_hand"?leaders(f,round).map(c=>c.player):f.rules.kind==="bad_beat"?[Number(el("beat-loser").value),Number(el("beat-winner").value),...chosen]:chosen;
-  return {action:"award",fund:f.id,round:f.rules.kind==="high_hand"?round:0,cents:dollarsToCents(el("award-amount").value),players:ids,note:el("award-note").value};
+  return {action:"award",fund:f.id,round:f.rules.kind==="high_hand"?round:0,cents:dollarsToCents(el("award-amount").value),players:ids,note:el("award-note").value,...(pendingDraw?{draw:pendingDraw}:{})};
 });
 el("publish").onclick=()=>send({action:"publish",fund:fund().id,visible:!fund().visible});
 el("archive-fund").onclick=()=>{if(confirm("Archive this empty fund?"))send({action:"archive",fund:fund().id})};

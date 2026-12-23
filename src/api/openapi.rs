@@ -61,7 +61,7 @@ fn schemas(s: &mut Value) {
         ],
     );
     s["PromoChange"] = object(
-        json!({"action":choices(&["create","contribute","rollover","allocate","claim","award","pay","reverse","publish","archive"]),"rules":reference("PromoRules"),"fund":int,"destination":int,"cents":int,"note":text,"tournament_id":int,"entries":int,"slices":array(object(json!({"fund":int,"cents":int}),&["fund","cents"])),"player":int,"players":array(int.clone()),"table":int,"cards":text,"round":int,"award":int,"event":int,"reason":text,"visible":flag}),
+        json!({"action":choices(&["create","contribute","rollover","allocate","claim","award","draw","pay","reverse","publish","archive"]),"rules":reference("PromoRules"),"fund":int,"destination":int,"cents":int,"note":text,"tournament_id":int,"entries":int,"slices":array(object(json!({"fund":int,"cents":int}),&["fund","cents"])),"player":int,"players":array(int.clone()),"table":int,"cards":text,"round":int,"award":int,"event":int,"reason":text,"visible":flag,"entrants":array(object(json!({"player":int,"tickets":int}),&["player","tickets"])),"winner":int,"draw":int}),
         &["action"],
     );
     s["PromoRequest"] = object(

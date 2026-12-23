@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Promotion draws are made by the server and recorded in the journal
+  with their entrants, ticket weights and winner, so redraws are
+  visible in the history. An award can reference its draw and must
+  pay the recorded winner. Journals with draws export as version 3;
+  older files still restore.
+- Timed high hand claims must name their round, a mistyped
+  `?preview=`/`?apply=` value is rejected instead of committing, and
+  the game night recap shows the same reserve-adjusted promotion
+  amount as the TV board.
+
 - Search long player lists and pickers when more than ten choices are
   available. Tournament registration and bounty knockouts support name
   and nickname searches.
