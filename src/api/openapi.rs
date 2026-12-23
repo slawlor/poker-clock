@@ -119,7 +119,7 @@ fn schemas(s: &mut Value) {
         json!({"id":nullable,"revision":int,"night":reference("GameNight"),"repeats":array(int.clone())}),
         &["night", "revision", "repeats"],
     );
-    s["NightId"] = object(json!({"id":int}), &["id"]);
+    s["NightId"] = object(json!({"id":int,"revision":int}), &["id", "revision"]);
     s["Nights"] = object(
         json!({"nights":array(reference("NightRequest"))}),
         &["nights"],
@@ -669,7 +669,7 @@ fn spec() -> Value {
     );
     group!(ADMIN,"Promotions",
         get "/api/promotions" => "promotionBook","Read funds and their journal. Revision is the event count","","PromoBook";
-        post "/api/promotions" => "changePromo","Record one action at the reviewed revision. Amounts are integer cents","PromoRequest","PromoBook";
+        post "/api/promotions" => "changePromo","Record one action at the reviewed revision. Amounts are integer cents. Include the zero-based round on timed claims to reject late submissions","PromoRequest","PromoBook";
         get "/api/promotions/export" => "exportPromotions","Download the promotion journal","","PromoBackup";
         post "/api/promotions/restore" => "restorePromotions","Preview or restore into an empty journal","PromoBackup","PromoImport";
     );

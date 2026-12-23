@@ -7,8 +7,9 @@ function tools() {
   const element = () => ({
     value:"", children:[], append(){}, replaceChildren(){}, querySelector:()=>({})
   });
+  const fields = {};
   const context = {
-    document:{getElementById:element, createElement:element},
+    fields, document:{getElementById:id=>fields[id]??=element(), createElement:element},
     navigator:{}, nav:()=>"", loadFeatures:()=>new Promise(()=>{})
   };
   vm.runInNewContext(script("pages/admin_nights"),context);
@@ -35,4 +36,40 @@ test("dead money, all-ins and unmatched chips reconcile to every cent", () => {
   ]);
   assert.throws(()=>splitPots(seats.map(s=>({...s, folded:true}))),/folds/);
   assert.equal(splitPots([{bet:501},{bet:501},{bet:501}])[0].cents,1503);
+});
+
+test("advancing hands keeps the reviewed revision and does not fetch private guest lists", async () => {
+  const context = tools();
+  const paths = [];
+  context.post = async (path, request) => {
+    paths.push(path);
+    assert.equal(request.revision, 2);
+    return {id:1, revision:3};
+  };
+  context.api = async path => {
+    paths.push(path);
+    return {rotation:{current:"PLO", next:"PLO5"}};
+  };
+  context.showError = (_,e)=>{throw e};
+  vm.runInContext("selected={id:1,revision:2,night:{published:true,hands:1,mode:'hands'}}",context);
+  await vm.runInContext("save({...selected.night,hands:2},[],true)",context);
+  assert.equal(vm.runInContext("selected.revision",context),3);
+  assert.equal(vm.runInContext("selected.night.hands",context),2);
+  assert.deepEqual(paths,["/api/nights","/api/nights/1/rotation"]);
+});
+
+test("a recap omits the next private night unless the host chooses it", async () => {
+  const context = tools();
+  vm.runInContext(`
+    selected = {night:{label:"Friday",starts_at:1}};
+    nights = [{night:{label:"Private group",starts_at:Date.now()/1000+600}}];
+    message = lines => globalThis.preview=lines.join(" ");
+  `,context);
+  context.fields["include-next"]={checked:false};
+  context.fields["recap-options"]={querySelectorAll:()=>[]};
+  await context.recap();
+  assert.doesNotMatch(context.preview,/Private group/);
+  context.fields["include-next"].checked=true;
+  await context.recap();
+  assert.match(context.preview,/Private group/);
 });

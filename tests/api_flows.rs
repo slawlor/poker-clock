@@ -7027,7 +7027,12 @@ fn night_schedule_keeps_guests_private_and_publishes_only_one_rotation() {
         "invitation":"private address","guests":[{"player_id":player,"response":"yes"}],
         "tournament_id":t,"published":true,"games":["PLO","Drawmaha"],"mode":"hands",
         "interval":2,"offset":0,"hands":0},"repeats":[1800604800_i64]});
-    let id = s.post("/api/nights", body.clone())["id"].clone();
+    let mut invalid = body.clone();
+    invalid["night"]["guests"][0]["player_id"] = json!(9999);
+    assert_eq!(s.json("POST", "/api/nights", Some(invalid)).0, 400);
+    let created = s.post("/api/nights", body.clone());
+    assert_eq!(created["revision"], 1);
+    let id = created["id"].clone();
     let display = format!("/api/nights/{id}/rotation");
     let public = s.get(&display);
     assert_eq!(
@@ -7044,7 +7049,7 @@ fn night_schedule_keeps_guests_private_and_publishes_only_one_rotation() {
     assert!(second["tournament_id"].is_null());
     let mut edit = list["nights"][1].clone();
     edit["night"]["hands"] = json!(2);
-    s.post("/api/nights", edit.clone());
+    assert_eq!(s.post("/api/nights", edit.clone())["revision"], 2);
     assert_eq!(s.json("POST", "/api/nights", Some(edit)).0, 409);
     let clock = format!("/api/tournaments/{t}/state");
     assert_eq!(s.get(&clock)["rotation"]["current"], "Drawmaha");
