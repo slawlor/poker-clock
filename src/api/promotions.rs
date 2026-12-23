@@ -52,6 +52,9 @@ pub enum PromoAction {
         player: i64,
         cards: String,
         table: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        round: Option<i64>,
     },
     Award {
         fund: i64,
@@ -448,6 +451,7 @@ impl PromoBook {
                 player,
                 cards,
                 table,
+                round: expected_round,
             } => {
                 let f = self.fund(*fund)?;
                 check(
@@ -455,6 +459,9 @@ impl PromoBook {
                     "Check the high hand and table",
                 )?;
                 let round = f.period(now);
+                if expected_round.is_some_and(|expected| expected != round) {
+                    return Err(conflict("The high hand round changed. Check the cutoff and clear the cards before starting a new claim."));
+                }
                 check(!f.awards.iter().any(|a| a.round == round), "Round closed")?;
                 let score = score(cards)?;
                 check(
@@ -947,6 +954,49 @@ pub(super) fn drawer_movements(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timed_claim_cannot_silently_change_rounds_at_the_cutoff() {
+        let mut book = PromoBook {
+            funds: vec![],
+            events: vec![],
+            reversed: vec![],
+        };
+        let rules = PromoRules {
+            name: "Friday".into(),
+            kind: "high_hand".into(),
+            rules: String::new(),
+            prize_cents: 2500,
+            reserve_cents: 0,
+            first_end: 100,
+            interval_minutes: 30,
+            split_ties: true,
+            minimum_rank: 0,
+            loser_percent: 50,
+            winner_percent: 25,
+        };
+        book.apply(PromoEvent {
+            at: 1,
+            change: PromoAction::Create { rules },
+        })
+        .unwrap();
+        let claim = |at, round| PromoEvent {
+            at,
+            change: PromoAction::Claim {
+                fund: 1,
+                player: 2,
+                cards: "AS AH AD KS KH".into(),
+                table: 1,
+                round: Some(round),
+            },
+        };
+        book.apply(claim(99, 0)).unwrap();
+        assert!(book.apply(claim(100, 0)).is_err());
+        assert_eq!(book.events.len(), 2);
+        assert!(book.funds[0].leaders(1).is_empty());
+        book.apply(claim(100, 1)).unwrap();
+        assert_eq!(book.funds[0].leaders(1).len(), 1);
+    }
+
     #[test]
     fn high_hand_ranking() {
         let hands = [

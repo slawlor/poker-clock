@@ -24,7 +24,7 @@ $12.50 each.
 
 ### Verify a winner
 
-- **High hand.** Leave the deadline empty for a single contest. Otherwise choose a first deadline in your browser's local time and a repeat interval. Server deadlines keep running during breaks. Enter the best five cards with spaces, for example `AS KS QS JS TS`. C, D, H and S represent clubs, diamonds, hearts and spades. The host checks the board, hole cards, eligibility and any special game rules before submitting. The server ranks submitted hands, compares kickers and handles a low ace. Ties split or go to the first claim according to setup. Review completed rounds manually. Money stays in the fund until awarded.
+- **High hand.** Leave the deadline empty for a single contest. Otherwise choose a first deadline in your browser's local time and a repeat interval. Server deadlines keep running during breaks. If the timer rolls over while you enter the cards, the host screen rejects the late claim. Clear the cards before starting a new claim. API clients can include the zero-based `round` in a claim for the same check. Enter the best five cards with spaces, for example `AS KS QS JS TS`. C, D, H and S represent clubs, diamonds, hearts and spades. The host checks the board, hole cards, eligibility and any special game rules before submitting. The server ranks submitted hands, compares kickers and handles a low ace. Ties split or go to the first claim according to setup. Review completed rounds manually. Money stays in the fund until awarded.
 - **Bad beat.** Verify the qualifying hands, game, number dealt in and minimum pot. Select loser, winner and other eligible players. The first two shares round down to cents. The remaining cents go to the other selected players in order, or to the loser when those percentages total 100.
 - **Draws.** Add players manually or load seats, participants or full hours from one cash session. Review the list and draw one winner. The numbers next to names are ticket weights. Other prizes use the selected recipients and a host-entered reason. The app does not monitor live hands.
 
@@ -84,7 +84,7 @@ For side pots, enter total contributions for the hand, including blinds and fold
 
 ### Share results
 
-Save the night and finalize any linked tournament. Choose the published promotion balances or awards to include, then **Prepare recap**. Check the dates, names, prize amounts and next game before sharing. Edit the text freely. Use Copy or the device share sheet. On browsers that restrict clipboard access, select and copy the text manually.
+Save the night and finalize any linked tournament. Choose the published promotion balances or awards to include, then **Prepare recap**. The next scheduled night stays private unless you check the box to include its name and date. Check the dates, names and prize amounts before sharing. Edit the text freely. Use Copy or the device share sheet. On browsers that restrict clipboard access, select and copy the text manually.
 
 In Swagger use `GET /api/nights` and `POST /api/nights`. Create with a null ID and revision zero. Supply Unix seconds for the start and any additional dates in `repeats`. Edit with the saved ID, current revision and empty repeats. A conflict requires a refresh. Only the published rotation is available through `GET /api/nights/{id}/rotation`.
 

@@ -88,11 +88,21 @@ impl GameNight {
         for g in &self.guests {
             if !set.insert(g.player_id)
                 || !matches!(g.response.as_str(), "invited" | "yes" | "maybe" | "no")
-                || db::get_player(conn, g.player_id)
-                    .map_err(internal)?
-                    .is_none()
             {
                 return Err(bad("Invalid or duplicate guest"));
+            }
+        }
+        // Check the entire roster in one query, including when the host
+        // advances a hand with a large guest list.
+        if !set.is_empty() {
+            let ids = serde_json::to_string(&set).map_err(|e| internal(e.into()))?;
+            let found: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM players WHERE id IN (SELECT value FROM json_each(?1))",
+                [ids],
+                |r| r.get(0),
+            )?;
+            if found != set.len() as i64 {
+                return Err(bad("Unknown guest"));
             }
         }
         Ok(())
@@ -185,13 +195,26 @@ pub async fn save(State(state): State<AppState>, Json(req): Json<NightRequest>) 
         }
     }
     if let Some(t) = n.tournament_id {
-        if n.published && tx.query_row("SELECT EXISTS(SELECT 1 FROM game_nights WHERE published=1 AND tournament_id=?1 AND id!=?2)",params![t,req.id.unwrap_or(0)],|r|r.get::<_,bool>(0))?{
-            return Err(conflict("Another rotation is published for this tournament"))
+        if n.published
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM game_nights
+             WHERE published=1 AND tournament_id=?1 AND id!=?2)",
+                params![t, req.id.unwrap_or(0)],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(conflict(
+                "Another rotation is published for this tournament",
+            ));
         }
     }
     let raw = serde_json::to_string(&n).map_err(|e| internal(e.into()))?;
     let id = if let Some(id) = req.id {
-        tx.execute("UPDATE game_nights SET revision=revision+1,plan=?1,tournament_id=?2,published=?3 WHERE id=?4",params![raw,n.tournament_id,n.published,id])?;
+        tx.execute(
+            "UPDATE game_nights SET revision=revision+1,plan=?1,tournament_id=?2,published=?3
+             WHERE id=?4",
+            params![raw, n.tournament_id, n.published, id],
+        )?;
         id
     } else {
         tx.execute(
@@ -226,7 +249,12 @@ pub async fn save(State(state): State<AppState>, Json(req): Json<NightRequest>) 
     if let Some(t) = n.tournament_id.filter(|t| Some(*t) != old) {
         state.broadcast(t);
     }
-    Ok(Json(json!({"id":id})))
+    let revision = if req.id.is_some() {
+        req.revision + 1
+    } else {
+        1
+    };
+    Ok(Json(json!({"id":id,"revision":revision})))
 }
 
 pub async fn display(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult {

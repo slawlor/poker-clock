@@ -31,6 +31,7 @@ function addGuest(){
 }
 function choose(item:NightRequest){
   selected=item;
+  el("include-next").checked=false;
   for(const option of el("recap-options").querySelectorAll<HTMLInputElement>("input"))option.checked=false;
   el("night-select").value=String(item?.id||"");
   el("night-form").reset();
@@ -87,24 +88,33 @@ async function loadNights(id?:number){
   el("night-select").innerHTML='<option value="">New night</option>'+nights.map(x=>`<option value="${x.id}">${esc(x.night.label)} · ${esc(new Date(x.night.starts_at*1000).toLocaleString())}</option>`).join("");
   choose(id?nights.find(x=>x.id===id):nights.find(x=>x.night.published)||nights[0]);
 }
-async function save(night:GameNight,repeats:number[]=[]){
+async function save(night:GameNight,repeats:number[]=[],advanceOnly=false){
   if(saving)return;
   const request:NightRequest={id:selected?.id??null,revision:selected?.revision??0,night,repeats};
   saving=true;
+  el("live-mix").inert=true;
   el("night-save").disabled=true;
   el("night-form").inert=true;
   try{
     const d=await post("/api/nights",request);
-    await loadNights(d.id);
-  }catch(e){fail(e)}finally{saving=false;el("night-save").disabled=false;el("night-form").inert=false}
+    if(advanceOnly){
+      // The revision check protects this local copy. Avoid downloading all
+      // invitations and resetting the form after every hand.
+      selected.night=night;
+      selected.revision=d.revision;
+      await updateRotation();
+    }else{
+      await loadNights(d.id);
+    }
+  }catch(e){fail(e)}finally{saving=false;el("live-mix").inert=false;el("night-save").disabled=false;el("night-form").inert=false}
 }
 function advance(delta:number){
   if(dirty)return fail(Error("Save changes before advancing."));
-  save({...selected.night,offset:selected.night.offset+delta});
+  save({...selected.night,offset:selected.night.offset+delta},[],true);
 }
 function hand(delta:number){
   if(dirty)return fail(Error("Save changes before counting hands."));
-  save({...selected.night,hands:Math.max(0,selected.night.hands+delta)});
+  save({...selected.night,hands:Math.max(0,selected.night.hands+delta)},[],true);
 }
 el("night-form").onsubmit=e=>{
   e.preventDefault();
@@ -142,12 +152,12 @@ async function recap(){
       if(top)lines.push("Biggest bounty payout · "+t.players.filter(p=>p.bounty_cents===top).map(p=>p.name).join(", ")+" · "+money(top));
       if(t.season_id && (await loadFeatures()).seasons){
         const d=await api("/api/dashboard?today="+localDate());
-        if(d.season?.id===t.season_id)lines.push("Season · "+d.standings_top.slice(0,3).map(p=>"#"+p.rank+" "+p.name+(p.movement?" ("+(p.movement>0?"+":"")+p.movement+")":"")).join(", "));
+        if(d.season?.id===t.season_id)lines.push("Current season standings · "+d.standings_top.slice(0,3).map(p=>"#"+p.rank+" "+p.name+(p.movement?" ("+(p.movement>0?"+":"")+p.movement+" since latest event)":"")).join(", "));
       }
     }
     for(const box of el("recap-options").querySelectorAll<HTMLInputElement>("input:checked"))lines.push(box.value);
     const next=nights.slice().reverse().find(x=>x.night.starts_at>n.starts_at && x.night.starts_at>Date.now()/1000);
-    if(next)lines.push("Next · "+next.night.label+" · "+new Date(next.night.starts_at*1000).toLocaleString());
+    if(next && el("include-next").checked)lines.push("Next · "+next.night.label+" · "+new Date(next.night.starts_at*1000).toLocaleString());
     if(current===selected)message(lines);
   }catch(e){fail(e)}
 }

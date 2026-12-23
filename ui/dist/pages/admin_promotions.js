@@ -122,6 +122,13 @@ el("draw-player").onclick = () => {
     renderChosen();
 };
 let shownPeriod = -1;
+let claimRound = null;
+el("hand-cards").oninput = () => {
+    if (!el("hand-cards").value.trim())
+        claimRound = null;
+    else
+        claimRound ??= shownPeriod;
+};
 function rounds() {
     const f = fund();
     if (!f || f.rules.kind !== "high_hand")
@@ -206,6 +213,7 @@ function renderFund() {
     el("award-amount").value = r.prize_cents ? centsToDollars(r.prize_cents) : "";
     el("award-amount").readOnly = !!r.prize_cents;
     el("award").hidden = false;
+    claimRound = null;
     shownPeriod = -1;
     rounds();
     allocation();
@@ -234,7 +242,7 @@ submit("promo-create", () => ({ action: "create", rules: {
 submit("contribute", () => ({ action: "contribute", fund: fund().id, cents: dollarsToCents(el("contribution").value), note: el("contribution-source").value }));
 submit("allocate", () => ({ action: "allocate", tournament_id: Number(el("promo-event").value), entries: events.find(e => e.id === Number(el("promo-event").value)).entries,
     slices: Array.from(document.querySelectorAll("[data-slice]")).map(input => ({ fund: Number(input.dataset.slice), cents: dollarsToCents(input.value) })).filter(s => s.cents !== 0) }));
-submit("claim", () => ({ action: "claim", fund: fund().id, player: Number(el("hand-player").value), table: Number(el("hand-table").value), cards: el("hand-cards").value.toUpperCase().trim().replaceAll("10", "T") }));
+submit("claim", () => ({ action: "claim", round: claimRound ?? shownPeriod, fund: fund().id, player: Number(el("hand-player").value), table: Number(el("hand-table").value), cards: el("hand-cards").value.toUpperCase().trim().replaceAll("10", "T") }));
 submit("award", () => {
     const f = fund(), round = Number(el("award-round").value);
     const ids = f.rules.kind === "high_hand" ? leaders(f, round).map(c => c.player) : f.rules.kind === "bad_beat" ? [Number(el("beat-loser").value), Number(el("beat-winner").value), ...chosen] : chosen;

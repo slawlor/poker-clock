@@ -101,6 +101,11 @@ el("draw-player").onclick=()=>{
   chosen=[winner];renderChosen();
 };
 let shownPeriod=-1;
+let claimRound:number | null = null;
+el("hand-cards").oninput=()=>{
+  if(!el("hand-cards").value.trim())claimRound=null;
+  else claimRound??=shownPeriod;
+};
 function rounds(){
   const f=fund();
   if(!f || f.rules.kind!=="high_hand")return;
@@ -171,6 +176,7 @@ function renderFund(){
   el("award-amount").value=r.prize_cents?centsToDollars(r.prize_cents):"";
   el("award-amount").readOnly=!!r.prize_cents;
   el("award").hidden=false;
+  claimRound=null;
   shownPeriod=-1;rounds();allocation();
   el("promo-payouts").innerHTML=!shares.length?"No payouts yet.":`<table><tr><th>Player</th><th>Award</th><th>Amount</th><th>Status</th></tr>`+
     f.awards.slice().reverse().map(a=>a.shares.map(s=>`<tr><td>${esc(playerName(s.player))}</td><td>#${a.event} · ${esc(a.note)}</td><td>${money(s.cents)}</td><td>${s.payment?"Paid":`<button onclick="payPromo(${a.event},${s.player},${s.cents})">Mark paid</button>`}</td></tr>`).join("")).join("")+"</table>";
@@ -191,7 +197,7 @@ submit("promo-create",()=>({action:"create",rules:{
 submit("contribute",()=>({action:"contribute",fund:fund().id,cents:dollarsToCents(el("contribution").value),note:el("contribution-source").value}));
 submit("allocate",()=>({action:"allocate",tournament_id:Number(el("promo-event").value),entries:events.find(e=>e.id===Number(el("promo-event").value)).entries,
   slices:Array.from(document.querySelectorAll<HTMLInputElement>("[data-slice]")).map(input=>({fund:Number(input.dataset.slice),cents:dollarsToCents(input.value)})).filter(s=>s.cents!==0)}));
-submit("claim",()=>({action:"claim",fund:fund().id,player:Number(el("hand-player").value),table:Number(el("hand-table").value),cards:el("hand-cards").value.toUpperCase().trim().replaceAll("10","T")}));
+submit("claim",()=>({action:"claim",round:claimRound??shownPeriod,fund:fund().id,player:Number(el("hand-player").value),table:Number(el("hand-table").value),cards:el("hand-cards").value.toUpperCase().trim().replaceAll("10","T")}));
 submit("award",()=>{
   const f=fund(),round=Number(el("award-round").value);
   const ids=f.rules.kind==="high_hand"?leaders(f,round).map(c=>c.player):f.rules.kind==="bad_beat"?[Number(el("beat-loser").value),Number(el("beat-winner").value),...chosen]:chosen;
