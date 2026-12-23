@@ -102,6 +102,15 @@ struct ChecklistExport {
     absorb_residual: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tournament_id: Option<i64>,
+    /// Mixed checklists only: the cash sessions the checklist
+    /// aggregated when generated, restricted to sessions that
+    /// travel in this file. This is what keeps an unlinked
+    /// session recognised as covered by the paid checklist
+    /// (drawer exclusion, overlap) after a restore. Absent in
+    /// older files; import then falls back to the sessions
+    /// linked on the importing install.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cash_session_ids: Vec<i64>,
     generated_at: i64,
 }
 
@@ -601,13 +610,18 @@ fn archive_snapshot(
     // Settle-up checklists travel when their source is in the
     // file, and only for source modules that are enabled (a
     // disabled module's data is omitted, like its section
-    // above). A mixed checklist is keyed by its tournament and
-    // aggregates every linked session, so it travels only when
-    // the tournament and at least one of its linked sessions
-    // are both in the file. Players a travelling checklist
-    // references — above all a host who did not play, so a
-    // tournament-scope export would otherwise drop the whole
-    // checklist silently — are added to the file's roster.
+    // above). A mixed checklist belongs to its tournament, so
+    // it travels whenever the tournament does — all-data,
+    // tournament and season exports alike — whether or not any
+    // session it aggregated is still linked (or in the file at
+    // all; the header snapshot below then simply names fewer
+    // sessions). Gating it on a still-linked exported session
+    // silently dropped the paid checklist after a routine
+    // unlink, resurrecting the night as unsettled on restore.
+    // Players a travelling checklist references — above all a
+    // host who did not play, so a tournament-scope export would
+    // otherwise drop the whole checklist silently — are added
+    // to the file's roster.
     if modules.cash || modules.tournaments {
         let exported_tournaments: HashSet<i64> =
             data.tournaments.iter().map(|e| e.tournament.id).collect();
@@ -615,17 +629,6 @@ fn archive_snapshot(
             .cash
             .as_ref()
             .map(|cash| cash.sessions.iter().map(|s| s.id).collect())
-            .unwrap_or_default();
-        let mixed_tournaments: HashSet<i64> = data
-            .cash
-            .as_ref()
-            .map(|cash| {
-                cash.sessions
-                    .iter()
-                    .filter_map(|s| s.tournament_id)
-                    .filter(|tid| exported_tournaments.contains(tid))
-                    .collect()
-            })
             .unwrap_or_default();
         let source_travels = |kind: &str, source_id: i64, tournament_id: Option<i64>| match kind {
             "cash" => modules.cash && exported_sessions.contains(&source_id),
@@ -635,7 +638,7 @@ fn archive_snapshot(
             "mixed" => {
                 modules.mixed_effective()
                     && tournament_id == Some(source_id)
-                    && mixed_tournaments.contains(&source_id)
+                    && exported_tournaments.contains(&source_id)
             }
             _ => false,
         };
@@ -737,6 +740,16 @@ fn archive_snapshot(
                     .is_none_or(|host| exported_players.contains(&host))
             })
             .map(|header| ChecklistExport {
+                cash_session_ids: if header.source_kind == "mixed" {
+                    header
+                        .cash_session_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| exported_sessions.contains(id))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 source_kind: header.source_kind,
                 source_id: header.source_id,
                 mode: header.mode,
@@ -1924,12 +1937,25 @@ fn validate_archive(
                 header.host_player_id,
                 header.absorb_residual,
             );
+            // The aggregated-session snapshot is mixed-only and
+            // every session it names must travel in the file
+            // (exports restrict it to exported sessions), with
+            // no duplicates.
+            let snapshot_ok = header.cash_session_ids.len() <= limits::MAX_CASH_SESSIONS
+                && (header.source_kind == "mixed" || header.cash_session_ids.is_empty())
+                && header.cash_session_ids.iter().collect::<HashSet<_>>().len()
+                    == header.cash_session_ids.len()
+                && header
+                    .cash_session_ids
+                    .iter()
+                    .all(|id| cash_session_ids.contains(id));
             if !matches!(header.mode.as_str(), "minimised" | "host_bank")
                 || (header.mode == "host_bank"
                     && (header.host_player_id.is_none() || header.absorb_residual))
                 || (header.mode == "minimised"
                     && header.absorb_residual != header.host_player_id.is_some())
                 || !source_resolves
+                || !snapshot_ok
                 || (header.source_kind != "mixed" && header.tournament_id.is_some())
                 || !checklist_identities.insert(identity)
                 || header
@@ -3928,6 +3954,9 @@ fn merge_settlements(
         host: Option<i64>,
         absorb: bool,
         generated_at: i64,
+        /// Mixed only: sessions the header snapshot names,
+        /// remapped to local ids (empty for older files).
+        cash_session_ids: Vec<i64>,
         rows: Vec<super::settle::SettlementRow>,
     }
     let mut groups: Vec<Group> = Vec::new();
@@ -3953,6 +3982,7 @@ fn merge_settlements(
             host,
             absorb,
             generated_at,
+            cash_session_ids: Vec::new(),
             rows: Vec::new(),
         });
         groups.len() - 1
@@ -4053,6 +4083,15 @@ fn merge_settlements(
             header.generated_at,
         );
         groups[index].generated_at = header.generated_at;
+        // Remap the aggregated-session snapshot. A named
+        // session that did not land (conflict) drops out: it
+        // is not on this install, so nothing here needs the
+        // coverage recognition for it.
+        groups[index].cash_session_ids = header
+            .cash_session_ids
+            .iter()
+            .filter_map(|id| cash_sessions.get(id).copied())
+            .collect();
     }
 
     // Does an incoming checklist settle any of the same money
@@ -4066,7 +4105,13 @@ fn merge_settlements(
             }
             match (group.kind.as_str(), kind.as_str()) {
                 (a, b) if a == b => *source_id == group.source_id,
-                ("mixed", "cash") => linked_session_ids(group.source_id).contains(source_id),
+                // The header snapshot names sessions the mixed
+                // checklist aggregated even if they have since
+                // unlinked (here or on the exporting install).
+                ("mixed", "cash") => {
+                    group.cash_session_ids.contains(source_id)
+                        || linked_session_ids(group.source_id).contains(source_id)
+                }
                 ("mixed", "tournament") => *source_id == group.source_id,
                 ("cash", "mixed") => {
                     session_tournament(group.source_id) == Some(*source_id)
@@ -4112,15 +4157,22 @@ fn merge_settlements(
             ));
             continue;
         }
+        // Sessions this mixed checklist covers on this install:
+        // the file's snapshot (remapped) plus whatever is linked
+        // now — the latter is the fallback for older files that
+        // carry no snapshot.
+        let mut covered_sessions: Vec<i64> = Vec::new();
+        if group.kind == "mixed" {
+            covered_sessions.extend(group.cash_session_ids.iter().copied());
+            covered_sessions.extend(linked_session_ids(group.source_id));
+            covered_sessions.sort_unstable();
+            covered_sessions.dedup();
+        }
         accepted.push((
             group.identity.clone(),
             group.kind.clone(),
             group.source_id,
-            if group.kind == "mixed" {
-                linked_session_ids(group.source_id)
-            } else {
-                Vec::new()
-            },
+            covered_sessions.clone(),
         ));
         super::settle::insert_checklist_row(
             tx,
@@ -4132,14 +4184,40 @@ fn merge_settlements(
                 host_player_id: group.host,
                 absorb_residual: group.absorb,
                 tournament_id: (group.kind == "mixed").then_some(group.source_id),
-                cash_session_ids: if group.kind == "mixed" {
-                    linked_session_ids(group.source_id)
-                } else {
-                    Vec::new()
-                },
+                cash_session_ids: covered_sessions.clone(),
                 generated_at: group.generated_at,
             },
         )?;
+        if group.kind == "mixed" {
+            // The insert above is ignored when the header
+            // already exists locally (e.g. it arrived via an
+            // older file with no snapshot, or a partial export
+            // named no sessions). Union the coverage into the
+            // stored snapshot instead of shrinking it: coverage
+            // recognition is fail-closed for money, so a session
+            // either side remembers stays covered.
+            let mut snapshot = covered_sessions;
+            if let Some((_, _, _, local_sessions)) = local_sources
+                .iter()
+                .find(|(known, ..)| *known == group.identity)
+            {
+                snapshot.extend(local_sessions.iter().copied());
+                snapshot.sort_unstable();
+                snapshot.dedup();
+            }
+            tx.execute(
+                "UPDATE settlement_checklists SET cash_session_ids=?1 \
+                 WHERE source_kind='mixed' AND source_id=?2 AND mode=?3 \
+                   AND host_player_id IS ?4 AND absorb_residual=?5",
+                params![
+                    json!(snapshot).to_string(),
+                    group.source_id,
+                    group.mode,
+                    group.host,
+                    group.absorb as i64,
+                ],
+            )?;
+        }
         for mut row in group.rows {
             // Recorded state without its ledger pair travelling
             // is stranded state; clear it so the transfer can

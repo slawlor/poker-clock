@@ -5727,6 +5727,179 @@ fn mixed_aggregate_counts_tournament_once_and_cross_kind_replaces() {
     assert_eq!(status, 409);
 }
 
+/// A finished two-player mixed night with its combined
+/// checklist generated and the (single) transfer marked paid.
+/// Returns (tournament id, linked cash session id).
+fn paid_mixed_night(server: &Server) -> (i64, i64) {
+    let players = server.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+    let tid = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Re-Entry"),
+               "name": "Friday mixed", "promo_cents": 0, "bounty_cents": 0}),
+    )["tournament"]["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in [ann, ben] {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    server.clock(tid, json!({"action": "start"}));
+    server.bust(tid, ben, ann);
+    server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    let sid = server.post(
+        &format!("/api/mixed/tournaments/{tid}/cash-sessions"),
+        json!({"name": "Friday cash", "seats": 9}),
+    )["id"]
+        .as_i64()
+        .unwrap();
+    for player_id in [ann, ben] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "buyin", "amount_cents": 10000}),
+        );
+    }
+    for (player_id, out) in [(ann, 15000), (ben, 5000)] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "cashout", "amount_cents": out}),
+        );
+    }
+    let view = server.post(
+        &format!("/api/mixed/cash-sessions/{sid}/settle/generate"),
+        json!({}),
+    );
+    let transfers = view["transfers"].as_array().unwrap();
+    assert_eq!(transfers.len(), 1, "{view}");
+    let first = transfers[0]["id"].as_i64().unwrap();
+    server.post(
+        &format!("/api/mixed/cash-sessions/{sid}/settle/transfers/{first}/paid"),
+        json!({"paid": true}),
+    );
+    (tid, sid)
+}
+
+fn drawer_status(server: &Server, sid: i64) -> u16 {
+    server
+        .json(
+            "POST",
+            "/api/cash/drawer",
+            Some(
+                json!({"label": "Friday", "opening_cents": 0, "counted_cents": 0,
+                        "other_cents": 0, "note": "", "sessions": [sid],
+                        "tournaments": [], "promotions": []}),
+            ),
+        )
+        .0
+}
+
+#[test]
+fn repro_drawer_still_excludes_mixed_paid_session_after_unlink() {
+    // Dec 23 audit H2: unlinking must not make a peer-to-peer
+    // paid mixed session count as drawer cash again.
+    let server = Server::start(None);
+    let (tid, sid) = paid_mixed_night(&server);
+    assert_eq!(drawer_status(&server, sid), 409, "paid while linked");
+    server.post(
+        &format!("/api/mixed/tournaments/{tid}/unlink"),
+        json!({"cash_session_id": sid}),
+    );
+    assert_eq!(
+        drawer_status(&server, sid),
+        409,
+        "paid combined checklist still covers the unlinked session"
+    );
+    // An unrelated session is not excluded by the checklist.
+    let other = server.post("/api/cash/sessions", json!({"name": "Side cash"}))["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(drawer_status(&server, other), 200);
+}
+
+#[test]
+fn repro_mixed_paid_checklist_survives_export_after_unlink() {
+    // Dec 23 audit M1: the combined checklist belongs to the
+    // tournament, so unlinking a session must not silently drop
+    // it (and its paid mark) from an export.
+    let server = Server::start(None);
+    let (tid, sid) = paid_mixed_night(&server);
+    server.post(
+        &format!("/api/mixed/tournaments/{tid}/unlink"),
+        json!({"cash_session_id": sid}),
+    );
+
+    let export = server.get("/api/data/export?scope=all");
+    let settlements = export["settlements"]
+        .as_array()
+        .expect("paid mixed checklist travels after unlink");
+    assert_eq!(settlements.len(), 1, "{export}");
+    assert_eq!(settlements[0]["source_kind"], "mixed");
+    assert_eq!(settlements[0]["source_id"], tid);
+    assert!(settlements[0]["paid_at"].is_number(), "{export}");
+    let headers = export["settlement_checklists"].as_array().unwrap();
+    assert_eq!(headers.len(), 1, "{export}");
+    assert_eq!(
+        headers[0]["cash_session_ids"],
+        json!([sid]),
+        "aggregated-session snapshot travels with the header"
+    );
+
+    // Restore: the paid mark survives (no unsettled
+    // resurrection), the session arrives unlinked, and the
+    // restored snapshot still excludes it from the drawer.
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(export));
+    assert_eq!(status, 200, "{report}");
+    let sessions = dest.get("/api/cash/sessions");
+    let imported = sessions["sessions"].as_array().unwrap();
+    assert_eq!(imported.len(), 1, "{sessions}");
+    assert!(imported[0]["tournament_id"].is_null(), "{sessions}");
+    let imported_sid = imported[0]["id"].as_i64().unwrap();
+    assert_eq!(
+        drawer_status(&dest, imported_sid),
+        409,
+        "restored snapshot excludes the session from the drawer"
+    );
+    let imported_tid = dest.get("/api/tournaments")["tournaments"][0]["id"]
+        .as_i64()
+        .unwrap();
+    dest.post(
+        &format!("/api/mixed/tournaments/{imported_tid}/link"),
+        json!({"cash_session_id": imported_sid}),
+    );
+    let view = dest.get(&format!("/api/mixed/cash-sessions/{imported_sid}/settle"));
+    assert_eq!(view["paid_count"], 1, "paid mark restored: {view}");
+
+    // Partial export: the tournament alone still carries its
+    // combined checklist (the cash session itself stays behind,
+    // as cash sections only travel in all-data exports).
+    let partial = server.get(&format!("/api/data/export?scope=tournaments&id={tid}"));
+    let settlements = partial["settlements"]
+        .as_array()
+        .expect("mixed checklist travels with its tournament");
+    assert_eq!(settlements.len(), 1, "{partial}");
+    assert!(settlements[0]["paid_at"].is_number(), "{partial}");
+    assert!(partial.get("cash").is_none(), "{partial}");
+    let dest2 = Server::start(None);
+    let (status, report) = dest2.json("POST", "/api/data/import?apply=true", Some(partial));
+    assert_eq!(status, 200, "{report}");
+    let imported_tid2 = dest2.get("/api/tournaments")["tournaments"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let view = dest2.get(&format!("/api/tournaments/{imported_tid2}/settle"));
+    assert_eq!(
+        view["other_checklists"][0]["source_kind"], "mixed",
+        "{view}"
+    );
+    assert_eq!(view["other_checklists"][0]["paid_count"], 1, "{view}");
+}
+
 #[test]
 fn settle_empty_checklist_marker_delete_orphans() {
     // M15/L8: an empty checklist is generated (and goes stale),

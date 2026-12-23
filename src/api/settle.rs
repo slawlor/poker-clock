@@ -206,6 +206,45 @@ pub fn insert_checklist_row(conn: &Connection, row: &ChecklistRow) -> Result<i64
     Ok(conn.last_insert_rowid())
 }
 
+/// Has a paid or credit-recorded checklist already settled this
+/// cash session's money peer-to-peer (so it must not also count
+/// as drawer cash)? A cash-only checklist is keyed by the
+/// session; a mixed checklist is keyed by its tournament, so a
+/// session it aggregated stays covered after unlinking — the
+/// header's `cash_session_ids` snapshot names it even when
+/// `tournament_id` no longer does (the same overlap rule
+/// `overlaps_source` applies). The header joins on checklist
+/// identity, so a snapshot only ever vouches for its own
+/// checklist's transfers.
+pub(crate) fn cash_session_deferred(
+    conn: &Connection,
+    session_id: i64,
+    tournament_id: Option<i64>,
+) -> Result<bool, ApiError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM settlements s
+            LEFT JOIN settlement_checklists h
+              ON h.source_kind = s.source_kind
+             AND h.source_id = s.source_id
+             AND h.mode = s.mode
+             AND h.host_player_id IS s.host_player_id
+             AND h.absorb_residual = s.absorb_residual
+            WHERE (s.paid_at IS NOT NULL OR s.credit_recorded_at IS NOT NULL)
+              AND ((s.source_kind = 'cash' AND s.source_id = ?1)
+                OR (s.source_kind = 'mixed' AND (
+                    (?2 IS NOT NULL AND s.tournament_id = ?2)
+                    OR EXISTS (
+                        SELECT 1 FROM json_each(
+                            CASE WHEN h.cash_session_ids IS NOT NULL
+                                  AND json_valid(h.cash_session_ids)
+                                 THEN h.cash_session_ids ELSE '[]' END)
+                        WHERE value = ?1)))))",
+        params![session_id, tournament_id],
+        |r| r.get(0),
+    )?)
+}
+
 fn table_exists(conn: &Connection, name: &str) -> Result<bool, ApiError> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
