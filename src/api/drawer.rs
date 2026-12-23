@@ -72,14 +72,12 @@ pub async fn count(State(state): State<AppState>, Json(mut input): Json<DrawerCo
     let mut movements = vec![];
     for &id in &input.sessions {
         let session = cash::ensure_session(&tx, id)?;
-        let deferred: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM settlements WHERE
-        ((source_kind='cash' AND source_id=?1) OR (source_kind='mixed' AND source_id=?2))
-        AND (paid_at IS NOT NULL OR credit_recorded_at IS NOT NULL))",
-            params![id, session.tournament_id],
-            |r| r.get(0),
-        )?;
-        if deferred {
+        // Peer-to-peer paid games are not drawer cash. A mixed
+        // checklist covers the sessions it aggregated even after
+        // unlinking (settle::cash_session_deferred reads the
+        // header snapshot), so unlink cannot reopen the
+        // double-count.
+        if settle::cash_session_deferred(&tx, id, session.tournament_id)? {
             return Err(conflict(
                 "Exclude deferred games and record only their actual cash movements under Other",
             ));

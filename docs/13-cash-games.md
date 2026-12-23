@@ -342,10 +342,19 @@ slices, cash adjustments, chips still on the table) is shown
 and can be host-absorbed exactly as in the single-source
 panels.
 
-The link and combined checklists travel in **All data** exports
-while both modules are enabled, and merge by content and identity on import;
-with either module disabled, imports skip mixed checklists with
-a note in the report.
+The link travels in **All data** exports; a combined checklist
+belongs to its tournament and travels with it (all-data,
+tournament and season exports) while both modules are enabled,
+even after every session it aggregated has been unlinked. Both
+merge by content and identity on import; with either module
+disabled, imports skip mixed checklists with a note in the
+report. Unlinking a session a paid combined checklist aggregated
+does not make that session drawer cash again.
+
+If a paid mixed session moves to a different tournament, reconcile
+the original checklist before generating another one. Confirmation
+cannot transfer a payment between tournaments. Import rejects two mixed
+checklists that cover the same session under different tournaments.
 
 ## Data files
 
@@ -379,11 +388,13 @@ in the report. Settle-up checklists (paid marks and
 empty-checklist markers included) travel with their session or
 tournament whenever the source is in the file — a host who did
 not play is added to the file's roster so the checklist is not
-dropped (a combined checklist needs its tournament and a linked
-session in the file, so it travels in **All data** exports) —
-and merge the same way; a checklist overlapping a different
-saved checklist for the night is skipped, and a credit-recorded
-mark only travels when the credit ledger does. Payment handles
+dropped (a combined checklist travels with its tournament,
+linked or not; the sessions it aggregated are named in the file
+when they travel too, so a restored paid checklist still covers
+an unlinked session) — and merge the same way; a checklist
+overlapping a different saved checklist for the night is
+skipped, and a credit-recorded mark only travels when the
+credit ledger does. Payment handles
 travel with the roster. Both are private,
 admin-only data — treat export files accordingly. See
 [Data, backups and restore](10-data-and-backups.md).
