@@ -381,7 +381,10 @@ How records are matched:
 - **Matching records are reused.** Players carry a portable
   identity in the file, so a player edited or renamed after
   exporting still matches on re-import — the local details are
-  kept and the preview notes the difference. Older files without
+  kept and the preview notes the difference. Two different portable IDs
+  stay separate even when the players have identical contact details.
+  If you created the same person independently on two servers, review
+  the preview before accepting a second roster record. Older files without
   that identity match players by identical details (creation time
   excluded), or by name, nickname and creation time when that is
   unambiguous. Matching templates and seasons are likewise
@@ -425,6 +428,12 @@ How records are matched:
   skipped, not matched. An entry that would lose its required
   seat can cause the whole file to be rejected. For transfer marks the
   latest change wins. If timestamps match, the transfer stays unpaid.
+- **Credit conflicts stop the import.** If two hosts independently
+  record the same transfer, choose the authoritative ledger and reconcile
+  the duplicate before retrying. Import rejects one-sided reversals and
+  credit entries dated more than five minutes ahead of the server clock.
+  A failed import rolls back the entire batch. Replaying an unchanged
+  archive keeps the original postings.
 - **Credit-recorded marks need the ledger.** A settle-up transfer
   recorded in the credit ledger only keeps that mark in an export
   when the credit section travels with it (all-data/players scope
