@@ -894,8 +894,8 @@ fn merge<T: Serialize>(
 ///
 /// 1. portable identity — survives any field change, renames
 ///    included (exports from before it existed carry none);
-/// 2. exact roster content, creation time and portable identity
-///    excluded (the historical behaviour, CSV rosters included);
+/// 2. exact roster content for files without portable IDs, ignoring
+///    creation time (the historical behaviour, CSV rosters included);
 /// 3. legacy identity for old files: normalized name, nickname
 ///    and creation time, only when that identity is unambiguous
 ///    on both sides and the portable identities do not prove
@@ -976,13 +976,20 @@ fn merge_players(
             None => true,
         }
     });
-    // Pass 2: exact roster content.
+    // Pass 2: only legacy files lack portable identities. A known ID
+    // left after pass 1 is a distinct person, even if every field
+    // matches. Matching by name here loses the incoming ID forever.
+    let mut same_details = 0;
     let mut by_content: HashMap<String, Vec<&db::Player>> = HashMap::new();
     for player in local.iter().filter(|p| !consumed.contains(&p.id)) {
         by_content.entry(content(player)).or_default().push(player);
     }
     remaining.retain(|player| match by_content.get_mut(&content(player)) {
         Some(matches) if !matches.is_empty() => {
+            if !player.portable_id.is_empty() {
+                same_details += 1;
+                return true;
+            }
             let pos = matches.iter().position(|m| m.id == player.id).unwrap_or(0);
             let matched = matches.swap_remove(pos);
             take(&mut ids, &mut consumed, player, matched, false);
@@ -990,6 +997,9 @@ fn merge_players(
         }
         _ => true,
     });
+    if same_details > 0 {
+        report.notes.push(format!("{same_details} new player(s) have identical details to local players but distinct portable IDs. Review their records before importing."));
+    }
     // Pass 3: legacy identity, unambiguous on both sides.
     let identity = |player: &db::Player| {
         (
@@ -1014,20 +1024,15 @@ fn merge_players(
         }
     }
     remaining.retain(|player| {
-        if player.created_at <= 0 || incoming_counts.get(&identity(player)) != Some(&1) {
+        if !player.portable_id.is_empty()
+            || player.created_at <= 0
+            || incoming_counts.get(&identity(player)) != Some(&1)
+        {
             return true;
         }
         match local_by_identity.get(&identity(player)) {
             Some(matches) if matches.len() == 1 => {
                 let matched = matches[0];
-                // Two known, different portable identities are
-                // two different people, however alike the rest.
-                if !player.portable_id.is_empty()
-                    && !matched.portable_id.is_empty()
-                    && player.portable_id != matched.portable_id
-                {
-                    return true;
-                }
                 take(&mut ids, &mut consumed, player, matched, true);
                 false
             }
@@ -1549,7 +1554,13 @@ fn validate_archive(
                     }
                 }
             }
+            // Keep the same five-minute clock tolerance as interactive
+            // credit entries. A future deposit would pay off current debt.
+            let latest = db::now_secs() + 300;
             for txn in &credit.transactions {
+                if txn.created_at > latest || txn.recorded_at > latest {
+                    return Err(bad("Credit transaction is dated in the future. Check the archive and server clock."));
+                }
                 // Sign must agree with kind (adjustments may go
                 // either way), mirroring statement import: a
                 // negative "deposit" would otherwise become an
@@ -1869,7 +1880,8 @@ fn validate_archive(
                                     && row.amount_cents.checked_neg()
                                         == Some(withdrawal.amount_cents)
                             }
-                            _ => true,
+                            (None, None) => true,
+                            _ => false,
                         }
                 }
                 _ => false,
@@ -4265,13 +4277,16 @@ fn merge_settlements(
                         "A settle-up transfer's credit ledger pair does not match the transfer. Check the file before importing.",
                     ));
                 }
-                let reversed: bool = tx.query_row(
+                let reversed: i64 = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?1)
-                    AND EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?2)",
+                    + EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=?2)",
                     params![a, b],
                     |r| r.get(0),
                 )?;
-                if reversed {
+                if reversed == 1 {
+                    return Err(bad("Only one side of a settlement was reversed. Reconcile both ledger entries before importing."));
+                }
+                if reversed == 2 {
                     row.credit_recorded_at = None;
                     row.credit_repayment_txn_id = None;
                     row.credit_withdrawal_txn_id = None;
@@ -4282,6 +4297,17 @@ fn merge_settlements(
             }
             let key = transfer_key(&row);
             if let Some(existing) = local_rows.get_mut(&key).and_then(VecDeque::pop_front) {
+                // Two hosts may independently post the same transfer.
+                // Timestamp-based transaction matching cannot reconcile
+                // different ledger pairs. Roll back instead of losing
+                // the reference to one pair while counting both.
+                if existing.credit_recorded_at.is_some()
+                    && row.credit_recorded_at.is_some()
+                    && (existing.credit_repayment_txn_id != row.credit_repayment_txn_id
+                        || existing.credit_withdrawal_txn_id != row.credit_withdrawal_txn_id)
+                {
+                    return Err(bad("The same settlement was recorded independently in both ledgers. Reconcile the duplicate credit postings before importing."));
+                }
                 let local_time = existing.paid_changed_at.max(existing.paid_at.unwrap_or(0));
                 let file_time = row.paid_changed_at.max(row.paid_at.unwrap_or(0));
                 let changed = local_time.max(file_time);
@@ -4534,6 +4560,19 @@ fn import_validated(
         }
     }
     if !credit_txns.is_empty() && (modules.cash || modules.tournaments) {
+        // A players-only import can bring in a reversal without
+        // carrying the settlement itself. Check local pairs as well.
+        let split:bool=tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settlements s
+             WHERE s.credit_recorded_at IS NOT NULL
+               AND s.credit_repayment_txn_id IS NOT NULL
+               AND s.credit_withdrawal_txn_id IS NOT NULL
+               AND EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=s.credit_repayment_txn_id)
+                != EXISTS(SELECT 1 FROM credit_transactions WHERE reverses_id=s.credit_withdrawal_txn_id))",
+            [], |r|r.get(0))?;
+        if split {
+            return Err(bad("Only one side of a local settlement was reversed. Reconcile both ledger entries before importing."));
+        }
         // Imported reversals may have just completed a local pair.
         db::detach_voided_recordings(&tx)?;
     }
