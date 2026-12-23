@@ -5823,6 +5823,57 @@ fn repro_drawer_still_excludes_mixed_paid_session_after_unlink() {
 }
 
 #[test]
+fn paid_session_cannot_settle_again_under_another_tournament() {
+    let s = Server::start(None);
+    let (first, sid) = paid_mixed_night(&s);
+    let second = s.start_tournament("NLHE $100 Re-Entry", &[1, 2], None);
+    s.bust(second, 2, 1);
+    s.post(&format!("/api/tournaments/{second}/finalize"), json!({}));
+    s.post(
+        &format!("/api/mixed/tournaments/{first}/unlink"),
+        json!({"cash_session_id":sid}),
+    );
+    s.post(
+        &format!("/api/mixed/tournaments/{second}/link"),
+        json!({"cash_session_id":sid}),
+    );
+    for confirm in [false, true] {
+        let (code, error) = s.json(
+            "POST",
+            &format!("/api/mixed/cash-sessions/{sid}/settle/generate"),
+            Some(json!({"confirm":confirm})),
+        );
+        assert_eq!(code, 409, "{error}");
+        assert!(error["error"]
+            .as_str()
+            .unwrap()
+            .contains("Another tournament"));
+    }
+    let mut file = s.get("/api/data/export?scope=all");
+    assert_eq!(file["settlements"].as_array().unwrap().len(), 1);
+    let mut header = file["settlement_checklists"][0].clone();
+    header["tournament_id"] = json!(second);
+    header["source_id"] = json!(second);
+    file["settlement_checklists"]
+        .as_array_mut()
+        .unwrap()
+        .push(header);
+    let dest = Server::start(None);
+    for path in ["/api/data/import", "/api/data/import?apply=true"] {
+        let (code, error) = dest.json("POST", path, Some(file.clone()));
+        assert_eq!(code, 400, "{error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("same cash session"),
+            "{error}"
+        );
+    }
+    assert_eq!(dest.get("/api/players")["players"], json!([]));
+}
+
+#[test]
 fn repro_mixed_paid_checklist_survives_export_after_unlink() {
     // Dec 23 audit M1: the combined checklist belongs to the
     // tournament, so unlinking a session must not silently drop

@@ -351,6 +351,11 @@ disabled, imports skip mixed checklists with a note in the
 report. Unlinking a session a paid combined checklist aggregated
 does not make that session drawer cash again.
 
+If a paid mixed session moves to a different tournament, reconcile
+the original checklist before generating another one. Confirmation
+cannot transfer a payment between tournaments. Import rejects two mixed
+checklists that cover the same session under different tournaments.
+
 ## Data files
 
 New exports identify a cash table across renames. When an older file

@@ -885,6 +885,9 @@ fn overlaps_source(
     header_sessions: &[i64],
 ) -> bool {
     match (source.kind, kind) {
+        ("mixed", "mixed") if source_id != source.checklist_id => header_sessions
+            .iter()
+            .any(|id| source.cash_session_ids.contains(id)),
         (a, b) if a == b => {
             source_id == source.checklist_id
                 // A legacy unattributed mixed row (tournament_id
@@ -1434,6 +1437,17 @@ fn generate_settle(
     let settlement = proposed(&source, &options);
     let exact = source_identity(&source, &options);
     let (headers, overlapping_rows) = load_overlapping(&conn, &source)?;
+    // Confirmation can replace a checklist within this night. It must
+    // never drop or carry marks from a different tournament's payout.
+    if source.kind == "mixed"
+        && overlapping_rows.iter().any(|row| {
+            row.source_kind == "mixed"
+                && row.source_id != source.checklist_id
+                && (row.paid_at.is_some() || row.credit_recorded_at.is_some())
+        })
+    {
+        return Err(conflict("Another tournament already settled a linked cash session. Reconcile the original mixed checklist before generating this one."));
+    }
     let exact_header = headers.iter().find(|h| header_identity(h) == exact);
     let exact_rows: Vec<&SettlementRow> = overlapping_rows
         .iter()

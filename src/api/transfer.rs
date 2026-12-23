@@ -3867,25 +3867,20 @@ fn merge_settlements(
     };
     // Sessions a mixed header aggregated, as now linked
     // locally; used for overlap recognition after unlink.
-    let linked_session_ids = |tournament_id: i64| -> Vec<i64> {
-        let mut stmt =
-            match tx.prepare("SELECT id FROM cash_sessions WHERE tournament_id=?1 ORDER BY id") {
-                Ok(stmt) => stmt,
-                Err(_) => return Vec::new(),
-            };
-        stmt.query_map(params![tournament_id], |r| r.get::<_, i64>(0))
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-            .unwrap_or_default()
-    };
-    let session_tournament = |session_id: i64| -> Option<i64> {
-        tx.query_row(
-            "SELECT tournament_id FROM cash_sessions WHERE id=?1",
-            params![session_id],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .ok()
-        .flatten()
-    };
+    let mut linked: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut by_session = HashMap::new();
+    if modules.mixed_effective() {
+        let mut stmt=tx.prepare("SELECT id,tournament_id FROM cash_sessions WHERE tournament_id IS NOT NULL ORDER BY id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let sid: i64 = row.get(0)?;
+            let tid: i64 = row.get(1)?;
+            linked.entry(tid).or_default().push(sid);
+            by_session.insert(sid, tid);
+        }
+    }
+    let linked_session_ids = |tid: i64| linked.get(&tid).map(Vec::as_slice).unwrap_or_default();
+    let session_tournament = |sid: i64| by_session.get(&sid).copied();
 
     // Local state, loaded once. The tables exist while either
     // source module is enabled (see db::migrate); with both off
@@ -4125,6 +4120,17 @@ fn merge_settlements(
 
     let mut accepted: Vec<(String, String, i64, Vec<i64>)> = Vec::new();
     let mut cleared_recorded = 0usize;
+    // Mixed sources keyed by different tournaments can still share
+    // cash after unlink/relink. Reject the entire merge, since skipping
+    // only a checklist could leave imported ledger postings behind.
+    let mut covered_by = HashMap::<i64, i64>::new();
+    for (_, kind, tid, snapshot) in &local_sources {
+        if kind == "mixed" {
+            for &sid in snapshot.iter().chain(linked_session_ids(*tid)) {
+                covered_by.insert(sid, *tid);
+            }
+        }
+    }
     for group in groups {
         if overlaps(&group, &local_sources) || overlaps(&group, &accepted) {
             report.settlements.skipped += group.rows.len();
@@ -4167,6 +4173,14 @@ fn merge_settlements(
             covered_sessions.extend(linked_session_ids(group.source_id));
             covered_sessions.sort_unstable();
             covered_sessions.dedup();
+            for &sid in &covered_sessions {
+                if covered_by
+                    .insert(sid, group.source_id)
+                    .is_some_and(|other| other != group.source_id)
+                {
+                    return Err(bad("Two mixed tournament checklists cover the same cash session. Reconcile them before importing."));
+                }
+            }
         }
         accepted.push((
             group.identity.clone(),
