@@ -15,7 +15,7 @@ first game night. If you want it to start at boot or login, see
 
 Download from
 [GitHub Releases](https://github.com/slawlor/poker-clock/releases).
-The v0.8.0 release workflow builds native installers, portable archives
+The release workflow builds native installers, portable archives
 and a multi-architecture Docker image. It signs the archive and installer
 checksums with Sigstore.
 
@@ -50,7 +50,7 @@ artifact first, then extract the platform archive inside it.
 
 Every installer is built and install-tested in CI on each pull
 request. Replace `<version>` below with the release version you
-downloaded (for example `0.8.0`).
+downloaded.
 
 | Platform | File |
 | --- | --- |

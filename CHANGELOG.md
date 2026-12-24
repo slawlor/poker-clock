@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.9.0 — 2026-12-23
+
+- Game night tools: schedule recurring game nights, track host-managed
+  RSVPs separate from buy-ins, rotate mixed games by hands or
+  tournament levels, and share editable result recaps.
+- Promotions: shared funds with per-entry splits, timed high hands,
+  bad beats and attendance draws, a public TV board, and cash payout
+  tracking through to paid.
+- Cash drawer reconciliation across games, chip-stack counting, and a
+  correction history for cash edits.
+- Live player and entry totals on the tournament registration card.
 
 - Keep players with distinct portable IDs separate during import, even if
   their contact details match. Reject conflicting settlement postings,

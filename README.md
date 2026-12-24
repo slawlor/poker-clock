@@ -23,9 +23,6 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
 
 ## A Friday game on one server
 
-The examples below follow the current `main` branch. The game night tools
-arrived after v0.8.0. [Build from source](#build-from-source) to try them
-before the next release.
 
 1. [Invite the group](docs/14-game-night.md#schedule-a-game) and rotate
    PLO, PLO5 and Drawmaha every eight hands. RSVPs stay separate from buy-ins.
@@ -239,7 +236,7 @@ before the next release.
 Build locally with `docker build -t poker-clock .` or pull the published image.
 
 ```sh
-docker pull ghcr.io/slawlor/poker-clock:0.8.0
+docker pull ghcr.io/slawlor/poker-clock:0.9.0
 ```
 
 Or use the [compose example](docker-compose.yml) in this repo —
@@ -305,7 +302,7 @@ Release downloads include a separate `SHA256SUMS` file for verification.
 
 ### Installers
 
-The v0.8.0 release workflow packages these native installers. CI builds
+The release workflow packages these native installers. CI builds
 and tests each installer on every pull request.
 
 | Platform | File | Installs |
@@ -1038,7 +1035,7 @@ check = false
 
 (or `--no-update-check` / `UPDATE_CHECK=false`.)
 
-**Verifying downloads.** The v0.8.0 release workflow provides
+**Verifying downloads.** The release workflow provides
 `SHA256SUMS` and `SHA256SUMS.sigstore.json`, a keyless
 [Sigstore](https://www.sigstore.dev/) signature proving the
 checksums were produced by this repo's GitHub Actions release
@@ -1153,7 +1150,10 @@ CI (`.github/workflows/ci.yml`) checks pushes and pull requests to
 cycles per OS, both Docker storage modes plus the image healthcheck
 on amd64 and arm64, the five platform archives, and every installer
 (.deb/.rpm/.msi/.pkg) built and put through a real
-install/run/uninstall cycle on its native runner. Pushing a `v*` tag
+install/run/uninstall cycle on its native runner. The version lives in `Cargo.toml` only: installers, package-manager
+manifests and the binary all derive from it (the Compose example's
+pinned image tag and the changelog heading are the only other spots
+a release bump touches, and CI checks they agree). Pushing a `v*` tag
 (which must match the Cargo version) publishes the archives,
 installers and `SHA256SUMS` as a GitHub Release and the multi-arch
 image to GHCR — both only after every check above has passed: the

@@ -120,8 +120,14 @@ if args.checksums:
 outputs = {}
 
 
-def manifest(path, slots=0):
+def manifest(path, slots=0, out=None):
+    # Templates carry @VERSION@; Cargo.toml is the single source of
+    # truth and rendering substitutes it, so a version bump never
+    # edits a template. A hardcoded version in a template is an error.
     text = read("packaging/" + path + ".in")
+    if re.search(r"\b\d+\.\d+\.\d+\b", text.replace("ManifestVersion: 1.6.0", "")):
+        sys.exit(f"{path}: hardcoded version; use @VERSION@ (Cargo.toml is authoritative)")
+    text = text.replace("@VERSION@", cargo_version)
     names = re.findall(r'/releases/download/v(?:#\{version\}|' + re.escape(cargo_version)
                        + r')/(poker-clock-[\w-]+\.(?:tar\.gz|zip))"', text)
     if len(set(names)) != slots or len(names) != slots or text.count("@SHA256@") != slots:
@@ -131,7 +137,7 @@ def manifest(path, slots=0):
             if name not in digests:
                 sys.exit(f"{path}: missing checksum for {name}")
             text = text.replace("@SHA256@", digests[name], 1)
-        outputs[path] = text
+        outputs[out or path] = text
     return text
 
 
@@ -144,9 +150,15 @@ scoop = json.loads(manifest("scoop/poker-clock.json", 1))
 if scoop.get("version") != cargo_version:
     errors.append(f"scoop manifest version != Cargo.toml {cargo_version}")
 
-winget = f"winget/manifests/s/SeanLawlor/PokerClock/{cargo_version}/SeanLawlor.PokerClock"
-installer = manifest(winget + ".installer.yaml", 1)
-for text in (installer, manifest(winget + ".yaml"), manifest(winget + ".locale.en-US.yaml")):
+# Templates live flat in packaging/winget/; the rendered output gets
+# the versioned directory layout winget-pkgs expects.
+winget_out = f"winget/manifests/s/SeanLawlor/PokerClock/{cargo_version}/SeanLawlor.PokerClock"
+installer = manifest("winget/SeanLawlor.PokerClock.installer.yaml", 1,
+                     out=winget_out + ".installer.yaml")
+for text in (installer,
+             manifest("winget/SeanLawlor.PokerClock.yaml", out=winget_out + ".yaml"),
+             manifest("winget/SeanLawlor.PokerClock.locale.en-US.yaml",
+                      out=winget_out + ".locale.en-US.yaml")):
     if f"PackageVersion: {cargo_version}\n" not in text:
         errors.append(f"WinGet version != Cargo.toml {cargo_version}")
 
