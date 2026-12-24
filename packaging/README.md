@@ -32,8 +32,12 @@ Per release, replace the tap copy with the generated formula.
 
 ## winget (Windows)
 
-`winget/manifests/s/SeanLawlor/PokerClock/<version>/` — the exact
-directory layout `microsoft/winget-pkgs` expects, using the Windows archive.
+The rendered output lands in
+`target/distribution/winget/manifests/s/SeanLawlor/PokerClock/<version>/`
+— the exact directory layout `microsoft/winget-pkgs` expects, using
+the Windows archive. The templates in `winget/` carry `@VERSION@`
+placeholders; CI substitutes the Cargo.toml version when rendering,
+so a release bump never edits them.
 
 Validate the generated directory with WinGet and submit it to
 `microsoft/winget-pkgs` or use `wingetcreate submit`. Users then run
