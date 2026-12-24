@@ -22,6 +22,23 @@ function controlRoom() {
   return {context,socket,el};
 }
 
+test("registration totals count each player once across busts and re-entries", () => {
+  const {context,socket,el} = controlRoom();
+  el("register-card").style = {};
+  context.render = () => vm.runInContext("renderRegistration(state)",context);
+  const update = (revision,unique_players,total_entries,players_remaining) => {
+    socket.onmessage({data:JSON.stringify({id:1,revision,registration_open:true,
+      unique_players,total_entries,players_remaining})});
+    return el("registration-count").textContent;
+  };
+  assert.equal(update(1,0,0,0),"0 registered · 0 entries");
+  assert.equal(update(2,1,1,1),"1 registered · 1 entry");
+  assert.equal(update(3,2,2,2),"2 registered · 2 entries");
+  assert.equal(update(4,2,2,1),"2 registered · 2 entries");
+  assert.equal(update(5,2,3,2),"2 registered · 3 entries");
+  assert.equal(update(4,2,2,1),"2 registered · 3 entries");
+});
+
 test("a late HTTP action cannot overwrite a newer socket frame or cross a reconnect", async () => {
   const {context,socket} = controlRoom();
   const delayed = Promise.withResolvers();

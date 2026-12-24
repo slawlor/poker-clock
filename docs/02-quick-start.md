@@ -176,6 +176,9 @@ under **Register player**:
   needed on night one.
 - Click **Register (buy-in)**.
 
+The **Register player** card shows live totals such as **14 registered · 16 entries**.
+Each player counts once, even after busting. A re-entry adds one entry.
+
 Repeat for everyone. The prize pool, entries and average stack in
 the control room (and on every clock screen) update as you go.
 **Check in** and **Waitlist** buttons next to **Register (buy-in)**
