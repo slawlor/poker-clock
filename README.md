@@ -855,8 +855,9 @@ Re-entry and rebuy windows are independent.
   sizes differ by at most one player. T2 · S3 means table 2, seat 3.
   With seating on, the clock and dashboard show a **Find your seat**
   QR code to the public `/seat/:id` page, where entered players type
-  their name to get their table and seat (no PIN, read-only,
-  self-refreshing; toggle it in clock options).
+  their name to get their table and seat, drawn as a visual table
+  with everyone seated around it and their own seat highlighted
+  (no PIN, read-only, self-refreshing; toggle it in clock options).
 - Under **Blind structure** in the control room, use **Edit** on a future
   row to change its duration, blinds or ante. Breaks have duration only.
   Current and elapsed rows are protected.

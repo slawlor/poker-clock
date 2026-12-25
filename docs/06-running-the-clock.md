@@ -352,9 +352,11 @@ While automatic seating is on and the event is scheduled or live,
 the clock shows a **Find your seat** QR code (the dashboard's live
 card shows one too). It links to the public
 `/seat/<tournament-id>` page on this host: a player scans it,
-types their name or nickname, and sees their table and seat — no
-PIN, nothing to install, and the page refreshes itself as tables
-balance after busts and re-entries. Only entered players are
+types their name or nickname, and sees their table and seat — tap
+the name and the table is drawn as an oval with everyone seated
+around it, their own seat highlighted and tabs for the other
+tables. No PIN, nothing to install, and the page refreshes itself as
+tables balance after busts and re-entries. Only entered players are
 listed; check-ins who have not bought in yet do not appear, and
 busted players show as out with their finish position.
 
