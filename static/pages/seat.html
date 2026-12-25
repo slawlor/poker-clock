@@ -13,19 +13,92 @@
 <title>Find your seat — Poker Clock</title>
 <link rel="stylesheet" href="/static/app.css">
 <style>
-  main { max-width: 640px; }
+  main { max-width: 880px; }
   #q { width: 100%; font-size: 1.3rem; padding: 0.8rem 1rem; }
   .seat-row {
     display: flex; justify-content: space-between; align-items: baseline;
-    gap: 1rem; flex-wrap: wrap; padding: 0.9rem 0.2rem;
-    border-bottom: 1px solid var(--border);
+    gap: 1rem; flex-wrap: wrap; padding: 0.9rem 0.2rem; width: 100%;
+    background: none; border: none; border-bottom: 1px solid var(--border);
+    border-radius: 0; text-align: left; color: var(--text); font: inherit;
+    cursor: pointer;
   }
   .seat-row:last-child { border-bottom: none; }
+  .seat-row:hover { border-bottom-color: var(--muted); }
+  .seat-row.mine { box-shadow: inset 3px 0 0 var(--accent2); padding-left: 0.7rem; }
   .seat-name { font-size: 1.25rem; font-weight: 700; overflow-wrap: anywhere; }
   .seat-where { font-size: 1.25rem; font-weight: 800; color: var(--accent);
-    font-variant-numeric: tabular-nums; white-space: nowrap; }
+    font-variant-numeric: tabular-nums; text-align: right; }
   .seat-row.out { opacity: 0.62; }
   .seat-row.out .seat-where { color: var(--muted); font-weight: 600; }
+
+  /* Visual table: one oval, seats around it. Mobile-first — the
+     box is taller than wide on a phone so the seat chips fit,
+     and opens out on desktop/TV widths. */
+  #you-banner { font-size: 1.35rem; font-weight: 800; margin: 0 0 0.8rem;
+    font-variant-numeric: tabular-nums; }
+  #you-banner .muted { font-weight: 600; font-size: 1.05rem; }
+  #table-tabs { display: flex; gap: 0.5rem; flex-wrap: nowrap;
+    overflow-x: auto; padding-bottom: 0.4rem; margin-bottom: 0.6rem; }
+  #table-tabs button { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #table-tabs button[aria-selected="true"] {
+    background: var(--accent); border-color: var(--accent);
+    color: #0d1117; font-weight: 700;
+  }
+  .feltwrap { position: relative; margin: 0 auto; max-width: 760px;
+    aspect-ratio: 1 / 1.12; }
+  .felt { position: absolute; inset: 9% 8%; border-radius: 50%;
+    background: radial-gradient(90% 110% at 50% 35%, #11603f 0%, #0a4530 55%, #062e20 100%);
+    border: 12px solid #3a2a1c;
+    box-shadow: inset 0 0 0 2px rgba(245,197,66,.35),
+      inset 0 18px 50px rgba(0,0,0,.55), 0 18px 44px rgba(0,0,0,.5); }
+  .felt::after { content: ""; position: absolute; inset: 7% 5%;
+    border-radius: 50%; border: 1.5px solid rgba(255,255,255,.16); }
+  .felt-centre { position: absolute; inset: 0; display: flex;
+    flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; z-index: 1; padding: 0 22%; }
+  .felt-centre .tno { font-size: 0.8rem; letter-spacing: 0.34em;
+    color: var(--accent2); font-weight: 800; }
+  .felt-centre .tbig { font-size: clamp(2.2rem, 9vw, 3.4rem);
+    font-weight: 800; line-height: 1.05; color: #f4f8f5;
+    font-variant-numeric: tabular-nums; }
+  .felt-centre .tsub { color: #a9c6b8; font-size: 0.95rem;
+    font-variant-numeric: tabular-nums; }
+  .seat-chip { position: absolute; transform: translate(-50%, -50%);
+    z-index: 2; width: min(23.5vw, 138px); text-align: center;
+    background: var(--panel2); border: 1.5px solid var(--border);
+    border-radius: 12px; padding: 0.45rem 0.35rem 0.5rem;
+    box-shadow: 0 8px 22px rgba(0,0,0,.5); list-style: none; }
+  .feltwrap.dense .seat-chip { width: min(20vw, 112px);
+    padding: 0.35rem 0.25rem 0.4rem; }
+  .seat-chip .sno { position: absolute; top: -9px; left: -9px;
+    width: 22px; height: 22px; border-radius: 50%; background: var(--panel);
+    border: 1.5px solid var(--border); color: var(--muted);
+    font-size: 0.72rem; font-weight: 800; display: grid; place-items: center;
+    font-variant-numeric: tabular-nums; }
+  .seat-chip .nm { font-weight: 750; font-size: 1.02rem;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .feltwrap.dense .seat-chip .nm { font-size: 0.86rem; }
+  .seat-chip .nick { color: var(--muted); font-size: 0.82rem;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .seat-chip.open { background: rgba(22,27,34,.72);
+    border-style: dashed; color: var(--muted); }
+  .seat-chip.open .nm { font-weight: 600; font-size: 0.9rem; color: var(--muted); }
+  .seat-chip.mine { border-color: var(--accent2);
+    box-shadow: 0 0 0 2px rgba(245,197,66,.45), 0 8px 22px rgba(0,0,0,.5); }
+  .seat-chip .you { display: inline-block; margin-top: 0.15rem;
+    padding: 0.02rem 0.5rem; border-radius: 999px; background: var(--accent2);
+    color: #171205; font-size: 0.7rem; font-weight: 800;
+    letter-spacing: 0.12em; }
+  @media (max-width: 699px) {
+    .seat-chip .nm { font-size: 0.86rem; white-space: normal;
+      line-height: 1.2; overflow-wrap: anywhere; }
+    .feltwrap.dense .seat-chip .nm { font-size: 0.82rem; }
+    .feltwrap.dense { aspect-ratio: 1 / 1.34; }
+  }
+  @media (min-width: 700px) {
+    .feltwrap { aspect-ratio: 16 / 10; }
+    .felt { inset: 8% 6%; border-width: 14px; }
+  }
 </style>
 </head>
 <body>
@@ -38,11 +111,16 @@
     <input id="q" type="search" autocomplete="off" autocapitalize="words"
       placeholder="Start typing your name…">
     <p class="muted" id="hint" style="margin-bottom:0">
-      Entered players only. Seats update as tables balance —
-      this page refreshes itself.
+      Entered players only. Tap your name to see your table —
+      seats update as tables balance, and this page refreshes itself.
     </p>
   </section>
-  <section class="card">
+  <section class="card" id="table-card" hidden aria-label="Table seating">
+    <p id="you-banner" hidden></p>
+    <div id="table-tabs" role="tablist" aria-label="Tables"></div>
+    <div id="table-view"></div>
+  </section>
+  <section class="card" aria-label="All entered players">
     <div id="results">Loading…</div>
   </section>
   <p class="muted">Watching the clock? <a id="clock-link" href="#">Open the tournament clock</a>.</p>

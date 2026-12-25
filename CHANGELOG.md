@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The public Find-your-seat page now draws the table: tap your name
+  (or type it down to one match) to see an oval with every seat
+  around it, your own seat highlighted, open seats marked, and tabs
+  to look at the other tables. The searchable list stays below it,
+  and with seating off the page is unchanged.
+
 ## v0.9.0 — 2026-12-23
 
 - Game night tools: schedule recurring game nights, track host-managed

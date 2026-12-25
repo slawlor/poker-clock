@@ -29,7 +29,7 @@ vm.runInContext(appJs, sandbox, { filename: "app.js" });
 const {
   esc, money, chips, mmss, hms, blindsText, dollarsToCents, centsToDollars,
   durationText, cashDurationText, hoursText, hourlyText,
-  seatText, seatMatches, seatLookupText, qrSvgUrl,
+  seatText, seatMatches, seatLookupText, seatTableRoster, seatPosition, qrSvgUrl,
   registrationText, pathId, playerCSV, parseCSV,
   eventSoundMode, eventSoundPlan, castDeviceLabel, castCurrentText,
 } = sandbox;
@@ -142,6 +142,42 @@ test("seat lookup search and labels", () => {
     qrSvgUrl("/seat/7", "http:"),
     "/api/qr.svg?path=%2Fseat%2F7&scheme=http",
   );
+});
+
+test("visual table roster groups seats and keeps open seats", () => {
+  const players = [
+    { name: "Ann", alive: true, table: 1, seat: 1 },
+    { name: "Ben", alive: true, table: 1, seat: 3 },
+    { name: "Cid", alive: true, table: 3, seat: 2 },
+    { name: "Dee", alive: false, table: null, seat: null },
+    { name: "Eli", alive: true, table: null, seat: null },
+  ];
+  const tables = seatTableRoster(players, 4);
+  assert.equal(tables.length, 3);
+  assert.equal(tables.map(t => t.seated).join(","), "2,0,1");
+  assert.equal(tables[0].seats[0].player.name, "Ann");
+  assert.equal(tables[0].seats[1].player, null);
+  assert.equal(tables[0].seats[2].player.name, "Ben");
+  assert.equal(tables[2].seats[1].player.name, "Cid");
+  // Seating off, and nobody seated yet: no visual table.
+  assert.equal(seatTableRoster(players, 0).length, 0);
+  assert.equal(seatTableRoster(players.slice(3), 9).length, 0);
+});
+
+test("seat positions go clockwise from the top, inside the box", () => {
+  const top = seatPosition(1, 9);
+  assert.ok(Math.abs(top.x - 50) < 0.001 && top.y < 50);
+  // Clockwise: seat 2 is right of top, the last seat left of it.
+  assert.ok(seatPosition(2, 9).x > 50);
+  assert.ok(seatPosition(9, 9).x < 50);
+  for (let size = 2; size <= 12; size++) {
+    for (let seat = 1; seat <= size; seat++) {
+      const { x, y } = seatPosition(seat, size);
+      assert.ok(x > 5 && x < 95 && y > 5 && y < 95, `${size}-max seat ${seat}`);
+    }
+  }
+  // Heads-up seats face each other.
+  assert.ok(seatPosition(2, 2).y > 50);
 });
 
 test("pathId takes the last path segment", () => {

@@ -360,6 +360,45 @@ function seatLookupText(player, seatsPerTable) {
     : "Entered · seating is off for this tournament";
 }
 
+// Visual table view for the lookup page: group the seated players
+// into tables of `seatsPerTable`, every seat present (player null
+// when open). Empty when seating is off or nobody is seated yet.
+// Tables run 1..highest occupied table so a broken table in the
+// middle still shows, empty, rather than renumbering the rest.
+function seatTableRoster(players, seatsPerTable) {
+  if (!seatsPerTable) return [];
+  const seated = players.filter(p => p.alive && p.table && p.seat);
+  if (!seated.length) return [];
+  const last = Math.max(...seated.map(p => p.table));
+  const tables = [];
+  for (let table = 1; table <= last; table++) {
+    const seats = [];
+    for (let seat = 1; seat <= seatsPerTable; seat++) {
+      seats.push({
+        seat,
+        player: seated.find(p => p.table === table && p.seat === seat) || null,
+      });
+    }
+    tables.push({
+      table,
+      seated: seats.filter(s => s.player).length,
+      seats,
+    });
+  }
+  return tables;
+}
+
+// Where a seat chip sits on the oval, as percentages of the table
+// box: seat 1 at the top, then clockwise. The radii leave room
+// for the chip itself inside the box at phone widths.
+function seatPosition(seat, seatsPerTable) {
+  const angle = -Math.PI / 2 + (seat - 1) * 2 * Math.PI / seatsPerTable;
+  return {
+    x: 50 + 40 * Math.cos(angle),
+    y: 50 + 40 * Math.sin(angle),
+  };
+}
+
 // QR image URL for a local path, on the listener this screen used
 // (same scheme rule as the /tv picker QR).
 function qrSvgUrl(path, protocol) {

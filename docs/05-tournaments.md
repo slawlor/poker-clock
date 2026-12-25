@@ -350,7 +350,10 @@ Seats display as **T2 · S3** — table 2, seat 3.
 **Seat lookup.** With automatic seating on, players can find their
 own seat: the clock and the dashboard show a **Find your seat** QR
 code linking to the public `/seat/<tournament-id>` page, where
-typing a name (or nickname) shows that player's table and seat.
+typing a name (or nickname) shows that player's table and seat —
+and tapping the name shows the table itself: an oval with every
+seat around it, the player's own seat highlighted, open seats
+marked, and tabs to look at the other tables.
 The page is read-only, needs no PIN, lists entered players only
 (check-ins who have not bought in yet are not listed), and
 refreshes itself as tables balance; busted players show as out
