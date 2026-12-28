@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Event credit: a profile can withhold a slice of every buy-in and
+  re-entry (including surrender-and-re-enter) as that player's
+  credit toward a future main event, instead of the prize pool.
+  Accruals are recorded on the entries themselves; **Admin → Event
+  credit** shows balances with a per-entry audit trail and records
+  redemptions/adjustments (a balance never goes below zero),
+  separate from the optional host credit ledger. New seeded
+  rotating profiles — **NLHE $50/$100/$150 Event Credit**, $5
+  credit per entry, 15-minute levels, no mini-breaks — are added
+  once to existing databases on upgrade; saved profiles are
+  untouched. Accruals travel with tournament exports and
+  redemptions with all-data exports; older files import with $0
+  event credit.
+
 - The public Find-your-seat page now draws the table: tap your name
   (or type it down to one match) to see an oval with every seat
   around it, your own seat highlighted, open seats marked, and tabs

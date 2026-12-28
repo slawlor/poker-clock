@@ -31,7 +31,7 @@ roster and season points see
 ## Profiles (templates)
 
 A profile is a reusable tournament template: game, buy-in, starting
-stack, bounty, promo and house-fee portions, rebuy / re-entry / add-on rules,
+stack, bounty, promo, house-fee and event-credit portions, rebuy / re-entry / add-on rules,
 blind structure with breaks, payout structure, points formula, and
 clock appearance. Manage them under **Admin → Profiles**.
 
@@ -57,7 +57,7 @@ A fresh database is seeded with these profiles. All of them allow
 re-entry through level 7 at the full buy-in for a fresh starting
 stack, with no rebuys or add-ons, unless noted.
 
-| Profile | Buy-in split (prize / bounty / promo / house fee) | Stack |
+| Profile | Buy-in split (prize / bounty / promo / house fee / event credit) | Stack |
 | --- | --- | --- |
 | NLHE $100 Re-Entry | $95 / $0 / $5 | 25,000 |
 | NLHE $120 Re-Entry | $115 / $0 / $5 | 30,000 |
@@ -68,11 +68,28 @@ stack, with no rebuys or add-ons, unless noted.
 | Main Event $200 | $195 / $0 / $5 | 40,000 |
 | Drawmaha $100 | $100 / $0 / $0, equal blinds, no ante | 25,000 |
 | Christmas Progressive Bounty | $37 / $24 progressive / $39 promo | 25,000 |
+| NLHE $50 Event Credit | $45 / $0 / $0 / $0 / $5 credit, 15-minute levels, no mini-breaks | 25,000 |
+| NLHE $100 Event Credit | $95 / $0 / $0 / $0 / $5 credit, 15-minute levels, no mini-breaks | 25,000 |
+| NLHE $150 Event Credit | $145 / $0 / $0 / $0 / $5 credit, 15-minute levels, no mini-breaks | 25,000 |
 
 To put the promo portion into named funds, use
 [Admin → Promotions](14-game-night.md#promotions). For example, allocate
 $24 per entry to a jackpot, $10 to high hands and $5 to a season prize.
 Repeat after late entries. The allocated money already came from the buy-in.
+
+The three Event Credit profiles are a rotating-buy-in format: pick
+the $50, $100 or $150 template for the night and $5 of every buy-in
+— and of every re-entry, including surrender-and-re-enter — is
+withheld as that player's credit toward a future main event instead
+of reaching the prize pool. They run 15-minute levels with no
+mini-breaks (the full breaks after levels 7 and 14 remain). Existing
+databases gain these profiles once on upgrade; deleting one sticks,
+and saved profiles are never modified. Balances, the per-entry
+audit trail, redemptions and manual adjustments live under
+**Admin → Event credit**. A balance can never go below zero, and
+event credit is separate from the optional host credit ledger: it
+is restricted credit, never cash on deposit, and never offsets
+money owed to the host.
 
 The Christmas profile's $39 promo portion is $24 + $10 + $5 of
 side-promo slices riding in the promo portion; it runs 18-minute
@@ -88,6 +105,7 @@ point — copy it and edit the copy rather than fighting the defaults.
 3. Optionally pick a **Season**, set the **Scheduled date**, and give the event
    a **Name** (blank uses the profile name).
 4. Adjust any per-event overrides: buy-in, stack, bounty, promo, house fee,
+   event credit,
    extra-entry rules, late registration, tables, chip colours, and
    clock appearance.
 5. Expand **Blind structure** to review or edit the levels (below).
@@ -173,34 +191,42 @@ approaches and arrives.
 
 ## The buy-in split
 
-Every buy-in (and every re-entry) is split four ways:
+Every buy-in (and every re-entry) is split five ways:
 
-- **Prize pool** — what remains after the other three portions.
+- **Prize pool** — what remains after the other four portions.
 - **Bounty portion** — funds the bounty pool (0 = no bounties).
 - **Promo portion** — carved out for promotions; it does not go to
   the prize pool.
 - **House fee portion** — kept by the house (for example to cover
   food, cards or the room); like the promo slice it leaves the
   pool and is never paid back out to players.
+- **Event credit portion** — withheld as that player's credit
+  toward a future main event (0 = off). Every funded entry accrues
+  it again, so re-entering three times accrues four slices in
+  total. Redeem it under **Admin → Event credit** when the player
+  spends it; the accrual is recorded on the entry itself, so
+  undoing an entry reverses its credit exactly.
 
 Set the portions under **Buy-in, bounties, starting stack and extra
 entries** (**Bounty portion of buy-in**, **Promo portion of
-buy-in**, **House fee portion of buy-in**). The three carved-out
-portions must fit inside the buy-in. Example: a $100 buy-in with a
-$25 bounty, $5 promo and $10 house fee puts $60 in the prize pool
-per entry. The clock, dashboard, control room and structure sheet
-show the running promo and house-fee totals alongside the prize
-and bounty pools, so the split is never a surprise at payout time.
+buy-in**, **House fee portion of buy-in**, **Event credit per
+buy-in / re-entry**). The four carved-out portions must fit inside
+the buy-in. Example: a $100 buy-in with a $25 bounty, $5 promo and
+$10 house fee puts $60 in the prize pool per entry. The clock,
+dashboard, control room and structure sheet show the running
+promo, house-fee and event-credit totals alongside the prize and
+bounty pools, so the split is never a surprise at payout time.
 
 > **Warning — money:** rebuys and add-ons count in full toward the
-> prize pool; only buy-ins and re-entries fund bounties, promos
-> and house fees. Because a re-entry funds fresh bounty, promo and
-> house-fee slices, a re-entry must cost at least the
-> bounty + promo + house fee it funds. The app rejects a cheaper
-> re-entry rather than letting the pools go negative. At finalize
-> the promo and house-fee slices are discarded from the payout
-> math exactly as displayed — payouts plus bounties conserve the
-> money collected minus those two slices.
+> prize pool and accrue no event credit; only buy-ins and
+> re-entries fund bounties, promos, house fees and event credit.
+> Because a re-entry funds fresh slices, a re-entry must cost at
+> least the bounty + promo + house fee + event credit it funds.
+> The app rejects a cheaper re-entry rather than letting the pools
+> go negative. At finalize the promo, house-fee and event-credit
+> slices are discarded from the payout math exactly as displayed —
+> payouts plus bounties conserve the money collected minus those
+> slices, and the credit stays on the players' balances.
 
 ## Rebuys, re-entries, and add-ons
 

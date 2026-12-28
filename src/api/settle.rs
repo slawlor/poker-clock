@@ -484,7 +484,7 @@ fn tournament_nets(conn: &Connection, id: i64) -> Result<(db::Tournament, Vec<Ne
 
 fn residual_warning(residual: i64) -> String {
     format!(
-        "Nets sum to {}: money that left the pool (promo and house-fee slices, removed \
+        "Nets sum to {}: money that left the pool (promo, house-fee and event-credit slices, removed \
          surrendered bounties) is not owed between players. It stays as \
          the residual unless the host absorbs it or acts as the bank.",
         money_text(residual)
@@ -626,7 +626,7 @@ pub fn combined_nets(conn: &Connection, session_id: i64) -> Result<CombinedNets,
         if residual != 0 {
             warnings.push(format!(
                 "Combined nets sum to {}: money that left or entered \
-                 either pool (promo and house-fee slices, removed surrendered \
+                 either pool (promo, house-fee and event-credit slices, removed surrendered \
                  bounties, cash adjustments, chips still on the \
                  table) is not owed between players. It stays as the \
                  residual unless the host absorbs it or acts as the bank.",

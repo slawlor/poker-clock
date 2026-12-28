@@ -15,6 +15,7 @@ document.getElementById("structure-editor").innerHTML = `
         <div class="field"><label>Bounty portion of buy-in ($, 0 = none)</label><input id="f-bounty" type="number" step="0.01" min="0"></div>
         <div class="field"><label>Promo portion of buy-in ($, 0 = none)</label><input id="f-promo" type="number" step="0.01" min="0"></div>
         <div class="field"><label>House fee portion of buy-in ($, 0 = none)</label><input id="f-house" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>Event credit per buy-in / re-entry ($, 0 = off)</label><input id="f-event-credit" type="number" step="0.01" min="0"></div>
       </div>
       <div class="field">
         <label for="bounty-mode">Bounty format</label>
@@ -588,6 +589,7 @@ function loadStructure(p: Profile) {
   set("f-bounty", centsToDollars(p.bounty_cents));
   set("f-promo", centsToDollars(p.promo_cents || 0));
   set("f-house", centsToDollars(p.house_fee_cents || 0));
+  set("f-event-credit", centsToDollars(p.event_credit_cents || 0));
   check("f-reentry-on", p.reentry_enabled);
   set("f-reentry-cost", centsToDollars(p.reentry_cost_cents));
   set("f-reentry-chips", p.reentry_chips);
@@ -643,6 +645,7 @@ function structureValues() {
     bounty_cents: dollarsToCents(val("f-bounty")),
     promo_cents: dollarsToCents(val("f-promo")),
     house_fee_cents: dollarsToCents(val("f-house")),
+    event_credit_cents: dollarsToCents(val("f-event-credit")),
     reentry_enabled: on("f-reentry-on"),
     reentry_cost_cents: dollarsToCents(val("f-reentry-cost")),
     reentry_chips: num("f-reentry-chips"),

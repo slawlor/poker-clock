@@ -471,6 +471,20 @@ fn schemas(s: &mut Value) {
         json!({"accounts":array(reference("Account")),"settings":reference("Policy"),"totals":row}),
         &[],
     );
+    s["EventCreditAdjustment"] = object(
+        json!({"player_id":int,"kind":choices(&["redeem","adjustment"]),
+        "amount_cents":{"type":"integer","description":"Signed balance delta: negative for redeem, either sign (non-zero) for adjustment. The resulting balance may not go below zero."},
+        "note":text}),
+        &["player_id", "kind", "amount_cents"],
+    );
+    s["EventCreditAdjustment"]["example"] =
+        json!({"player_id":1,"kind":"redeem","amount_cents":-2500,"note":"Main Event entry"});
+    s["EventCredit"] = object(
+        json!({"players":rows,"total_balance_cents":int,"adjustments":rows,
+        "player_id":int,"name":text,"accrued_cents":int,"adjusted_cents":int,
+        "balance_cents":int,"accruals":rows,"id":int,"kind":text,"amount_cents":int}),
+        &[],
+    );
     s["CastResult"] = object(
         json!({"ok":flag,"url":text,"device":row,"note":text,"current":{"type":"object","nullable":true}}),
         &["ok"],
@@ -499,7 +513,7 @@ fn schemas(s: &mut Value) {
     s["Sound"] = object(json!({"sound":reference("SoundInfo")}), &[]);
     s["Deleted"] = object(json!({"deleted":flag,"unassigned":int}), &[]);
     s["Archive"] = object(
-        json!({"format":choices(&["poker-clock"]),"version":int,"exported_at":int,"players":rows,"profiles":rows,"seasons":rows,"tournaments":rows,"sounds":rows,"credit":row,"cash":row,"branding":row,"settlements":rows,"settlement_checklists":rows}),
+        json!({"format":choices(&["poker-clock"]),"version":int,"exported_at":int,"players":rows,"profiles":rows,"seasons":rows,"tournaments":rows,"sounds":rows,"credit":row,"cash":row,"branding":row,"settlements":rows,"settlement_checklists":rows,"event_credit_adjustments":rows}),
         &[
             "format",
             "version",
@@ -514,7 +528,7 @@ fn schemas(s: &mut Value) {
     s["ImportCounts"] = object(json!({"added":int,"matched":int,"skipped":int}), &[]);
     s["ImportReport"] = object(
         json!({"players":reference("ImportCounts"),"profiles":reference("ImportCounts"),"seasons":reference("ImportCounts"),
-        "tournaments":reference("ImportCounts"),"credit_changes":rows,"payout_updates":int,"paused":int,"skipped":array(text.clone()),"notes":array(text.clone()),"conflicts":array(text)}),
+        "tournaments":reference("ImportCounts"),"event_credit_adjustments":reference("ImportCounts"),"credit_changes":rows,"payout_updates":int,"paused":int,"skipped":array(text.clone()),"notes":array(text.clone()),"conflicts":array(text)}),
         &[],
     );
 }
@@ -830,6 +844,11 @@ fn spec() -> Value {
             );
         }
     }
+    group!(ADMIN, "Event credit",
+        get "/api/event-credit" => "eventCreditOverview","Read per-player event-credit balances accrued from funded entries, plus recent redemptions/adjustments","","EventCredit";
+        get "/api/event-credit/players/{id}" => "eventCreditPlayer","Read one player's accrual audit trail and adjustments","","EventCredit";
+        post "/api/event-credit/adjustments" => "createEventCreditAdjustment","Record a redemption or manual adjustment; the balance may not go below zero","EventCreditAdjustment","EventCredit";
+    );
     group!(ADMIN, "Credit",
         get "/api/credit" => "creditOverview","Read balances and host policy","","Ledger";
         put "/api/credit/settings" => "updatePolicy","Replace the complete credit policy","Policy","Settings";

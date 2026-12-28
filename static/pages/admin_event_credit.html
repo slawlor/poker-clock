@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0d1117">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Poker Clock">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<title>Event credit — Poker Clock</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="nav"></div>
+<main>
+  <h1>Event credit</h1>
+  <p class="muted">Credit toward a future main event, accrued automatically
+    from every buy-in and re-entry in a profile that sets an event-credit
+    slice (the slice comes out of the prize pool, like the promo and house
+    fee). Rebuys and add-ons accrue nothing. Record a redemption here when a
+    player spends their credit; a balance can never go below zero. This is
+    separate from host credit — event credit is never cash on deposit and
+    never offsets money owed to the host.</p>
+  <p class="error" id="error"></p>
+  <div class="chips" id="totals"></div>
+
+  <section class="card">
+    <h2 style="margin-top:0">Balances</h2>
+    <div id="balances" data-search="players" class="muted" style="overflow:auto">Loading…</div>
+  </section>
+
+  <section class="card" id="detail-card" hidden>
+    <h2 style="margin-top:0" id="detail-title">Player</h2>
+    <p id="detail-summary" class="muted"></p>
+    <div class="form-grid">
+      <div class="field"><label for="adj-kind">Record</label>
+        <select id="adj-kind">
+          <option value="redeem">Redeem credit (spent on an event entry)</option>
+          <option value="adjustment">Manual adjustment (signed)</option>
+        </select></div>
+      <div class="field"><label for="adj-amount">Amount</label>
+        <input id="adj-amount" type="number" step="0.01" placeholder="25.00"></div>
+      <div class="field"><label for="adj-note">Note (optional)</label>
+        <input id="adj-note" maxlength="500" placeholder="Main Event entry"></div>
+    </div>
+    <div class="row">
+      <button class="primary" onclick="recordAdjustment()">Record</button>
+    </div>
+    <h2>Accruals</h2>
+    <div id="accruals" class="muted" style="overflow:auto">—</div>
+    <h2>Redemptions &amp; adjustments</h2>
+    <div id="adjustments" class="muted" style="overflow:auto">—</div>
+  </section>
+
+  <section class="card">
+    <h2 style="margin-top:0">Recent redemptions &amp; adjustments</h2>
+    <div id="recent" class="muted" style="overflow:auto">—</div>
+  </section>
+</main>

@@ -151,6 +151,7 @@ function render() {
     ...(t.bounty_cents > 0 ? [`Bounty pool <b>${money(t.bounty_pool_cents)}</b>`] : []),
     ...(t.promo_cents > 0 ? [`Event promo <b>${money(t.promo_pool_cents)}</b>`] : []),
     ...(t.house_fee_cents > 0 ? [`House fees <b>${money(t.house_fee_pool_cents)}</b>`] : []),
+    ...(t.event_credit_cents > 0 ? [`Event credit accrued <b>${money(t.event_credit_pool_cents)}</b>`] : []),
   ];
   const tickerHtml = tickerBits.join('<span class="sep">♠</span>') + '<span class="sep">♠</span>';
   const track = document.getElementById("ticker-track");
@@ -212,6 +213,7 @@ function render() {
     ...(t.bounty_cents > 0 ? [["Bounty pool", money(t.bounty_pool_cents)]] : []),
     ...(t.promo_cents > 0 ? [["Event promo", money(t.promo_pool_cents)]] : []),
     ...(t.house_fee_cents > 0 ? [["House fees", money(t.house_fee_pool_cents)]] : []),
+    ...(t.event_credit_cents > 0 ? [["Event credit accrued", money(t.event_credit_pool_cents)]] : []),
   ];
   document.getElementById("info-rows").innerHTML = infoRows.map(([k, v]) =>
     `<div class="info-row"><span>${k}</span><b>${v}</b></div>`).join("");

@@ -43,7 +43,7 @@ function pointsText(f) {
     }
 }
 function renderSheet(title, s, levels, payouts, notes) {
-    const prize = s.buyin_cents - s.bounty_cents - s.promo_cents - (s.house_fee_cents || 0);
+    const prize = s.buyin_cents - s.bounty_cents - s.promo_cents - (s.house_fee_cents || 0) - (s.event_credit_cents || 0);
     const bountyMode = s.options?.mystery ? "mystery" : s.options?.progressive ? "progressive" : "fixed";
     const stats = [
         [money(s.buyin_cents), "Buy-in"],
@@ -51,6 +51,7 @@ function renderSheet(title, s, levels, payouts, notes) {
         ...(s.bounty_cents > 0 ? [[money(s.bounty_cents), bountyMode + " bounty"]] : []),
         ...(s.promo_cents > 0 ? [[money(s.promo_cents), "Promotions"]] : []),
         ...(s.house_fee_cents > 0 ? [[money(s.house_fee_cents), "House fee"]] : []),
+        ...(s.event_credit_cents > 0 ? [[money(s.event_credit_cents), "Event credit (per entry)"]] : []),
         [chips(s.starting_stack), "Starting stack"],
     ];
     let playNo = 0;

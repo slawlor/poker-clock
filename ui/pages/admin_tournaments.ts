@@ -38,7 +38,7 @@ async function load() {
         <tr><th>Tournament</th><th>Date</th><th>Status</th><th class="num">Entries</th><th class="num">Left</th><th></th><th></th><th></th></tr>
         ${d.tournaments.map((t: TournamentSummary) => `<tr>
           <td><a href="/admin/tournaments/${t.id}">${esc(t.name)}</a>
-              <span class="muted">${esc(t.game)} · ${money(t.buyin_cents)}${t.bounty_cents ? " · " + money(t.bounty_cents) + " bounty" : ""}${t.promo_cents ? " · " + money(t.promo_cents) + " promo" : ""}${t.house_fee_cents ? " · " + money(t.house_fee_cents) + " house fee" : ""}</span></td>
+              <span class="muted">${esc(t.game)} · ${money(t.buyin_cents)}${t.bounty_cents ? " · " + money(t.bounty_cents) + " bounty" : ""}${t.promo_cents ? " · " + money(t.promo_cents) + " promo" : ""}${t.house_fee_cents ? " · " + money(t.house_fee_cents) + " house fee" : ""}${t.event_credit_cents ? " · " + money(t.event_credit_cents) + " event credit" : ""}</span></td>
           <td>${tournamentDate(t)}
             ${t.created_at == null ? "" : `<br><small class="muted">Created ${esc(new Date(t.created_at * 1000).toLocaleString())}</small>`}</td>
           <td><span class="badge ${esc(t.status)}">${esc(t.status)}</span></td>

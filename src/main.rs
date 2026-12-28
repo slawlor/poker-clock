@@ -1432,6 +1432,7 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/admin/seasons", get(pages::admin_seasons))
         .route("/admin/sounds", get(pages::admin_sounds))
         .route("/admin/credit", get(pages::admin_credit))
+        .route("/admin/event-credit", get(pages::admin_event_credit))
         .route("/admin/cash/drawer", get(pages::drawer))
         .route("/admin/cash", get(pages::admin_cash))
         .route("/admin/tournaments", get(pages::admin_tournaments))
@@ -1548,6 +1549,15 @@ async fn serve(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<()> {
         .route("/api/sounds/{id}", delete(api::sounds::delete))
         .route("/api/update", get(updates::status))
         .route("/api/update/dismiss", post(updates::dismiss))
+        .route("/api/event-credit", get(api::event_credit::overview))
+        .route(
+            "/api/event-credit/players/{id}",
+            get(api::event_credit::player_detail),
+        )
+        .route(
+            "/api/event-credit/adjustments",
+            post(api::event_credit::create_adjustment),
+        )
         .route("/api/credit", get(api::credit::overview))
         .route("/api/credit/settings", put(api::credit::update_settings))
         .route(

@@ -69,7 +69,7 @@ loadFeatures().then(d => {
     if (!d.cash)
         document.getElementById("cash-card").style.display = "none";
     if (!d.tournaments) {
-        for (const id of ["tournaments-card", "profiles-card", "sounds-card"]) {
+        for (const id of ["tournaments-card", "profiles-card", "sounds-card", "event-credit-card"]) {
             document.getElementById(id).style.display = "none";
         }
     }

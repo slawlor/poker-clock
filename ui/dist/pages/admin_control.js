@@ -425,6 +425,7 @@ function renderChips(t) {
         t.bounty_cents > 0 ? `<span class="chip">bounties <b>${money(t.bounty_pool_cents)}</b></span>` : "",
         t.promo_cents > 0 ? `<span class="chip">promo <b>${money(t.promo_pool_cents)}</b></span>` : "",
         t.house_fee_cents > 0 ? `<span class="chip">house fees <b>${money(t.house_fee_pool_cents)}</b></span>` : "",
+        t.event_credit_cents > 0 ? `<span class="chip">event credit accrued <b>${money(t.event_credit_pool_cents)}</b></span>` : "",
         `<span class="chip">avg <b>${chips(t.average_stack)}</b></span>`,
         `<span class="chip">${t.players_remaining} / ${t.unique_players} left</span>`,
         toBreak ? `<span class="chip">${toBreak}</span>` : "",
@@ -579,6 +580,7 @@ function render() {
             (t.bounty_cents > 0 ? " · " + money(t.bounty_cents) + (t.mystery ? " mystery bounty" : t.options.progressive ? " progressive bounty" : " bounty") : "") +
             (t.promo_cents > 0 ? " · " + money(t.promo_cents) + " promo" : "") +
             (t.house_fee_cents > 0 ? " · " + money(t.house_fee_cents) + " house fee" : "") +
+            (t.event_credit_cents > 0 ? " · " + money(t.event_credit_cents) + " event credit per entry" : "") +
             (t.scheduled_at ? " · " + t.scheduled_at : "");
     const lvl = t.current_level;
     document.getElementById("c-level").textContent =
@@ -651,7 +653,8 @@ function render() {
     document.getElementById("s-pool").textContent = money(t.prize_pool_cents) +
         (t.bounty_cents > 0 ? " + " + money(t.bounty_pool_cents) + " bounties" : "") +
         (t.promo_cents > 0 ? " + " + money(t.promo_pool_cents) + " promo" : "") +
-        (t.house_fee_cents > 0 ? " + " + money(t.house_fee_pool_cents) + " house fees" : "");
+        (t.house_fee_cents > 0 ? " + " + money(t.house_fee_pool_cents) + " house fees" : "") +
+        (t.event_credit_cents > 0 ? " + " + money(t.event_credit_pool_cents) + " event credit" : "");
     document.getElementById("s-avg").textContent = chips(t.average_stack);
     document.getElementById("s-paid").textContent = String(t.places_paid);
     const windows = [registrationText(t)];

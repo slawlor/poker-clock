@@ -3,7 +3,8 @@
 //! Conservation invariant: for any funded tournament, prize payouts sum
 //! to the prize pool, bounty payouts sum to the bounty pool (the winner
 //! collects any unclaimed fixed bounties; see finalize), and
-//! prize + bounty + promo + house fee equals the money collected from entries,
+//! prize + bounty + promo + house fee + event credit equals the money
+//! collected from entries,
 //! except in `removed` surrender mode, where surrendered heads leave
 //! play and the pools sum to collected minus the surrendered total.
 //! Every function here is total: hostile or legacy inputs (negative,
@@ -394,20 +395,25 @@ pub fn points_for(config: &Value, entries: i64, place: i64) -> f64 {
     }
 }
 
-/// The four slices every funded entry is split into. `prize` and
-/// `bounty` are paid back out to players; `promo` and `house` leave
-/// the pool (promotions jackpot / house fee) and finalize discards
-/// them — they are never owed between players at settle-up.
+/// The five slices every funded entry is split into. `prize` and
+/// `bounty` are paid back out to players; `promo`, `house` and
+/// `event_credit` leave the pool (promotions jackpot / house fee /
+/// per-player credit toward a future event) and finalize discards
+/// them — they are never owed between players at settle-up. The
+/// event-credit slice is not lost, though: it is recorded on each
+/// entry and accrues to that player's event-credit balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Pools {
     pub prize: i64,
     pub bounty: i64,
     pub promo: i64,
     pub house: i64,
+    pub event_credit: i64,
 }
 
-/// Prize pool, bounty pool, promo-jackpot and house-fee totals from
-/// entry aggregates. Bounty, promo and house-fee portions are carved
+/// Prize pool, bounty pool, promo-jackpot, house-fee and
+/// event-credit totals from entry aggregates. Bounty, promo,
+/// house-fee and event-credit portions are carved
 /// out of each buy-in / re-entry only (rebuys and add-ons contribute
 /// their full amount to the prize pool).
 /// Example: "$70+$25/$5 Bounty" — of each $100 entry, $70 is prize
@@ -422,25 +428,58 @@ pub struct Pools {
 ///
 /// The prize pool is deliberately not clamped at zero: config validation
 /// requires every entry (buy-in and re-entry/surrender alike) to fund its
-/// bounty, promo and house-fee carve-out, so a negative prize pool can
-/// only come from a legacy/imported config. Surfacing it (and refusing to
-/// finalize) beats silently inventing bounty/promo/house money.
+/// bounty, promo, house-fee and event-credit carve-out, so a negative
+/// prize pool can only come from a legacy/imported config. Surfacing it
+/// (and refusing to finalize) beats silently inventing
+/// bounty/promo/house/event-credit money.
+/// Per-funded-entry carve-out slices, in cents. Everything in a
+/// buy-in/re-entry that is not prize pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Slices {
+    pub bounty: i64,
+    pub promo: i64,
+    pub house: i64,
+    pub event_credit: i64,
+}
+
+impl Slices {
+    pub fn of(settings: &crate::db::Settings) -> Self {
+        Self {
+            bounty: settings.bounty_cents,
+            promo: settings.promo_cents,
+            house: settings.house_fee_cents,
+            event_credit: settings.event_credit_cents,
+        }
+    }
+
+    /// Total carved out of each funded entry.
+    pub fn total(&self) -> i64 {
+        self.bounty
+            .saturating_add(self.promo)
+            .saturating_add(self.house)
+            .saturating_add(self.event_credit)
+    }
+}
+
 pub fn pools(
     total_entry_amount_cents: i64,
     buyins_and_reentries: i64,
-    bounty_cents: i64,
-    promo_cents: i64,
-    house_fee_cents: i64,
+    slices: Slices,
     surrendered_bounty_cents: i64,
     surrender_bounty: crate::db::SurrenderBounty,
 ) -> Pools {
     use crate::db::SurrenderBounty;
     let entries = buyins_and_reentries.max(0) as i128;
     let surrendered = surrendered_bounty_cents.max(0) as i128;
-    let mut bounty_pool = bounty_cents.max(0) as i128 * entries;
-    let promo_pool = promo_cents.max(0) as i128 * entries;
-    let house_pool = house_fee_cents.max(0) as i128 * entries;
-    let mut prize_pool = total_entry_amount_cents as i128 - bounty_pool - promo_pool - house_pool;
+    let mut bounty_pool = slices.bounty.max(0) as i128 * entries;
+    let promo_pool = slices.promo.max(0) as i128 * entries;
+    let house_pool = slices.house.max(0) as i128 * entries;
+    let event_credit_pool = slices.event_credit.max(0) as i128 * entries;
+    let mut prize_pool = total_entry_amount_cents as i128
+        - bounty_pool
+        - promo_pool
+        - house_pool
+        - event_credit_pool;
     match surrender_bounty {
         SurrenderBounty::PrizePool => {
             prize_pool += surrendered;
@@ -456,6 +495,7 @@ pub fn pools(
         bounty: clamp_i64(bounty_pool),
         promo: clamp_i64(promo_pool),
         house: clamp_i64(house_pool),
+        event_credit: clamp_i64(event_credit_pool),
     }
 }
 
@@ -737,9 +777,12 @@ mod tests {
         let pools = pools(
             i64::MAX,
             2,
-            i64::MAX,
-            i64::MAX,
-            i64::MAX,
+            Slices {
+                bounty: i64::MAX,
+                promo: i64::MAX,
+                house: i64::MAX,
+                event_credit: i64::MAX,
+            },
             0,
             crate::db::SurrenderBounty::PrizePool,
         );
@@ -748,6 +791,7 @@ mod tests {
                 && pools.bounty == i64::MAX
                 && pools.promo == i64::MAX
                 && pools.house == i64::MAX
+                && pools.event_credit == i64::MAX
         );
         let payouts = compute_payouts(i64::MAX, &[65.0, 35.0]);
         assert_eq!(
@@ -820,25 +864,31 @@ mod tests {
             assert!(payouts.iter().all(|p| *p >= 0), "case {case}: {payouts:?}");
 
             // Random funded entries: buy-in/re-entry each cover the
-            // bounty+promo+house carve-out; rebuys/add-ons add prize money.
+            // bounty+promo+house+event-credit carve-out; rebuys and
+            // add-ons add prize money.
             let bounty = rng.below(5000) as i64;
             let promo = rng.below(1000) as i64;
             let house = rng.below(1000) as i64;
+            let event_credit = rng.below(1000) as i64;
             let funded = 1 + rng.below(50) as i64;
-            let per_entry = bounty + promo + house + rng.below(20_000) as i64;
+            let per_entry = bounty + promo + house + event_credit + rng.below(20_000) as i64;
             let extra = rng.below(100_000) as i64; // rebuys + add-ons
             let collected = funded * per_entry + extra;
             let pools = pools(
                 collected,
                 funded,
-                bounty,
-                promo,
-                house,
+                Slices {
+                    bounty,
+                    promo,
+                    house,
+                    event_credit,
+                },
                 0,
                 crate::db::SurrenderBounty::PrizePool,
             );
+            assert_eq!(pools.event_credit, funded * event_credit, "case {case}");
             assert_eq!(
-                pools.prize + pools.bounty + pools.promo + pools.house,
+                pools.prize + pools.bounty + pools.promo + pools.house + pools.event_credit,
                 collected,
                 "case {case}"
             );
@@ -905,9 +955,12 @@ mod tests {
         let p = pools(
             120_000,
             10,
-            2_500,
-            0,
-            0,
+            Slices {
+                bounty: 2_500,
+                promo: 0,
+                house: 0,
+                event_credit: 0,
+            },
             0,
             crate::db::SurrenderBounty::PrizePool,
         );
@@ -917,16 +970,20 @@ mod tests {
                 prize: 95_000,
                 bounty: 25_000,
                 promo: 0,
-                house: 0
+                house: 0,
+                event_credit: 0
             }
         );
         // No slices: everything is prize pool.
         let p = pools(
             100_000,
             10,
-            0,
-            0,
-            0,
+            Slices {
+                bounty: 0,
+                promo: 0,
+                house: 0,
+                event_credit: 0,
+            },
             0,
             crate::db::SurrenderBounty::PrizePool,
         );
@@ -940,9 +997,12 @@ mod tests {
         let p = pools(
             80_000,
             8,
-            0,
-            500,
-            0,
+            Slices {
+                bounty: 0,
+                promo: 500,
+                house: 0,
+                event_credit: 0,
+            },
             0,
             crate::db::SurrenderBounty::PrizePool,
         );
@@ -958,9 +1018,12 @@ mod tests {
         let p = pools(
             80_000,
             8,
-            0,
-            0,
-            1_000,
+            Slices {
+                bounty: 0,
+                promo: 0,
+                house: 1_000,
+                event_credit: 0,
+            },
             0,
             crate::db::SurrenderBounty::PrizePool,
         );
@@ -971,13 +1034,53 @@ mod tests {
         let p = pools(
             80_000,
             8,
-            0,
-            0,
-            -500,
+            Slices {
+                bounty: 0,
+                promo: 0,
+                house: -500,
+                event_credit: 0,
+            },
             0,
             crate::db::SurrenderBounty::PrizePool,
         );
         assert_eq!((p.prize, p.house), (80_000, 0));
+    }
+
+    #[test]
+    fn pools_carve_out_event_credit() {
+        // Rotating format: $100 = $95 prize + $5 event credit.
+        // 8 buy-ins + 2 re-entries accrue $50 of credit in total;
+        // a $50 rebuy contributes in full to the prize pool and
+        // accrues no credit.
+        let p = pools(
+            105_000,
+            10,
+            Slices {
+                bounty: 0,
+                promo: 0,
+                house: 0,
+                event_credit: 500,
+            },
+            0,
+            crate::db::SurrenderBounty::PrizePool,
+        );
+        assert_eq!(p.prize, 100_000); // 10 x $95 + $50 rebuy
+        assert_eq!(p.event_credit, 5_000); // 10 x $5
+        assert_eq!((p.bounty, p.promo, p.house), (0, 0, 0));
+        // Negative/legacy slices never invent credit.
+        let p = pools(
+            80_000,
+            8,
+            Slices {
+                bounty: 0,
+                promo: 0,
+                house: 0,
+                event_credit: -500,
+            },
+            0,
+            crate::db::SurrenderBounty::PrizePool,
+        );
+        assert_eq!((p.prize, p.event_credit), (80_000, 0));
     }
 
     #[test]
@@ -986,9 +1089,12 @@ mod tests {
         let p = pools(
             80_000,
             8,
-            2_500,
-            500,
-            1_000,
+            Slices {
+                bounty: 2_500,
+                promo: 500,
+                house: 1_000,
+                event_credit: 0,
+            },
             0,
             crate::db::SurrenderBounty::PrizePool,
         );
@@ -1001,9 +1107,12 @@ mod tests {
         let p = pools(
             105_000,
             10,
-            2_500,
-            500,
-            1_000,
+            Slices {
+                bounty: 2_500,
+                promo: 500,
+                house: 1_000,
+                event_credit: 0,
+            },
             0,
             crate::db::SurrenderBounty::PrizePool,
         );
@@ -1021,14 +1130,28 @@ mod tests {
         // $37.50 (grown progressive head); the house slice is
         // untouched by surrender disposition in every mode.
         let base = (40_000, 4, 2_500, 0, 500, 3_750);
-        let pools_for = |mode| pools(base.0, base.1, base.2, base.3, base.4, base.5, mode);
+        let pools_for = |mode| {
+            pools(
+                base.0,
+                base.1,
+                Slices {
+                    bounty: base.2,
+                    promo: base.3,
+                    house: base.4,
+                    event_credit: 0,
+                },
+                base.5,
+                mode,
+            )
+        };
         assert_eq!(
             pools_for(SurrenderBounty::PrizePool),
             Pools {
                 prize: 31_750,
                 bounty: 6_250,
                 promo: 0,
-                house: 2_000
+                house: 2_000,
+                event_credit: 0
             }
         );
         assert_eq!(
@@ -1037,7 +1160,8 @@ mod tests {
                 prize: 28_000,
                 bounty: 10_000,
                 promo: 0,
-                house: 2_000
+                house: 2_000,
+                event_credit: 0
             }
         );
         assert_eq!(
@@ -1046,7 +1170,8 @@ mod tests {
                 prize: 28_000,
                 bounty: 6_250,
                 promo: 0,
-                house: 2_000
+                house: 2_000,
+                event_credit: 0
             }
         );
     }

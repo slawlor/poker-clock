@@ -199,6 +199,7 @@ const NAV_LINKS: [string,string,keyof typeof FEATURE_DEFAULTS | null][] = [
   ["/admin/cash", "Cash", "cash"],
   ["/admin/nights", "Game night", null],
   ["/admin/promotions", "Promotions", null],
+  ["/admin/event-credit", "Event credit", "tournaments"],
   ["/admin/credit", "Credit", "credit"],
   ["/admin/data", "Data", null],
   ["/admin", "Admin", null],

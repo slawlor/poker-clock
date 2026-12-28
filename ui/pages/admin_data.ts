@@ -126,7 +126,7 @@ function resetPreview() {
 }
 el("file").onchange = resetPreview;
 function showReport(report, {apply, copy, replace}) {
-  const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds",credit_transactions:"Credit transactions",cash_sessions:"Cash sessions",cash_seats:"Cash seats",cash_entries:"Cash entries",settlements:"Settle-up transfers"};
+  const categories = {players:"Players",profiles:"Templates",seasons:"Seasons",tournaments:"Tournaments",sounds:"Sounds",credit_transactions:"Credit transactions",cash_sessions:"Cash sessions",cash_seats:"Cash seats",cash_entries:"Cash entries",settlements:"Settle-up transfers",event_credit_adjustments:"Event credit adjustments"};
   const added = Object.keys(categories).reduce((n,key)=>n+report[key].added,0);
   const importable = added || report.branding || report.credit_links || report.payout_updates;
   el("preview").innerHTML = `<h2>${apply ? "Import complete" : "Preview"}</h2>

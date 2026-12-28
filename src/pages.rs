@@ -129,6 +129,7 @@ page!(admin_tournaments, "admin_tournaments");
 page!(admin_control, "admin_control");
 page!(admin_sounds, "admin_sounds");
 page!(admin_credit, "admin_credit");
+page!(admin_event_credit, "admin_event_credit");
 page!(drawer, "drawer");
 page!(admin_cash, "admin_cash");
 

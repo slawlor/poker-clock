@@ -516,6 +516,8 @@ pub(crate) struct ClockState<'a> {
     pub promo_cents: i64,
     pub house_fee_pool_cents: i64,
     pub house_fee_cents: i64,
+    pub event_credit_pool_cents: i64,
+    pub event_credit_cents: i64,
     pub buyin_cents: i64,
     pub starting_stack: i64,
     pub total_chips: i64,
@@ -589,9 +591,7 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
     let pools = money::pools(
         agg.total_amount_cents,
         agg.entries(),
-        t.settings.bounty_cents,
-        t.settings.promo_cents,
-        t.settings.house_fee_cents,
+        money::Slices::of(&t.settings),
         agg.surrendered_bounty_cents,
         t.settings.options.surrender_bounty,
     );
@@ -706,6 +706,8 @@ pub fn state_for(conn: &Connection, t: &Tournament) -> Result<Value> {
         promo_cents: t.settings.promo_cents,
         house_fee_pool_cents: pools.house,
         house_fee_cents: t.settings.house_fee_cents,
+        event_credit_pool_cents: pools.event_credit,
+        event_credit_cents: t.settings.event_credit_cents,
         buyin_cents: t.settings.buyin_cents,
         starting_stack: t.settings.starting_stack,
         total_chips: agg.total_chips,
@@ -761,6 +763,8 @@ pub(crate) struct Participant {
     pub addons: i64,
     pub surrenders: i64,
     pub bounties_won: i64,
+    /// Event credit accrued by this player in this tournament.
+    pub event_credit_cents: i64,
 }
 
 /// Per-player rows for a tournament: alive, entries, spent, bounties, result.
@@ -774,13 +778,14 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Particip
                 COALESCE(e.entries_count,0), COALESCE(e.spent,0), \
                 COALESCE(e.reentries,0), COALESCE(e.rebuys,0), \
                 COALESCE(e.addons,0), COALESCE(e.surrenders,0), \
-                COALESCE(b.won_count,0), COALESCE(b.won_cents,0) \
+                COALESCE(b.won_count,0), COALESCE(b.won_cents,0), COALESCE(e.event_credit,0) \
          FROM results r JOIN players p ON p.id = r.player_id \
          LEFT JOIN ( \
             SELECT player_id, COUNT(*) AS entries_count, \
                    SUM(MIN(MAX(amount_cents,0),{amt})) AS spent, \
                    SUM(kind='reentry') AS reentries, SUM(kind='rebuy') AS rebuys, \
-                   SUM(kind='addon') AS addons, SUM(kind='surrender') AS surrenders \
+                   SUM(kind='addon') AS addons, SUM(kind='surrender') AS surrenders, \
+                   SUM(MIN(MAX(event_credit_cents,0),{amt})) AS event_credit \
             FROM entries WHERE tournament_id = ?1 GROUP BY player_id \
          ) e ON e.player_id = r.player_id \
          LEFT JOIN ( \
@@ -819,6 +824,7 @@ pub fn player_rows(conn: &Connection, tournament_id: i64) -> Result<Vec<Particip
             addons: r.get::<_, i64>(16)?,
             surrenders: r.get::<_, i64>(17)?,
             bounties_won: r.get::<_, i64>(18)?,
+            event_credit_cents: r.get::<_, i64>(20)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
