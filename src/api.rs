@@ -1643,6 +1643,11 @@ pub(crate) struct TournamentSummary<'a> {
     promo_cents: i64,
     house_fee_cents: i64,
     event_credit_cents: i64,
+    /// Total event credit accrued by this tournament's entries.
+    /// Vested only if the tournament is finished; pending while
+    /// scheduled/running/paused, void if cancelled. Lets the
+    /// delete confirmation name the credit deletion would erase.
+    event_credit_pool_cents: i64,
     entries: i64,
     players_remaining: i64,
 }
@@ -1652,7 +1657,7 @@ pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
     let tournaments = db::list_tournaments(&conn).map_err(internal)?;
     // Entry/remaining counts for every tournament in one query
     // (was an aggregates() call per tournament under the lock).
-    let mut counts: HashMap<i64, (i64, i64)> = HashMap::new();
+    let mut counts: HashMap<i64, (i64, i64, i64)> = HashMap::new();
     {
         let mut stmt = conn
             .prepare(
@@ -1660,28 +1665,33 @@ pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
                         (SELECT COUNT(*) FROM entries e WHERE e.tournament_id = t.id \
                           AND e.kind IN ('buyin','reentry','surrender')), \
                         (SELECT COUNT(*) FROM results r WHERE r.tournament_id = t.id \
-                          AND r.alive = 1) \
+                          AND r.alive = 1), \
+                        (SELECT COALESCE(SUM(MIN(MAX(e.event_credit_cents,0),?1)),0) \
+                           FROM entries e WHERE e.tournament_id = t.id) \
                  FROM tournaments t",
             )
             .map_err(|e| internal(e.into()))?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![limits::MAX_AMOUNT_CENTS], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })
             .map_err(|e| internal(e.into()))?;
         for row in rows {
-            let (id, entries, remaining) = row.map_err(|e| internal(e.into()))?;
-            counts.insert(id, (entries, remaining));
+            let (id, entries, remaining, event_credit_pool) =
+                row.map_err(|e| internal(e.into()))?;
+            counts.insert(id, (entries, remaining, event_credit_pool));
         }
     }
     let out: Vec<_> = tournaments
         .iter()
         .map(|t| {
-            let (entries, players_remaining) = counts.get(&t.id).copied().unwrap_or((0, 0));
+            let (entries, players_remaining, event_credit_pool_cents) =
+                counts.get(&t.id).copied().unwrap_or((0, 0, 0));
             TournamentSummary {
                 id: t.id,
                 name: &t.name,
@@ -1697,6 +1707,7 @@ pub async fn list_tournaments(State(state): State<AppState>) -> ApiResult {
                 promo_cents: t.settings.promo_cents,
                 house_fee_cents: t.settings.house_fee_cents,
                 event_credit_cents: t.settings.event_credit_cents,
+                event_credit_pool_cents,
                 entries,
                 players_remaining,
             }
@@ -1971,6 +1982,9 @@ pub async fn delete_tournament(State(state): State<AppState>, Path(id): Path<i64
     // settlement rows pointing at a gone source.
     let tx = conn.transaction()?;
     promotions::check_event_removal(&tx, id)?;
+    // Deleting a finished tournament erases its vested event
+    // credit; refuse if that would take a balance below zero.
+    event_credit::check_tournament_removal(&tx, id)?;
     tx.execute(
         "UPDATE game_nights SET tournament_id=NULL,published=0,revision=revision+1,
          plan=json_set(plan,'$.tournament_id',NULL,'$.published',json('false'),'$.mode','manual')
@@ -2260,6 +2274,9 @@ pub async fn clock_control(
             }
             "cancel" => {
                 promotions::check_event_removal(&conn, id)?;
+                // No event-credit guard or ledger writes here:
+                // accruals vest only on finish, so cancelling
+                // voids the pending accrual by derivation.
                 conn.execute(
                     "UPDATE tournaments SET status='cancelled', level_ends_at=NULL, \
                      paused_remaining_secs=NULL, hand_for_hand=0 WHERE id=?1",

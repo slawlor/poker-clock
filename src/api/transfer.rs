@@ -5174,6 +5174,16 @@ mod tests {
         )
         .await
         .unwrap();
+        // Accruals vest only once the tournament is finished:
+        // bust B and finalize before redeeming.
+        let _ = bust_player(
+            State(from.clone()),
+            Path(1),
+            Json(json!({"player_id":2,"eliminated_by_player_id":1})),
+        )
+        .await
+        .unwrap();
+        let _ = finalize(State(from.clone()), Path(1)).await.unwrap();
         let _ = super::event_credit::create_adjustment(
             State(from.clone()),
             Json(json!({"player_id":2,"kind":"redeem","amount_cents":-700,
@@ -5241,6 +5251,15 @@ mod tests {
             .remove("event_credit_cents");
         for entry in event["entries"].as_array_mut().unwrap() {
             entry.as_object_mut().unwrap().remove("event_credit_cents");
+        }
+        // Before event credit existed the $5 slices were prize
+        // money: the pool was the full $300 collected, paid
+        // 65/35 to the two finishers.
+        for result in event["results"].as_array_mut().unwrap() {
+            result["payout_cents"] = match result["finish_position"].as_i64() {
+                Some(1) => json!(19_500),
+                _ => json!(10_500),
+            };
         }
         let old_dest = app();
         let db = old_dest.lock_db();

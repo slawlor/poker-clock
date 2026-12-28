@@ -366,6 +366,34 @@ fn cents(value: &Value) -> i64 {
     value.as_i64().expect("integer cents")
 }
 
+/// One player's row in the event-credit overview.
+fn event_credit_row(ledger: &Value, player_id: i64) -> Value {
+    ledger["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["player_id"] == player_id)
+        .unwrap_or_else(|| panic!("player {player_id} in event-credit overview: {ledger}"))
+        .clone()
+}
+
+/// Create an event-credit tournament ($5 per funded entry),
+/// register the players and start the clock. Accruals are
+/// pending until the tournament is finalized.
+fn start_event_credit(server: &Server, players: &[i64]) -> i64 {
+    server.start_tournament("NLHE $100 Event Credit", players, None)
+}
+
+/// Bust everyone but the winner and finalize, vesting the
+/// tournament's pending event credit.
+fn finish_tournament(server: &Server, tid: i64, winner: i64, others: &[i64]) {
+    for player_id in others {
+        server.bust(tid, *player_id, winner);
+    }
+    let done = server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    assert_eq!(done["status"], "finished");
+}
+
 // ---------------------------------------------------------------------------
 // Flows
 // ---------------------------------------------------------------------------
@@ -6370,24 +6398,41 @@ fn event_credit_accrues_per_entry_and_redeems() {
     assert_eq!(cents(&player(&state, ben)["event_credit_cents"]), 1_000);
     assert_eq!(cents(&player(&state, cat)["event_credit_cents"]), 1_000);
 
-    // Ledger view: balances tied to entries.
+    // Ledger view while running: accruals are pending, not yet
+    // vested, so balances are zero and nothing is redeemable.
     let ledger = server.get("/api/event-credit");
-    assert_eq!(ledger["total_balance_cents"], 2_500);
-    let cat_row = ledger["players"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["player_id"] == cat)
-        .unwrap();
-    assert_eq!(cat_row["accrued_cents"], 1_000);
-    assert_eq!(cat_row["funded_entries"], 2);
-    assert_eq!(cat_row["balance_cents"], 1_000);
+    assert_eq!(ledger["total_balance_cents"], 0);
+    assert_eq!(ledger["total_pending_cents"], 2_500);
+    let cat_row = event_credit_row(&ledger, cat);
+    assert_eq!(cat_row["accrued_cents"], 0, "nothing vested yet");
+    assert_eq!(cat_row["pending_cents"], 1_000);
+    assert_eq!(cat_row["cancelled_cents"], 0);
+    assert_eq!(cat_row["funded_entries"], 0, "vested funded entries only");
+    assert_eq!(cat_row["pending_entries"], 2);
+    assert_eq!(cat_row["balance_cents"], 0);
     let detail = server.get(&format!("/api/event-credit/players/{cat}"));
+    assert_eq!(detail["accrued_cents"], 0);
+    assert_eq!(detail["pending_cents"], 1_000);
     assert_eq!(detail["accruals"].as_array().unwrap().len(), 2);
     assert_eq!(detail["accruals"][1]["kind"], "reentry");
+    assert_eq!(detail["accruals"][1]["tournament_status"], "running");
+    assert_eq!(detail["accruals"][1]["vested"], false);
 
-    // Over-redemption and sign errors are refused; a partial
-    // redemption lands and the balance drops.
+    // Redeeming pending credit is refused, naming the pending
+    // amount; sign errors are refused too.
+    let (status, v) = server.json(
+        "POST",
+        "/api/event-credit/adjustments",
+        Some(
+            json!({"player_id": cat, "kind": "redeem", "amount_cents": -700,
+                    "note": "Main Event entry"}),
+        ),
+    );
+    assert_eq!(status, 409, "pending credit is not redeemable: {v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("1000 cents pending"),
+        "{v}"
+    );
     for body in [
         json!({"player_id": cat, "kind": "redeem", "amount_cents": -1001}),
         json!({"player_id": cat, "kind": "redeem", "amount_cents": 500}),
@@ -6397,17 +6442,9 @@ fn event_credit_accrues_per_entry_and_redeems() {
         let (status, v) = server.json("POST", "/api/event-credit/adjustments", Some(body));
         assert!(status == 400 || status == 409, "rejected: {status} {v}");
     }
-    let redeemed = server.post(
-        "/api/event-credit/adjustments",
-        json!({"player_id": cat, "kind": "redeem", "amount_cents": -700,
-               "note": "Main Event entry"}),
-    );
-    assert_eq!(redeemed["balance_cents"], 300);
-    let ledger = server.get("/api/event-credit");
-    assert_eq!(ledger["total_balance_cents"], 1_800);
-    assert_eq!(ledger["adjustments"][0]["kind"], "redeem");
 
-    // Finalize: payouts conserve collected minus the credit slice.
+    // Finalize: payouts conserve collected minus the credit
+    // slice, and the pending accruals vest.
     server.bust(tid, cat, ann);
     server.bust(tid, ben, ann);
     let done = server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
@@ -6420,6 +6457,32 @@ fn event_credit_accrues_per_entry_and_redeems() {
         .sum();
     assert_eq!(payouts, 57_500);
     assert_eq!(payouts + 2_500, 60_000);
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 2_500);
+    assert_eq!(ledger["total_pending_cents"], 0);
+    let cat_row = event_credit_row(&ledger, cat);
+    assert_eq!(cat_row["accrued_cents"], 1_000);
+    assert_eq!(cat_row["pending_cents"], 0);
+    assert_eq!(cat_row["funded_entries"], 2);
+    assert_eq!(cat_row["pending_entries"], 0);
+    assert_eq!(cat_row["balance_cents"], 1_000);
+    let detail = server.get(&format!("/api/event-credit/players/{cat}"));
+    assert_eq!(detail["accruals"][1]["tournament_status"], "finished");
+    assert_eq!(detail["accruals"][1]["vested"], true);
+
+    // Now the vested credit can be redeemed; over-redemption of
+    // the remaining balance is still refused.
+    let redeemed = server.post(
+        "/api/event-credit/adjustments",
+        json!({"player_id": cat, "kind": "redeem", "amount_cents": -700,
+               "note": "Main Event entry"}),
+    );
+    assert_eq!(redeemed["balance_cents"], 300);
+    assert_eq!(redeemed["pending_cents"], 0);
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 1_800);
+    assert_eq!(ledger["adjustments"][0]["kind"], "redeem");
+
     // Settle-up residual names the event-credit slice.
     let view = server.get(&format!("/api/tournaments/{tid}/settle"));
     assert_eq!(view["residual_cents"], -2_500);
@@ -6432,6 +6495,255 @@ fn event_credit_accrues_per_entry_and_redeems() {
     );
 }
 
+#[test]
+fn event_credit_pending_only_players_appear_in_overview() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+    let tid = start_event_credit(&server, &players);
+
+    // Nobody has vested anything, but both pending accruals are
+    // listed with zero balances.
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 0);
+    assert_eq!(ledger["total_pending_cents"], 1_000);
+    for player_id in [ann, ben] {
+        let row = event_credit_row(&ledger, player_id);
+        assert_eq!(row["accrued_cents"], 0);
+        assert_eq!(row["pending_cents"], 500);
+        assert_eq!(row["funded_entries"], 0);
+        assert_eq!(row["pending_entries"], 1);
+        assert_eq!(row["balance_cents"], 0);
+    }
+    // The tournament list names the pending pool for the delete
+    // confirmation.
+    let tournaments = server.get("/api/tournaments");
+    let row = tournaments["tournaments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == tid)
+        .unwrap();
+    assert_eq!(row["event_credit_pool_cents"], 1_000);
+    assert_eq!(row["status"], "running");
+}
+
+#[test]
+fn event_credit_cancel_voids_pending_and_blocks_redemption() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let ann = players[0];
+    let tid = start_event_credit(&server, &players);
+
+    // Pending credit cannot be redeemed before the event is played.
+    let (status, v) = server.json(
+        "POST",
+        "/api/event-credit/adjustments",
+        Some(json!({"player_id": ann, "kind": "redeem", "amount_cents": -500})),
+    );
+    assert_eq!(status, 409, "redeem before finalize: {v}");
+
+    // Cancelling voids the pending accrual by derivation: no
+    // ledger rows are written, and the credit never vests.
+    let cancelled = server.clock(tid, json!({"action": "cancel"}));
+    assert_eq!(cancelled["status"], "cancelled");
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 0);
+    assert_eq!(ledger["total_pending_cents"], 0);
+    assert_eq!(ledger["adjustments"].as_array().unwrap().len(), 0);
+    let ann_row = event_credit_row(&ledger, ann);
+    assert_eq!(ann_row["accrued_cents"], 0);
+    assert_eq!(ann_row["pending_cents"], 0);
+    assert_eq!(ann_row["cancelled_cents"], 500);
+    assert_eq!(ann_row["balance_cents"], 0);
+    let detail = server.get(&format!("/api/event-credit/players/{ann}"));
+    assert_eq!(detail["cancelled_cents"], 500);
+    assert_eq!(detail["accruals"][0]["tournament_status"], "cancelled");
+    assert_eq!(detail["accruals"][0]["vested"], false);
+
+    // Credit from a cancelled (never-played) event stays
+    // unredeemable, and deleting the cancelled tournament is
+    // not blocked by event credit.
+    let (status, v) = server.json(
+        "POST",
+        "/api/event-credit/adjustments",
+        Some(json!({"player_id": ann, "kind": "redeem", "amount_cents": -500})),
+    );
+    assert_eq!(status, 409, "redeem after cancel: {v}");
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 200, "delete cancelled tournament: {v}");
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["players"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn event_credit_delete_guard_after_redemption() {
+    // Regression: accrue 500, finish (vest), redeem 500, then
+    // deleting the tournament must not strand a -500 balance.
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+    let tid = start_event_credit(&server, &players);
+    finish_tournament(&server, tid, ann, &[ben]);
+    let redeemed = server.post(
+        "/api/event-credit/adjustments",
+        json!({"player_id": ann, "kind": "redeem", "amount_cents": -500,
+               "note": "Main Event entry"}),
+    );
+    assert_eq!(redeemed["balance_cents"], 0);
+
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 409, "delete after redemption refused: {v}");
+    let error = v["error"].as_str().unwrap();
+    assert!(error.contains("Ann"), "names the blocker: {error}");
+    assert!(
+        error.contains("correcting positive"),
+        "names the remedy: {error}"
+    );
+    // Everything is intact: tournament, accruals and balances.
+    assert_eq!(server.state(tid)["status"], "finished");
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(event_credit_row(&ledger, ann)["accrued_cents"], 500);
+    assert_eq!(event_credit_row(&ledger, ann)["balance_cents"], 0);
+    assert_eq!(event_credit_row(&ledger, ben)["balance_cents"], 500);
+
+    // A correcting positive adjustment unblocks the deletion;
+    // Ben's unredeemed accrual is erased with the entries and
+    // no balance goes negative.
+    server.post(
+        "/api/event-credit/adjustments",
+        json!({"player_id": ann, "kind": "adjustment", "amount_cents": 500,
+               "note": "correction before deleting tournament"}),
+    );
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 200, "delete after correction: {v}");
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 0);
+    for player_id in [ann, ben] {
+        let detail = server.get(&format!("/api/event-credit/players/{player_id}"));
+        assert_eq!(detail["balance_cents"], 0, "player {player_id}: {detail}");
+        assert_eq!(detail["accrued_cents"], 0);
+    }
+}
+
+#[test]
+fn event_credit_delete_guard_partial_redemption_then_cure() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+    let tid = start_event_credit(&server, &players);
+    finish_tournament(&server, tid, ann, &[ben]);
+
+    // Partial redemption: balance 300 < 500 vested here, so
+    // deletion would still take Ann below zero.
+    server.post(
+        "/api/event-credit/adjustments",
+        json!({"player_id": ann, "kind": "redeem", "amount_cents": -200}),
+    );
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 409, "partial redemption still blocks: {v}");
+    assert_eq!(server.state(tid)["status"], "finished");
+
+    // Curing exactly the redeemed amount unblocks it.
+    server.post(
+        "/api/event-credit/adjustments",
+        json!({"player_id": ann, "kind": "adjustment", "amount_cents": 200,
+               "note": "correction before deleting tournament"}),
+    );
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 200, "delete after cure: {v}");
+    let detail = server.get(&format!("/api/event-credit/players/{ann}"));
+    assert_eq!(detail["balance_cents"], 0);
+}
+
+#[test]
+fn event_credit_delete_guard_multi_player_atomicity() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let (ann, ben, cat) = (players[0], players[1], players[2]);
+    let tid = start_event_credit(&server, &players);
+    finish_tournament(&server, tid, ann, &[ben, cat]);
+    for player_id in [ann, ben] {
+        server.post(
+            "/api/event-credit/adjustments",
+            json!({"player_id": player_id, "kind": "redeem", "amount_cents": -500}),
+        );
+    }
+
+    // Both Ann and Ben block; the refusal names the first
+    // alphabetically and counts the other, and nothing is deleted.
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 409, "multi-player delete refused: {v}");
+    let error = v["error"].as_str().unwrap();
+    assert!(error.contains("Ann"), "first blocker named: {error}");
+    assert!(error.contains("1 other player"), "others counted: {error}");
+    assert_eq!(server.state(tid)["status"], "finished");
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 500, "only Cat unredeemed");
+    for player_id in [ann, ben, cat] {
+        assert_eq!(event_credit_row(&ledger, player_id)["accrued_cents"], 500);
+    }
+
+    // Curing only Ann leaves Ben blocking; still nothing deleted.
+    server.post(
+        "/api/event-credit/adjustments",
+        json!({"player_id": ann, "kind": "adjustment", "amount_cents": 500}),
+    );
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 409, "Ben still blocks: {v}");
+    assert!(v["error"].as_str().unwrap().contains("Ben"), "{v}");
+    assert_eq!(server.state(tid)["status"], "finished");
+
+    // Curing Ben too allows the deletion; Cat's unredeemed
+    // accrual is erased and no balance goes negative.
+    server.post(
+        "/api/event-credit/adjustments",
+        json!({"player_id": ben, "kind": "adjustment", "amount_cents": 500}),
+    );
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 200, "delete after curing both: {v}");
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 0);
+}
+
+#[test]
+fn event_credit_unredeemed_and_pending_deletes_allowed() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+
+    // Finished but unredeemed: deletion erases the vested
+    // accrual and is allowed.
+    let tid = start_event_credit(&server, &players);
+    finish_tournament(&server, tid, ann, &[ben]);
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 200, "delete unredeemed finished: {v}");
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["players"].as_array().unwrap().len(), 0);
+    assert_eq!(ledger["total_balance_cents"], 0);
+
+    // Scheduled with pending accruals: deletion is allowed and
+    // erases the pending credit.
+    let created = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Event Credit"),
+               "name": "Pending delete test"}),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in &players {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_pending_cents"], 1_000);
+    let (status, v) = server.json("DELETE", &format!("/api/tournaments/{tid}"), None);
+    assert_eq!(status, 200, "delete scheduled with pending credit: {v}");
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_pending_cents"], 0);
+    assert_eq!(ledger["players"].as_array().unwrap().len(), 0);
+}
 #[test]
 fn seat_lookup_page_api_and_qr() {
     let server = Server::start(None);

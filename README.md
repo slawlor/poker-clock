@@ -122,10 +122,15 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
   re-entry must cost at least the bounty + promo + house fee +
   event credit it funds; the promo, house-fee and event-credit
   slices leave the pool and are discarded at finalize exactly as
-  displayed. Event credit accrues per funded entry to that
-  player's balance under **Admin → Event credit** (balances,
-  per-entry audit trail, redemptions and adjustments; a balance
-  never goes below zero), separate from the optional host credit
+  displayed. Event credit accrues per funded entry under
+  **Admin → Event credit** (balances, per-entry audit trail,
+  redemptions and adjustments), but it is *pending* — visible, not
+  redeemable — until its tournament is finalized, when it vests
+  into the player's balance; cancelling a tournament voids its
+  pending credit, a positive manual adjustment vests immediately,
+  and a balance never goes below zero (deleting a finished
+  tournament is refused if erasing its vested credit would do
+  that). It is separate from the optional host credit
   ledger — it is restricted credit, never cash on deposit; auto payout table
   (~top 15% paid) or custom percentages, with paid places capped at the
   number of unique players so re-entries can't create places nobody can
