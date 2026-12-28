@@ -17,6 +17,9 @@ test("import preview distinguishes policy consent from historical payout confirm
     event_credit_adjustments:counts,
     skipped:[], notes:[], conflicts:[],
     credit_links:0, credit_warnings:[], legacy_bounties:[],
+    event_credit_changes:[], event_credit_warnings:[],
+    event_credit_requires_confirmation:false, event_credit_held:false,
+    event_credit_digest:null,
     credit_changes:[{field:"credit_limit_mode", before:"block", after:"warn"}]
   };
   let query;
@@ -80,4 +83,66 @@ test("offline shell cache misses resolve to a network error response", async () 
     respondWith(promise) { result = promise; },
   });
   assert.equal((await result).type, "error");
+});
+
+test("event credit preview shows amounts, gates apply on confirmation, copy re-previews", async () => {
+  const elements = {};
+  const el = id => elements[id] ??= {replaceChildren() {}};
+  el("scope").value = "players";
+  el("scope").options = [];
+  el("file").files = [{name:"archive.json", text:async () => "{}"}];
+  const counts = {added:1, matched:0, skipped:0};
+  const empty = {added:0, matched:0, skipped:0};
+  const report = {
+    players:counts, profiles:empty, seasons:empty, tournaments:empty,
+    sounds:empty, credit_transactions:empty, cash_sessions:empty,
+    cash_seats:empty, cash_entries:empty, settlements:empty,
+    event_credit_adjustments:counts,
+    skipped:[], notes:[], conflicts:["Weekly"],
+    credit_links:0, credit_warnings:[], legacy_bounties:[],
+    event_credit_changes:[{player:"Solo", before_cents:0, accrual_added_cents:1000,
+      pending_added_cents:0, positive_adjustments_cents:5000,
+      negative_adjustments_cents:-700, excluded_accrual_cents:0,
+      held_accrual_cents:0, delta_cents:5300, after_cents:5300,
+      adjustments_matched:0}],
+    event_credit_warnings:["This file adds positive event credit adjustments."],
+    event_credit_requires_confirmation:true, event_credit_held:false,
+    event_credit_digest:"digest-123",
+    credit_changes:[]
+  };
+  const queries = [];
+  const context = {
+    document:{getElementById:el}, URLSearchParams, nav:()=>"", esc:String, money:String,
+    api:async url => {queries.push(new URL(url,"http://localhost").searchParams); return report;},
+    showError:(_,error)=>{throw error;},
+    loadFeatures:async () => ({tournaments:true, seasons:true})
+  };
+  vm.runInNewContext(script("pages/admin_data"), context);
+  await el("inspect").onclick();
+  assert.match(el("preview").innerHTML,/Event credit/);
+  assert.match(el("preview").innerHTML,/Solo/);
+  assert.match(el("preview").innerHTML,/5000/);
+  assert.match(el("preview").innerHTML,/positive event credit/);
+  assert.equal(el("event-credit-choice").hidden, false);
+  // Apply stays hidden until the confirmation box is ticked.
+  assert.equal(el("apply").hidden, true);
+  el("confirm-event-credit").checked = true;
+  el("confirm-event-credit").onchange();
+  assert.equal(el("apply").hidden, false);
+  // Toggling copy re-previews with changed_as_copy in the preview.
+  el("changed-copy").checked = true;
+  await el("changed-copy").onchange();
+  const repreview = queries.at(-1);
+  assert.equal(repreview.get("apply"), "false");
+  assert.equal(repreview.get("changed_as_copy"), "true");
+  // Re-preview resets the confirmation; tick again and apply
+  // sends the digest from the preview.
+  assert.equal(el("apply").hidden, true);
+  el("confirm-event-credit").checked = true;
+  el("confirm-event-credit").onchange();
+  await el("apply").onclick();
+  const apply = queries.at(-1);
+  assert.equal(apply.get("apply"), "true");
+  assert.equal(apply.get("changed_as_copy"), "true");
+  assert.equal(apply.get("confirm_event_credit"), "digest-123");
 });

@@ -399,9 +399,13 @@ pub fn points_for(config: &Value, entries: i64, place: i64) -> f64 {
 /// `bounty` are paid back out to players; `promo`, `house` and
 /// `event_credit` leave the pool (promotions jackpot / house fee /
 /// per-player credit toward a future event) and finalize discards
-/// them — they are never owed between players at settle-up. The
-/// event-credit slice is not lost, though: it is recorded on each
-/// entry and accrues to that player's event-credit balance.
+/// them from the payout. Promo and house are never owed between
+/// players at settle-up. Event credit is different: it is
+/// recorded on each entry and accrues to that player's
+/// event-credit balance, so it is a host liability — settle-up
+/// routes exactly that slice to the host in every mode (plain
+/// minimised included), and only the promo/house remainder
+/// stays residual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Pools {
     pub prize: i64,

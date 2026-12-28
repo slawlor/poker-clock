@@ -25,8 +25,10 @@ async function loadForm() {
         picker.value = String(seasons.active_season_id ?? "");
     }
 }
+let tournaments = [];
 async function load() {
     const d = await api("/api/tournaments");
+    tournaments = d.tournaments;
     document.getElementById("list").innerHTML = d.tournaments.length === 0
         ? "No tournaments yet."
         : `<table>
@@ -58,7 +60,23 @@ async function duplicate(id, name) {
     }
 }
 async function remove(id) {
-    if (!confirm("Delete this tournament and all its entries/results?"))
+    const t = tournaments.find(t => t.id === id);
+    const pool = t?.event_credit_pool_cents || 0;
+    let credit = "";
+    if (pool > 0 && t.status === "finished") {
+        credit = " This erases " + money(pool) + " of vested event credit accrued in it;" +
+            " deletion is refused if that would take any player's balance below zero" +
+            " (record a correcting positive adjustment first).";
+    }
+    else if (pool > 0 && t.status === "cancelled") {
+        credit = " Its " + money(pool) + " of event credit was already voided by" +
+            " cancellation and is not part of any balance.";
+    }
+    else if (pool > 0) {
+        credit = " This erases " + money(pool) + " of pending event credit accrued in it" +
+            " (not yet vested).";
+    }
+    if (!confirm("Delete this tournament and all its entries/results?" + credit))
         return;
     try {
         await del("/api/tournaments/" + id);

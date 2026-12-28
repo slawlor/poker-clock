@@ -2,18 +2,55 @@
 
 ## Unreleased
 
+- Event credit now vests at finalize: credit accrued in a
+  scheduled or running tournament is *pending* (shown separately
+  under **Admin → Event credit**, not redeemable) and only joins
+  the player's balance when the tournament is finalized;
+  cancelling a tournament voids its pending credit. A positive
+  manual adjustment vests immediately. **Upgrade note:** balances
+  that included credit from unfinished tournaments will drop by
+  the pending amount on upgrade (it returns when those
+  tournaments finish), and a redemption recorded before this
+  change against an unfinished tournament can leave a negative
+  balance until the tournament finishes or a positive adjustment
+  cures it — partial positive cures are accepted, deepening a
+  negative balance is not. Deleting a finished tournament is now
+  refused if erasing its vested credit would take any player's
+  balance below zero; record a correcting positive adjustment
+  first. The tournament delete confirmation names the vested,
+  pending or void credit deletion would erase.
+
 - Event credit: a profile can withhold a slice of every buy-in and
   re-entry (including surrender-and-re-enter) as that player's
   credit toward a future main event, instead of the prize pool.
-  Accruals are recorded on the entries themselves; **Admin → Event
-  credit** shows balances with a per-entry audit trail and records
-  redemptions/adjustments (a balance never goes below zero),
+  Settle-up collects the withheld credit for the host in every
+  mode — plain fewest-transfers included, since player balances
+  claim it — leaving only the promo/house remainder as residual;
+  a minimised checklist over withheld credit needs a host pick
+  before it can be saved or marked paid. Host-less checklists
+  saved by older versions over withheld credit can no longer be
+  marked paid or recorded: regenerate them with a host so the
+  credit is actually collected (already-paid legacy checklists
+  left the host holding the credit with no record — reconcile
+  those by hand). Accruals are recorded on the entries
+  themselves; **Admin → Event credit** shows balances with a
+  per-entry audit trail and records redemptions/adjustments (a
+  balance never goes below zero),
   separate from the optional host credit ledger. New seeded
   rotating profiles — **NLHE $50/$100/$150 Event Credit**, $5
   credit per entry, 15-minute levels, no mini-breaks — are added
   once to existing databases on upgrade; saved profiles are
-  untouched. Accruals travel with tournament exports and
-  redemptions with all-data exports; older files import with $0
+  untouched. Accruals travel with tournament exports, and
+  all-data, tournament and season exports carry the adjustment
+  history needed to keep redeemed credit redeemed — a partial
+  export imported elsewhere restores the net balance, never the
+  gross accrual, and players/templates/season-settings exports
+  carry no event credit balances. Import previews show per-player
+  event credit amounts and require confirmation when a file grants
+  positive adjustments, lowers a balance, or predates completeness
+  marking; conflicting tournaments hold their adjustments back,
+  copies carry no accrual, and an import that would take a balance
+  below zero is refused whole. Older files import with $0
   event credit.
 
 - The public Find-your-seat page now draws the table: tap your name

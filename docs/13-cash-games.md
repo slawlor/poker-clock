@@ -235,10 +235,16 @@ This calculates transfers from each player's net
 - If the nets do not sum to zero (chips still on the table, a
   net-changing adjustment), the unmatched remainder shows as the
   **residual** instead of being invented or hidden — in every
-  mode. Tick **Host absorbs the residual** to fold it into the
-  host's net (the panel and recap state the amount and the
-  host's adjusted net), or use host-is-bank, where the residual
-  stays with the host as bank and is stated the same way.
+  mode. Tick **Host absorbs the remaining residual** to fold it
+  into the host's net (the panel and recap state the amount and
+  the host's adjusted net), or use host-is-bank, where the
+  residual stays with the host as bank and is stated the same
+  way. Tournament and combined settle-up split one slice out
+  first: withheld **event credit** is collected by the host in
+  every mode, plain fewest-transfers included, because player
+  balances claim it — so a minimised checklist over withheld
+  credit needs a host pick before it can be saved or marked
+  paid, and only the promo/house remainder is the residual.
 
 Payment handles recorded on the roster (Admin → Players,
 admin-only like email) ride along: a PayPal.Me handle becomes an
@@ -337,7 +343,10 @@ squares the whole night. The combined checklist overlaps the
 cash-only and tournament-only checklists — they settle the
 same money — so generating any of them replaces the others
 (with confirmation when marks exist), and each panel surfaces
-the others' paid/recorded state. The residual (promo/house-fee
+the others' paid/recorded state. Withheld event credit from the
+tournament side is collected by the host in every mode — the
+full amount, even when a cash-side surplus offsets it in the
+combined sum — and the remaining residual (promo/house-fee
 slices, cash adjustments, chips still on the table) is shown
 and can be host-absorbed exactly as in the single-source
 panels.

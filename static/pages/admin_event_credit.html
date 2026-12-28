@@ -20,10 +20,14 @@
   <p class="muted">Credit toward a future main event, accrued automatically
     from every buy-in and re-entry in a profile that sets an event-credit
     slice (the slice comes out of the prize pool, like the promo and house
-    fee). Rebuys and add-ons accrue nothing. Record a redemption here when a
-    player spends their credit; a balance can never go below zero. This is
-    separate from host credit — event credit is never cash on deposit and
-    never offsets money owed to the host.</p>
+    fee). Rebuys and add-ons accrue nothing. Accrued credit is
+    <b>pending</b> while its tournament is scheduled or running: it only
+    <b>vests</b> — becomes part of the redeemable balance — when the
+    tournament is finalized, and cancelling a tournament voids its pending
+    credit. Record a redemption here when a player spends vested credit; a
+    balance can never go below zero. A positive manual adjustment is vested
+    immediately. This is separate from host credit — event credit is never
+    cash on deposit and never offsets money owed to the host.</p>
   <p class="error" id="error"></p>
   <div class="chips" id="totals"></div>
 

@@ -86,10 +86,33 @@ mini-breaks (the full breaks after levels 7 and 14 remain). Existing
 databases gain these profiles once on upgrade; deleting one sticks,
 and saved profiles are never modified. Balances, the per-entry
 audit trail, redemptions and manual adjustments live under
-**Admin → Event credit**. A balance can never go below zero, and
-event credit is separate from the optional host credit ledger: it
-is restricted credit, never cash on deposit, and never offsets
-money owed to the host.
+**Admin → Event credit**.
+
+Accrued credit **vests only when its tournament is finalized**.
+While the tournament is scheduled or running the accrual is
+*pending*: shown on the Event credit page (and in each player's
+history, marked pending), but not part of the redeemable balance
+and not spendable. Finalizing vests it; **cancelling the
+tournament voids its pending credit** — it never vests and no
+ledger entries are written to reverse it. A positive manual
+adjustment is vested immediately. A balance can never go below
+zero: a redemption or negative adjustment that would take the
+vested balance below zero is refused (the refusal names the
+vested and pending amounts), while a positive correction may
+partially cure a pre-existing negative balance. Event credit is
+separate from the optional host credit ledger: it is restricted
+credit, never cash on deposit, and never offsets money owed to
+the host.
+
+Deleting a tournament deletes its entries and the credit they
+accrued. The delete confirmation names that amount and whether
+it is vested, pending or already void. Deleting a *finished*
+tournament whose vested credit a player has already redeemed is
+refused if it would take that player's balance below zero —
+record a correcting positive adjustment for the player first,
+then delete. Deleting an unfinished or cancelled tournament is
+never blocked by event credit, since pending/void credit is not
+part of any balance.
 
 The Christmas profile's $39 promo portion is $24 + $10 + $5 of
 side-promo slices riding in the promo portion; it runs 18-minute
@@ -203,9 +226,11 @@ Every buy-in (and every re-entry) is split five ways:
 - **Event credit portion** — withheld as that player's credit
   toward a future main event (0 = off). Every funded entry accrues
   it again, so re-entering three times accrues four slices in
-  total. Redeem it under **Admin → Event credit** when the player
-  spends it; the accrual is recorded on the entry itself, so
-  undoing an entry reverses its credit exactly.
+  total. The accrual is *pending* until the tournament is
+  finalized, then it *vests* and can be redeemed under
+  **Admin → Event credit**; cancelling the tournament voids it.
+  The accrual is recorded on the entry itself, so undoing an
+  entry reverses its credit exactly.
 
 Set the portions under **Buy-in, bounties, starting stack and extra
 entries** (**Bounty portion of buy-in**, **Promo portion of
@@ -542,12 +567,24 @@ paid or recorded in credit, review that checklist before entering cash
 payouts. Correct mistaken marks only after checking what changed hands.
 See [reversing a ledger payment](08-credit-ledger.md#the-ledger-is-immutable--void-dont-delete).
 
-The promo and house-fee slices (and surrendered bounties set to
-**Removed**) leave the pool by design, so tournament nets usually
-sum below zero. That remainder is shown as the **residual** — money that
-is not owed between players — unless you tick **Host absorbs
-the residual** or use host-is-bank, where the host absorbs it by
-construction.
+The promo, house-fee and event-credit slices (and surrendered
+bounties set to **Removed**) leave the pool by design, so
+tournament nets usually sum below zero. The slices are not
+treated alike at settle-up, though. Withheld **event credit** is
+money the host holds against player balances, so the host
+collects exactly that slice in every mode: even plain **Fewest
+transfers** routes it to the host (pick a host player — the
+checklist cannot be saved or marked paid without one, and the
+host's adjusted net shows the amount), while **Host absorbs the
+remaining residual** and host-is-bank include it in what the
+host takes on. Collecting it does not change anyone's
+event-credit balance. What remains after the credit — promo and
+house-fee slices, removed surrendered bounties — is shown as the
+**residual**, money that is not owed between players, unless you
+tick **Host absorbs the remaining residual** or use
+host-is-bank, where the host absorbs it by construction. A
+host-less checklist saved before this rule cannot be marked
+paid; regenerate it with a host so the credit is collected.
 
 Payment handles from the roster (Admin → Players, admin-only)
 appear beside each transfer: PayPal.Me amount links, Interac

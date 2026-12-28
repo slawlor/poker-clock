@@ -3,12 +3,12 @@ import type {} from "../models";
 const el: Document["getElementById"] = document.getElementById.bind(document);
 el("nav").innerHTML = nav("Data");
 const descriptions = {
-  all:"All players and every enabled module's data: seasons, templates and tournaments (entries, payouts, points, knockouts, seats, check-ins, waitlists), the club logo, the custom sound library, cash-game sessions and, when enabled, the host credit ledger and policy. Disabled modules' data is omitted.",
-  players:"Roster details and, when enabled, the host credit ledger and policy. Tournament history travels with tournament records.",
-  profiles:"Reusable templates with blind schedules, breaks, buy-ins, payouts, chip colours, display settings and any custom sounds they assign.",
-  seasons:"Season dates, scoring rules and best-result limits. For standings, export a season with tournament records.",
-  season:"The selected season, all its tournaments and their linked templates and players. Standings rebuild from finalized results.",
-  tournaments:"Each tournament includes its full history, schedule, linked season, template, participating or waiting players and any custom sounds it assigns.",
+  all:"All players and every enabled module's data: seasons, templates and tournaments (entries, payouts, points, knockouts, seats, check-ins, waitlists), event credit accruals and the full event credit adjustment history, the club logo, the custom sound library, cash-game sessions and, when enabled, the host credit ledger and policy. Disabled modules' data is omitted.",
+  players:"Roster details and, when enabled, the host credit ledger and policy. No event credit balances travel with a players export. Tournament history travels with tournament records.",
+  profiles:"Reusable templates with blind schedules, breaks, buy-ins, payouts, chip colours, display settings and any custom sounds they assign. No event credit balances.",
+  seasons:"Season dates, scoring rules and best-result limits. No event credit balances. For standings, export a season with tournament records.",
+  season:"The selected season, all its tournaments and their linked templates and players. Standings rebuild from finalized results. Includes event credit accruals plus the full adjustment history of players who accrued in these tournaments, so redeemed credit is never resurrected; it may under-transfer credit funded elsewhere, or be refused if redemptions exceed the credit in the file and on the importing installation. Contains private adjustment history — keep it private.",
+  tournaments:"Each tournament includes its full history, schedule, linked season, template, participating or waiting players and any custom sounds it assigns. Includes event credit accruals plus the full adjustment history of players who accrued in the exported tournaments, so redeemed credit is never resurrected; it may under-transfer credit funded elsewhere, or be refused if redemptions exceed the credit in the file and on the importing installation. Contains private adjustment history — keep it private.",
   csv:"A spreadsheet containing the full roster, including inactive players."
 };
 
@@ -113,15 +113,19 @@ el("starter-preview").onclick = () => loadStarter(false);
 el("starter-apply").onclick = () => loadStarter(true);
 
 let pending = null;
+let eventCreditDigest = null;
 function resetPreview() {
   pending = null;
+  eventCreditDigest = null;
   el("preview").replaceChildren();
   el("import-error").textContent = "";
   el("apply").hidden = true;
   el("changed-copy-field").hidden = true;
   el("changed-copy").checked = false;
   el("credit-choice").hidden = el("legacy-choice").hidden = true;
+  el("event-credit-choice").hidden = true;
   el("replace-credit").checked = el("preserve-legacy").checked = false;
+  el("confirm-event-credit").checked = false;
   el("inspect").disabled = !el("file").files.length;
 }
 el("file").onchange = resetPreview;
@@ -137,6 +141,11 @@ function showReport(report, {apply, copy, replace}) {
     ${report.branding ? `<p>Club logo ${apply ? "replaced" : "will be replaced"}.</p>` : ""}
     ${report.credit_links ? `<p>${report.credit_links} credit transactions ${apply ? "linked" : "to link"} to tournaments.</p>` : ""}
     ${report.credit_warnings.map(text => `<p>${esc(text)}</p>`).join("")}
+    ${(report.event_credit_warnings || []).map(text => `<p>${esc(text)}</p>`).join("")}
+    ${(report.event_credit_changes || []).length ? `<h3>Event credit</h3>
+      <div><table><tr><th>Player</th><th class="num">Before</th><th class="num">Accrual added</th><th class="num">Pending</th><th class="num">Positive adjustments</th><th class="num">Negative adjustments</th><th class="num">Excluded</th><th class="num">Held</th><th class="num">Change</th><th class="num">After</th></tr>
+      ${report.event_credit_changes.map(c => `<tr><td>${esc(c.player)}</td><td class="num">${money(c.before_cents)}</td><td class="num">${money(c.accrual_added_cents)}</td><td class="num">${money(c.pending_added_cents)}</td><td class="num">${money(c.positive_adjustments_cents)}</td><td class="num">${money(c.negative_adjustments_cents)}</td><td class="num">${money(c.excluded_accrual_cents)}</td><td class="num">${money(c.held_accrual_cents)}</td><td class="num">${money(c.delta_cents)}</td><td class="num">${money(c.after_cents)}</td></tr>`).join("")}</table></div>` : ""}
+    ${report.event_credit_held ? `<p><b>Event credit held:</b> adjustments will not merge while tournaments conflict. Import the changed tournaments as copies or resolve the conflict, then preview again.</p>` : ""}
     ${report.credit_changes.length ? `<h3>Credit settings · ${replace ? "replaced" : "keep local by default"}</h3>
       <div><table><tr><th>Setting</th><th>Local</th><th>File</th></tr>
       ${report.credit_changes.map(c => `<tr><td>${esc(c.player || "Host")} · ${esc(c.field.replaceAll("_"," "))}</td><td>${esc(c.before ?? "Default")}</td><td>${esc(c.after ?? "Default")}</td></tr>`).join("")}</table></div>` : ""}
@@ -149,35 +158,45 @@ function showReport(report, {apply, copy, replace}) {
   el("changed-copy-field").hidden = apply || !report.conflicts.length;
   el("credit-choice").hidden = apply || !report.credit_changes.length;
   el("legacy-choice").hidden = apply || !report.legacy_bounties.length;
+  el("event-credit-choice").hidden = apply || !report.event_credit_requires_confirmation;
+  if (!apply) el("confirm-event-credit").checked = false;
   const updateApply = () => {
     const selected = importable ||
       (report.credit_changes.length && el("replace-credit").checked) ||
       (report.conflicts.length && el("changed-copy").checked);
-    el("apply").hidden = apply || !selected || (report.legacy_bounties.length > 0 && !el("preserve-legacy").checked);
+    el("apply").hidden = apply || !selected || report.event_credit_held ||
+      (report.legacy_bounties.length > 0 && !el("preserve-legacy").checked) ||
+      (report.event_credit_requires_confirmation && !el("confirm-event-credit").checked);
   };
-  for (const id of ["changed-copy","replace-credit","preserve-legacy"]) el(id).onchange = updateApply;
+  for (const id of ["replace-credit","preserve-legacy","confirm-event-credit"]) el(id).onchange = updateApply;
+  // Toggling the copy choice changes what the event credit
+  // merge does, so it re-previews instead of just enabling apply.
+  el("changed-copy").onchange = () => { updateApply(); if (pending) return transfer(false, true); };
   updateApply();
 }
 
-async function transfer(apply) {
+async function transfer(apply, repreview = false) {
   const file = el("file").files[0];
-  if (!file || (apply && !pending)) return;
-  if (!apply) resetPreview();
+  if (!file || (apply && !pending) || (repreview && !pending)) return;
+  if (!apply && !repreview) resetPreview();
   el("file").disabled = el("apply").disabled = el("inspect").disabled = true;
   el("import-error").textContent = "";
   try {
     if (file.size > 64*1024*1024) throw Error("File exceeds 64 MiB. Export smaller groups of records.");
-    if (!apply) {
+    if (!apply && !repreview) {
       const text = (await file.text()).replace(/^\uFEFF/,"");
       pending = /\.csv$/i.test(file.name) ? JSON.stringify(parseCSV(text)) : text;
     }
-    const copy = apply && el("changed-copy").checked;
+    const copy = el("changed-copy").checked;
     const replace = apply && el("replace-credit").checked;
     const params = new URLSearchParams({apply:String(apply), changed_as_copy:String(copy),
       replace_credit_settings:String(replace), preserve_legacy_bounties:String(apply && el("preserve-legacy").checked)});
+    if (apply && eventCreditDigest && el("confirm-event-credit").checked)
+      params.set("confirm_event_credit", eventCreditDigest);
     const report = await api("/api/data/import?" + params,{method:"POST",body:pending});
+    eventCreditDigest = report.event_credit_digest || null;
     showReport(report, {apply, copy, replace});
-    if (apply) { pending = null; el("file").value = ""; await selectScope(); }
+    if (apply) { pending = null; eventCreditDigest = null; el("file").value = ""; await selectScope(); }
   } catch(e) {
     resetPreview();
     showError(el("import-error"), errorMessage(e)==="HTTP 413" ? new Error("Import exceeds 64 MiB. Split the file into smaller exports.") : e);

@@ -418,7 +418,7 @@ fn schemas(s: &mut Value) {
     );
     s["CashStats"] = object(json!({"players":rows}), &[]);
     s["Combined"] = object(
-        json!({"cash_session_id":int,"linked_sessions":rows,"tournament_id":int,"players":rows}),
+        json!({"cash_session_id":int,"linked_sessions":rows,"tournament_id":int,"withheld_event_credit_cents":int,"players":rows}),
         &[],
     );
     s["Settle"] = object(
@@ -435,7 +435,8 @@ fn schemas(s: &mut Value) {
     );
     s["Checklist"] = object(
         json!({"source_kind":text,"source_id":int,"mode":text,"nets":array(object(json!({"player_id":int,"name":text,"net_cents":int,"adjusted_net_cents":int}), &[])),
-        "transfers":array(reference("Transfer")),"warnings":array(text.clone()),"generated":flag,"stale":flag,"paid_count":int,"residual_cents":int}),
+        "transfers":array(reference("Transfer")),"warnings":array(text.clone()),"generated":flag,"stale":flag,"paid_count":int,"residual_cents":int,"raw_residual_cents":int,
+        "withheld_event_credit_cents":{"type":"integer","description":"Event credit withheld from the tournament entries. The host collects it in every settle mode (plain minimised routes exactly this slice to the host, so residual_cents then excludes it); saving or marking a minimised checklist over withheld credit requires host_player_id."}}),
         &[],
     );
 
@@ -473,15 +474,18 @@ fn schemas(s: &mut Value) {
     );
     s["EventCreditAdjustment"] = object(
         json!({"player_id":int,"kind":choices(&["redeem","adjustment"]),
-        "amount_cents":{"type":"integer","description":"Signed balance delta: negative for redeem, either sign (non-zero) for adjustment. The resulting balance may not go below zero."},
+        "amount_cents":{"type":"integer","description":"Signed balance delta: negative for redeem, either sign (non-zero) for adjustment. Only vested credit (from finished tournaments, plus positive manual adjustments, which vest immediately) can be spent; pending accruals from unfinished tournaments do not count. An adjustment may not create or deepen a negative balance, but a positive adjustment may partially cure a pre-existing negative balance."},
         "note":text}),
         &["player_id", "kind", "amount_cents"],
     );
     s["EventCreditAdjustment"]["example"] =
         json!({"player_id":1,"kind":"redeem","amount_cents":-2500,"note":"Main Event entry"});
     s["EventCredit"] = object(
-        json!({"players":rows,"total_balance_cents":int,"adjustments":rows,
-        "player_id":int,"name":text,"accrued_cents":int,"adjusted_cents":int,
+        json!({"players":rows,"total_balance_cents":int,"total_pending_cents":int,
+        "adjustments":rows,
+        "player_id":int,"name":text,
+        "accrued_cents":{"type":"integer","description":"Vested accruals (finished tournaments only); pending_cents is accrued in unfinished tournaments and is not redeemable until they finish, cancelled_cents was voided by cancellation."},
+        "pending_cents":int,"cancelled_cents":int,"adjusted_cents":int,
         "balance_cents":int,"accruals":rows,"id":int,"kind":text,"amount_cents":int}),
         &[],
     );
@@ -513,7 +517,7 @@ fn schemas(s: &mut Value) {
     s["Sound"] = object(json!({"sound":reference("SoundInfo")}), &[]);
     s["Deleted"] = object(json!({"deleted":flag,"unassigned":int}), &[]);
     s["Archive"] = object(
-        json!({"format":choices(&["poker-clock"]),"version":int,"exported_at":int,"players":rows,"profiles":rows,"seasons":rows,"tournaments":rows,"sounds":rows,"credit":row,"cash":row,"branding":row,"settlements":rows,"settlement_checklists":rows,"event_credit_adjustments":rows}),
+        json!({"format":choices(&["poker-clock"]),"version":int,"exported_at":int,"players":rows,"profiles":rows,"seasons":rows,"tournaments":rows,"sounds":rows,"credit":row,"cash":row,"branding":row,"settlements":rows,"settlement_checklists":rows,"event_credit_adjustments":rows,"event_credit_complete":flag}),
         &[
             "format",
             "version",
@@ -528,7 +532,7 @@ fn schemas(s: &mut Value) {
     s["ImportCounts"] = object(json!({"added":int,"matched":int,"skipped":int}), &[]);
     s["ImportReport"] = object(
         json!({"players":reference("ImportCounts"),"profiles":reference("ImportCounts"),"seasons":reference("ImportCounts"),
-        "tournaments":reference("ImportCounts"),"event_credit_adjustments":reference("ImportCounts"),"credit_changes":rows,"payout_updates":int,"paused":int,"skipped":array(text.clone()),"notes":array(text.clone()),"conflicts":array(text)}),
+        "tournaments":reference("ImportCounts"),"event_credit_adjustments":reference("ImportCounts"),"event_credit_changes":rows,"event_credit_warnings":array(text.clone()),"event_credit_requires_confirmation":flag,"event_credit_held":flag,"event_credit_digest":text,"credit_changes":rows,"payout_updates":int,"paused":int,"skipped":array(text.clone()),"notes":array(text.clone()),"conflicts":array(text)}),
         &[],
     );
 }
@@ -569,6 +573,7 @@ fn parameters(path: &str, id: &str) -> Vec<Value> {
             ] {
                 query(key, &flag);
             }
+            query("confirm_event_credit", &text);
         }
         "changePromo" => query("preview", &json!({"type":"boolean","default":false})),
         "restorePromotions" => query("apply", &json!({"type":"boolean","default":false})),
@@ -738,7 +743,7 @@ fn spec() -> Value {
     );
     group!(ADMIN, "Tournaments",
         post "/api/tournaments" => "createTournament","Schedule from a profile with optional overrides","Schedule","TournamentResult";
-        delete "/api/tournaments/{id}" => "deleteTournament","Delete a tournament","","Ok";
+        delete "/api/tournaments/{id}" => "deleteTournament","Delete a tournament and its entries/results. Deleting a finished tournament erases its vested event credit and is refused (409) if that would take any player's event-credit balance below zero; record a correcting positive adjustment first. Pending (unfinished) or void (cancelled) credit does not block deletion.","","Ok";
         post "/api/tournaments/{id}/duplicate" => "duplicateTournament","Copy tournament settings to a new event","","TournamentResult";
         get "/api/tournaments/{id}/payouts" => "getPayouts","Read outstanding cash after finalization","","Payouts";
         put "/api/tournaments/{id}/payouts" => "updatePayout","Mark prize and cumulative bounty paid using the player's latest revision","Payment","Payouts";
@@ -746,7 +751,7 @@ fn spec() -> Value {
     group!(ADMIN, "Control room",
         get "/api/tournaments/{id}/desk" => "arrivals","List arrivals and waiting players","","Arrivals";
         post "/api/tournaments/{id}/desk" => "deskAction","Manage arrivals, seating, display settings or upcoming levels","Desk","State";
-        post "/api/tournaments/{id}/clock" => "clockControl","Control the tournament clock","Clock","State";
+        post "/api/tournaments/{id}/clock" => "clockControl","Control the tournament clock. Finalizing vests the tournament's pending event credit; cancelling voids it (no ledger rows are written).","Clock","State";
         post "/api/tournaments/{id}/register" => "registerPlayer","Record a first buy-in by player ID or name","Register","State";
         post "/api/tournaments/{id}/entries" => "addEntry","Record a rebuy, re-entry, surrender or add-on","Entry","State";
         post "/api/tournaments/{id}/bust" => "bustPlayer","Record an elimination and return an undo token","Bust","State";
@@ -845,9 +850,9 @@ fn spec() -> Value {
         }
     }
     group!(ADMIN, "Event credit",
-        get "/api/event-credit" => "eventCreditOverview","Read per-player event-credit balances accrued from funded entries, plus recent redemptions/adjustments","","EventCredit";
-        get "/api/event-credit/players/{id}" => "eventCreditPlayer","Read one player's accrual audit trail and adjustments","","EventCredit";
-        post "/api/event-credit/adjustments" => "createEventCreditAdjustment","Record a redemption or manual adjustment; the balance may not go below zero","EventCreditAdjustment","EventCredit";
+        get "/api/event-credit" => "eventCreditOverview","Read per-player event-credit balances: accrued_cents/funded_entries are vested (finished tournaments only), pending_cents/pending_entries are accrued in unfinished tournaments and not yet redeemable, cancelled_cents was voided by cancellation; plus recent redemptions/adjustments","","EventCredit";
+        get "/api/event-credit/players/{id}" => "eventCreditPlayer","Read one player's accrual audit trail (each accrual carries its tournament_status and vested flag) and adjustments","","EventCredit";
+        post "/api/event-credit/adjustments" => "createEventCreditAdjustment","Record a redemption or manual adjustment against the vested balance; pending credit cannot be spent, and an adjustment may not create or deepen a negative balance (a positive adjustment may partially cure one and vests immediately)","EventCreditAdjustment","EventCredit";
     );
     group!(ADMIN, "Credit",
         get "/api/credit" => "creditOverview","Read balances and host policy","","Ledger";
