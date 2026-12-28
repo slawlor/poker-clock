@@ -9,7 +9,11 @@
 //! chips still on the table), the unmatched remainder is reported
 //! as the residual instead of being silently invented or dropped;
 //! the host can absorb it explicitly (see [`absorb_residual`]) or
-//! act as the bank for every transfer (see [`host_bank`]).
+//! act as the bank for every transfer (see [`host_bank`]). One
+//! slice is special: withheld event credit is a persistent host
+//! liability (player balances claim it), so even plain minimised
+//! settle-up routes that amount to the host via [`absorb_amount`]
+//! and only the promo/house remainder stays residual.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -365,27 +369,40 @@ fn exact_subset(payers: &[Net], target: u64) -> Option<Vec<Net>> {
     None
 }
 
+/// Credit `amount_cents` to the host's net (host net += amount),
+/// adding a host row when the host did not play. This is how a
+/// slice that left the pool but is still owed by the host —
+/// withheld event credit, which player balances claim — is
+/// collected in settle-up: the losers' payments route that much
+/// extra to the host, who then holds the cash backing the
+/// balances. A zero amount returns the nets unchanged (in
+/// particular, no host row is invented).
+pub fn absorb_amount(nets: &[Net], host_player_id: i64, amount_cents: i64) -> Vec<Net> {
+    let mut adjusted = nets.to_vec();
+    if amount_cents == 0 {
+        return adjusted;
+    }
+    match adjusted.iter_mut().find(|n| n.player_id == host_player_id) {
+        Some(host) => host.net_cents = host.net_cents.saturating_add(amount_cents),
+        None => adjusted.push(Net {
+            player_id: host_player_id,
+            net_cents: amount_cents,
+        }),
+    }
+    adjusted
+}
+
 /// Adjust the host's net so the set sums to zero: the host
-/// absorbs the residual (covers promo/house-fee/event-credit slices, keeps a rounding
-/// remainder, …). Adds a host row when the host did not play.
-/// Returns the adjusted nets; [`minimise`] on them has residual
-/// zero. A zero residual returns the nets unchanged.
+/// absorbs the whole residual (covers promo/house-fee/event-credit
+/// slices, keeps a rounding remainder, …). Adds a host row when
+/// the host did not play. Returns the adjusted nets; [`minimise`]
+/// on them has residual zero. A zero residual returns the nets
+/// unchanged.
 pub fn absorb_residual(nets: &[Net], host_player_id: i64) -> Vec<Net> {
     let residual: i64 = nets
         .iter()
         .fold(0i64, |acc, n| acc.saturating_add(n.net_cents));
-    let mut adjusted = nets.to_vec();
-    if residual == 0 {
-        return adjusted;
-    }
-    match adjusted.iter_mut().find(|n| n.player_id == host_player_id) {
-        Some(host) => host.net_cents = host.net_cents.saturating_sub(residual),
-        None => adjusted.push(Net {
-            player_id: host_player_id,
-            net_cents: residual.saturating_neg(),
-        }),
-    }
-    adjusted
+    absorb_amount(nets, host_player_id, residual.saturating_neg())
 }
 
 /// Host-is-bank transfers: every other player settles with the
@@ -658,6 +675,91 @@ mod tests {
             .iter()
             .any(|n| n.player_id == 99 && n.net_cents == 2000));
         assert_eq!(minimise(&adjusted).residual_cents, 0);
+    }
+
+    #[test]
+    fn absorb_amount_collects_withheld_credit_only() {
+        // Nets summing to -$45: $15 withheld event credit plus
+        // $30 promo (e.g. three $100 entries withholding $5
+        // credit + $10 promo each, winner net +$155). Credit-only absorb
+        // routes the $15 to the host; the $30 promo stays
+        // residual, not owed between players.
+        let rows = [(1, 15500), (2, -10000), (3, -10000)];
+        // Host played (Ann): her net rises by the withheld $15
+        // and she receives it; the $30 promo stays unmatched.
+        let adjusted = absorb_amount(&nets(&rows), 1, 1500);
+        assert_eq!(adjusted[0].net_cents, 17000);
+        let s = minimise(&adjusted);
+        assert_eq!(s.residual_cents, -3000, "promo only");
+        assert_eq!(
+            s.transfers.iter().map(|x| x.amount_cents).sum::<i64>(),
+            17000
+        );
+        // Host did not play: a host row joins and collects $15,
+        // so transfers total $15 more than plain minimised.
+        let plain = minimise(&nets(&rows));
+        let s = minimise(&absorb_amount(&nets(&rows), 99, 1500));
+        assert_eq!(s.residual_cents, -3000);
+        assert_eq!(
+            s.transfers.iter().map(|x| x.amount_cents).sum::<i64>(),
+            plain.transfers.iter().map(|x| x.amount_cents).sum::<i64>() + 1500
+        );
+        assert_eq!(
+            s.transfers
+                .iter()
+                .filter(|x| x.to_player_id == 99)
+                .map(|x| x.amount_cents)
+                .sum::<i64>(),
+            1500,
+            "host receives exactly the withheld credit"
+        );
+        // Zero amount invents no host row.
+        assert_eq!(absorb_amount(&nets(&rows), 99, 0), nets(&rows));
+    }
+
+    #[test]
+    fn absorb_amount_is_not_capped_at_the_residual() {
+        // Mixed night: withheld credit $15, but a cash adjustment
+        // in a player's favour offsets most of it, so the raw
+        // residual is only -$5. The host's net still rises by the
+        // full $15 of credit (not capped at $5); the remaining
+        // +$10 residual is the cash adjustment, reported rather
+        // than netted against the credit.
+        let rows = [(1, 15500), (2, -10000), (3, -6000)];
+        let adjusted = absorb_amount(&nets(&rows), 99, 1500);
+        assert_eq!(
+            adjusted
+                .iter()
+                .find(|n| n.player_id == 99)
+                .unwrap()
+                .net_cents,
+            1500
+        );
+        let s = minimise(&adjusted);
+        assert_eq!(s.residual_cents, 1000);
+        assert_eq!(
+            s.transfers.iter().map(|x| x.amount_cents).sum::<i64>(),
+            16000,
+            "every debtor pays in full; the +$10 residual is unmatched"
+        );
+    }
+
+    #[test]
+    fn absorb_all_and_host_bank_collect_credit_once() {
+        // Same credit+promo nets: absorb-all and host-bank
+        // already route the whole residual (credit included) to
+        // the host, so they must not add the credit again.
+        let rows = [(1, 15500), (2, -10000), (3, -10000)];
+        let s = minimise(&absorb_residual(&nets(&rows), 99));
+        assert_eq!(s.residual_cents, 0);
+        assert_settles(&[(1, 15500), (2, -10000), (3, -10000), (99, 4500)], &s);
+        let s = host_bank(&nets(&rows), 99);
+        assert_eq!(s.residual_cents, -4500);
+        assert_eq!(
+            s.transfers,
+            vec![t(99, 1, 15500), t(2, 99, 10000), t(3, 99, 10000)],
+            "bank keeps the whole $45 residual, credit included once"
+        );
     }
 
     #[test]

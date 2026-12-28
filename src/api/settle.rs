@@ -43,6 +43,20 @@
 //!   checklist (everyone square) is still generated, and goes
 //!   stale when nets later produce transfers.
 //!
+//! Withheld event credit is collected in every mode: unlike the
+//! promo/house slices (gone by design), it is a persistent host
+//! liability that player balances claim, so plain minimised
+//! settle-up routes exactly that slice to the host
+//! (`settle::absorb_amount`) and only the promo/house remainder
+//! stays residual. Absorb-all and host-bank already route the
+//! whole residual to the host and never double-count it. A
+//! minimised checklist over withheld credit therefore names a
+//! host in its identity; the preview may omit the host (with a
+//! warning), but generating or marking such a checklist without
+//! one is refused — including legacy host-less checklists saved
+//! before this rule, which must be regenerated with a host so
+//! the credit is actually collected.
+//!
 //! Checklist lifecycle: `GET …/settle` is a read-only preview
 //! (proposed transfers plus any persisted checklist state).
 //! `POST …/settle/generate` persists the proposed set as above.
@@ -343,6 +357,11 @@ struct Source {
     /// tournament-only.
     cash_session_ids: Vec<i64>,
     nets: Vec<NetRow>,
+    /// Event credit withheld from this source's tournament
+    /// entries (clamped per-entry snapshots summed; 0 for cash).
+    /// It left the prize pool but player balances claim it, so
+    /// settle-up must route it to the host in every mode.
+    withheld_event_credit_cents: i64,
     warnings: Vec<String>,
 }
 
@@ -431,6 +450,7 @@ fn cash_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
                 }
             })
             .collect(),
+        withheld_event_credit_cents: 0,
         warnings,
     })
 }
@@ -443,14 +463,20 @@ fn cash_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
 /// players' remaining equity is not counted, which the combined
 /// view warns about. Settle-up itself still requires final
 /// payouts (see `tournament_source` / `mixed_source`).
-fn tournament_nets(conn: &Connection, id: i64) -> Result<(db::Tournament, Vec<NetRow>), ApiError> {
+fn tournament_nets(
+    conn: &Connection,
+    id: i64,
+) -> Result<(db::Tournament, Vec<NetRow>, i64), ApiError> {
     let tournament = db::get_tournament(conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("Tournament not found"))?;
-    // Net = payout + bounty − everything paid in. The promo and
-    // house-fee slices (and a removed surrendered bounty) leave
-    // the pool, so the nets can sum below zero; that remainder
-    // is the residual, shown rather than hidden.
+    // Net = payout + bounty − everything paid in. The promo,
+    // house-fee and event-credit slices (and a removed
+    // surrendered bounty) leave the pool, so the nets can sum
+    // below zero; that remainder is the residual, shown rather
+    // than hidden. The withheld event-credit part is summed
+    // from the clamped per-entry snapshots (the same clamp the
+    // balances use) so settle-up can route it to the host.
     let mut stmt = conn.prepare(
         "SELECT r.player_id, r.payout_cents, r.bounty_cents, \
                 (SELECT COALESCE(SUM(MIN(MAX(amount_cents,0),10000000000)),0) \
@@ -479,20 +505,56 @@ fn tournament_nets(conn: &Connection, id: i64) -> Result<(db::Tournament, Vec<Ne
             }),
         });
     }
-    Ok((tournament, nets))
+    let withheld_event_credit_cents: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(MIN(MAX(event_credit_cents,0),?2)),0) \
+         FROM entries WHERE tournament_id=?1",
+        params![id, limits::MAX_AMOUNT_CENTS],
+        |r| r.get(0),
+    )?;
+    Ok((tournament, nets, withheld_event_credit_cents))
 }
 
-fn residual_warning(residual: i64) -> String {
-    format!(
-        "Nets sum to {}: money that left the pool (promo, house-fee and event-credit slices, removed \
-         surrendered bounties) is not owed between players. It stays as \
-         the residual unless the host absorbs it or acts as the bank.",
-        money_text(residual)
-    )
+/// Split the raw residual into the withheld event-credit slice
+/// (collected by the host in every mode, because player
+/// balances claim it) and the remaining residual (promo/house
+/// and friends, owed to nobody unless absorbed or banked).
+fn residual_warning(residual: i64, withheld_event_credit_cents: i64) -> String {
+    if withheld_event_credit_cents <= 0 {
+        return format!(
+            "Nets sum to {}: money that left the pool (promo and house-fee slices, removed \
+             surrendered bounties) is not owed between players. It stays as \
+             the residual unless the host absorbs it or acts as the bank.",
+            money_text(residual)
+        );
+    }
+    let remaining = residual.saturating_add(withheld_event_credit_cents);
+    if remaining == 0 {
+        format!(
+            "Nets sum to {}: all of it is withheld event credit ({}), which \
+             player balances claim, so the host collects it in settle-up \
+             (fewest transfers routes it to the host; absorbing or banking \
+             includes it). No other residual remains.",
+            money_text(residual),
+            money_text(withheld_event_credit_cents)
+        )
+    } else {
+        format!(
+            "Nets sum to {}: {} of that is withheld event credit, which \
+             player balances claim, so the host collects it in settle-up \
+             (fewest transfers routes it to the host; absorbing or banking \
+             includes it). The remaining {} (promo and house-fee slices, \
+             removed surrendered bounties) is not owed between players and \
+             stays as the residual unless the host absorbs it or acts as \
+             the bank.",
+            money_text(residual),
+            money_text(withheld_event_credit_cents),
+            money_text(remaining)
+        )
+    }
 }
 
 fn tournament_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
-    let (tournament, nets) = tournament_nets(conn, id)?;
+    let (tournament, nets, withheld_event_credit_cents) = tournament_nets(conn, id)?;
     if tournament.status != "finished" {
         return Err(conflict(
             "Settle-up needs final payouts; finalize the tournament first",
@@ -502,8 +564,8 @@ fn tournament_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
         .iter()
         .fold(0i64, |acc, n| acc.saturating_add(n.net_cents));
     let mut warnings = Vec::new();
-    if residual != 0 {
-        warnings.push(residual_warning(residual));
+    if residual != 0 || withheld_event_credit_cents > 0 {
+        warnings.push(residual_warning(residual, withheld_event_credit_cents));
     }
     Ok(Source {
         kind: "tournament",
@@ -513,6 +575,7 @@ fn tournament_source(conn: &Connection, id: i64) -> Result<Source, ApiError> {
         tournament_id: Some(id),
         cash_session_ids: Vec::new(),
         nets,
+        withheld_event_credit_cents,
         warnings,
     })
 }
@@ -543,6 +606,9 @@ pub struct CombinedNets {
     /// (player_id, tournament_net, cash_net, combined_net);
     /// cash_net is summed across all linked sessions.
     pub rows: Vec<(i64, i64, i64, i64)>,
+    /// Event credit withheld from the tournament's entries;
+    /// combined settle-up routes it to the host (see `Source`).
+    pub withheld_event_credit_cents: i64,
     pub warnings: Vec<String>,
 }
 
@@ -557,7 +623,8 @@ pub fn combined_nets(conn: &Connection, session_id: i64) -> Result<CombinedNets,
         .filter(|s| s.tournament_id == Some(tournament_id))
         .collect();
     linked.sort_by_key(|s| s.id);
-    let (tournament, tournament_rows) = tournament_nets(conn, tournament_id)?;
+    let (tournament, tournament_rows, withheld_event_credit_cents) =
+        tournament_nets(conn, tournament_id)?;
     let tournament_final = tournament.status == "finished";
 
     let mut by_player: HashMap<i64, (i64, i64)> = HashMap::new();
@@ -621,17 +688,39 @@ pub fn combined_nets(conn: &Connection, session_id: i64) -> Result<CombinedNets,
     }
     if tournament_final {
         let residual: i64 = rows.iter().fold(0i64, |acc, r| acc.saturating_add(r.3));
-        // Name the combined residual when nonzero; the cash
-        // warnings above already explain its cash-side part.
-        if residual != 0 {
-            warnings.push(format!(
-                "Combined nets sum to {}: money that left or entered \
-                 either pool (promo, house-fee and event-credit slices, removed surrendered \
-                 bounties, cash adjustments, chips still on the \
-                 table) is not owed between players. It stays as the \
-                 residual unless the host absorbs it or acts as the bank.",
-                money_text(residual)
-            ));
+        // Name the combined residual when nonzero, splitting
+        // out withheld event credit (host-collected, never
+        // capped at the residual: a cash-side surplus can
+        // offset it in the sum while the full credit is still
+        // owed to balances); the cash warnings above already
+        // explain the cash-side part.
+        if residual != 0 || withheld_event_credit_cents > 0 {
+            let remaining = residual.saturating_add(withheld_event_credit_cents);
+            if withheld_event_credit_cents > 0 {
+                warnings.push(format!(
+                    "Combined nets sum to {}: {} of that is withheld event \
+                     credit, which player balances claim, so the host \
+                     collects it in combined settle-up (fewest transfers \
+                     routes it to the host; absorbing or banking includes \
+                     it). The remaining {} (promo and house-fee slices, \
+                     removed surrendered bounties, cash adjustments, chips \
+                     still on the table) is not owed between players and \
+                     stays as the residual unless the host absorbs it or \
+                     acts as the bank.",
+                    money_text(residual),
+                    money_text(withheld_event_credit_cents),
+                    money_text(remaining)
+                ));
+            } else {
+                warnings.push(format!(
+                    "Combined nets sum to {}: money that left or entered \
+                     either pool (promo and house-fee slices, removed surrendered \
+                     bounties, cash adjustments, chips still on the \
+                     table) is not owed between players. It stays as the \
+                     residual unless the host absorbs it or acts as the bank.",
+                    money_text(residual)
+                ));
+            }
         }
     }
     Ok(CombinedNets {
@@ -647,6 +736,7 @@ pub fn combined_nets(conn: &Connection, session_id: i64) -> Result<CombinedNets,
         tournament_status: tournament.status,
         tournament_final,
         rows,
+        withheld_event_credit_cents,
         warnings,
     })
 }
@@ -690,6 +780,7 @@ fn mixed_source(conn: &Connection, session_id: i64) -> Result<Source, ApiError> 
                 },
             )
             .collect(),
+        withheld_event_credit_cents: combined.withheld_event_credit_cents,
         warnings: combined.warnings,
     })
 }
@@ -782,17 +873,41 @@ fn options_from_body(body: &Value) -> Result<Options, ApiError> {
     Ok(options)
 }
 
+/// Plain minimised settle-up over withheld event credit: the
+/// one mode where the host is not absorbing everything, yet
+/// still collects the credit slice, so the host is part of the
+/// checklist identity.
+fn collects_withheld_credit(source: &Source, options: &Options) -> bool {
+    options.mode == "minimised"
+        && !options.absorb_residual
+        && source.withheld_event_credit_cents > 0
+}
+
 /// Validate and normalize: options that mean nothing in the
 /// chosen mode are dropped, so they cannot split one checklist
-/// into several (the UI always sends its host pick).
-fn validate_options(conn: &Connection, options: &mut Options) -> Result<(), ApiError> {
+/// into several (the UI always sends its host pick). The host
+/// pick means something in plain minimised mode exactly when
+/// withheld event credit must be collected, so it is kept (and
+/// joins the checklist identity) then. `require_host` is set
+/// for writes (generate, mark, record): a preview may omit the
+/// host and warn instead, so the panel's first load — before a
+/// host is picked — still renders.
+fn validate_options(
+    conn: &Connection,
+    source: &Source,
+    options: &mut Options,
+    require_host: bool,
+) -> Result<(), ApiError> {
     if !matches!(options.mode.as_str(), "minimised" | "host_bank") {
         return Err(bad("mode must be minimised or host_bank"));
     }
     if options.mode == "host_bank" {
         options.absorb_residual = false;
     }
-    if options.mode == "minimised" && !options.absorb_residual {
+    if options.mode == "minimised"
+        && !options.absorb_residual
+        && source.withheld_event_credit_cents <= 0
+    {
         options.host_player_id = None;
     }
     if options.mode == "host_bank" && options.host_player_id.is_none() {
@@ -800,6 +915,16 @@ fn validate_options(conn: &Connection, options: &mut Options) -> Result<(), ApiE
     }
     if options.absorb_residual && options.host_player_id.is_none() {
         return Err(bad("Absorbing the residual needs a host player"));
+    }
+    if require_host && collects_withheld_credit(source, options) && options.host_player_id.is_none()
+    {
+        return Err(bad(format!(
+            "Pick a host player to collect the {} of withheld event credit \
+             before saving or marking this checklist; a host-less saved \
+             checklist must be regenerated with a host so the credit is \
+             collected.",
+            money_text(source.withheld_event_credit_cents)
+        )));
     }
     if let Some(host) = options.host_player_id {
         if db::get_player(conn, host).map_err(internal)?.is_none() {
@@ -819,11 +944,29 @@ fn proposed(source: &Source, options: &Options) -> settle::Settlement {
         })
         .collect();
     match options.mode.as_str() {
+        // Absorb-all and host-bank already route the whole
+        // residual — withheld credit included — to the host;
+        // adding the credit again would double-collect it.
         "host_bank" => settle::host_bank(&nets, options.host_player_id.unwrap_or(0)),
         _ if options.absorb_residual => settle::minimise(&settle::absorb_residual(
             &nets,
             options.host_player_id.unwrap_or(0),
         )),
+        // Credit-only absorb: the host collects exactly the
+        // withheld event credit (never capped at the residual —
+        // a cash-side surplus can offset it in the sum), so the
+        // returned residual is raw + withheld: promo/house only.
+        // Without a host this is the provisional preview; the
+        // residual still includes the uncollected credit and
+        // the view warns to pick a host.
+        _ if collects_withheld_credit(source, options) => match options.host_player_id {
+            Some(host) => settle::minimise(&settle::absorb_amount(
+                &nets,
+                host,
+                source.withheld_event_credit_cents,
+            )),
+            None => settle::minimise(&nets),
+        },
         _ => settle::minimise(&nets),
     }
 }
@@ -982,7 +1125,13 @@ fn load_overlapping(
     Ok((headers, overlapping))
 }
 
-fn checklist_label(kind: &str, mode: &str, absorb_residual: bool) -> String {
+fn checklist_label(
+    source: &Source,
+    kind: &str,
+    mode: &str,
+    host_player_id: Option<i64>,
+    absorb_residual: bool,
+) -> String {
     let what = match kind {
         "cash" => "cash-only checklist",
         "tournament" => "tournament-only checklist",
@@ -993,6 +1142,8 @@ fn checklist_label(kind: &str, mode: &str, absorb_residual: bool) -> String {
         "host is the bank"
     } else if absorb_residual {
         "fewest transfers, host absorbs residual"
+    } else if host_player_id.is_some() && source.withheld_event_credit_cents > 0 {
+        "fewest transfers, host collects withheld event credit"
     } else {
         "fewest transfers"
     };
@@ -1002,6 +1153,7 @@ fn checklist_label(kind: &str, mode: &str, absorb_residual: bool) -> String {
 /// Summaries of overlapping checklists other than `exact`, for
 /// the view's sibling surfacing.
 fn other_checklist_views(
+    source: &Source,
     headers: &[ChecklistRow],
     rows: &[SettlementRow],
     exact: &Identity,
@@ -1032,7 +1184,7 @@ fn other_checklist_views(
                 "mode": identity.2,
                 "host_player_id": identity.3,
                 "absorb_residual": identity.4,
-                "label": checklist_label(&identity.0, &identity.2, identity.4),
+                "label": checklist_label(source, &identity.0, &identity.2, identity.3, identity.4),
                 "transfer_count": own.len(),
                 "paid_count": own.iter().filter(|r| r.paid_at.is_some()).count(),
                 "credit_recorded_count": own
@@ -1087,6 +1239,7 @@ pub(crate) struct SettlementView<'a> {
     absorb_residual: bool,
     residual_cents: i64,
     raw_residual_cents: i64,
+    withheld_event_credit_cents: i64,
     warnings: Vec<String>,
     nets: Vec<Value>,
     transfers: Vec<SettlementTransfer<'a>>,
@@ -1107,7 +1260,10 @@ fn settle_view(
     options: &Options,
 ) -> Result<Value, ApiError> {
     let mut options = options.clone();
-    validate_options(conn, &mut options)?;
+    // Preview: a host-less minimised view over withheld credit
+    // renders with a warning instead of erroring, so the panel
+    // can load before a host is picked. Writes require the host.
+    validate_options(conn, source, &mut options, false)?;
     let options = &options;
     let players: HashMap<i64, db::Player> = db::list_players(conn, true)
         .map_err(internal)?
@@ -1180,19 +1336,33 @@ fn settle_view(
     // is generated, and goes stale when transfers appear.
     let generated = header.is_some() || !persisted.is_empty();
     let stale = generated && proposed_keys != persisted_keys;
-    let others = other_checklist_views(&headers, &overlapping_rows, &exact);
+    let others = other_checklist_views(source, &headers, &overlapping_rows, &exact);
     let mut warnings = source.warnings.clone();
+    if collects_withheld_credit(source, options) && options.host_player_id.is_none() {
+        warnings.push(format!(
+            "Pick a host player to collect the {} of withheld event credit: \
+             this preview does not route it to anyone yet, and the checklist \
+             cannot be saved or marked paid until a host is picked.",
+            money_text(source.withheld_event_credit_cents)
+        ));
+    }
     warnings.extend(sibling_warnings(&others));
     let mut net_views: Vec<Value> = source
         .nets
         .iter()
         .map(|n| {
             // Nets are pre-absorption; adjusted_net_cents shows
-            // the host's net after absorbing the residual, so
-            // the absorbed amount is never invisible.
-            let adjusted = if options.absorb_residual && Some(n.player_id) == options.host_player_id
-            {
+            // the host's net after absorbing the residual — or,
+            // in plain minimised mode, after collecting the
+            // withheld event credit — so the amount the host
+            // takes on is never invisible.
+            let adjusted = if Some(n.player_id) != options.host_player_id {
+                n.net_cents
+            } else if options.absorb_residual {
                 n.net_cents.saturating_sub(raw_residual_cents)
+            } else if collects_withheld_credit(source, options) {
+                n.net_cents
+                    .saturating_add(source.withheld_event_credit_cents)
             } else {
                 n.net_cents
             };
@@ -1243,7 +1413,11 @@ fn settle_view(
         // adjusts the host's net by -raw_residual; as bank the
         // host keeps -raw_residual when it is negative (money
         // left the pool) and covers raw_residual when positive.
+        // In plain minimised mode with a host, residual_cents is
+        // raw + withheld (promo/house only); withheld is named
+        // separately so the split is never hidden.
         raw_residual_cents,
+        withheld_event_credit_cents: source.withheld_event_credit_cents,
         warnings,
         nets: net_views,
         transfers: transfer_views,
@@ -1433,7 +1607,7 @@ fn generate_settle(
     let mut conn = state.lock_db();
     let source = source_ref.load(&conn)?;
     check_deferred(&conn, &source)?;
-    validate_options(&conn, &mut options)?;
+    validate_options(&conn, &source, &mut options, true)?;
     let settlement = proposed(&source, &options);
     let exact = source_identity(&source, &options);
     let (headers, overlapping_rows) = load_overlapping(&conn, &source)?;
@@ -1531,7 +1705,7 @@ fn generate_settle(
         .count();
 
     if marked > 0 && !confirm {
-        let others = other_checklist_views(&headers, &overlapping_rows, &exact);
+        let others = other_checklist_views(&source, &headers, &overlapping_rows, &exact);
         let mut warnings = Vec::new();
         if others.is_empty() {
             warnings.push(format!(
@@ -1702,14 +1876,17 @@ fn ensure_markable(
 ) -> Result<Options, ApiError> {
     check_deferred(conn, source)?;
     let mut options = row_options(row);
-    validate_options(conn, &mut options)?;
+    // A legacy host-less minimised checklist over withheld
+    // credit is refused here: marking it paid would strand the
+    // credit with no record. Regenerate it with a host.
+    validate_options(conn, source, &mut options, true)?;
     let exact = source_identity(source, &options);
     let (headers, overlapping_rows) = load_overlapping(conn, source)?;
     let sibling_marked = overlapping_rows.iter().any(|r| {
         row_identity(r) != exact && (r.paid_at.is_some() || r.credit_recorded_at.is_some())
     });
     if sibling_marked {
-        let others = other_checklist_views(&headers, &overlapping_rows, &exact);
+        let others = other_checklist_views(source, &headers, &overlapping_rows, &exact);
         let labels = others
             .iter()
             .filter(|o| {
@@ -1933,6 +2110,8 @@ fn recap_text(conn: &Connection, source: &Source, options: &Options) -> Result<S
             "host is the bank"
         } else if options.absorb_residual {
             "fewest transfers (host absorbs the residual)"
+        } else if collects_withheld_credit(source, options) && options.host_player_id.is_some() {
+            "fewest transfers (host collects withheld event credit)"
         } else {
             "fewest transfers"
         }
@@ -1968,40 +2147,90 @@ fn recap_text(conn: &Connection, source: &Source, options: &Options) -> Result<S
             out += &format!("    {instruction}\n");
         }
     }
+    // Withheld event credit is named in every mode: it is money
+    // the host holds against player balances, not money that
+    // vanished — and in a host-less preview it is explicitly
+    // not collected yet.
+    let withheld = source.withheld_event_credit_cents;
+    if withheld > 0 {
+        if collects_withheld_credit(source, options) {
+            if options.host_player_id.is_some() {
+                out += &format!(
+                    "\nWithheld event credit: {} collected by {host_name} \
+                     (host net adjusted by +{}); player event-credit \
+                     balances are unchanged.\n",
+                    money_text(withheld),
+                    money_text(withheld)
+                );
+            } else {
+                out += &format!(
+                    "\nWithheld event credit: {} is not collected yet — pick \
+                     a host player to collect it before saving the \
+                     checklist.\n",
+                    money_text(withheld)
+                );
+            }
+        } else if options.absorb_residual {
+            out += &format!(
+                "\nWithheld event credit: {} collected by {host_name} as \
+                 part of the absorbed residual; player event-credit \
+                 balances are unchanged.\n",
+                money_text(withheld)
+            );
+        } else if options.mode == "host_bank" {
+            out += &format!(
+                "\nWithheld event credit: {} stays with {host_name} as \
+                 bank; player event-credit balances are unchanged.\n",
+                money_text(withheld)
+            );
+        }
+    }
     // The residual is stated in every mode: absorbed and
     // host-bank residuals are money the host takes on, not
-    // money that vanished.
+    // money that vanished. In plain minimised mode the stated
+    // residual excludes the withheld credit named above, so it
+    // is promo/house only once a host collects the credit.
     let raw_residual = view["raw_residual_cents"].as_i64().unwrap_or(0);
-    if raw_residual != 0 {
-        if options.absorb_residual {
+    let remaining_residual = raw_residual.saturating_add(withheld.max(0));
+    if options.absorb_residual {
+        if raw_residual != 0 {
             out += &format!(
                 "\nResidual: {} absorbed by {host_name} (host net adjusted \
                  by {}).\n",
                 money_text(raw_residual),
                 money_text(raw_residual.saturating_neg())
             );
-        } else if options.mode == "host_bank" {
-            if raw_residual < 0 {
-                out += &format!(
-                    "\nResidual: {} stays with {host_name} as bank (host \
-                     keeps {} — money that left the pool).\n",
-                    money_text(raw_residual),
-                    money_text(raw_residual.saturating_neg())
-                );
-            } else {
-                out += &format!(
-                    "\nResidual: {} is covered by {host_name} as bank, beyond \
-                     what the losers pay in.\n",
-                    money_text(raw_residual)
-                );
-            }
-        } else {
+        }
+    } else if options.mode == "host_bank" {
+        if raw_residual < 0 {
             out += &format!(
-                "\nResidual: {} is not owed between players (money that left \
-                 or entered the pool).\n",
+                "\nResidual: {} stays with {host_name} as bank (host \
+                 keeps {} — money that left the pool).\n",
+                money_text(raw_residual),
+                money_text(raw_residual.saturating_neg())
+            );
+        } else if raw_residual > 0 {
+            out += &format!(
+                "\nResidual: {} is covered by {host_name} as bank, beyond \
+                 what the losers pay in.\n",
                 money_text(raw_residual)
             );
         }
+    } else if collects_withheld_credit(source, options) {
+        if remaining_residual != 0 {
+            out += &format!(
+                "\nResidual: {} is not owed between players (promo/house-fee \
+                 slices and other money that left or entered the pool, \
+                 excluding the withheld event credit above).\n",
+                money_text(remaining_residual)
+            );
+        }
+    } else if raw_residual != 0 {
+        out += &format!(
+            "\nResidual: {} is not owed between players (money that left \
+             or entered the pool).\n",
+            money_text(raw_residual)
+        );
     }
     Ok(out)
 }

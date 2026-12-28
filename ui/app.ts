@@ -745,11 +745,13 @@ function settlePanelHTML(prefix) {
     <div class="field"><label for="${prefix}-settle-host">Host</label>
       <select id="${prefix}-settle-host" data-search="players" onchange="settleControlsChanged('${prefix}')"></select></div>
   </div>
+  <p id="${prefix}-settle-host-hint" class="muted"></p>
   <div class="check">
     <input type="checkbox" id="${prefix}-settle-absorb"
       onchange="settleControlsChanged('${prefix}')">
-    <label for="${prefix}-settle-absorb">Host absorbs the residual
-      (promo/house-fee slices, adjustments, chips left on the table)</label>
+    <label for="${prefix}-settle-absorb">Host absorbs the remaining residual
+      (promo/house-fee slices, adjustments, chips left on the table;
+      withheld event credit goes to the host either way)</label>
   </div>
   <p id="${prefix}-settle-warnings" class="muted"></p>
   <div id="${prefix}-settle-nets" data-search="players" class="muted" style="overflow:auto">Loading…</div>
@@ -851,13 +853,31 @@ function settleControlsChanged(prefix) {
 function settleRender(prefix, d) {
   // Host choices come from the roster; keep the current pick.
   const hostSelect = settleEl(prefix, "host");
+  const withheld = d.withheld_event_credit_cents ?? 0;
+  const needsHostPick = withheld > 0 && d.mode === "minimised" &&
+    !d.absorb_residual && !d.host_player_id;
   const picked = hostSelect.value || (d.host_player_id ? String(d.host_player_id) : "");
-  hostSelect.innerHTML = d.roster
-    .map(p => `<option value="${p.id}">${esc(p.name)}${p.active ? "" : " (inactive)"}</option>`)
-    .join("");
-  if (picked && d.roster.some(p => String(p.id) === picked)) {
+  // With withheld event credit and no host picked yet, offer an
+  // explicit placeholder instead of silently defaulting to the
+  // first roster player: saving must route the credit to a host
+  // the operator actually chose.
+  hostSelect.innerHTML =
+    (needsHostPick ? `<option value="">Pick a host…</option>` : "") +
+    d.roster
+      .map(p => `<option value="${p.id}">${esc(p.name)}${p.active ? "" : " (inactive)"}</option>`)
+      .join("");
+  if (needsHostPick) {
+    hostSelect.value = "";
+  } else if (picked && d.roster.some(p => String(p.id) === picked)) {
     hostSelect.value = picked;
   }
+  settleEl(prefix, "host-hint").textContent = withheld > 0
+    ? needsHostPick
+      ? `Pick a host to collect the ${money(withheld)} of withheld event ` +
+        `credit (player balances claim it) before saving the checklist.`
+      : `The host collects the ${money(withheld)} of withheld event credit ` +
+        `in every mode; player event-credit balances are unchanged.`
+    : "";
   settleEl(prefix, "warnings").innerHTML =
     (d.warnings || []).map(w => esc(w)).join("<br>");
   // Mixed-night nets carry the tournament/cash split; show it.
@@ -870,22 +890,49 @@ function settleRender(prefix, d) {
           d.nets.map(n => `<tr><td><b>${esc(n.name)}</b></td>
             <td class="num ${n.net_cents > 0 ? "pos" : n.net_cents < 0 ? "neg" : ""}">${money(n.net_cents)}</td></tr>`)
             .join("") + "</table>";
-  // The residual is stated in every mode: absorbed and
-  // host-bank residuals are money the host takes on.
+  // Withheld event credit and the residual are stated in every
+  // mode, split apart: the credit is collected by the host
+  // (player balances claim it), absorbed and host-bank
+  // residuals are money the host takes on, and only the
+  // remaining promo/house residual is owed to nobody.
   const rawResidual = d.raw_residual_cents ?? d.residual_cents;
+  const remainingResidual = rawResidual + withheld;
   const hostName = (d.roster.find(p => p.id === d.host_player_id) || {}).name || "the host";
-  const residual = !rawResidual ? ""
+  const withheldLine = withheld <= 0 ? ""
     : d.absorb_residual
+      ? `<p>Withheld event credit ${money(withheld)} is collected by
+         ${esc(hostName)} as part of the absorbed residual.</p>`
+      : d.mode === "host_bank"
+        ? `<p>Withheld event credit ${money(withheld)} stays with
+           ${esc(hostName)} as bank.</p>`
+        : d.host_player_id
+          ? `<p>Withheld event credit ${money(withheld)} is collected by
+             ${esc(hostName)} (host net adjusted by +${money(withheld)}).</p>`
+          : `<p>Withheld event credit ${money(withheld)} is not collected
+             yet — pick a host player to collect it.</p>`;
+  const residualLine = d.absorb_residual
+    ? (rawResidual
       ? `<p>Residual ${money(rawResidual)} is absorbed by ${esc(hostName)}
          (host net adjusted by ${money(-rawResidual)}).</p>`
-      : d.mode === "host_bank"
-        ? (rawResidual < 0
+      : "")
+    : d.mode === "host_bank"
+      ? (!rawResidual ? ""
+        : rawResidual < 0
           ? `<p>Residual ${money(rawResidual)} stays with ${esc(hostName)} as
              bank (host keeps ${money(-rawResidual)} — money that left the pool).</p>`
           : `<p>Residual ${money(rawResidual)} is covered by ${esc(hostName)}
              as bank, beyond what the losers pay in.</p>`)
-        : `<p>Residual ${money(rawResidual)} is not owed between players
-           (money that left or entered the pool).</p>`;
+      : withheld > 0
+        ? (remainingResidual
+          ? `<p>Residual ${money(remainingResidual)} is not owed between
+             players (promo/house-fee slices and other money that left or
+             entered the pool, excluding the withheld event credit).</p>`
+          : "")
+        : (rawResidual
+          ? `<p>Residual ${money(rawResidual)} is not owed between players
+             (money that left or entered the pool).</p>`
+          : "");
+  const residual = withheldLine + residualLine;
   // Marking/recording is blocked server-side while this
   // checklist is stale or an overlapping sibling already has
   // marks; mirror that here instead of offering dead controls.
