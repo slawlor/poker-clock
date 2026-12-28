@@ -2150,6 +2150,38 @@ fn validate_archive(
             Some(tid) => tid == source_id && tournament_ids.contains(&source_id),
             None => cash_session_ids.contains(&source_id),
         };
+        // Withheld event credit per file tournament: a minimised
+        // checklist may carry a host without absorbing the whole
+        // residual when the host collects the withheld credit
+        // slice (settle-up default mode). Anything else with a
+        // host in minimised mode is not a live checklist shape.
+        let withheld_by_tournament: std::collections::HashMap<i64, i64> = data
+            .tournaments
+            .iter()
+            .map(|event| {
+                let withheld = event
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        entry_accrual_cents(entry, &event.tournament.settings)
+                            .clamp(0, limits::MAX_AMOUNT_CENTS)
+                    })
+                    .fold(0i64, i64::saturating_add);
+                (event.tournament.id, withheld)
+            })
+            .collect();
+        let withheld_for = |source_kind: &str, source_id: i64, tournament_id: Option<i64>| {
+            let tid = match source_kind {
+                "tournament" => Some(source_id),
+                "mixed" => tournament_id.or(Some(source_id)),
+                _ => None,
+            };
+            tid.and_then(|tid| withheld_by_tournament.get(&tid).copied())
+                .unwrap_or(0)
+        };
+        let minimised_shape_ok = |absorb: bool, host: Option<i64>, withheld: i64| {
+            absorb == host.is_some() || (!absorb && host.is_some() && withheld > 0)
+        };
         // The recorded pair, when the credit section travels with
         // the file, must be the pair record-credit writes for
         // this transfer: a repayment of +amount from the payer
@@ -2222,14 +2254,19 @@ fn validate_archive(
                 || !matches!(row.mode.as_str(), "minimised" | "host_bank")
                 // Mode/host/absorb normalization the live
                 // validate_options applies: host_bank never
-                // absorbs and always has a host, minimised
-                // carries a host only when absorbing. Anything
+                // absorbs and always has a host; minimised
+                // carries a host when absorbing, or when the
+                // host collects withheld event credit. Anything
                 // else is a checklist the UI can never display
                 // or regenerate.
                 || (row.mode == "host_bank"
                     && (row.host_player_id.is_none() || row.absorb_residual))
                 || (row.mode == "minimised"
-                    && row.absorb_residual != row.host_player_id.is_some())
+                    && !minimised_shape_ok(
+                        row.absorb_residual,
+                        row.host_player_id,
+                        withheld_for(&row.source_kind, row.source_id, row.tournament_id),
+                    ))
                 // Host-is-bank transfers always involve the host.
                 || (row.mode == "host_bank"
                     && row.host_player_id != Some(row.from_player_id)
@@ -2296,7 +2333,11 @@ fn validate_archive(
                 || (header.mode == "host_bank"
                     && (header.host_player_id.is_none() || header.absorb_residual))
                 || (header.mode == "minimised"
-                    && header.absorb_residual != header.host_player_id.is_some())
+                    && !minimised_shape_ok(
+                        header.absorb_residual,
+                        header.host_player_id,
+                        withheld_for(&header.source_kind, header.source_id, header.tournament_id),
+                    ))
                 || !source_resolves
                 || !snapshot_ok
                 || (header.source_kind != "mixed" && header.tournament_id.is_some())

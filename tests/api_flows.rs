@@ -5258,6 +5258,54 @@ fn settle_up_legacy_hostless_checklist_cannot_be_marked() {
 }
 
 #[test]
+fn settle_up_credit_collecting_checklist_round_trips_through_export() {
+    // A minimised checklist whose host collects withheld event
+    // credit (host set, absorb off) is a live shape only when
+    // the tournament actually withheld credit; export/import
+    // must accept it then, and refuse the same shape with the
+    // withholding edited out.
+    let server = Server::start(None);
+    let (players, tid) = finished_event_credit_tournament(&server, 1000);
+    let ann = players[0];
+    let view = server.post(
+        &format!("/api/tournaments/{tid}/settle/generate"),
+        json!({"host_player_id": ann}),
+    );
+    assert_eq!(view["withheld_event_credit_cents"], 1500);
+    let archive = server.get("/api/data/export?scope=all");
+    assert_eq!(archive["settlement_checklists"][0]["mode"], "minimised");
+    assert_eq!(
+        archive["settlement_checklists"][0]["absorb_residual"],
+        false
+    );
+    assert_eq!(archive["settlement_checklists"][0]["host_player_id"], ann);
+
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive.clone()));
+    assert_eq!(status, 200, "{report}");
+    let imported_tid = dest.get("/api/tournaments")["tournaments"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let view = dest.get(&format!(
+        "/api/tournaments/{imported_tid}/settle?host_player_id={ann}"
+    ));
+    assert_eq!(view["generated"], true, "checklist imported: {view}");
+    assert_eq!(view["withheld_event_credit_cents"], 1500);
+
+    // Same checklist shape, withholding removed: invalid file.
+    let mut tampered = archive;
+    for event in tampered["tournaments"].as_array_mut().unwrap() {
+        event["tournament"]["event_credit_cents"] = json!(0);
+        for entry in event["entries"].as_array_mut().unwrap() {
+            entry["event_credit_cents"] = json!(0);
+        }
+    }
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(tampered));
+    assert_eq!(status, 400, "{report}");
+}
+
+#[test]
 fn settle_up_gates_per_source_module() {
     // Cash off: cash settle 404s, tournament settle still routes
     // (404 only because the tournament does not exist).

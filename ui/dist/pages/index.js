@@ -135,7 +135,7 @@ async function load() {
           <div class="stat"><div class="v">${money(t.prize_pool_cents)}</div><div class="k">Prize pool</div></div>
           ${t.bounty_cents > 0 ? `<div class="stat"><div class="v">${money(t.bounty_pool_cents)}</div><div class="k">Bounty pool</div></div>` : ""}
           ${t.house_fee_cents > 0 ? `<div class="stat"><div class="v">${money(t.house_fee_pool_cents)}</div><div class="k">House fees</div></div>` : ""}
-          ${t.event_credit_cents > 0 ? `<div class="stat"><div class="v">${money(t.event_credit_pool_cents)}</div><div class="k">Event credit accrued</div></div>` : ""}
+          ${t.event_credit_cents > 0 ? `<div class="stat"><div class="v">${money(t.event_credit_pool_cents)}</div><div class="k">Event credit ${t.status === "finished" ? "vested" : t.status === "cancelled" ? "void" : "pending"}</div></div>` : ""}
           <div class="stat"><div class="v">${chips(t.average_stack)}</div><div class="k">Average stack</div></div>
         </div>
         <div class="hero-actions">

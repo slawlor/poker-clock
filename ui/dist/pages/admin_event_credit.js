@@ -4,6 +4,13 @@ let selectedPlayer = null;
 function whenText(secs) {
     return secs ? new Date(secs * 1000).toLocaleString() : "";
 }
+function accrualStatus(a) {
+    if (a.vested || a.tournament_status === "finished")
+        return "Vested";
+    if (a.tournament_status === "cancelled")
+        return "Void (cancelled)";
+    return "Pending (" + (a.tournament_status || "unfinished") + ")";
+}
 function adjustmentRows(rows, showPlayer) {
     if (!rows.length)
         return "Nothing recorded yet.";
@@ -20,16 +27,18 @@ function adjustmentRows(rows, showPlayer) {
 async function load() {
     const d = await api("/api/event-credit");
     document.getElementById("totals").innerHTML =
-        `<span class="chip">Total outstanding <b>${money(d.total_balance_cents)}</b></span>` +
+        `<span class="chip">Total outstanding (vested) <b>${money(d.total_balance_cents)}</b></span>` +
+            `<span class="chip">Total pending <b>${money(d.total_pending_cents || 0)}</b></span>` +
             `<span class="chip">${d.players.length} player${d.players.length === 1 ? "" : "s"} with credit activity</span>`;
     document.getElementById("balances").innerHTML = d.players.length === 0
-        ? "No event credit yet. Set an event-credit slice on a profile (for example $5 of every buy-in) and each buy-in and re-entry will accrue credit here automatically."
-        : `<table><thead><tr><th>Player</th><th>Balance</th><th>Accrued</th>
+        ? "No event credit yet. Set an event-credit slice on a profile (for example $5 of every buy-in) and each buy-in and re-entry will accrue credit here automatically. Credit is pending until its tournament finishes, then it vests and becomes redeemable."
+        : `<table><thead><tr><th>Player</th><th>Balance</th><th>Vested</th><th>Pending</th>
        <th>Funded entries</th><th>Redeemed</th><th>Adjustments</th><th></th></tr></thead><tbody>` +
             d.players.map(p => `<tr data-search-key="${esc(p.name)} ${esc(p.nickname || "")}">
         <td>${esc(p.name)}${p.nickname ? ` <span class="muted">(${esc(p.nickname)})</span>` : ""}</td>
         <td><b>${money(p.balance_cents)}</b></td>
         <td>${money(p.accrued_cents)}</td>
+        <td>${money(p.pending_cents || 0)}${p.pending_entries ? ` <span class="muted">(${p.pending_entries} ${p.pending_entries === 1 ? "entry" : "entries"})</span>` : ""}</td>
         <td>${p.funded_entries}</td>
         <td>${money(p.redeemed_cents)}</td>
         <td>${money(p.adjusted_cents + p.redeemed_cents)}</td>
@@ -43,16 +52,20 @@ async function selectPlayer(id) {
     document.getElementById("detail-card").hidden = false;
     document.getElementById("detail-title").textContent = d.name;
     document.getElementById("detail-summary").textContent =
-        "Balance " + money(d.balance_cents) + " · accrued " + money(d.accrued_cents) +
+        "Balance " + money(d.balance_cents) + " (vested, redeemable) · vested accruals " +
+            money(d.accrued_cents) + " · pending " + money(d.pending_cents || 0) +
+            " (vests when its tournament finishes)" +
+            (d.cancelled_cents ? " · voided by cancellation " + money(d.cancelled_cents) : "") +
             " · redemptions/adjustments " + money(d.adjusted_cents);
     document.getElementById("accruals").innerHTML = d.accruals.length === 0
         ? "No accruals yet."
-        : `<table><thead><tr><th>When</th><th>Tournament</th><th>Entry</th><th>Credit</th></tr></thead><tbody>` +
+        : `<table><thead><tr><th>When</th><th>Tournament</th><th>Entry</th><th>Credit</th><th>Status</th></tr></thead><tbody>` +
             d.accruals.map(a => `<tr>
         <td>${esc(whenText(a.created_at))}</td>
         <td>${esc(a.tournament_name)}</td>
         <td>${esc(a.kind)}</td>
         <td>${money(a.amount_cents)}</td>
+        <td>${esc(accrualStatus(a))}</td>
       </tr>`).join("") + "</tbody></table>";
     document.getElementById("adjustments").innerHTML = adjustmentRows(d.adjustments, false);
     document.getElementById("detail-card").scrollIntoView({ behavior: "smooth" });
