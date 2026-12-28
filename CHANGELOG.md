@@ -12,8 +12,17 @@
   rotating profiles — **NLHE $50/$100/$150 Event Credit**, $5
   credit per entry, 15-minute levels, no mini-breaks — are added
   once to existing databases on upgrade; saved profiles are
-  untouched. Accruals travel with tournament exports and
-  redemptions with all-data exports; older files import with $0
+  untouched. Accruals travel with tournament exports, and
+  all-data, tournament and season exports carry the adjustment
+  history needed to keep redeemed credit redeemed — a partial
+  export imported elsewhere restores the net balance, never the
+  gross accrual, and players/templates/season-settings exports
+  carry no event credit balances. Import previews show per-player
+  event credit amounts and require confirmation when a file grants
+  positive adjustments, lowers a balance, or predates completeness
+  marking; conflicting tournaments hold their adjustments back,
+  copies carry no accrual, and an import that would take a balance
+  below zero is refused whole. Older files import with $0
   event credit.
 
 - The public Find-your-seat page now draws the table: tap your name

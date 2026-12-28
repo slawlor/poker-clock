@@ -51,12 +51,26 @@ struct Archive {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     settlement_checklists: Vec<ChecklistExport>,
     /// Event-credit redemptions/adjustments. Accruals travel on
-    /// the tournament entries themselves, so adjustments only
-    /// travel in "all data" exports (with the tournaments whose
-    /// entries fund them) and gate with the tournaments module.
-    /// Absent in older files.
+    /// the tournament entries themselves. Adjustments travel in
+    /// all-data exports (every adjustment) and in tournament /
+    /// season exports (the full adjustment history of every
+    /// player who accrued in an exported tournament), so a
+    /// partial export can never resurrect already-redeemed
+    /// credit; they gate with the tournaments module. Absent in
+    /// older files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     event_credit_adjustments: Vec<EventCreditAdjustmentExport>,
+    /// Whether the event-credit adjustments in this file are
+    /// complete for the accruals that travel with it: `true`
+    /// for all-data, tournament and season exports (see above),
+    /// absent (`None`) in older files and in scopes that carry
+    /// no event credit at all (players/profiles/seasons), and
+    /// `false` only in hand-built files declaring their
+    /// adjustment history incomplete — import then restores
+    /// tournament entries with accruals zeroed and refuses any
+    /// adjustments present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_credit_complete: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -400,6 +414,7 @@ fn archive_snapshot(
         settlements: vec![],
         settlement_checklists: vec![],
         event_credit_adjustments: vec![],
+        event_credit_complete: None,
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -564,11 +579,26 @@ fn archive_snapshot(
             transactions,
         });
     }
-    if modules.tournaments && scope == "all" {
-        // Adjustments are only meaningful alongside the entry
-        // accruals that fund them, which travel with the
-        // tournaments — hence all-data exports only.
+    if modules.tournaments && matches!(scope, "all" | "tournaments" | "season") {
+        // Accruals travel on the exported entries, so the
+        // adjustments that spend them must travel too, or a
+        // partial export imported elsewhere would resurrect
+        // already-redeemed credit. All-data carries every
+        // adjustment; a tournament/season export carries the
+        // full adjustment history of each player who accrued
+        // in an exported tournament (any status) — enough that
+        // the exported accrual can never be spent twice, though
+        // it may under-transfer credit funded elsewhere or be
+        // refused where redemptions outrun local credit.
+        data.event_credit_complete = Some(true);
         let exported_players: HashSet<i64> = data.players.iter().map(|p| p.id).collect();
+        let accrued_players: HashSet<i64> = data
+            .tournaments
+            .iter()
+            .flat_map(|event| &event.entries)
+            .filter(|entry| entry.event_credit_cents.unwrap_or(0) > 0)
+            .map(|entry| entry.player_id)
+            .collect();
         let mut stmt = conn
             .prepare(
                 "SELECT id, player_id, kind, amount_cents, note, created_at \
@@ -589,7 +619,9 @@ fn archive_snapshot(
             .map_err(|e| internal(e.into()))?;
         for row in rows {
             let row = row.map_err(|e| internal(e.into()))?;
-            if exported_players.contains(&row.player_id) {
+            if exported_players.contains(&row.player_id)
+                && (scope == "all" || accrued_players.contains(&row.player_id))
+            {
                 data.event_credit_adjustments.push(row);
             }
         }
@@ -960,6 +992,7 @@ fn merge_players(
     tx: &Connection,
     incoming: &[db::Player],
     credit: Option<&CreditExport>,
+    event_adjustments: Option<&[EventCreditAdjustmentExport]>,
     report: &mut Report,
 ) -> Result<IdMap, ApiError> {
     fn normalized(value: &str) -> String {
@@ -1105,18 +1138,24 @@ fn merge_players(
     // Double-credit guard for whoever is left: identical credit
     // rows already held by a same-name local player mean this
     // insert would duplicate that ledger under a second record.
-    if let Some(credit) = credit {
-        if !remaining.is_empty() && !credit.transactions.is_empty() {
-            let name_key =
-                |player: &db::Player| (normalized(&player.name), normalized(&player.nickname));
+    // Both ledgers are checked, tuples namespaced by ledger so
+    // a host row can never collide with an event-credit row.
+    let host_txns: &[CreditTxnExport] = credit.map_or(&[], |c| &c.transactions);
+    let event_txns: &[EventCreditAdjustmentExport] = event_adjustments.unwrap_or(&[]);
+    if !remaining.is_empty() && (!host_txns.is_empty() || !event_txns.is_empty()) {
+        let name_key =
+            |player: &db::Player| (normalized(&player.name), normalized(&player.nickname));
+        type LedgerTuple = (&'static str, String, i64, i64, String);
+        let mut held: HashMap<_, HashSet<LedgerTuple>> = HashMap::new();
+        if !host_txns.is_empty() {
             let local_txns = super::credit::load_all_txns(tx)?;
-            let mut held: HashMap<_, HashSet<_>> = HashMap::new();
             for player in &local {
                 if let Some(rows) = local_txns.get(&player.id) {
                     held.entry(name_key(player))
                         .or_default()
                         .extend(rows.iter().map(|row| {
                             (
+                                "host",
                                 row.kind.clone(),
                                 row.amount_cents,
                                 row.created_at,
@@ -1125,30 +1164,78 @@ fn merge_players(
                         }));
                 }
             }
-            let mut incoming_txns: HashMap<i64, Vec<_>> = HashMap::new();
-            for txn in &credit.transactions {
-                incoming_txns.entry(txn.player_id).or_default().push((
-                    txn.kind.clone(),
-                    txn.amount_cents,
-                    txn.created_at,
-                    txn.note.clone(),
-                ));
-            }
-            for player in &remaining {
-                let duplicates = incoming_txns.get(&player.id).is_some_and(|rows| {
-                    held.get(&name_key(player))
-                        .is_some_and(|existing| rows.iter().any(|row| existing.contains(row)))
-                });
-                if duplicates {
-                    return Err(bad(format!(
-                        "Player “{}” in the file looks like the existing player \
-                         with that name, and importing would duplicate credit \
-                         ledger entries. If they are the same person, import a \
-                         fresh export; if they are different people, give one \
-                         of them a distinct nickname first.",
-                        player.name
-                    )));
+        }
+        if !event_txns.is_empty() {
+            let mut stmt = tx.prepare(
+                "SELECT player_id, kind, amount_cents, created_at, note \
+                 FROM event_credit_adjustments",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            let names: HashMap<i64, _> = local.iter().map(|p| (p.id, name_key(p))).collect();
+            for row in rows {
+                let (player_id, kind, amount, created_at, note) = row?;
+                if let Some(key) = names.get(&player_id) {
+                    held.entry(key.clone())
+                        .or_default()
+                        .insert(("event", kind, amount, created_at, note));
                 }
+            }
+        }
+        let mut incoming_txns: HashMap<i64, Vec<LedgerTuple>> = HashMap::new();
+        for txn in host_txns {
+            incoming_txns.entry(txn.player_id).or_default().push((
+                "host",
+                txn.kind.clone(),
+                txn.amount_cents,
+                txn.created_at,
+                txn.note.clone(),
+            ));
+        }
+        for adj in event_txns {
+            incoming_txns.entry(adj.player_id).or_default().push((
+                "event",
+                adj.kind.clone(),
+                adj.amount_cents,
+                adj.created_at,
+                adj.note.clone(),
+            ));
+        }
+        for player in &remaining {
+            let mut ledgers: Vec<&str> = Vec::new();
+            if let (Some(rows), Some(existing)) =
+                (incoming_txns.get(&player.id), held.get(&name_key(player)))
+            {
+                for row in rows {
+                    if existing.contains(row) && !ledgers.contains(&row.0) {
+                        ledgers.push(row.0);
+                    }
+                }
+            }
+            if !ledgers.is_empty() {
+                let which = ledgers
+                    .iter()
+                    .map(|ledger| match *ledger {
+                        "host" => "host credit",
+                        _ => "event credit",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                return Err(bad(format!(
+                    "Player “{}” in the file looks like the existing player \
+                     with that name, and importing would duplicate {which} \
+                     ledger entries. If they are the same person, import a \
+                     fresh export; if they are different people, give one \
+                     of them a distinct nickname first.",
+                    player.name
+                )));
             }
         }
     }
@@ -1177,7 +1264,68 @@ fn merge_players(
     Ok(ids)
 }
 
+/// Event-credit accrual restored (or held back) by one
+/// tournament, classified by tournament status so the report
+/// can tell vested credit (finished) from pending credit
+/// (scheduled/running/paused) and cancelled accrual, which
+/// never vests. `excluded` is accrual deliberately zeroed on
+/// restore (a changed-as-copy duplicate, or a file declaring
+/// its adjustment history incomplete).
+#[derive(Default, Clone, Copy)]
+struct AccrualTotals {
+    vested_cents: i64,
+    pending_cents: i64,
+    cancelled_cents: i64,
+    excluded_cents: i64,
+}
+
+impl AccrualTotals {
+    fn restored_cents(&self) -> i64 {
+        self.vested_cents
+            .saturating_add(self.pending_cents)
+            .saturating_add(self.cancelled_cents)
+    }
+    fn add(&mut self, other: AccrualTotals) {
+        self.vested_cents = self.vested_cents.saturating_add(other.vested_cents);
+        self.pending_cents = self.pending_cents.saturating_add(other.pending_cents);
+        self.cancelled_cents = self.cancelled_cents.saturating_add(other.cancelled_cents);
+        self.excluded_cents = self.excluded_cents.saturating_add(other.excluded_cents);
+    }
+}
+
+/// Accrual one file entry carries, applying the same legacy
+/// backfill `Event::restore` writes (older files recorded no
+/// per-entry accrual; the settings slice defaults to 0 for
+/// files from before event credit existed).
+fn entry_accrual_cents(entry: &Entry, settings: &Settings) -> i64 {
+    entry.event_credit_cents.unwrap_or(
+        if matches!(entry.kind.as_str(), "buyin" | "reentry" | "surrender") {
+            settings.event_credit_cents
+        } else {
+            0
+        },
+    )
+}
+
+/// Gross accrual in one file tournament, by file player ID.
+fn file_accrual_by_player(event: &Event) -> HashMap<i64, i64> {
+    let mut totals: HashMap<i64, i64> = HashMap::new();
+    for entry in &event.entries {
+        let accrual = entry_accrual_cents(entry, &event.tournament.settings);
+        if accrual != 0 {
+            let total = totals.entry(entry.player_id).or_default();
+            *total = total.saturating_add(accrual);
+        }
+    }
+    totals
+}
+
 impl Event {
+    /// Restore one tournament. With `zero_event_credit` the
+    /// entries land with accruals zeroed (reported as excluded)
+    /// so the copy can never re-mint credit the original
+    /// already granted. Returns the new tournament ID and the
+    /// accrual restored/excluded per local player.
     fn restore(
         &mut self,
         conn: &Connection,
@@ -1185,7 +1333,8 @@ impl Event {
         players: &IdMap,
         profiles: &IdMap,
         seasons: &IdMap,
-    ) -> Result<i64, ApiError> {
+        zero_event_credit: bool,
+    ) -> Result<(i64, HashMap<i64, AccrualTotals>), ApiError> {
         let t = &mut self.tournament;
         let profile = t.profile_id.map(|i| mapped(profiles, i)).transpose()?;
         let season = t.season_id.map(|i| mapped(seasons, i)).transpose()?;
@@ -1268,6 +1417,7 @@ impl Event {
             }
         };
         let mut buyins = HashSet::new();
+        let mut accruals: HashMap<i64, AccrualTotals> = HashMap::new();
         for e in &mut self.entries {
             if !matches!(
                 e.kind.as_str(),
@@ -1280,19 +1430,10 @@ impl Event {
             {
                 return Err(bad("Invalid entry or duplicate buy-in"));
             }
-            if e.event_credit_cents.is_none() {
-                // Older export: accruals were not recorded. The
-                // settings slice defaults to 0 for files from
-                // before event credit existed, so this restores
-                // exactly what the live code would have accrued.
-                e.event_credit_cents = Some(
-                    if matches!(e.kind.as_str(), "buyin" | "reentry" | "surrender") {
-                        settings.event_credit_cents
-                    } else {
-                        0
-                    },
-                );
-            }
+            // Older exports recorded no accrual; backfill the
+            // settings slice (0 before event credit existed).
+            let file_accrual = entry_accrual_cents(e, &settings);
+            e.event_credit_cents = Some(if zero_event_credit { 0 } else { file_accrual });
             if e.surrendered_bounty_cents.is_none() {
                 // Older export: the surrendered head was not recorded.
                 // Fixed bounties surrender exactly the standard head;
@@ -1305,6 +1446,25 @@ impl Event {
                 });
             }
             e.player_id = participant(e.player_id)?;
+            if file_accrual != 0 {
+                let totals = accruals.entry(e.player_id).or_default();
+                if zero_event_credit {
+                    totals.excluded_cents = totals.excluded_cents.saturating_add(file_accrual);
+                } else {
+                    match t.status.as_str() {
+                        "finished" => {
+                            totals.vested_cents = totals.vested_cents.saturating_add(file_accrual)
+                        }
+                        "cancelled" => {
+                            totals.cancelled_cents =
+                                totals.cancelled_cents.saturating_add(file_accrual)
+                        }
+                        _ => {
+                            totals.pending_cents = totals.pending_cents.saturating_add(file_accrual)
+                        }
+                    }
+                }
+            }
             e.save(conn, tid)?;
         }
         if buyins != registered {
@@ -1363,8 +1523,33 @@ impl Event {
             a.player_id = mapped(players, a.player_id)?;
             a.save(conn, tid)?;
         }
-        Ok(tid)
+        Ok((tid, accruals))
     }
+}
+
+/// One player's event-credit movement in an import preview /
+/// report: balances before and after (from `balance_for`, so
+/// they mean the same thing whatever the vesting rules are),
+/// and what the file added, excluded or held back.
+#[derive(Clone, Serialize)]
+struct EventCreditChange {
+    player: String,
+    before_cents: i64,
+    /// Accrual added by finished tournaments (vested).
+    accrual_added_cents: i64,
+    /// Accrual added by unfinished, non-cancelled tournaments.
+    pending_added_cents: i64,
+    /// Gross positive adjustments newly added.
+    positive_adjustments_cents: i64,
+    /// Gross negative adjustments newly added (signed).
+    negative_adjustments_cents: i64,
+    /// Accrual zeroed on restore (copy / incomplete file).
+    excluded_accrual_cents: i64,
+    /// Accrual in conflicting tournaments that did not land.
+    held_accrual_cents: i64,
+    delta_cents: i64,
+    after_cents: i64,
+    adjustments_matched: usize,
 }
 
 #[derive(Default, Serialize)]
@@ -1380,6 +1565,22 @@ struct Report {
     cash_entries: Counts,
     settlements: Counts,
     event_credit_adjustments: Counts,
+    event_credit_changes: Vec<EventCreditChange>,
+    event_credit_warnings: Vec<String>,
+    /// Applying needs the preview's digest confirmed back
+    /// (`confirm_event_credit`): the file grants positive
+    /// adjustments, lowers a balance, or is a legacy file
+    /// whose missing adjustment history cannot be told apart
+    /// from a complete one.
+    event_credit_requires_confirmation: bool,
+    /// Conflicting tournaments plus adjustments: adjustments
+    /// were held back in preview and applying is refused.
+    event_credit_held: bool,
+    /// Deterministic digest of the event-credit changes and
+    /// confirmation reasons, present when confirmation is
+    /// required. Not a security signature — it only binds the
+    /// confirmation to the preview the operator reviewed.
+    event_credit_digest: Option<String>,
     credit_changes: Vec<Value>,
     credit_links: usize,
     payout_updates: usize,
@@ -1673,6 +1874,19 @@ fn validate_archive(
     // Event-credit adjustments gate with tournaments (accruals
     // ride on tournament entries); skipped wholesale while that
     // module is disabled, like the tournaments themselves.
+    if modules.tournaments
+        && data.event_credit_complete == Some(false)
+        && !data.event_credit_adjustments.is_empty()
+    {
+        // A file declaring its adjustment history incomplete
+        // must not smuggle adjustments in alongside: with
+        // accruals excluded on restore there is nothing to
+        // fund them, and partial history is exactly how
+        // redeemed credit gets resurrected.
+        return Err(bad(
+            "The file declares its event credit history incomplete but              still contains event credit adjustments; import a complete              (all-data, tournament or season) export instead",
+        ));
+    }
     if modules.tournaments && !data.event_credit_adjustments.is_empty() {
         if data.event_credit_adjustments.len() > limits::MAX_CREDIT_TRANSACTIONS {
             return Err(bad("The file contains too many event credit records"));
@@ -1699,6 +1913,27 @@ fn validate_archive(
                 return Err(bad("Invalid event credit adjustment in file"));
             }
             check_len(&adj.note, limits::MAX_NOTES_CHARS, "Event credit note")?;
+        }
+        // Gross per-player totals are capped like a single
+        // amount, so a file cannot mint (or drain) unbounded
+        // credit one capped row at a time, and the sums the
+        // merge reports always fit in i64.
+        let mut gross: HashMap<i64, (i128, i128)> = HashMap::new();
+        for adj in &data.event_credit_adjustments {
+            let totals = gross.entry(adj.player_id).or_default();
+            if adj.amount_cents > 0 {
+                totals.0 += adj.amount_cents as i128;
+            } else {
+                totals.1 += -(adj.amount_cents as i128);
+            }
+        }
+        if gross.values().any(|(positive, negative)| {
+            *positive > limits::MAX_AMOUNT_CENTS as i128
+                || *negative > limits::MAX_AMOUNT_CENTS as i128
+        }) {
+            return Err(bad(
+                "Event credit adjustments for one player exceed the maximum amount",
+            ));
         }
     }
     // Cash data is validated (and later applied) only while the
@@ -2647,6 +2882,18 @@ fn import_data_options(
     modules: crate::modules::Modules,
     changed_as_copy: bool,
 ) -> Result<Report, ApiError> {
+    import_data_confirm(conn, data, apply, changed_as_copy, None, modules)
+}
+
+#[cfg(test)]
+fn import_data_confirm(
+    conn: &Connection,
+    data: Archive,
+    apply: bool,
+    changed_as_copy: bool,
+    confirm_event_credit: Option<String>,
+    modules: crate::modules::Modules,
+) -> Result<Report, ApiError> {
     let validated = validate_archive(&data, modules)?;
     import_validated(
         conn,
@@ -2654,6 +2901,7 @@ fn import_data_options(
         &ImportMode {
             apply,
             changed_as_copy,
+            confirm_event_credit,
             ..Default::default()
         },
         validated,
@@ -2806,19 +3054,14 @@ fn canonical_event(
         &["hunter_player_id", "victim_player_id"],
     )?;
     remap(&mut value["arrivals"], &["player_id"])?;
-    // Legacy surrender/event-credit backfill, matching Event::restore.
+    // Entry accruals normalize to 0 on both sides: a copy
+    // restored with accruals zeroed (so it cannot re-mint
+    // credit) must still match the file it came from on
+    // re-import, and accrual alone never makes a tournament
+    // "changed". Legacy surrender backfill matches restore.
     if let Some(entries) = value["entries"].as_array_mut() {
         for (row, entry) in entries.iter_mut().zip(&event.entries) {
-            if entry.event_credit_cents.is_none() {
-                row["event_credit_cents"] = json!(if matches!(
-                    entry.kind.as_str(),
-                    "buyin" | "reentry" | "surrender"
-                ) {
-                    settings.event_credit_cents
-                } else {
-                    0
-                });
-            }
+            row["event_credit_cents"] = json!(0);
             if entry.surrendered_bounty_cents.is_none() {
                 row["surrendered_bounty_cents"] = json!(if entry.kind == "surrender" {
                     settings.bounty_cents
@@ -2924,8 +3167,27 @@ fn preview_scratch(
     Ok((conn, scratch))
 }
 
+/// What merging the file's tournaments did to event credit,
+/// per local player.
+#[derive(Default)]
+struct TournamentMerge {
+    ids: IdMap,
+    /// Accrual restored, classified by tournament status.
+    added: HashMap<i64, AccrualTotals>,
+    /// Accrual zeroed on restore (copies, incomplete files).
+    excluded: HashMap<i64, i64>,
+    /// Accrual in conflicting tournaments that did not land.
+    conflict_accrual: HashMap<i64, i64>,
+    conflicts: usize,
+}
+
 // Consume identical matches before resolving conflicts so archive order
-// cannot steal a local match from a later tournament.
+// cannot steal a local match from a later tournament. Copies of
+// changed tournaments (and every tournament from a file that
+// declares its event-credit history incomplete, `zero_all`)
+// restore with accruals zeroed: the original already granted
+// that credit, and a copy must never re-mint it.
+#[allow(clippy::too_many_arguments)]
 fn merge_tournaments(
     tx: &Connection,
     data: &mut Archive,
@@ -2933,14 +3195,15 @@ fn merge_tournaments(
     players: &IdMap,
     profiles: &IdMap,
     seasons: &IdMap,
+    zero_all: bool,
     report: &mut Report,
-) -> Result<IdMap, ApiError> {
+) -> Result<TournamentMerge, ApiError> {
     let identity = |t: &db::Tournament| (t.name.clone(), t.scheduled_at.clone(), t.created_at);
     let mut existing: HashMap<_, Vec<i64>> = HashMap::new();
     for t in db::list_tournaments(tx).map_err(internal)? {
         existing.entry(identity(&t)).or_default().push(t.id);
     }
-    let mut tournament_ids = IdMap::new();
+    let mut outcome = TournamentMerge::default();
     let mut local_canonical = HashMap::new();
     for event in &data.tournaments {
         let t = &event.tournament;
@@ -2968,7 +3231,7 @@ fn merge_tournaments(
                         report.notes.push(format!("Conflicting cash payout for player {player} in “{}”. Kept the local payment.",t.name));
                     }
                 }
-                tournament_ids.insert(t.id, candidate);
+                outcome.ids.insert(t.id, candidate);
                 candidates.remove(index);
                 report.tournaments.matched += 1;
                 report.skipped.push(t.name.clone());
@@ -2978,15 +3241,24 @@ fn merge_tournaments(
     }
     for event in &mut data.tournaments {
         let t = &event.tournament;
-        if tournament_ids.contains_key(&t.id) {
+        if outcome.ids.contains_key(&t.id) {
             continue;
         }
+        let mut zero_event_credit = zero_all;
         if existing.get_mut(&identity(t)).and_then(Vec::pop).is_some() {
             report.conflicts.push(t.name.clone());
-            // An unresolved conflict gets no ID, so credit stays unlinked.
+            outcome.conflicts += 1;
             if !mode.changed_as_copy {
+                // An unresolved conflict gets no ID, so credit
+                // stays unlinked; its accrual is held back.
+                for (file_player, accrual) in file_accrual_by_player(event) {
+                    let player = mapped(players, file_player)?;
+                    let total = outcome.conflict_accrual.entry(player).or_default();
+                    *total = total.saturating_add(accrual);
+                }
                 continue;
             }
+            zero_event_credit = true;
         }
         report.tournaments.added += 1;
         report.paused += usize::from(t.status == "running");
@@ -2994,11 +3266,25 @@ fn merge_tournaments(
         report.results += event.results.len();
         report.bounties += event.bounty_events.len();
         report.arrivals += event.arrivals.len();
-        let tid = event.restore(tx, data.exported_at, players, profiles, seasons)?;
-        tournament_ids.insert(event.tournament.id, tid);
+        let (tid, accruals) = event.restore(
+            tx,
+            data.exported_at,
+            players,
+            profiles,
+            seasons,
+            zero_event_credit,
+        )?;
+        for (player, totals) in accruals {
+            if totals.excluded_cents != 0 {
+                let excluded = outcome.excluded.entry(player).or_default();
+                *excluded = excluded.saturating_add(totals.excluded_cents);
+            }
+            outcome.added.entry(player).or_default().add(totals);
+        }
+        outcome.ids.insert(event.tournament.id, tid);
         report.added_tournament_ids.push(tid);
     }
-    Ok(tournament_ids)
+    Ok(outcome)
 }
 
 fn merge_credit_settings(
@@ -3040,20 +3326,29 @@ fn merge_credit_settings(
     Ok(())
 }
 
+/// Per-player outcome of merging event-credit adjustments.
+#[derive(Default, Clone, Copy)]
+struct AdjustmentStats {
+    added_net_cents: i64,
+    positive_cents: i64,
+    /// Signed (negative) gross of newly added negative rows.
+    negative_cents: i64,
+    added: usize,
+    matched: usize,
+}
+
 /// Merge event-credit adjustments, deduping by content
 /// (consuming each local match once) so re-importing the same
 /// file never double-redeems. Runs after tournaments merge, so
-/// entry accruals are in place; afterwards every affected
-/// player's balance must still be non-negative — a file whose
-/// redemptions outrun the accruals that travelled with it (or
-/// that were already here) is refused rather than minting a
-/// negative balance the live API would never write.
+/// entry accruals are in place. The caller checks the
+/// resulting balances (a file whose redemptions outrun the
+/// credit in the file and already here is refused whole).
 fn merge_event_credit_adjustments(
     tx: &Connection,
     adjustments: &[EventCreditAdjustmentExport],
     players: &IdMap,
     report: &mut Report,
-) -> Result<(), ApiError> {
+) -> Result<HashMap<i64, AdjustmentStats>, ApiError> {
     let mut local: HashMap<(i64, String, i64, i64, String), usize> = HashMap::new();
     {
         let mut stmt = tx.prepare(
@@ -3073,12 +3368,11 @@ fn merge_event_credit_adjustments(
             *local.entry(row?).or_default() += 1;
         }
     }
-    let mut affected = HashSet::new();
+    let mut stats: HashMap<i64, AdjustmentStats> = HashMap::new();
     let mut ordered: Vec<&EventCreditAdjustmentExport> = adjustments.iter().collect();
     ordered.sort_by_key(|a| a.id);
     for adj in ordered {
         let player_id = mapped(players, adj.player_id)?;
-        affected.insert(player_id);
         let key = (
             player_id,
             adj.kind.clone(),
@@ -3089,6 +3383,7 @@ fn merge_event_credit_adjustments(
         if let Some(count) = local.get_mut(&key).filter(|c| **c > 0) {
             *count -= 1;
             report.event_credit_adjustments.matched += 1;
+            stats.entry(player_id).or_default().matched += 1;
             continue;
         }
         tx.execute(
@@ -3097,18 +3392,20 @@ fn merge_event_credit_adjustments(
             params![player_id, adj.kind, adj.amount_cents, adj.note, adj.created_at],
         )?;
         report.event_credit_adjustments.added += 1;
-    }
-    for player_id in affected {
-        let balance = super::event_credit::balance_for(tx, player_id)?;
-        if balance.balance_cents() < 0 {
-            return Err(bad(
-                "Event credit redemptions in the file exceed the credit accrued \
-                 by the tournaments in the file and already here; import an \
-                 all-data export so accruals and redemptions travel together",
-            ));
+        let player_stats = stats.entry(player_id).or_default();
+        player_stats.added += 1;
+        player_stats.added_net_cents = player_stats
+            .added_net_cents
+            .saturating_add(adj.amount_cents);
+        if adj.amount_cents > 0 {
+            player_stats.positive_cents =
+                player_stats.positive_cents.saturating_add(adj.amount_cents);
+        } else {
+            player_stats.negative_cents =
+                player_stats.negative_cents.saturating_add(adj.amount_cents);
         }
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn merge_transactions(
@@ -4632,6 +4929,243 @@ fn merge_settlements(
 /// Merge/insert an already-validated archive in one transaction
 /// (preview runs the same merge against a scratch copy; see
 /// `preview_scratch`).
+/// Build the per-player event-credit report (changes, warnings,
+/// confirmation gate) after tournaments and adjustments have
+/// merged, and enforce the negative-balance rule: refuse when
+/// this import would leave a player below zero *and* move them
+/// down — redemptions outrunning the vested credit in the file
+/// and already here. A pre-existing negative balance the file
+/// does not worsen (a fully matched re-import, say) is allowed
+/// with a warning, so an old negative can never brick imports.
+/// Confirmation never overrides the refusal.
+#[allow(clippy::too_many_arguments)]
+fn finish_event_credit(
+    tx: &Connection,
+    data: &Archive,
+    mode: &ImportMode,
+    before: &HashMap<i64, (String, i64)>,
+    merge: &TournamentMerge,
+    stats: &HashMap<i64, AdjustmentStats>,
+    held: bool,
+    report: &mut Report,
+) -> Result<(), ApiError> {
+    use sha2::{Digest, Sha256};
+    let mut player_ids: HashSet<i64> = before.keys().copied().collect();
+    player_ids.extend(merge.added.keys());
+    player_ids.extend(merge.excluded.keys());
+    player_ids.extend(merge.conflict_accrual.keys());
+    player_ids.extend(stats.keys());
+    let mut changes = Vec::new();
+    for player_id in player_ids {
+        let added = merge.added.get(&player_id).copied().unwrap_or_default();
+        let excluded = merge.excluded.get(&player_id).copied().unwrap_or(0);
+        let held_accrual = merge.conflict_accrual.get(&player_id).copied().unwrap_or(0);
+        let player_stats = stats.get(&player_id).copied().unwrap_or_default();
+        let after = super::event_credit::balance_for(tx, player_id)?.balance_cents();
+        let (player, before_cents) = match before.get(&player_id) {
+            Some((name, balance)) => (name.clone(), *balance),
+            None => {
+                let name = db::get_player(tx, player_id)
+                    .map_err(internal)?
+                    .map(|p| p.name)
+                    .unwrap_or_default();
+                (name, after)
+            }
+        };
+        let delta = after.saturating_sub(before_cents);
+        let relevant = delta != 0
+            || added.restored_cents() != 0
+            || excluded != 0
+            || held_accrual != 0
+            || player_stats.added != 0
+            || player_stats.matched != 0;
+        if !relevant {
+            continue;
+        }
+        changes.push(EventCreditChange {
+            player,
+            before_cents,
+            accrual_added_cents: added.vested_cents,
+            pending_added_cents: added.pending_cents,
+            positive_adjustments_cents: player_stats.positive_cents,
+            negative_adjustments_cents: player_stats.negative_cents,
+            excluded_accrual_cents: excluded,
+            held_accrual_cents: held_accrual,
+            delta_cents: delta,
+            after_cents: after,
+            adjustments_matched: player_stats.matched,
+        });
+    }
+    changes.sort_by(|a, b| {
+        a.player
+            .cmp(&b.player)
+            .then(a.before_cents.cmp(&b.before_cents))
+    });
+    for change in &changes {
+        if change.after_cents < 0 && change.delta_cents < 0 {
+            return Err(bad(format!(
+                "Event credit redemptions in the file exceed the vested \
+                 credit in the file and already here for {} ({} would become \
+                 {}). Import a complete all-data export so accruals and \
+                 redemptions travel together, or cure the balance in the \
+                 source installation first. Confirming cannot override this.",
+                change.player,
+                money_text(change.before_cents),
+                money_text(change.after_cents)
+            )));
+        }
+    }
+    let mut warnings = Vec::new();
+    let positive_added: i64 = changes
+        .iter()
+        .map(|c| c.positive_adjustments_cents)
+        .fold(0i64, i64::saturating_add);
+    if positive_added > 0 {
+        warnings.push(format!(
+            "This file adds {} of positive event credit adjustments — \
+             credit granted by the file itself, not funded by tournament \
+             entries in it. Confirm the amounts below before importing.",
+            money_text(positive_added)
+        ));
+    }
+    let decreases: Vec<&EventCreditChange> = changes.iter().filter(|c| c.delta_cents < 0).collect();
+    if !decreases.is_empty() {
+        warnings.push(format!(
+            "This import lowers the event credit balance of {} player(s): {}.",
+            decreases.len(),
+            decreases
+                .iter()
+                .map(|c| format!(
+                    "{} {} \u{2192} {}",
+                    c.player,
+                    money_text(c.before_cents),
+                    money_text(c.after_cents)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // Legacy files carry no completeness marker: accrual with
+    // no adjustments may be a complete history (nothing was
+    // ever redeemed) or a partial export that would resurrect
+    // redeemed credit. Indistinguishable, so the operator
+    // confirms — but only when accrual actually lands.
+    let file_accrual: i64 = data
+        .tournaments
+        .iter()
+        .flat_map(file_accrual_by_player)
+        .map(|(_, accrual)| accrual)
+        .fold(0i64, i64::saturating_add);
+    let added_accrual: i64 = merge
+        .added
+        .values()
+        .map(|totals| totals.restored_cents())
+        .fold(0i64, i64::saturating_add);
+    let legacy_ambiguous = data.event_credit_complete.is_none()
+        && file_accrual > 0
+        && data.event_credit_adjustments.is_empty()
+        && added_accrual > 0;
+    if legacy_ambiguous {
+        warnings.push(
+            "This file predates event credit completeness marking and \
+             carries tournament accrual with no redemptions or \
+             adjustments. If credit from these tournaments was already \
+             redeemed in the source installation, importing would \
+             resurrect it. Confirm this is a complete history, or \
+             re-export with a current version."
+                .into(),
+        );
+    }
+    let excluded_total: i64 = changes
+        .iter()
+        .map(|c| c.excluded_accrual_cents)
+        .fold(0i64, i64::saturating_add);
+    if excluded_total > 0 {
+        warnings.push(if data.event_credit_complete == Some(false) {
+            format!(
+                "The file declares its event credit history incomplete, so \
+                 {} of tournament accrual was excluded (entries restored \
+                 with no accrual) rather than risk resurrecting redeemed \
+                 credit.",
+                money_text(excluded_total)
+            )
+        } else {
+            format!(
+                "Changed tournaments imported as copies carry no event \
+                 credit accrual ({} excluded): the original tournaments \
+                 already granted it, and a copy must not re-mint it.",
+                money_text(excluded_total)
+            )
+        });
+    }
+    if held {
+        let (mut positive, mut negative) = (0i64, 0i64);
+        for adj in &data.event_credit_adjustments {
+            if adj.amount_cents > 0 {
+                positive = positive.saturating_add(adj.amount_cents);
+            } else {
+                negative = negative.saturating_add(adj.amount_cents);
+            }
+        }
+        let held_accrual: i64 = changes
+            .iter()
+            .map(|c| c.held_accrual_cents)
+            .fold(0i64, i64::saturating_add);
+        warnings.push(format!(
+            "Event credit adjustments ({} positive, {} negative) are held \
+             back because {} tournament(s) in the file conflict with \
+             local tournaments carrying {} of accrual: merging the \
+             adjustments without their funding tournaments could spend \
+             or resurrect credit. Import the changed tournaments as \
+             copies, or resolve the conflict, then preview again. \
+             Applying as-is will be refused and nothing will import.",
+            money_text(positive),
+            money_text(negative),
+            merge.conflicts,
+            money_text(held_accrual)
+        ));
+    }
+    for change in &changes {
+        if change.after_cents < 0 && change.delta_cents >= 0 {
+            warnings.push(format!(
+                "{} already had a negative event credit balance ({}); \
+                 this import does not make it worse.",
+                change.player,
+                money_text(change.after_cents)
+            ));
+        }
+    }
+    let mut reasons = Vec::new();
+    if positive_added > 0 {
+        reasons.push("positive_adjustments");
+    }
+    if !decreases.is_empty() {
+        reasons.push("balance_decrease");
+    }
+    if legacy_ambiguous {
+        reasons.push("legacy_ambiguous");
+    }
+    report.event_credit_requires_confirmation = !reasons.is_empty();
+    report.event_credit_held = held;
+    report.event_credit_digest = if reasons.is_empty() {
+        None
+    } else {
+        let canonical = json!({
+            "changes": changes,
+            "reasons": reasons,
+            "held": held,
+            "changed_as_copy": mode.changed_as_copy,
+            "event_credit_complete": data.event_credit_complete,
+        });
+        Some(crate::auth::hex(&Sha256::digest(
+            canonical.to_string().as_bytes(),
+        )))
+    };
+    report.event_credit_changes = changes;
+    report.event_credit_warnings = warnings;
+    Ok(())
+}
+
 fn import_validated(
     conn: &Connection,
     mut data: Archive,
@@ -4689,8 +5223,40 @@ fn import_validated(
         } else {
             None
         },
+        if modules.tournaments {
+            Some(&data.event_credit_adjustments)
+        } else {
+            None
+        },
         &mut report,
     )?;
+    // Event-credit balances before this import touches them,
+    // for every player the file could affect (accrual in its
+    // tournaments, or an adjustment). Captured after the
+    // roster merge so new players exist, before tournaments
+    // or adjustments merge.
+    let mut event_credit_before: HashMap<i64, (String, i64)> = HashMap::new();
+    if modules.tournaments {
+        let mut affected: HashSet<i64> = HashSet::new();
+        for event in &data.tournaments {
+            for (file_player, accrual) in file_accrual_by_player(event) {
+                if accrual > 0 {
+                    affected.insert(mapped(&players, file_player)?);
+                }
+            }
+        }
+        for adj in &data.event_credit_adjustments {
+            affected.insert(mapped(&players, adj.player_id)?);
+        }
+        for player_id in affected {
+            let name = db::get_player(&tx, player_id)
+                .map_err(internal)?
+                .map(|p| p.name)
+                .unwrap_or_default();
+            let balance = super::event_credit::balance_for(&tx, player_id)?.balance_cents();
+            event_credit_before.insert(player_id, (name, balance));
+        }
+    }
     // Disabled modules' sections are skipped with a note; the
     // rest of the file still lands (the credit behaviour,
     // generalized). Re-enabling the module and importing again
@@ -4734,7 +5300,8 @@ fn import_validated(
             event.tournament.season_id = None;
         }
     }
-    let tournaments = if modules.tournaments {
+    let zero_all = data.event_credit_complete == Some(false);
+    let tournament_merge = if modules.tournaments {
         merge_tournaments(
             &tx,
             &mut data,
@@ -4742,6 +5309,7 @@ fn import_validated(
             &players,
             &profiles,
             &seasons,
+            zero_all,
             &mut report,
         )?
     } else {
@@ -4751,22 +5319,48 @@ fn import_validated(
                     .into(),
             );
         }
-        IdMap::new()
+        TournamentMerge::default()
     };
+    let tournaments = tournament_merge.ids.clone();
+    // Conflicting tournaments plus adjustments, without the
+    // copy choice: the adjustments' funding tournaments did
+    // not land, so merging them against the local versions
+    // could spend or resurrect credit. Hold the whole
+    // adjustment merge back in preview; applying is refused
+    // (below) and rolls the entire import back.
+    let event_credit_held = modules.tournaments
+        && tournament_merge.conflicts > 0
+        && !data.event_credit_adjustments.is_empty()
+        && !mode.changed_as_copy;
+    let mut adjustment_stats = HashMap::new();
     if !data.event_credit_adjustments.is_empty() {
         if modules.tournaments {
-            merge_event_credit_adjustments(
-                &tx,
-                &data.event_credit_adjustments,
-                &players,
-                &mut report,
-            )?;
+            if !event_credit_held {
+                adjustment_stats = merge_event_credit_adjustments(
+                    &tx,
+                    &data.event_credit_adjustments,
+                    &players,
+                    &mut report,
+                )?;
+            }
         } else {
             report.skipped.push(
                 "Event credit adjustments (tournaments module disabled; enable it and import again to include them)"
                     .into(),
             );
         }
+    }
+    if modules.tournaments {
+        finish_event_credit(
+            &tx,
+            &data,
+            mode,
+            &event_credit_before,
+            &tournament_merge,
+            &adjustment_stats,
+            event_credit_held,
+            &mut report,
+        )?;
     }
     let mut credit_txns = IdMap::new();
     if let Some(credit) = &data.credit {
@@ -4876,6 +5470,23 @@ fn import_validated(
     if let Some((bytes, content_type)) = &branding {
         super::branding::set_logo(&tx, bytes, content_type).map_err(internal)?;
     }
+    if apply && report.event_credit_held {
+        return Err(conflict(
+            "Event credit adjustments are held back by conflicting \
+             tournaments; import the changed tournaments as copies or \
+             resolve the conflict, preview again, then apply. Nothing \
+             was imported.",
+        ));
+    }
+    if apply
+        && report.event_credit_requires_confirmation
+        && mode.confirm_event_credit.as_deref() != report.event_credit_digest.as_deref()
+    {
+        return Err(conflict(
+            "Preview the event credit changes and confirm them before \
+             importing; nothing was imported.",
+        ));
+    }
     if apply {
         // The HTTP layer may have timed the request out (408) while
         // this merge ran on the blocking pool; applying after the
@@ -4904,6 +5515,11 @@ pub struct ImportMode {
     /// but whose content differs as separate copies, instead of
     /// skipping them as conflicts (see Report::conflicts).
     changed_as_copy: bool,
+    /// Digest from the preview report confirming the event-credit
+    /// changes it showed (see Report::event_credit_digest).
+    /// Required to apply when the report sets
+    /// `event_credit_requires_confirmation`.
+    confirm_event_credit: Option<String>,
 }
 
 pub async fn import(
@@ -5253,6 +5869,554 @@ mod tests {
             )
             .unwrap();
         assert_eq!(total, 0);
+    }
+
+    // ---- Event credit transfer (H1/M3/M4/M5) ----
+
+    fn balance_of(db: &Connection, name: &str) -> i64 {
+        let player = db::list_players(db, true)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("no player {name}"));
+        super::event_credit::balance_for(db, player.id)
+            .unwrap()
+            .balance_cents()
+    }
+
+    fn count_rows(db: &Connection, table: &str) -> i64 {
+        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Finished tournament, $5 slice: A accrues 500, B accrues
+    /// 1000 (buy-in + surrender/re-entry) and redeems 700, so
+    /// B's balance is 300. Optionally linked to a season.
+    async fn funded_source(season: bool) -> AppState {
+        let from = app();
+        let mut body = json!({"profile_id":1,"buyin_cents":10000,"promo_cents":0,
+                    "event_credit_cents":500,"reentry_enabled":true,
+                    "reentry_cost_cents":10000,"reentry_chips":25000});
+        if season {
+            let Json(created) = create_season(State(from.clone()), Json(json!({"name":"Winter"})))
+                .await
+                .unwrap();
+            body["season_id"] = created["season"]["id"].clone();
+        }
+        let _ = create_tournament(State(from.clone()), Json(body))
+            .await
+            .unwrap();
+        for name in ["A", "B"] {
+            let _ = register_player(State(from.clone()), Path(1), Json(json!({"name":name})))
+                .await
+                .unwrap();
+        }
+        let _ = add_entry_endpoint(
+            State(from.clone()),
+            Path(1),
+            Json(json!({"player_id":2,"kind":"surrender"})),
+        )
+        .await
+        .unwrap();
+        let _ = bust_player(
+            State(from.clone()),
+            Path(1),
+            Json(json!({"player_id":2,"eliminated_by_player_id":1})),
+        )
+        .await
+        .unwrap();
+        let _ = finalize(State(from.clone()), Path(1)).await.unwrap();
+        let _ = super::event_credit::create_adjustment(
+            State(from.clone()),
+            Json(json!({"player_id":2,"kind":"redeem","amount_cents":-700,
+                        "note":"Main Event entry"})),
+        )
+        .await
+        .unwrap();
+        from
+    }
+
+    #[tokio::test]
+    async fn partial_exports_never_resurrect_redeemed_credit() {
+        for (scope, id, season) in [("tournaments", Some(1), false), ("season", Some(1), true)] {
+            let from = funded_source(season).await;
+            let bytes = file(&from, scope, id);
+            let archive = read(&bytes);
+            assert_eq!(archive.event_credit_complete, Some(true), "{scope}");
+            assert_eq!(archive.event_credit_adjustments.len(), 1, "{scope}");
+            let dest = app();
+            let db = dest.lock_db();
+            let report = import_data(&db, read(&bytes), true).unwrap();
+            // Net of the redemption, not the gross 1000 accrual.
+            assert_eq!(balance_of(&db, "B"), 300, "{scope}");
+            let change = report
+                .event_credit_changes
+                .iter()
+                .find(|c| c.player == "B")
+                .unwrap();
+            assert_eq!(change.before_cents, 0);
+            assert_eq!(change.accrual_added_cents, 1000);
+            assert_eq!(change.negative_adjustments_cents, -700);
+            assert_eq!(change.delta_cents, 300);
+            assert_eq!(change.after_cents, 300);
+            assert!(!report.event_credit_requires_confirmation);
+            // Re-import matches; nothing double-redeems.
+            let report = import_data(&db, read(&bytes), true).unwrap();
+            assert_eq!(report.event_credit_adjustments.added, 0);
+            assert_eq!(report.event_credit_adjustments.matched, 1);
+            assert_eq!(balance_of(&db, "B"), 300, "{scope}");
+        }
+        // Players scope carries no event balances at all.
+        let from = funded_source(false).await;
+        let bytes = file(&from, "players", None);
+        let archive = read(&bytes);
+        assert_eq!(archive.event_credit_complete, None);
+        assert!(archive.event_credit_adjustments.is_empty());
+        let dest = app();
+        let db = dest.lock_db();
+        import_data(&db, read(&bytes), true).unwrap();
+        assert_eq!(balance_of(&db, "B"), 0);
+    }
+
+    #[tokio::test]
+    async fn partial_export_funded_elsewhere_refuses_atomically() {
+        // B's redemption was funded by tournament 1; exporting
+        // only tournament 2 (accrual 500) still carries B's full
+        // adjustment history (-700), which outruns the file.
+        let from = funded_source(false).await;
+        let _ = create_tournament(
+            State(from.clone()),
+            Json(json!({"profile_id":1,"buyin_cents":10000,"promo_cents":0,
+                        "event_credit_cents":500})),
+        )
+        .await
+        .unwrap();
+        for player_id in [1, 2] {
+            let _ = register_player(
+                State(from.clone()),
+                Path(2),
+                Json(json!({"player_id":player_id})),
+            )
+            .await
+            .unwrap();
+        }
+        let bytes = file(&from, "tournaments", Some(2));
+        assert_eq!(read(&bytes).event_credit_adjustments.len(), 1);
+        let dest = app();
+        let db = dest.lock_db();
+        assert!(import_data(&db, read(&bytes), false).is_err());
+        assert!(import_data(&db, read(&bytes), true).is_err());
+        assert_eq!(count_rows(&db, "players"), 0);
+        assert_eq!(count_rows(&db, "tournaments"), 0);
+        assert_eq!(count_rows(&db, "event_credit_adjustments"), 0);
+    }
+
+    #[tokio::test]
+    async fn zero_accrual_participant_adjustments_omitted_from_partial() {
+        // A zero-slice tournament: participants accrued nothing
+        // in it, so their adjustment history stays behind.
+        let from = funded_source(false).await;
+        let _ = create_tournament(
+            State(from.clone()),
+            Json(json!({"profile_id":1,"buyin_cents":10000,"promo_cents":0,
+                        "event_credit_cents":0})),
+        )
+        .await
+        .unwrap();
+        for player_id in [1, 2] {
+            let _ = register_player(
+                State(from.clone()),
+                Path(2),
+                Json(json!({"player_id":player_id})),
+            )
+            .await
+            .unwrap();
+        }
+        let bytes = file(&from, "tournaments", Some(2));
+        let archive = read(&bytes);
+        assert_eq!(archive.event_credit_complete, Some(true));
+        assert!(archive.event_credit_adjustments.is_empty());
+        let dest = app();
+        let db = dest.lock_db();
+        import_data(&db, read(&bytes), true).unwrap();
+        assert_eq!(balance_of(&db, "B"), 0);
+    }
+
+    #[test]
+    fn positive_only_archive_needs_confirmation() {
+        let from = app();
+        {
+            let db = from.lock_db();
+            db.execute_batch(
+                "INSERT INTO players (id,name,created_at,portable_id)
+                     VALUES (1,'Solo',100,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+                 INSERT INTO event_credit_adjustments
+                     (player_id,kind,amount_cents,note,created_at)
+                     VALUES (1,'adjustment',5000,'goodwill',200);",
+            )
+            .unwrap();
+        }
+        let bytes = file(&from, "all", None);
+        let dest = app();
+        let db = dest.lock_db();
+        let preview = import_data(&db, read(&bytes), false).unwrap();
+        assert!(preview.event_credit_requires_confirmation);
+        assert_eq!(preview.event_credit_changes.len(), 1);
+        let change = &preview.event_credit_changes[0];
+        assert_eq!(change.player, "Solo");
+        assert_eq!(change.positive_adjustments_cents, 5000);
+        assert_eq!(change.before_cents, 0);
+        assert_eq!(change.after_cents, 5000);
+        let digest = preview.event_credit_digest.clone().unwrap();
+        // No digest and a wrong digest both refuse, atomically.
+        assert!(import_data(&db, read(&bytes), true).is_err());
+        assert!(import_data_confirm(
+            &db,
+            read(&bytes),
+            true,
+            false,
+            Some("wrong".into()),
+            crate::modules::Modules::default(),
+        )
+        .is_err());
+        assert_eq!(count_rows(&db, "players"), 0);
+        let report = import_data_confirm(
+            &db,
+            read(&bytes),
+            true,
+            false,
+            Some(digest),
+            crate::modules::Modules::default(),
+        )
+        .unwrap();
+        assert_eq!(report.event_credit_adjustments.added, 1);
+        assert_eq!(balance_of(&db, "Solo"), 5000);
+    }
+
+    #[tokio::test]
+    async fn redemption_only_file_draining_local_balance_needs_confirmation() {
+        let from = funded_source(false).await;
+        let dest = app();
+        let db = dest.lock_db();
+        import_data(&db, read(&file(&from, "players", None)), true).unwrap();
+        // Local credit the file knows nothing about.
+        db.execute(
+            "INSERT INTO event_credit_adjustments
+                 (player_id,kind,amount_cents,note,created_at)
+             SELECT id,'adjustment',1000,'local',300 FROM players WHERE name='B'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(balance_of(&db, "B"), 1000);
+        // Redemption-only file: no tournaments, just the -700.
+        let mut archive = read(&file(&from, "all", None));
+        archive.tournaments.clear();
+        archive.profiles.clear();
+        let preview =
+            import_data(&db, read(&serde_json::to_vec(&archive).unwrap()), false).unwrap();
+        assert!(preview.event_credit_requires_confirmation);
+        let change = preview
+            .event_credit_changes
+            .iter()
+            .find(|c| c.player == "B")
+            .unwrap();
+        assert_eq!(change.delta_cents, -700);
+        assert_eq!(change.after_cents, 300);
+        assert!(import_data(&db, read(&serde_json::to_vec(&archive).unwrap()), true).is_err());
+        assert_eq!(balance_of(&db, "B"), 1000);
+        import_data_confirm(
+            &db,
+            read(&serde_json::to_vec(&archive).unwrap()),
+            true,
+            false,
+            preview.event_credit_digest,
+            crate::modules::Modules::default(),
+        )
+        .unwrap();
+        assert_eq!(balance_of(&db, "B"), 300);
+    }
+
+    #[test]
+    fn aggregate_adjustment_cap_and_incomplete_marker_validation() {
+        let from = app();
+        {
+            let db = from.lock_db();
+            db.execute_batch(
+                "INSERT INTO players (id,name,created_at,portable_id)
+                     VALUES (1,'Solo',100,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+                 INSERT INTO event_credit_adjustments
+                     (player_id,kind,amount_cents,note,created_at)
+                     VALUES (1,'adjustment',5000,'goodwill',200);",
+            )
+            .unwrap();
+        }
+        let bytes = file(&from, "all", None);
+        // Two individually-capped rows gross past the cap.
+        let mut archive = read(&bytes);
+        archive.event_credit_adjustments[0].amount_cents = limits::MAX_AMOUNT_CENTS;
+        let second = EventCreditAdjustmentExport {
+            id: 2,
+            player_id: 1,
+            kind: "adjustment".into(),
+            amount_cents: limits::MAX_AMOUNT_CENTS,
+            note: "more".into(),
+            created_at: 201,
+        };
+        archive.event_credit_adjustments.push(second);
+        assert!(import_data(&app().lock_db(), archive, true).is_err());
+        // Incomplete marker with adjustments present: refused.
+        let mut archive = read(&bytes);
+        archive.event_credit_complete = Some(false);
+        assert!(import_data(&app().lock_db(), archive, true).is_err());
+        let second = EventCreditAdjustmentExport {
+            id: 2,
+            player_id: 1,
+            kind: "redeem".into(),
+            amount_cents: -limits::MAX_AMOUNT_CENTS,
+            note: "more".into(),
+            created_at: 201,
+        };
+        let mut archive = read(&bytes);
+        archive.event_credit_adjustments[0].amount_cents = -limits::MAX_AMOUNT_CENTS;
+        archive.event_credit_adjustments[0].kind = "redeem".into();
+        archive.event_credit_adjustments.push(second);
+        assert!(import_data(&app().lock_db(), archive, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_ambiguous_and_incomplete_files() {
+        let from = funded_source(false).await;
+        let bytes = file(&from, "tournaments", Some(1));
+        // Legacy shape: no completeness marker, no adjustments.
+        let mut legacy = read(&bytes);
+        legacy.event_credit_complete = None;
+        legacy.event_credit_adjustments.clear();
+        let dest = app();
+        let db = dest.lock_db();
+        let preview = import_data(&db, read(&serde_json::to_vec(&legacy).unwrap()), false).unwrap();
+        assert!(preview.event_credit_requires_confirmation);
+        assert!(preview
+            .event_credit_warnings
+            .iter()
+            .any(|w| w.contains("predates")));
+        assert!(import_data(&db, read(&serde_json::to_vec(&legacy).unwrap()), true).is_err());
+        assert_eq!(count_rows(&db, "tournaments"), 0);
+        import_data_confirm(
+            &db,
+            read(&serde_json::to_vec(&legacy).unwrap()),
+            true,
+            false,
+            preview.event_credit_digest,
+            crate::modules::Modules::default(),
+        )
+        .unwrap();
+        assert_eq!(balance_of(&db, "B"), 1000);
+        // Declared incomplete: accrual excluded, reported, and
+        // re-import matches the zeroed copy instead of duplicating.
+        let mut incomplete = read(&bytes);
+        incomplete.event_credit_complete = Some(false);
+        incomplete.event_credit_adjustments.clear();
+        let dest = app();
+        let db = dest.lock_db();
+        let report =
+            import_data(&db, read(&serde_json::to_vec(&incomplete).unwrap()), true).unwrap();
+        assert_eq!(balance_of(&db, "B"), 0);
+        let change = report
+            .event_credit_changes
+            .iter()
+            .find(|c| c.player == "B")
+            .unwrap();
+        assert_eq!(change.excluded_accrual_cents, 1000);
+        assert_eq!(change.delta_cents, 0);
+        let report =
+            import_data(&db, read(&serde_json::to_vec(&incomplete).unwrap()), true).unwrap();
+        assert_eq!(report.tournaments.added, 0);
+        assert_eq!(report.tournaments.matched, 1);
+        assert_eq!(count_rows(&db, "tournaments"), 1);
+    }
+
+    #[tokio::test]
+    async fn preexisting_negative_matched_ok_worsening_refused() {
+        let from = funded_source(false).await;
+        let bytes = file(&from, "tournaments", Some(1));
+        let dest = app();
+        let db = dest.lock_db();
+        import_data(&db, read(&bytes), true).unwrap();
+        // A negative balance arrives by some other path.
+        db.execute(
+            "INSERT INTO event_credit_adjustments
+                 (player_id,kind,amount_cents,note,created_at)
+             SELECT id,'adjustment',-500,'correction',400 FROM players WHERE name='B'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(balance_of(&db, "B"), -200);
+        // Fully matched re-import does not worsen it: allowed.
+        let report = import_data(&db, read(&bytes), true).unwrap();
+        assert_eq!(report.event_credit_adjustments.matched, 1);
+        assert!(report
+            .event_credit_warnings
+            .iter()
+            .any(|w| w.contains("negative")));
+        assert_eq!(balance_of(&db, "B"), -200);
+        // A further redemption worsens it: refused, even with
+        // the confirmation digest from its own preview shape.
+        let mut worse = read(&bytes);
+        worse
+            .event_credit_adjustments
+            .push(EventCreditAdjustmentExport {
+                id: 99,
+                player_id: 2,
+                kind: "redeem".into(),
+                amount_cents: -100,
+                note: "more".into(),
+                created_at: 500,
+            });
+        assert!(import_data(&db, worse, true).is_err());
+        assert_eq!(balance_of(&db, "B"), -200);
+    }
+
+    #[tokio::test]
+    async fn conflict_holds_adjustments_and_copy_never_resurrects() {
+        let from = funded_source(false).await;
+        let bytes = file(&from, "tournaments", Some(1));
+        // Same identity, changed contents.
+        let mut changed = read(&bytes);
+        changed.tournaments[0].levels[0].duration_secs += 60;
+        let changed_bytes = serde_json::to_vec(&changed).unwrap();
+
+        // Conflict + a new adjustment: held in preview, apply
+        // refused atomically.
+        let mut held_file = read(&bytes);
+        held_file.tournaments[0].levels[0].duration_secs += 60;
+        held_file
+            .event_credit_adjustments
+            .push(EventCreditAdjustmentExport {
+                id: 99,
+                player_id: 2,
+                kind: "redeem".into(),
+                amount_cents: -100,
+                note: "more".into(),
+                created_at: 500,
+            });
+        let held_bytes = serde_json::to_vec(&held_file).unwrap();
+        let dest = app();
+        let db = dest.lock_db();
+        import_data(&db, read(&bytes), true).unwrap();
+        assert_eq!(balance_of(&db, "B"), 300);
+        let preview = import_data(&db, read(&held_bytes), false).unwrap();
+        assert!(preview.event_credit_held);
+        assert_eq!(preview.event_credit_adjustments.added, 0);
+        let change = preview
+            .event_credit_changes
+            .iter()
+            .find(|c| c.player == "B")
+            .unwrap();
+        assert_eq!(change.held_accrual_cents, 1000);
+        assert!(preview
+            .event_credit_warnings
+            .iter()
+            .any(|w| w.contains("held")));
+        assert!(import_data(&db, read(&held_bytes), true).is_err());
+        assert_eq!(balance_of(&db, "B"), 300);
+        assert_eq!(count_rows(&db, "tournaments"), 1);
+        assert_eq!(count_rows(&db, "event_credit_adjustments"), 1);
+
+        // Copy: accrual zeroed, matched redemption stays matched,
+        // balance stays 300; re-import matches, no third copy.
+        let report = import_data_options(
+            &db,
+            read(&changed_bytes),
+            true,
+            crate::modules::Modules::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.tournaments.added, 1);
+        assert_eq!(balance_of(&db, "B"), 300);
+        let change = report
+            .event_credit_changes
+            .iter()
+            .find(|c| c.player == "B")
+            .unwrap();
+        assert_eq!(change.excluded_accrual_cents, 1000);
+        assert_eq!(change.adjustments_matched, 1);
+        let report = import_data(&db, read(&changed_bytes), true).unwrap();
+        assert_eq!(report.tournaments.added, 0);
+        assert_eq!(count_rows(&db, "tournaments"), 2);
+        assert_eq!(balance_of(&db, "B"), 300);
+
+        // Conflict without adjustments: existing behaviour —
+        // reported, skipped, import succeeds.
+        let mut no_adjustments = read(&changed_bytes);
+        no_adjustments.event_credit_adjustments.clear();
+        no_adjustments.event_credit_complete = None;
+        let dest = app();
+        let db = dest.lock_db();
+        import_data(&db, read(&bytes), true).unwrap();
+        let report = import_data(
+            &db,
+            read(&serde_json::to_vec(&no_adjustments).unwrap()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.conflicts.len(), 1);
+        assert!(!report.event_credit_held);
+        assert_eq!(report.tournaments.added, 0);
+        assert_eq!(balance_of(&db, "B"), 300);
+    }
+
+    #[test]
+    fn same_name_event_credit_tuple_refused_distinct_imports() {
+        let from = app();
+        {
+            let db = from.lock_db();
+            db.execute_batch(
+                "INSERT INTO players (id,name,email,created_at,portable_id)
+                     VALUES (1,'Sam','sam@example.test',100,
+                             'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+                 INSERT INTO event_credit_adjustments
+                     (player_id,kind,amount_cents,note,created_at)
+                     VALUES (1,'adjustment',500,'goodwill',200);",
+            )
+            .unwrap();
+        }
+        let bytes = file(&from, "all", None);
+        let dest = app();
+        let db = dest.lock_db();
+        db.execute_batch(
+            "INSERT INTO players (id,name,email,created_at,portable_id)
+                 VALUES (1,'Sam','other@example.test',50,
+                         'cccccccccccccccccccccccccccccccc');
+             INSERT INTO event_credit_adjustments
+                 (player_id,kind,amount_cents,note,created_at)
+                 VALUES (1,'adjustment',500,'goodwill',200);",
+        )
+        .unwrap();
+        // Identical event-credit tuple under a same-name local
+        // player: refused, naming event credit.
+        let err = match import_data(&db, read(&bytes), true) {
+            Ok(_) => panic!("same-name event credit tuple must be refused"),
+            Err(err) => err,
+        };
+        assert!(format!("{err:?}").contains("event credit"), "{err:?}");
+        assert_eq!(count_rows(&db, "players"), 1);
+        // A distinct tuple is a distinct person: imports (with
+        // the positive-adjustment confirmation).
+        let mut distinct = read(&bytes);
+        distinct.event_credit_adjustments[0].note = "different goodwill".into();
+        let distinct_bytes = serde_json::to_vec(&distinct).unwrap();
+        let preview = import_data(&db, read(&distinct_bytes), false).unwrap();
+        import_data_confirm(
+            &db,
+            read(&distinct_bytes),
+            true,
+            false,
+            preview.event_credit_digest,
+            crate::modules::Modules::default(),
+        )
+        .unwrap();
+        assert_eq!(count_rows(&db, "players"), 2);
     }
 
     #[tokio::test]
@@ -5791,6 +6955,7 @@ mod tests {
             settlements: vec![],
             settlement_checklists: vec![],
             event_credit_adjustments: vec![],
+            event_credit_complete: None,
             credit: Some(CreditExport {
                 settings: crate::credit::CreditSettings::default(),
                 accounts: vec![],
@@ -6836,7 +8001,7 @@ mod tests {
             panic!("duplicate-credit import must be refused");
         };
         assert!(
-            err.1.contains("duplicate credit"),
+            err.1.contains("duplicate host credit"),
             "refusal explains itself: {}",
             err.1
         );

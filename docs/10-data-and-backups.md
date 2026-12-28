@@ -224,11 +224,11 @@ data**, pick **What to include**, then **Download JSON**:
 | Choice | Scope | Contents |
 | --- | --- | --- |
 | All data | `all` | Records for enabled modules listed here, excluding the separate game night records described above — players (including payment handles), seasons, templates, tournaments with full history (including per-entry event-credit accruals) and event-credit redemptions/adjustments, club logo, custom sound library, cash-game sessions (seats and ledger entries), settle-up checklists with their paid marks, and — with the credit module enabled — credit settings, accounts and transactions. A disabled module's data is omitted |
-| Players, including inactive players | `players` | The roster (plus credit data when the module is enabled). Tournament history travels with tournament records, not here |
-| Tournament templates | `profiles` | All templates, or pick one |
-| Season settings | `seasons` | All seasons' settings, or pick one. Settings only — for standings, export a season with its tournaments |
-| One season with tournament records | `season` | The selected season, all its tournaments, and their linked templates and players. Standings rebuild from finalized results |
-| Tournament records | `tournaments` | All tournaments, or pick one; each includes its full history, schedule, linked season and template, participating/waiting players, any custom sounds it assigns, and its settle-up checklist (a host who did not play is included in the roster so the checklist can travel) |
+| Players, including inactive players | `players` | The roster (plus host credit data when the module is enabled). **No event credit balances** — tournament history and event credit travel with tournament records, not here |
+| Tournament templates | `profiles` | All templates, or pick one. No event credit balances |
+| Season settings | `seasons` | All seasons' settings, or pick one. Settings only, no event credit balances — for standings, export a season with its tournaments |
+| One season with tournament records | `season` | The selected season, all its tournaments, and their linked templates and players. Standings rebuild from finalized results. Event credit accruals travel with the entries, plus the full adjustment history of every player who accrued in these tournaments (see below) |
+| Tournament records | `tournaments` | All tournaments, or pick one; each includes its full history, schedule, linked season and template, participating/waiting players, any custom sounds it assigns, and its settle-up checklist (a host who did not play is included in the roster so the checklist can travel). Event credit accruals travel with the entries, plus the full adjustment history of every player who accrued in the exported tournaments (see below) |
 
 Tournament files include linked players, seasons, templates, level
 snapshots, entries, results, bounty history, seats, check-ins,
@@ -237,9 +237,31 @@ from the imported results, never carried as numbers.
 
 > **Warning:** treat export files as private. They include player
 > emails and notes and, in all-data/players exports with the credit
-> module enabled, the credit ledger. The admin PIN itself stays
-> outside the file. See [Credit ledger](08-credit-ledger.md) for
-> what the ledger holds.
+> module enabled, the credit ledger. Tournament and season exports
+> likewise contain private event credit adjustment history. The
+> admin PIN itself stays outside the file. See
+> [Credit ledger](08-credit-ledger.md) for what the ledger holds.
+
+**Event credit in partial exports.** Accruals ride on tournament
+entries, so all-data, tournament and season exports also carry
+event credit adjustments — every adjustment in an all-data export,
+and in a tournament/season export the full adjustment history of
+each player who accrued in an exported tournament. That history is
+what stops a partial export from resurrecting credit that was
+already redeemed: importing one elsewhere restores the balance net
+of redemptions, never the gross accrual. A partial export may
+still *under-transfer* (credit funded by tournaments outside the
+file, and adjustments for players who did not accrue in it, stay
+behind), and an import is refused — whole file, nothing lands —
+when its redemptions exceed the vested credit in the file plus
+what is already on the importing installation; use an all-data
+export, or cure the balance in the source, in that case. Players,
+templates and season-settings exports carry no event credit
+balances at all. Files mark this completeness explicitly
+(`event_credit_complete`); older files without the mark that carry
+accrual but no adjustments need explicit confirmation at import,
+because a missing redemption history cannot be told apart from a
+complete one.
 
 Scripting it: `GET /api/data/export?scope=all` (admin) downloads
 the file; append `&id=123` for a single record in a category, or
@@ -401,6 +423,21 @@ How records are matched:
   contents: the preview reports a conflict, and you can choose to
   import it as a separate copy. The existing tournament is never
   overwritten.
+- **Event credit amounts are shown and confirmed.** The preview
+  lists each affected player's balance before and after, accrual
+  added (vested and pending), positive and negative adjustments,
+  and any accrual excluded or held back. Confirmation is required
+  before applying when the file adds positive adjustments, lowers
+  anyone's balance, or is an older file whose adjustment history
+  may be incomplete (above). Changed tournaments imported as
+  copies carry no accrual — the original already granted it — and
+  when conflicting tournaments arrive with adjustments, the
+  adjustments are held in the preview and applying is refused
+  until the tournaments are imported as copies or the conflict is
+  resolved, so redemptions never land against the wrong version.
+  An import that would take a balance below zero is refused;
+  a balance that was already negative and is not made worse is
+  allowed with a warning.
 - **Money must reconcile.** Entry amounts must match the
   tournament settings, and a finished tournament's positions,
   payouts, bounties and points must add up to its pools and
@@ -458,11 +495,15 @@ How records are matched:
 
 Scripting it: `POST /api/data/import?apply=false` previews,
 `apply=true` saves, and `changed_as_copy=true` imports changed
-tournaments as copies. Send the JSON download unchanged as the
+tournaments as copies (send it on the preview too, so the preview
+shows the copy outcome). Send the JSON download unchanged as the
 request body with `Content-Type: application/json`. Add
 `replace_credit_settings=true` to replace policy and account settings, or
 `preserve_legacy_bounties=true` to acknowledge historical unawarded
-fixed bounties, after reviewing the preview.
+fixed bounties, after reviewing the preview. When the preview
+report sets `event_credit_requires_confirmation`, apply with
+`confirm_event_credit=<event_credit_digest from the preview>` to
+confirm exactly the event credit changes shown.
 
 ## CSV downloads and the structure sheet
 
