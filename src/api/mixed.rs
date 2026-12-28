@@ -189,6 +189,7 @@ pub async fn get_combined(State(state): State<AppState>, Path(id): Path<i64>) ->
         "tournament_name": combined.tournament_name,
         "tournament_status": combined.tournament_status,
         "tournament_final": combined.tournament_final,
+        "withheld_event_credit_cents": combined.withheld_event_credit_cents,
         "warnings": combined.warnings,
         "players": combined.rows.iter().map(|(player_id, tournament_net, cash_net, net)| json!({
             "player_id": player_id,

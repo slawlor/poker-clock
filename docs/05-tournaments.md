@@ -567,12 +567,24 @@ paid or recorded in credit, review that checklist before entering cash
 payouts. Correct mistaken marks only after checking what changed hands.
 See [reversing a ledger payment](08-credit-ledger.md#the-ledger-is-immutable--void-dont-delete).
 
-The promo and house-fee slices (and surrendered bounties set to
-**Removed**) leave the pool by design, so tournament nets usually
-sum below zero. That remainder is shown as the **residual** — money that
-is not owed between players — unless you tick **Host absorbs
-the residual** or use host-is-bank, where the host absorbs it by
-construction.
+The promo, house-fee and event-credit slices (and surrendered
+bounties set to **Removed**) leave the pool by design, so
+tournament nets usually sum below zero. The slices are not
+treated alike at settle-up, though. Withheld **event credit** is
+money the host holds against player balances, so the host
+collects exactly that slice in every mode: even plain **Fewest
+transfers** routes it to the host (pick a host player — the
+checklist cannot be saved or marked paid without one, and the
+host's adjusted net shows the amount), while **Host absorbs the
+remaining residual** and host-is-bank include it in what the
+host takes on. Collecting it does not change anyone's
+event-credit balance. What remains after the credit — promo and
+house-fee slices, removed surrendered bounties — is shown as the
+**residual**, money that is not owed between players, unless you
+tick **Host absorbs the remaining residual** or use
+host-is-bank, where the host absorbs it by construction. A
+host-less checklist saved before this rule cannot be marked
+paid; regenerate it with a host so the credit is collected.
 
 Payment handles from the roster (Admin → Players, admin-only)
 appear beside each transfer: PayPal.Me amount links, Interac

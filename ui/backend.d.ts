@@ -30,7 +30,7 @@ type TournamentSummary = { id: number, name: string, game: string, scheduled_at:
  */
 event_credit_pool_cents: number, entries: number, players_remaining: number, };
 type CastStart = { device: string, tournament_id?: number, tv?: boolean, promotions?: boolean, sound: boolean, voice: boolean, };
-type SettlementView = { source_kind: string, source_id: number, checklist_source_id: number, tournament_id: number | null, cash_session_ids: Array<number>, source_name: string, mode: string, host_player_id: number | null, absorb_residual: boolean, residual_cents: number, raw_residual_cents: number, warnings: Array<string>, nets: Array<JsonValue>, transfers: Array<SettlementTransfer>, generated: boolean, generated_at: number | null, stale: boolean, paid_count: number, persisted_paid_count: number, other_checklists: Array<JsonValue>, credit_enabled: boolean, roster: Array<JsonValue>, };
+type SettlementView = { source_kind: string, source_id: number, checklist_source_id: number, tournament_id: number | null, cash_session_ids: Array<number>, source_name: string, mode: string, host_player_id: number | null, absorb_residual: boolean, residual_cents: number, raw_residual_cents: number, withheld_event_credit_cents: number, warnings: Array<string>, nets: Array<JsonValue>, transfers: Array<SettlementTransfer>, generated: boolean, generated_at: number | null, stale: boolean, paid_count: number, persisted_paid_count: number, other_checklists: Array<JsonValue>, credit_enabled: boolean, roster: Array<JsonValue>, };
 type Player = { id: number, name: string, nickname: string, email: string, notes: string,
 /**
  * Admin-only settle-up payment handle (see settle.rs);

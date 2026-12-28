@@ -4916,7 +4916,13 @@ fn settle_up_tournament_residual_and_absorb() {
 
     // Prize pool $270 split 65/35 (rounded payouts $175/$95):
     // Ann +75, Ben -5, Cat -100; the $30 promo is the residual.
-    let view = server.get(&format!("/api/tournaments/{tid}/settle"));
+    // No event credit withheld, so plain minimised settle-up is
+    // unchanged and a host pick means nothing (stripped).
+    let view = server.get(&format!(
+        "/api/tournaments/{tid}/settle?host_player_id={ann}"
+    ));
+    assert_eq!(view["withheld_event_credit_cents"], 0);
+    assert_eq!(view["host_player_id"], Value::Null);
     assert_eq!(view["residual_cents"], -3000);
     assert_eq!(view["credit_enabled"], false);
     let nets = view["nets"].as_array().unwrap();
@@ -4979,6 +4985,276 @@ fn settle_up_tournament_residual_and_absorb() {
         Some(json!({})),
     );
     assert_eq!(status, 404);
+}
+
+/// Finished $100 event-credit tournament: Ann wins, Ben second,
+/// Cat third, Dan on the roster but not entered (a non-playing
+/// host candidate). $5/event credit per entry is withheld, plus
+/// `promo_cents` of promo. Returns (players, tournament id).
+fn finished_event_credit_tournament(server: &Server, promo_cents: i64) -> (Vec<i64>, i64) {
+    let players = server.add_players(&["Ann", "Ben", "Cat", "Dan"]);
+    let created = server.post(
+        "/api/tournaments",
+        json!({"profile_id": server.profile_id("NLHE $100 Event Credit"),
+               "name": "Credit settle test", "promo_cents": promo_cents}),
+    );
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in &players[..3] {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    server.clock(tid, json!({"action": "start"}));
+    server.bust(tid, players[2], players[0]);
+    server.bust(tid, players[1], players[0]);
+    server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    (players, tid)
+}
+
+fn transfer_total(view: &Value) -> i64 {
+    view["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["amount_cents"].as_i64().unwrap())
+        .sum()
+}
+
+#[test]
+fn settle_up_collects_withheld_event_credit_by_default() {
+    let server = Server::start(None);
+    // $100 = $85 prize + $10 promo + $5 event credit, x3 entries:
+    // withheld credit $15, promo $30, raw residual -$45.
+    let (players, tid) = finished_event_credit_tournament(&server, 1000);
+    let (ann, dan) = (players[0], players[3]);
+    assert_eq!(server.get("/api/event-credit")["total_balance_cents"], 1500);
+
+    // Preview without a host renders (the panel's first load):
+    // withheld named, pick-a-host warning, transfers provisional.
+    let view = server.get(&format!("/api/tournaments/{tid}/settle"));
+    assert_eq!(view["withheld_event_credit_cents"], 1500);
+    assert_eq!(view["raw_residual_cents"], -4500);
+    assert_eq!(view["residual_cents"], -4500, "credit not routed yet");
+    assert_eq!(view["host_player_id"], Value::Null);
+    assert!(
+        view["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("Pick a host")),
+        "{view}"
+    );
+    let ann_net = view["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["player_id"] == ann)
+        .unwrap()["net_cents"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(transfer_total(&view), ann_net, "plain minimised total");
+
+    // Generating without a host is refused: the credit must be
+    // collected by somebody, not stranded as residual.
+    let (status, v) = server.json(
+        "POST",
+        &format!("/api/tournaments/{tid}/settle/generate"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("host"), "{v}");
+
+    // With a host, plain minimised routes exactly the withheld
+    // credit to them: residual is promo only, transfers grow by
+    // the credit, and the host's adjusted net shows it.
+    let view = server.get(&format!(
+        "/api/tournaments/{tid}/settle?host_player_id={ann}"
+    ));
+    assert_eq!(view["residual_cents"], -3000, "promo only");
+    assert_eq!(view["raw_residual_cents"], -4500);
+    assert_eq!(view["withheld_event_credit_cents"], 1500);
+    assert_eq!(transfer_total(&view), ann_net + 1500);
+    let ann_row = view["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["player_id"] == ann)
+        .unwrap();
+    assert_eq!(ann_row["adjusted_net_cents"], ann_net + 1500);
+
+    // Recap names the withheld credit and the promo residual.
+    let (status, _, body) = server.raw(
+        "GET",
+        &format!("/api/tournaments/{tid}/settle.txt?host_player_id={ann}"),
+        None,
+        "text/plain",
+    );
+    assert_eq!(status, 200);
+    let recap = String::from_utf8(body).unwrap();
+    assert!(
+        recap.contains("Withheld event credit: $15.00 collected by Ann"),
+        "{recap}"
+    );
+    assert!(recap.contains("Residual: -$30.00"), "{recap}");
+
+    // Save + mark paid under the host identity; balances the
+    // credit backs are untouched by collecting the cash.
+    let view = server.post(
+        &format!("/api/tournaments/{tid}/settle/generate"),
+        json!({"host_player_id": ann}),
+    );
+    assert_eq!(view["generated"], true);
+    assert_eq!(view["host_player_id"], ann);
+    let first = view["transfers"][0]["id"].as_i64().unwrap();
+    server.post(
+        &format!("/api/tournaments/{tid}/settle/transfers/{first}/paid"),
+        json!({"paid": true}),
+    );
+    assert_eq!(server.get("/api/event-credit")["total_balance_cents"], 1500);
+
+    // Absorb-all and host-bank already include the credit in
+    // what the host takes on: no double collection.
+    let view = server.get(&format!(
+        "/api/tournaments/{tid}/settle?host_player_id={dan}&absorb_residual=1"
+    ));
+    assert_eq!(view["residual_cents"], 0);
+    let to_dan: i64 = view["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["to_player_id"] == dan)
+        .map(|t| t["amount_cents"].as_i64().unwrap())
+        .sum();
+    assert_eq!(to_dan, 4500, "promo + credit once, not credit twice");
+    let view = server.get(&format!(
+        "/api/tournaments/{tid}/settle?mode=host_bank&host_player_id={dan}"
+    ));
+    assert_eq!(view["residual_cents"], -4500);
+    let dan_in: i64 = view["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["to_player_id"] == dan)
+        .map(|t| t["amount_cents"].as_i64().unwrap())
+        .sum();
+    let dan_out: i64 = view["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["from_player_id"] == dan)
+        .map(|t| t["amount_cents"].as_i64().unwrap())
+        .sum();
+    assert_eq!(dan_in - dan_out, 4500, "bank keeps promo + credit once");
+}
+
+#[test]
+fn settle_up_mixed_night_collects_withheld_event_credit() {
+    let server = Server::start_credit(None);
+    // No promo: raw residual is exactly the $15 withheld credit.
+    let (players, tid) = finished_event_credit_tournament(&server, 0);
+    let (ben, cat, dan) = (players[1], players[2], players[3]);
+    let session = server.post(
+        &format!("/api/mixed/tournaments/{tid}/cash-sessions"),
+        json!({"name": "", "seats": 2, "min_buyin_cents": 5000, "max_buyin_cents": 20000}),
+    );
+    let sid = session["id"].as_i64().unwrap();
+    // Balanced cash side: Cat +$50, Ben -$50.
+    for player_id in [cat, ben] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/seats"),
+            json!({"player_id": player_id}),
+        );
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "buyin", "amount_cents": 10000}),
+        );
+    }
+    for (player_id, out) in [(cat, 15000), (ben, 5000)] {
+        server.post(
+            &format!("/api/cash/sessions/{sid}/entries"),
+            json!({"player_id": player_id, "kind": "cashout", "amount_cents": out}),
+        );
+    }
+    let combined = server.get(&format!("/api/mixed/cash-sessions/{sid}/combined"));
+    assert_eq!(combined["withheld_event_credit_cents"], 1500);
+
+    // Combined preview without a host warns; generate refuses.
+    let view = server.get(&format!("/api/mixed/cash-sessions/{sid}/settle"));
+    assert_eq!(view["withheld_event_credit_cents"], 1500);
+    assert_eq!(view["raw_residual_cents"], -1500);
+    let (status, _) = server.json(
+        "POST",
+        &format!("/api/mixed/cash-sessions/{sid}/settle/generate"),
+        Some(json!({})),
+    );
+    assert_eq!(status, 400);
+
+    // With a host the combined checklist collects the credit:
+    // no residual remains and Dan receives exactly $15.
+    let view = server.post(
+        &format!("/api/mixed/cash-sessions/{sid}/settle/generate"),
+        json!({"host_player_id": dan}),
+    );
+    assert_eq!(view["residual_cents"], 0);
+    let to_dan: i64 = view["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["to_player_id"] == dan)
+        .map(|t| t["amount_cents"].as_i64().unwrap())
+        .sum();
+    assert_eq!(to_dan, 1500);
+}
+
+#[test]
+fn settle_up_legacy_hostless_checklist_cannot_be_marked() {
+    let server = Server::start(None);
+    let (players, tid) = finished_event_credit_tournament(&server, 1000);
+    let ann = players[0];
+    let view = server.post(
+        &format!("/api/tournaments/{tid}/settle/generate"),
+        json!({"host_player_id": ann}),
+    );
+    let ann_net = view["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["player_id"] == ann)
+        .unwrap()["net_cents"]
+        .as_i64()
+        .unwrap();
+
+    // Rewrite the export into the legacy shape: a host-less
+    // minimised checklist whose transfers never collected the
+    // withheld credit, as older versions saved it.
+    let mut archive = server.get("/api/data/export?scope=all");
+    for row in archive["settlements"].as_array_mut().unwrap() {
+        row["host_player_id"] = Value::Null;
+        row["amount_cents"] = json!(ann_net);
+        row["paid_at"] = Value::Null;
+        row["credit_recorded_at"] = Value::Null;
+    }
+    for header in archive["settlement_checklists"].as_array_mut().unwrap() {
+        header["host_player_id"] = Value::Null;
+    }
+    let dest = Server::start(None);
+    let (status, report) = dest.json("POST", "/api/data/import?apply=true", Some(archive));
+    assert_eq!(status, 200, "{report}");
+    let imported_tid = dest.get("/api/tournaments")["tournaments"][0]["id"]
+        .as_i64()
+        .unwrap();
+    let view = dest.get(&format!("/api/tournaments/{imported_tid}/settle"));
+    assert_eq!(view["generated"], true, "legacy checklist imported: {view}");
+    assert_eq!(view["withheld_event_credit_cents"], 1500);
+    let first = view["transfers"][0]["id"].as_i64().unwrap();
+    let (status, v) = dest.json(
+        "POST",
+        &format!("/api/tournaments/{imported_tid}/settle/transfers/{first}/paid"),
+        Some(json!({"paid": true})),
+    );
+    assert_eq!(status, 400, "legacy host-less mark refused: {v}");
+    assert!(v["error"].as_str().unwrap().contains("host"), "{v}");
 }
 
 #[test]
@@ -6483,14 +6759,19 @@ fn event_credit_accrues_per_entry_and_redeems() {
     assert_eq!(ledger["total_balance_cents"], 1_800);
     assert_eq!(ledger["adjustments"][0]["kind"], "redeem");
 
-    // Settle-up residual names the event-credit slice.
+    // Settle-up names the withheld event-credit slice: the
+    // host-less preview still shows it in the residual and warns
+    // to pick a host to collect it (with a host, the residual
+    // excludes it — see settle_up_collects_withheld_event_credit_by_default).
     let view = server.get(&format!("/api/tournaments/{tid}/settle"));
+    assert_eq!(view["withheld_event_credit_cents"], 2_500);
     assert_eq!(view["residual_cents"], -2_500);
     assert!(
-        view["warnings"][0]
-            .as_str()
+        view["warnings"]
+            .as_array()
             .unwrap()
-            .contains("event-credit"),
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("Pick a host")),
         "{view}"
     );
 }

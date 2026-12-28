@@ -159,8 +159,10 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
   paid, then mark the remaining cash paid in the control room.
 - **Deferred payments** are optional. If your group waits until the
   end to exchange money, choose a fewest-transfers or host-as-bank
-  checklist. Both calculate net results. Skip these transfers for
-  money already exchanged. See [cash games and mixed nights](docs/13-cash-games.md#settle-up).
+  checklist. Both calculate net results, and both route withheld
+  event credit to the host (player balances claim it), leaving
+  only the promo/house remainder as residual. Skip these transfers
+  for money already exchanged. See [cash games and mixed nights](docs/13-cash-games.md#settle-up).
 - **Feature modules**: major features switch per deployment —
   `tournaments` (clock, profiles, seating), `cash` (cash-game
   sessions), `credit` (host credit ledger), `seasons` (points,

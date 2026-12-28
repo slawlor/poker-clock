@@ -418,7 +418,7 @@ fn schemas(s: &mut Value) {
     );
     s["CashStats"] = object(json!({"players":rows}), &[]);
     s["Combined"] = object(
-        json!({"cash_session_id":int,"linked_sessions":rows,"tournament_id":int,"players":rows}),
+        json!({"cash_session_id":int,"linked_sessions":rows,"tournament_id":int,"withheld_event_credit_cents":int,"players":rows}),
         &[],
     );
     s["Settle"] = object(
@@ -435,7 +435,8 @@ fn schemas(s: &mut Value) {
     );
     s["Checklist"] = object(
         json!({"source_kind":text,"source_id":int,"mode":text,"nets":array(object(json!({"player_id":int,"name":text,"net_cents":int,"adjusted_net_cents":int}), &[])),
-        "transfers":array(reference("Transfer")),"warnings":array(text.clone()),"generated":flag,"stale":flag,"paid_count":int,"residual_cents":int}),
+        "transfers":array(reference("Transfer")),"warnings":array(text.clone()),"generated":flag,"stale":flag,"paid_count":int,"residual_cents":int,"raw_residual_cents":int,
+        "withheld_event_credit_cents":{"type":"integer","description":"Event credit withheld from the tournament entries. The host collects it in every settle mode (plain minimised routes exactly this slice to the host, so residual_cents then excludes it); saving or marking a minimised checklist over withheld credit requires host_player_id."}}),
         &[],
     );
 
