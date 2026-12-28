@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Event credit now vests at finalize: credit accrued in a
+  scheduled or running tournament is *pending* (shown separately
+  under **Admin → Event credit**, not redeemable) and only joins
+  the player's balance when the tournament is finalized;
+  cancelling a tournament voids its pending credit. A positive
+  manual adjustment vests immediately. **Upgrade note:** balances
+  that included credit from unfinished tournaments will drop by
+  the pending amount on upgrade (it returns when those
+  tournaments finish), and a redemption recorded before this
+  change against an unfinished tournament can leave a negative
+  balance until the tournament finishes or a positive adjustment
+  cures it — partial positive cures are accepted, deepening a
+  negative balance is not. Deleting a finished tournament is now
+  refused if erasing its vested credit would take any player's
+  balance below zero; record a correcting positive adjustment
+  first. The tournament delete confirmation names the vested,
+  pending or void credit deletion would erase.
+
 - Event credit: a profile can withhold a slice of every buy-in and
   re-entry (including surrender-and-re-enter) as that player's
   credit toward a future main event, instead of the prize pool.

@@ -21,7 +21,14 @@ type PromoBoard = { name: string, prize_cents: number, available: number, end: n
 type PromoTournament = { name: string, created_at: number, game: string, buyin_cents: number, };
 type PromoBackup = { version: number, players: { [key in number]: string }, tournaments: { [key in number]: PromoTournament }, events: Array<PromoEvent>, };
 type PromoRequest = { revision: number, change: PromoAction, };
-type TournamentSummary = { id: number, name: string, game: string, scheduled_at: string, created_at: number, finished_at: number | null, status: string, season_id: number | null, profile_id: number | null, buyin_cents: number, bounty_cents: number, promo_cents: number, house_fee_cents: number, event_credit_cents: number, entries: number, players_remaining: number, };
+type TournamentSummary = { id: number, name: string, game: string, scheduled_at: string, created_at: number, finished_at: number | null, status: string, season_id: number | null, profile_id: number | null, buyin_cents: number, bounty_cents: number, promo_cents: number, house_fee_cents: number, event_credit_cents: number,
+/**
+ * Total event credit accrued by this tournament's entries.
+ * Vested only if the tournament is finished; pending while
+ * scheduled/running/paused, void if cancelled. Lets the
+ * delete confirmation name the credit deletion would erase.
+ */
+event_credit_pool_cents: number, entries: number, players_remaining: number, };
 type CastStart = { device: string, tournament_id?: number, tv?: boolean, promotions?: boolean, sound: boolean, voice: boolean, };
 type SettlementView = { source_kind: string, source_id: number, checklist_source_id: number, tournament_id: number | null, cash_session_ids: Array<number>, source_name: string, mode: string, host_player_id: number | null, absorb_residual: boolean, residual_cents: number, raw_residual_cents: number, warnings: Array<string>, nets: Array<JsonValue>, transfers: Array<SettlementTransfer>, generated: boolean, generated_at: number | null, stale: boolean, paid_count: number, persisted_paid_count: number, other_checklists: Array<JsonValue>, credit_enabled: boolean, roster: Array<JsonValue>, };
 type Player = { id: number, name: string, nickname: string, email: string, notes: string,

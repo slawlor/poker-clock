@@ -191,18 +191,28 @@ function applyDeal(method) {
     ? " Chip counts (" + chips(lastDeal.total_chips) + ") don't match the chips " +
       "in play (" + chips(lastDeal.chips_in_play) + ")."
     : "";
-  if (!confirm("Apply the " + method.replace("_", " ") + " deal and finalize the tournament?" + warning)) return;
+  if (!confirm("Apply the " + method.replace("_", " ") + " deal and finalize the tournament?" + warning + vestingText())) return;
   act(() => post(`/api/tournaments/${id}/deal/apply`,
     { method, proposal_id: lastDeal.proposal_id, confirm_chip_mismatch: !!mismatch }));
 }
 function undoBust() { return act(() => post(`/api/tournaments/${id}/undo_bust`)); }
 
+function vestingText() {
+  const pool = state?.event_credit_pool_cents || 0;
+  return pool > 0
+    ? " " + money(pool) + " of pending event credit will vest and become redeemable."
+    : "";
+}
 function finalize() {
-  if (!confirm("Finalize? Payouts, bounties and points are calculated and locked.")) return;
+  if (!confirm("Finalize? Payouts, bounties and points are calculated and locked." + vestingText())) return;
   return act(() => post(`/api/tournaments/${id}/finalize`));
 }
 function cancelTournament() {
-  if (!confirm("Cancel this tournament? No points or payouts will be recorded.")) return;
+  const pool = state?.event_credit_pool_cents || 0;
+  const voided = pool > 0
+    ? " " + money(pool) + " of pending event credit will be voided and never vest."
+    : "";
+  if (!confirm("Cancel this tournament? No points or payouts will be recorded." + voided)) return;
   return act(() => post(`/api/tournaments/${id}/clock`, { action: "cancel" }));
 }
 
@@ -391,7 +401,7 @@ function renderChips(t: ClockState) {
     t.bounty_cents > 0 ? `<span class="chip">bounties <b>${money(t.bounty_pool_cents)}</b></span>` : "",
     t.promo_cents > 0 ? `<span class="chip">promo <b>${money(t.promo_pool_cents)}</b></span>` : "",
     t.house_fee_cents > 0 ? `<span class="chip">house fees <b>${money(t.house_fee_pool_cents)}</b></span>` : "",
-    t.event_credit_cents > 0 ? `<span class="chip">event credit accrued <b>${money(t.event_credit_pool_cents)}</b></span>` : "",
+    t.event_credit_cents > 0 ? `<span class="chip">event credit ${t.status === "finished" ? "vested" : t.status === "cancelled" ? "void" : "pending"} <b>${money(t.event_credit_pool_cents)}</b></span>` : "",
     `<span class="chip">avg <b>${chips(t.average_stack)}</b></span>`,
     `<span class="chip">${t.players_remaining} / ${t.unique_players} left</span>`,
     toBreak ? `<span class="chip">${toBreak}</span>` : "",
