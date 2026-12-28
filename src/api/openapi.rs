@@ -517,7 +517,7 @@ fn schemas(s: &mut Value) {
     s["Sound"] = object(json!({"sound":reference("SoundInfo")}), &[]);
     s["Deleted"] = object(json!({"deleted":flag,"unassigned":int}), &[]);
     s["Archive"] = object(
-        json!({"format":choices(&["poker-clock"]),"version":int,"exported_at":int,"players":rows,"profiles":rows,"seasons":rows,"tournaments":rows,"sounds":rows,"credit":row,"cash":row,"branding":row,"settlements":rows,"settlement_checklists":rows,"event_credit_adjustments":rows}),
+        json!({"format":choices(&["poker-clock"]),"version":int,"exported_at":int,"players":rows,"profiles":rows,"seasons":rows,"tournaments":rows,"sounds":rows,"credit":row,"cash":row,"branding":row,"settlements":rows,"settlement_checklists":rows,"event_credit_adjustments":rows,"event_credit_complete":flag}),
         &[
             "format",
             "version",
@@ -532,7 +532,7 @@ fn schemas(s: &mut Value) {
     s["ImportCounts"] = object(json!({"added":int,"matched":int,"skipped":int}), &[]);
     s["ImportReport"] = object(
         json!({"players":reference("ImportCounts"),"profiles":reference("ImportCounts"),"seasons":reference("ImportCounts"),
-        "tournaments":reference("ImportCounts"),"event_credit_adjustments":reference("ImportCounts"),"credit_changes":rows,"payout_updates":int,"paused":int,"skipped":array(text.clone()),"notes":array(text.clone()),"conflicts":array(text)}),
+        "tournaments":reference("ImportCounts"),"event_credit_adjustments":reference("ImportCounts"),"event_credit_changes":rows,"event_credit_warnings":array(text.clone()),"event_credit_requires_confirmation":flag,"event_credit_held":flag,"event_credit_digest":text,"credit_changes":rows,"payout_updates":int,"paused":int,"skipped":array(text.clone()),"notes":array(text.clone()),"conflicts":array(text)}),
         &[],
     );
 }
@@ -573,6 +573,7 @@ fn parameters(path: &str, id: &str) -> Vec<Value> {
             ] {
                 query(key, &flag);
             }
+            query("confirm_event_credit", &text);
         }
         "changePromo" => query("preview", &json!({"type":"boolean","default":false})),
         "restorePromotions" => query("apply", &json!({"type":"boolean","default":false})),
