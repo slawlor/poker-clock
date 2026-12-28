@@ -6296,6 +6296,143 @@ fn house_fee_finalize_discards_slice_and_settle_residual() {
 }
 
 #[test]
+fn event_credit_accrues_per_entry_and_redeems() {
+    let server = Server::start(None);
+    let players = server.add_players(&["Ann", "Ben", "Cat"]);
+    let (ann, ben, cat) = (players[0], players[1], players[2]);
+    // The rotating preset ships seeded: $100 = $95 prize + $5 credit.
+    let profile_id = server.profile_id("NLHE $100 Event Credit");
+    let profile = server.get(&format!("/api/profiles/{profile_id}"));
+    assert_eq!(profile["profile"]["event_credit_cents"], 500);
+    assert_eq!(profile["profile"]["promo_cents"], 0);
+
+    // A slice that does not fit after bounty+promo+house, and a
+    // re-entry priced under the full carve-out, are rejected.
+    for body in [
+        json!({"profile_id": profile_id, "event_credit_cents": 10001}),
+        json!({"profile_id": profile_id, "event_credit_cents": 500,
+               "reentry_enabled": true, "reentry_cost_cents": 499}),
+    ] {
+        let (status, v) = server.json("POST", "/api/tournaments", Some(body));
+        assert_eq!(status, 400, "invalid event-credit config rejected: {v}");
+    }
+
+    // Rebuys/add-ons enabled to prove they accrue nothing.
+    let created = server.post(
+        "/api/tournaments",
+        json!({"profile_id": profile_id, "name": "Event credit test",
+               "rebuy_enabled": true, "rebuy_cost_cents": 5000,
+               "rebuy_chips": 10000, "rebuy_until_level": 7,
+               "addon_enabled": true, "addon_cost_cents": 5000,
+               "addon_chips": 10000}),
+    );
+    assert_eq!(created["tournament"]["event_credit_cents"], 500);
+    let tid = created["tournament"]["id"].as_i64().unwrap();
+    for player_id in &players {
+        server.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": player_id}),
+        );
+    }
+    server.clock(tid, json!({"action": "start"}));
+    let state = server.state(tid);
+    assert_eq!(cents(&state["prize_pool_cents"]), 28_500);
+    assert_eq!(cents(&state["event_credit_pool_cents"]), 1_500);
+    assert_eq!(cents(&state["event_credit_cents"]), 500);
+    assert_eq!(cents(&player(&state, ann)["event_credit_cents"]), 500);
+
+    // Cat busts and re-enters: another $5 accrues. Ann rebuys and
+    // adds on: prize money only, no accrual.
+    server.bust(tid, cat, ann);
+    server.post(
+        &format!("/api/tournaments/{tid}/entries"),
+        json!({"player_id": cat, "kind": "reentry"}),
+    );
+    server.post(
+        &format!("/api/tournaments/{tid}/entries"),
+        json!({"player_id": ann, "kind": "rebuy"}),
+    );
+    server.post(
+        &format!("/api/tournaments/{tid}/entries"),
+        json!({"player_id": ann, "kind": "addon"}),
+    );
+    // Ben surrenders and re-enters: a funded entry, accrues again.
+    server.post(
+        &format!("/api/tournaments/{tid}/entries"),
+        json!({"player_id": ben, "kind": "surrender"}),
+    );
+    let state = server.state(tid);
+    // Collected 3x$100 + $100 re-entry + $50 rebuy + $50 add-on
+    // + $100 surrender = $600; credit slice 5 funded x $5 = $25.
+    assert_eq!(cents(&state["event_credit_pool_cents"]), 2_500);
+    assert_eq!(cents(&state["prize_pool_cents"]), 57_500);
+    assert_eq!(cents(&player(&state, ann)["event_credit_cents"]), 500);
+    assert_eq!(cents(&player(&state, ben)["event_credit_cents"]), 1_000);
+    assert_eq!(cents(&player(&state, cat)["event_credit_cents"]), 1_000);
+
+    // Ledger view: balances tied to entries.
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 2_500);
+    let cat_row = ledger["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["player_id"] == cat)
+        .unwrap();
+    assert_eq!(cat_row["accrued_cents"], 1_000);
+    assert_eq!(cat_row["funded_entries"], 2);
+    assert_eq!(cat_row["balance_cents"], 1_000);
+    let detail = server.get(&format!("/api/event-credit/players/{cat}"));
+    assert_eq!(detail["accruals"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["accruals"][1]["kind"], "reentry");
+
+    // Over-redemption and sign errors are refused; a partial
+    // redemption lands and the balance drops.
+    for body in [
+        json!({"player_id": cat, "kind": "redeem", "amount_cents": -1001}),
+        json!({"player_id": cat, "kind": "redeem", "amount_cents": 500}),
+        json!({"player_id": cat, "kind": "adjustment", "amount_cents": 0}),
+        json!({"player_id": cat, "kind": "gift", "amount_cents": -500}),
+    ] {
+        let (status, v) = server.json("POST", "/api/event-credit/adjustments", Some(body));
+        assert!(status == 400 || status == 409, "rejected: {status} {v}");
+    }
+    let redeemed = server.post(
+        "/api/event-credit/adjustments",
+        json!({"player_id": cat, "kind": "redeem", "amount_cents": -700,
+               "note": "Main Event entry"}),
+    );
+    assert_eq!(redeemed["balance_cents"], 300);
+    let ledger = server.get("/api/event-credit");
+    assert_eq!(ledger["total_balance_cents"], 1_800);
+    assert_eq!(ledger["adjustments"][0]["kind"], "redeem");
+
+    // Finalize: payouts conserve collected minus the credit slice.
+    server.bust(tid, cat, ann);
+    server.bust(tid, ben, ann);
+    let done = server.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+    assert_eq!(done["status"], "finished");
+    let payouts: i64 = done["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| cents(&p["payout_cents"]))
+        .sum();
+    assert_eq!(payouts, 57_500);
+    assert_eq!(payouts + 2_500, 60_000);
+    // Settle-up residual names the event-credit slice.
+    let view = server.get(&format!("/api/tournaments/{tid}/settle"));
+    assert_eq!(view["residual_cents"], -2_500);
+    assert!(
+        view["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("event-credit"),
+        "{view}"
+    );
+}
+
+#[test]
 fn seat_lookup_page_api_and_qr() {
     let server = Server::start(None);
     let ann = server.post(

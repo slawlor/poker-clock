@@ -126,6 +126,7 @@ async function load() {
           <div class="stat"><div class="v">${money(t.prize_pool_cents)}</div><div class="k">Prize pool</div></div>
           ${t.bounty_cents > 0 ? `<div class="stat"><div class="v">${money(t.bounty_pool_cents)}</div><div class="k">Bounty pool</div></div>` : ""}
           ${t.house_fee_cents > 0 ? `<div class="stat"><div class="v">${money(t.house_fee_pool_cents)}</div><div class="k">House fees</div></div>` : ""}
+          ${t.event_credit_cents > 0 ? `<div class="stat"><div class="v">${money(t.event_credit_pool_cents)}</div><div class="k">Event credit accrued</div></div>` : ""}
           <div class="stat"><div class="v">${chips(t.average_stack)}</div><div class="k">Average stack</div></div>
         </div>
         <div class="hero-actions">
@@ -150,11 +151,12 @@ async function load() {
   document.getElementById("quick").innerHTML = d.profiles.length === 0
     ? emptyState("🂡", "No tournament profiles yet.", "/admin/profiles/new", "Create a profile")
     : `<div class="quick-grid">${d.profiles.map(p => {
-        const prize = p.buyin_cents - p.bounty_cents - p.promo_cents - (p.house_fee_cents || 0);
+        const prize = p.buyin_cents - p.bounty_cents - p.promo_cents - (p.house_fee_cents || 0) - (p.event_credit_cents || 0);
         const split = [`<b>${money(p.buyin_cents)}</b>`, money(prize) + " prize",
           p.bounty_cents > 0 ? money(p.bounty_cents) + (p.mystery ? " mystery" : p.progressive ? " progressive bounty" : " bounty") : "",
           p.promo_cents > 0 ? money(p.promo_cents) + " promo" : "",
           p.house_fee_cents > 0 ? money(p.house_fee_cents) + " house fee" : "",
+          p.event_credit_cents > 0 ? money(p.event_credit_cents) + " event credit per entry" : "",
         ].filter(Boolean).join(" · ");
         return `<div class="quick-card" data-search-key="${esc(p.name)} ${esc(p.game)}">
           <div><span class="q-name">${esc(p.name)}</span> <span class="tag">${esc(p.game)}</span></div>

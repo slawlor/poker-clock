@@ -5,7 +5,7 @@
 //! A net is what a player won: positive = the game owes them,
 //! negative = they owe the game. When the nets sum to zero the
 //! minimised transfers settle everyone exactly. When they do not
-//! (tournament promo/house-fee slices leaving the pool, cash adjustments,
+//! (tournament promo/house-fee/event-credit slices leaving the pool, cash adjustments,
 //! chips still on the table), the unmatched remainder is reported
 //! as the residual instead of being silently invented or dropped;
 //! the host can absorb it explicitly (see [`absorb_residual`]) or
@@ -40,7 +40,7 @@ pub struct Settlement {
     /// more than losers owe (money was added, e.g. a cash
     /// adjustment in a player's favour), negative = losers owe
     /// more than winners are owed (money left the pool, e.g. a
-    /// tournament promo/house-fee slices, or chips still on the table).
+    /// tournament promo/house-fee/event-credit slices, or chips still on the table).
     pub residual_cents: i64,
 }
 
@@ -366,7 +366,7 @@ fn exact_subset(payers: &[Net], target: u64) -> Option<Vec<Net>> {
 }
 
 /// Adjust the host's net so the set sums to zero: the host
-/// absorbs the residual (covers promo/house-fee slices, keeps a rounding
+/// absorbs the residual (covers promo/house-fee/event-credit slices, keeps a rounding
 /// remainder, …). Adds a host row when the host did not play.
 /// Returns the adjusted nets; [`minimise`] on them has residual
 /// zero. A zero residual returns the nets unchanged.

@@ -50,6 +50,25 @@ struct Archive {
     /// headers are then backfilled from the transfer rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     settlement_checklists: Vec<ChecklistExport>,
+    /// Event-credit redemptions/adjustments. Accruals travel on
+    /// the tournament entries themselves, so adjustments only
+    /// travel in "all data" exports (with the tournaments whose
+    /// entries fund them) and gate with the tournaments module.
+    /// Absent in older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    event_credit_adjustments: Vec<EventCreditAdjustmentExport>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventCreditAdjustmentExport {
+    id: i64,
+    player_id: i64,
+    kind: String,
+    amount_cents: i64,
+    #[serde(default)]
+    note: String,
+    created_at: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -304,11 +323,11 @@ macro_rules! records {
 fn minus_one() -> i64 {
     -1
 }
-// surrendered_bounty_cents is Option so files exported before the
-// surrender disposition option (field absent) can be told apart from
-// a recorded zero and backfilled on restore.
+// surrendered_bounty_cents and event_credit_cents are Option so
+// files exported before those features (field absent) can be told
+// apart from a recorded zero and backfilled on restore.
 records!(Entry, entries, player_id:i64, kind:String, amount_cents:i64, chips:i64,
-    surrendered_bounty_cents:Option<i64>, created_at:i64);
+    surrendered_bounty_cents:Option<i64>, event_credit_cents:Option<i64>, created_at:i64);
 records!(Finish, results, player_id:i64, alive:bool, finish_position:Option<i64>,
     payout_cents:i64, bounty_cents:i64, points:f64, eliminated_by_player_id:Option<i64>,
     busted_at:Option<i64>, seat:i64, head_cents:i64, bust_order:i64,
@@ -380,6 +399,7 @@ fn archive_snapshot(
         cash: None,
         settlements: vec![],
         settlement_checklists: vec![],
+        event_credit_adjustments: vec![],
     };
     let scope = selection.scope.as_str();
     let id = selection.id;
@@ -543,6 +563,36 @@ fn archive_snapshot(
             accounts,
             transactions,
         });
+    }
+    if modules.tournaments && scope == "all" {
+        // Adjustments are only meaningful alongside the entry
+        // accruals that fund them, which travel with the
+        // tournaments — hence all-data exports only.
+        let exported_players: HashSet<i64> = data.players.iter().map(|p| p.id).collect();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, player_id, kind, amount_cents, note, created_at \
+                 FROM event_credit_adjustments ORDER BY id",
+            )
+            .map_err(|e| internal(e.into()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(EventCreditAdjustmentExport {
+                    id: r.get(0)?,
+                    player_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    amount_cents: r.get(3)?,
+                    note: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| internal(e.into()))?;
+        for row in rows {
+            let row = row.map_err(|e| internal(e.into()))?;
+            if exported_players.contains(&row.player_id) {
+                data.event_credit_adjustments.push(row);
+            }
+        }
     }
     if modules.cash && scope == "all" {
         let exported_tournaments: HashSet<i64> =
@@ -1230,6 +1280,19 @@ impl Event {
             {
                 return Err(bad("Invalid entry or duplicate buy-in"));
             }
+            if e.event_credit_cents.is_none() {
+                // Older export: accruals were not recorded. The
+                // settings slice defaults to 0 for files from
+                // before event credit existed, so this restores
+                // exactly what the live code would have accrued.
+                e.event_credit_cents = Some(
+                    if matches!(e.kind.as_str(), "buyin" | "reentry" | "surrender") {
+                        settings.event_credit_cents
+                    } else {
+                        0
+                    },
+                );
+            }
             if e.surrendered_bounty_cents.is_none() {
                 // Older export: the surrendered head was not recorded.
                 // Fixed bounties surrender exactly the standard head;
@@ -1316,6 +1379,7 @@ struct Report {
     cash_seats: Counts,
     cash_entries: Counts,
     settlements: Counts,
+    event_credit_adjustments: Counts,
     credit_changes: Vec<Value>,
     credit_links: usize,
     payout_updates: usize,
@@ -1389,6 +1453,7 @@ fn validate_archive(
         && data.credit.is_none()
         && data.cash.is_none()
         && data.settlements.is_empty()
+        && data.event_credit_adjustments.is_empty()
     {
         return Err(bad("The file contains no records"));
     }
@@ -1603,6 +1668,37 @@ fn validate_archive(
                 }
                 check_len(&txn.note, limits::MAX_NOTES_CHARS, "Credit note")?;
             }
+        }
+    }
+    // Event-credit adjustments gate with tournaments (accruals
+    // ride on tournament entries); skipped wholesale while that
+    // module is disabled, like the tournaments themselves.
+    if modules.tournaments && !data.event_credit_adjustments.is_empty() {
+        if data.event_credit_adjustments.len() > limits::MAX_CREDIT_TRANSACTIONS {
+            return Err(bad("The file contains too many event credit records"));
+        }
+        let mut ids = HashSet::new();
+        // Same five-minute clock tolerance as credit entries: a
+        // future redemption would spend credit not yet accrued.
+        let latest = db::now_secs() + 300;
+        for adj in &data.event_credit_adjustments {
+            let sign_ok = match adj.kind.as_str() {
+                "redeem" => adj.amount_cents < 0,
+                "adjustment" => adj.amount_cents != 0,
+                _ => false,
+            };
+            if adj.id <= 0
+                || !ids.insert(adj.id)
+                || !player_ids.contains(&adj.player_id)
+                || !sign_ok
+                || !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS)
+                    .contains(&adj.amount_cents)
+                || !limits::timestamp_ok(adj.created_at)
+                || adj.created_at > latest
+            {
+                return Err(bad("Invalid event credit adjustment in file"));
+            }
+            check_len(&adj.note, limits::MAX_NOTES_CHARS, "Event credit note")?;
         }
     }
     // Cash data is validated (and later applied) only while the
@@ -2198,6 +2294,18 @@ fn validate_event(
                     || (e.kind != "surrender" && v != 0)
                     || (v > 0 && settings.bounty_cents == 0)
             })
+            // Recorded accruals are exactly the configured slice
+            // on funded entries and zero on rebuys/add-ons, as
+            // add_entry snapshots them; anything else would mint
+            // or erase event credit. Absent (older files) is
+            // backfilled from the settings on restore.
+            || e.event_credit_cents.is_some_and(|v| {
+                v != if matches!(e.kind.as_str(), "buyin" | "reentry" | "surrender") {
+                    settings.event_credit_cents
+                } else {
+                    0
+                }
+            })
         {
             return Err(bad("Invalid entry in file"));
         }
@@ -2265,8 +2373,8 @@ fn validate_event(
 /// surrendered-bounty amount carry no value on surrender entries.
 /// For a finished progressive tournament the true surrendered head
 /// is then unknowable, so the prize/bounty split is checked by
-/// total conservation (payouts + bounties = collected − promo − house fee,
-/// less any removed surrendered heads) instead of per-pool
+/// total conservation (payouts + bounties = collected − promo − house fee
+/// − event credit, less any removed surrendered heads) instead of per-pool
 /// equality. Money still cannot be invented; only the split
 /// between the two pools is taken on trust for those old files.
 fn reconcile_event(event: &Event, settings: &Settings) -> Result<i64, ApiError> {
@@ -2332,14 +2440,17 @@ fn reconcile_event(event: &Event, settings: &Settings) -> Result<i64, ApiError> 
     let pools = money::pools(
         total_amount.min(i64::MAX as i128) as i64,
         entries_count,
-        settings.bounty_cents,
-        settings.promo_cents,
-        settings.house_fee_cents,
+        money::Slices::of(settings),
         surrendered.min(i64::MAX as i128) as i64,
         settings.options.surrender_bounty,
     );
-    let (prize_pool, bounty_pool, promo_pool, house_pool) =
-        (pools.prize, pools.bounty, pools.promo, pools.house);
+    let (prize_pool, bounty_pool, promo_pool, house_pool, event_credit_pool) = (
+        pools.prize,
+        pools.bounty,
+        pools.promo,
+        pools.house,
+        pools.event_credit,
+    );
     if prize_pool < 0 || bounty_pool < 0 {
         return Err(bad_money("the prize or bounty pool is negative"));
     }
@@ -2423,7 +2534,8 @@ fn reconcile_event(event: &Event, settings: &Settings) -> Result<i64, ApiError> 
     let mut unpaid = 0;
     if legacy_surrender {
         // Total conservation only (see the legacy note above).
-        let distributable = total_amount - promo_pool as i128 - house_pool as i128;
+        let distributable =
+            total_amount - promo_pool as i128 - house_pool as i128 - event_credit_pool as i128;
         let ok = match settings.options.surrender_bounty {
             db::SurrenderBounty::Removed => payout_sum + bounty_sum <= distributable - surrendered,
             _ => payout_sum + bounty_sum == distributable,
@@ -2694,9 +2806,19 @@ fn canonical_event(
         &["hunter_player_id", "victim_player_id"],
     )?;
     remap(&mut value["arrivals"], &["player_id"])?;
-    // Legacy surrender backfill, matching Event::restore.
+    // Legacy surrender/event-credit backfill, matching Event::restore.
     if let Some(entries) = value["entries"].as_array_mut() {
         for (row, entry) in entries.iter_mut().zip(&event.entries) {
+            if entry.event_credit_cents.is_none() {
+                row["event_credit_cents"] = json!(if matches!(
+                    entry.kind.as_str(),
+                    "buyin" | "reentry" | "surrender"
+                ) {
+                    settings.event_credit_cents
+                } else {
+                    0
+                });
+            }
             if entry.surrendered_bounty_cents.is_none() {
                 row["surrendered_bounty_cents"] = json!(if entry.kind == "surrender" {
                     settings.bounty_cents
@@ -2913,6 +3035,77 @@ fn merge_credit_settings(
         }
         if replace {
             super::credit::save_account(tx, player_id, account.credit_limit_cents)?;
+        }
+    }
+    Ok(())
+}
+
+/// Merge event-credit adjustments, deduping by content
+/// (consuming each local match once) so re-importing the same
+/// file never double-redeems. Runs after tournaments merge, so
+/// entry accruals are in place; afterwards every affected
+/// player's balance must still be non-negative — a file whose
+/// redemptions outrun the accruals that travelled with it (or
+/// that were already here) is refused rather than minting a
+/// negative balance the live API would never write.
+fn merge_event_credit_adjustments(
+    tx: &Connection,
+    adjustments: &[EventCreditAdjustmentExport],
+    players: &IdMap,
+    report: &mut Report,
+) -> Result<(), ApiError> {
+    let mut local: HashMap<(i64, String, i64, i64, String), usize> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT player_id, kind, amount_cents, created_at, note \
+             FROM event_credit_adjustments",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            *local.entry(row?).or_default() += 1;
+        }
+    }
+    let mut affected = HashSet::new();
+    let mut ordered: Vec<&EventCreditAdjustmentExport> = adjustments.iter().collect();
+    ordered.sort_by_key(|a| a.id);
+    for adj in ordered {
+        let player_id = mapped(players, adj.player_id)?;
+        affected.insert(player_id);
+        let key = (
+            player_id,
+            adj.kind.clone(),
+            adj.amount_cents,
+            adj.created_at,
+            adj.note.clone(),
+        );
+        if let Some(count) = local.get_mut(&key).filter(|c| **c > 0) {
+            *count -= 1;
+            report.event_credit_adjustments.matched += 1;
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO event_credit_adjustments (player_id, kind, amount_cents, note, created_at) \
+             VALUES (?1,?2,?3,?4,?5)",
+            params![player_id, adj.kind, adj.amount_cents, adj.note, adj.created_at],
+        )?;
+        report.event_credit_adjustments.added += 1;
+    }
+    for player_id in affected {
+        let balance = super::event_credit::balance_for(tx, player_id)?;
+        if balance.balance_cents() < 0 {
+            return Err(bad(
+                "Event credit redemptions in the file exceed the credit accrued \
+                 by the tournaments in the file and already here; import an \
+                 all-data export so accruals and redemptions travel together",
+            ));
         }
     }
     Ok(())
@@ -4560,6 +4753,21 @@ fn import_validated(
         }
         IdMap::new()
     };
+    if !data.event_credit_adjustments.is_empty() {
+        if modules.tournaments {
+            merge_event_credit_adjustments(
+                &tx,
+                &data.event_credit_adjustments,
+                &players,
+                &mut report,
+            )?;
+        } else {
+            report.skipped.push(
+                "Event credit adjustments (tournaments module disabled; enable it and import again to include them)"
+                    .into(),
+            );
+        }
+    }
     let mut credit_txns = IdMap::new();
     if let Some(credit) = &data.credit {
         if modules.credit {
@@ -4940,6 +5148,111 @@ mod tests {
         let mut bogus = value.clone();
         bogus["tournaments"][0]["tournament"]["options"]["surrender_bounty"] = json!("house");
         assert!(serde_json::from_value::<Archive>(bogus).is_err());
+    }
+
+    #[tokio::test]
+    async fn event_credit_round_trip_and_old_exports() {
+        let from = app();
+        let _ = create_tournament(
+            State(from.clone()),
+            Json(json!({"profile_id":1,"buyin_cents":10000,"promo_cents":0,
+                        "event_credit_cents":500,"reentry_enabled":true,
+                        "reentry_cost_cents":10000,"reentry_chips":25000})),
+        )
+        .await
+        .unwrap();
+        for name in ["A", "B"] {
+            let _ = register_player(State(from.clone()), Path(1), Json(json!({"name":name})))
+                .await
+                .unwrap();
+        }
+        // B surrenders and re-enters: $5 + $5 accrued, then $7 redeemed.
+        let _ = add_entry_endpoint(
+            State(from.clone()),
+            Path(1),
+            Json(json!({"player_id":2,"kind":"surrender"})),
+        )
+        .await
+        .unwrap();
+        let _ = super::event_credit::create_adjustment(
+            State(from.clone()),
+            Json(json!({"player_id":2,"kind":"redeem","amount_cents":-700,
+                        "note":"Main Event entry"})),
+        )
+        .await
+        .unwrap();
+
+        let bytes = file(&from, "all", None);
+        let dest = app();
+        {
+            let db = dest.lock_db();
+            let report = import_data(&db, read(&bytes), true).unwrap();
+            assert_eq!(report.event_credit_adjustments.added, 1);
+            // Player IDs remap; find B by name.
+            let b = db::list_players(&db, true)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.name == "B")
+                .unwrap();
+            let balance = super::event_credit::balance_for(&db, b.id).unwrap();
+            assert_eq!(balance.accrued_cents, 1000);
+            assert_eq!(balance.balance_cents(), 300);
+            // Re-importing the same file matches everything and
+            // never double-redeems.
+            let report = import_data(&db, read(&bytes), true).unwrap();
+            assert_eq!(report.event_credit_adjustments.added, 0);
+            assert_eq!(report.event_credit_adjustments.matched, 1);
+            assert_eq!(
+                super::event_credit::balance_for(&db, b.id)
+                    .unwrap()
+                    .balance_cents(),
+                300
+            );
+            // A tampered accrual (minted credit) is rejected.
+            let mut tampered = read(&bytes);
+            tampered.tournaments[0].entries[0].event_credit_cents = Some(99_999);
+            assert!(import_data(&db, tampered, true).is_err());
+            // A redemption outrunning the accruals in the file
+            // and already here is refused, not written negative.
+            let mut greedy = read(&bytes);
+            greedy.event_credit_adjustments[0].amount_cents = -99_999;
+            greedy.event_credit_adjustments[0].note = "greedy".into();
+            assert!(import_data(&app().lock_db(), greedy, true).is_err());
+        }
+
+        // Old archive: no event_credit_cents anywhere, no
+        // adjustments section. Imports with the slice defaulted
+        // to 0 and no accruals invented.
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("event_credit_adjustments");
+        for profile in value["profiles"].as_array_mut().unwrap() {
+            profile
+                .as_object_mut()
+                .unwrap()
+                .remove("event_credit_cents");
+        }
+        let event = &mut value["tournaments"][0];
+        event["tournament"]
+            .as_object_mut()
+            .unwrap()
+            .remove("event_credit_cents");
+        for entry in event["entries"].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("event_credit_cents");
+        }
+        let old_dest = app();
+        let db = old_dest.lock_db();
+        import_data(&db, read(&serde_json::to_vec(&value).unwrap()), true).unwrap();
+        let total: i64 = db
+            .query_row(
+                "SELECT COALESCE(SUM(event_credit_cents),0) FROM entries",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 0);
     }
 
     #[tokio::test]
@@ -5477,6 +5790,7 @@ mod tests {
             cash: None,
             settlements: vec![],
             settlement_checklists: vec![],
+            event_credit_adjustments: vec![],
             credit: Some(CreditExport {
                 settings: crate::credit::CreditSettings::default(),
                 accounts: vec![],

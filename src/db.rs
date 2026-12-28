@@ -107,6 +107,13 @@ pub fn open_with_modules(path: &str, modules: crate::modules::Modules) -> Result
         migrate_surrender_bounty(&tx)?;
         tx.pragma_update(None, "user_version", 4)?;
     }
+    if version < 5 {
+        // Existing databases get the rotating event-credit
+        // profiles once; deleting one afterwards sticks because
+        // the version moves past 5. Saved profiles are untouched.
+        insert_event_credit_profiles(&tx)?;
+        tx.pragma_update(None, "user_version", 5)?;
+    }
     tx.commit()?;
     if path != ":memory:" {
         // WAL/SHM sidecars appeared during migration; tighten them too.
@@ -145,6 +152,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             bounty_cents INTEGER NOT NULL DEFAULT 0,
             promo_cents INTEGER NOT NULL DEFAULT 0,
             house_fee_cents INTEGER NOT NULL DEFAULT 0,
+            event_credit_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_enabled INTEGER NOT NULL DEFAULT 0,
             rebuy_cost_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_chips INTEGER NOT NULL DEFAULT 0,
@@ -197,6 +205,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             bounty_cents INTEGER NOT NULL DEFAULT 0,
             promo_cents INTEGER NOT NULL DEFAULT 0,
             house_fee_cents INTEGER NOT NULL DEFAULT 0,
+            event_credit_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_enabled INTEGER NOT NULL DEFAULT 0,
             rebuy_cost_cents INTEGER NOT NULL DEFAULT 0,
             rebuy_chips INTEGER NOT NULL DEFAULT 0,
@@ -242,8 +251,31 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
             kind TEXT NOT NULL,
             amount_cents INTEGER NOT NULL,
             chips INTEGER NOT NULL,
+            -- Event credit accrued by this entry, snapshotted at
+            -- entry time (funded kinds only; 0 for rebuys/add-ons).
+            event_credit_cents INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL
         );
+
+        -- Event-credit ledger adjustments: redemptions (negative)
+        -- and manual corrections (either sign) against the credit
+        -- players accrue from entries. Accruals themselves live on
+        -- entries.event_credit_cents, so a balance is always
+        -- SUM(entries) + SUM(adjustments) and deleting/undoing an
+        -- entry reverses its accrual exactly. Deliberately separate
+        -- from the host credit ledger: event credit is restricted
+        -- credit toward a future event, never cash on deposit, and
+        -- must not offset host debt.
+        CREATE TABLE IF NOT EXISTS event_credit_adjustments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            player_id INTEGER NOT NULL REFERENCES players(id),
+            kind TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_credit_adj_player
+            ON event_credit_adjustments(player_id);
 
         CREATE TABLE IF NOT EXISTS bounty_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -345,6 +377,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
     for table in ["profiles", "tournaments"] {
         add_column_if_missing(conn, table, "promo_cents")?;
         add_column_if_missing(conn, table, "house_fee_cents")?;
+        add_column_if_missing(conn, table, "event_credit_cents")?;
         add_column_if_missing(conn, table, "registration_until_level")?;
         add_column_if_missing(conn, table, "options")?;
     }
@@ -363,6 +396,7 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
     }
     add_column_if_missing(conn, "bounty_events", "carried_cents")?;
     add_column_if_missing(conn, "entries", "surrendered_bounty_cents")?;
+    add_column_if_missing(conn, "entries", "event_credit_cents")?;
     add_column_if_missing(conn, "tournaments", "arrival_revision")?;
     add_column_if_missing(conn, "tournaments", "hand_for_hand")?;
     add_column_if_missing(conn, "tournaments", "h4h_hands")?;
@@ -1265,6 +1299,13 @@ pub struct Settings {
     /// residual. Absent in exports from before house fees existed.
     #[serde(default)]
     pub house_fee_cents: i64,
+    /// Portion of each buy-in / re-entry withheld as per-player
+    /// event credit (toward a future main event) instead of the
+    /// prize pool. 0 = off. Each funded entry accrues this amount
+    /// to that player's event-credit balance. Absent in exports
+    /// from before event credit existed.
+    #[serde(default)]
+    pub event_credit_cents: i64,
     pub rebuy_enabled: bool,
     pub rebuy_cost_cents: i64,
     pub rebuy_chips: i64,
@@ -1349,7 +1390,7 @@ pub struct Tournament {
 const SETTINGS_COLS: &str = "game, buyin_cents, starting_stack, bounty_cents, promo_cents, \
     rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
     reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
-    addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options, house_fee_cents";
+    addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options, house_fee_cents, event_credit_cents";
 
 fn settings_from_row(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<Settings> {
     let parse = |s: String| serde_json::from_str(&s).unwrap_or_else(|_| json!({}));
@@ -1386,6 +1427,7 @@ fn settings_from_row(row: &rusqlite::Row, offset: usize) -> rusqlite::Result<Set
         // (and the tournament row indices after the settings block,
         // shifted by exactly one) stays put.
         house_fee_cents: row.get(offset + 22)?,
+        event_credit_cents: row.get(offset + 23)?,
     })
 }
 
@@ -1566,16 +1608,16 @@ fn tournament_from_row(r: &rusqlite::Row) -> rusqlite::Result<Tournament> {
         scheduled_at: r.get(4)?,
         status: r.get(5)?,
         settings: settings_from_row(r, 6)?,
-        // Settings block is 23 columns (6..=28) since house_fee_cents
+        // Settings block is 24 columns (6..=29) since event_credit_cents
         // was appended to SETTINGS_COLS; the clock fields follow it.
-        current_level: r.get(29)?,
-        level_ends_at: r.get(30)?,
-        paused_remaining_secs: r.get(31)?,
-        created_at: r.get(32)?,
-        finished_at: r.get(33)?,
-        hand_for_hand: r.get(34)?,
-        h4h_hands: r.get(35)?,
-        clock_notice: r.get(36)?,
+        current_level: r.get(30)?,
+        level_ends_at: r.get(31)?,
+        paused_remaining_secs: r.get(32)?,
+        created_at: r.get(33)?,
+        finished_at: r.get(34)?,
+        hand_for_hand: r.get(35)?,
+        h4h_hands: r.get(36)?,
+        clock_notice: r.get(37)?,
     })
 }
 
@@ -1728,6 +1770,65 @@ fn standard_structure() -> Vec<SeedLevel> {
     ]
 }
 
+/// Rotating-format structure: the standard blind ladder at
+/// 15-minute levels with no mini-breaks — only the two full
+/// breaks (15 minutes after level 7, 10 after level 14) remain.
+fn rotating_structure() -> Vec<SeedLevel> {
+    standard_structure()
+        .into_iter()
+        .filter(|&(_, _, _, dur, is_break)| !(is_break && dur == 5 * 60))
+        .map(|(sb, bb, ante, dur, is_break)| {
+            (sb, bb, ante, if is_break { dur } else { 15 * 60 }, is_break)
+        })
+        .collect()
+}
+
+/// Rotating $50/$100/$150 buy-in profiles: $5 of every buy-in
+/// (and every re-entry) is withheld as per-player event credit
+/// toward a future main event; the rest reaches the prize pool.
+/// 15-minute levels, no mini-breaks. The stack, blind ladder,
+/// ante-from-level-5 and re-entry-through-level-7 conventions
+/// match the other stock profiles; only the buy-in rotates.
+fn insert_event_credit_profiles(conn: &Connection) -> Result<()> {
+    for (name, price, prize) in [
+        ("NLHE $50 Event Credit", 5_000, "$45"),
+        ("NLHE $100 Event Credit", 10_000, "$95"),
+        ("NLHE $150 Event Credit", 15_000, "$145"),
+    ] {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM profiles WHERE name=?1",
+            params![name],
+            |r| r.get(0),
+        )?;
+        if exists > 0 {
+            continue;
+        }
+        let settings = Settings::builder()
+            .game("NLHE")
+            .buyin_cents(price)
+            .starting_stack(25_000)
+            .event_credit_cents(500)
+            .reentry_enabled(true)
+            .reentry_cost_cents(price)
+            .reentry_chips(25_000)
+            .reentry_until_level(7)
+            .build();
+        insert_profile(
+            conn,
+            name,
+            &format!(
+                "{prize} to the prize pool and $5 withheld as event credit \
+                 per entry; every re-entry accrues another $5 of credit \
+                 toward a future main event. 25,000 stack, 15-minute \
+                 levels, no mini-breaks, re-entry through level 7."
+            ),
+            &settings,
+            &rotating_structure(),
+        )?;
+    }
+    Ok(())
+}
+
 fn insert_profile(
     conn: &Connection,
     name: &str,
@@ -1739,8 +1840,8 @@ fn insert_profile(
         "INSERT INTO profiles (name, notes, game, buyin_cents, starting_stack, bounty_cents, \
          promo_cents, rebuy_enabled, rebuy_cost_cents, rebuy_chips, rebuy_max, rebuy_until_level, \
          reentry_enabled, reentry_cost_cents, reentry_chips, reentry_max, reentry_until_level, \
-         addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options, house_fee_cents) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+         addon_enabled, addon_cost_cents, addon_chips, payout_structure, points_formula, registration_until_level, options, house_fee_cents, event_credit_cents) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         params![
             name,
             notes,
@@ -1767,6 +1868,7 @@ fn insert_profile(
             s.registration_until_level,
             serde_json::to_string(&s.options).unwrap_or_else(|_| "{}".into()),
             s.house_fee_cents,
+            s.event_credit_cents,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -1983,6 +2085,7 @@ fn seed(conn: &Connection) -> Result<()> {
         insert_profile(conn, name, notes, &settings, levels)?;
     }
     insert_plo5(conn)?;
+    insert_event_credit_profiles(conn)?;
     insert_christmas(conn)
 }
 
@@ -2196,16 +2299,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing seed profile {name}"))
         };
 
-        // (name, game, buyin, bounty, promo, stack)
+        // (name, game, buyin, bounty, promo, event credit, stack)
         let expected = [
-            ("NLHE $100 Re-Entry", "NLHE", 10_000, 0, 500, 25_000),
-            ("NLHE $120 Re-Entry", "NLHE", 12_000, 0, 500, 30_000),
-            ("NLHE $100 Bounty", "NLHE", 10_000, 2_500, 500, 25_000),
-            ("PLO $100 Re-Entry", "PLO", 10_000, 0, 500, 25_000),
-            ("PLO $120 Bounty", "PLO", 12_000, 3_000, 500, 30_000),
-            ("Main Event $200", "NLHE", 20_000, 0, 500, 40_000),
-            ("Drawmaha $100", "Drawmaha", 10_000, 0, 0, 25_000),
-            ("PLO5 $100", "PLO5", 10_000, 0, 0, 25_000),
+            ("NLHE $100 Re-Entry", "NLHE", 10_000, 0, 500, 0, 25_000),
+            ("NLHE $120 Re-Entry", "NLHE", 12_000, 0, 500, 0, 30_000),
+            ("NLHE $100 Bounty", "NLHE", 10_000, 2_500, 500, 0, 25_000),
+            ("PLO $100 Re-Entry", "PLO", 10_000, 0, 500, 0, 25_000),
+            ("PLO $120 Bounty", "PLO", 12_000, 3_000, 500, 0, 30_000),
+            ("Main Event $200", "NLHE", 20_000, 0, 500, 0, 40_000),
+            ("Drawmaha $100", "Drawmaha", 10_000, 0, 0, 0, 25_000),
+            ("PLO5 $100", "PLO5", 10_000, 0, 0, 0, 25_000),
             // $37 prize + $24 PKO bounty + $39 promos (24+10+5) = $100.
             (
                 "Christmas Progressive Bounty",
@@ -2213,15 +2316,21 @@ mod tests {
                 10_000,
                 2_400,
                 3_900,
+                0,
                 25_000,
             ),
+            // Rotating format: $5 of every entry withheld as
+            // event credit, no promo slice.
+            ("NLHE $50 Event Credit", "NLHE", 5_000, 0, 0, 500, 25_000),
+            ("NLHE $100 Event Credit", "NLHE", 10_000, 0, 0, 500, 25_000),
+            ("NLHE $150 Event Credit", "NLHE", 15_000, 0, 0, 500, 25_000),
         ];
         assert_eq!(profiles.len(), expected.len());
         // Seeded profiles default surrendered bounties to the prize pool.
         assert!(profiles
             .iter()
             .all(|p| p.settings.options.surrender_bounty == SurrenderBounty::PrizePool));
-        for (name, game, buyin, bounty, promo, stack) in expected {
+        for (name, game, buyin, bounty, promo, event_credit, stack) in expected {
             let p = by_name(name);
             let s = &p.settings;
             if matches!(game, "PLO" | "PLO5" | "Drawmaha") {
@@ -2243,6 +2352,7 @@ mod tests {
             assert_eq!(s.buyin_cents, buyin, "{name} buyin");
             assert_eq!(s.bounty_cents, bounty, "{name} bounty");
             assert_eq!(s.promo_cents, promo, "{name} promo");
+            assert_eq!(s.event_credit_cents, event_credit, "{name} event credit");
             assert_eq!(s.starting_stack, stack, "{name} stack");
             // Default re-entry rules: full buy-in, fresh stack, through L7.
             assert!(s.reentry_enabled, "{name} re-entry enabled");
@@ -2252,6 +2362,70 @@ mod tests {
             assert!(!s.rebuy_enabled, "{name} no rebuys");
             assert!(!s.addon_enabled, "{name} no add-ons");
         }
+        // Rotating presets: 15-minute play levels, no 5-minute
+        // mini-breaks, full breaks retained (15 after L7, 10
+        // after L14 in the standard ladder).
+        for name in [
+            "NLHE $50 Event Credit",
+            "NLHE $100 Event Credit",
+            "NLHE $150 Event Credit",
+        ] {
+            let p = by_name(name);
+            assert!(
+                p.levels
+                    .iter()
+                    .filter(|l| !l.is_break)
+                    .all(|l| l.duration_secs == 15 * 60),
+                "{name} 15-minute levels"
+            );
+            let breaks: Vec<i64> = p
+                .levels
+                .iter()
+                .filter(|l| l.is_break)
+                .map(|l| l.duration_secs)
+                .collect();
+            assert_eq!(breaks, [15 * 60, 10 * 60], "{name} full breaks only");
+        }
+    }
+
+    #[test]
+    fn event_credit_profiles_added_once_to_existing_db() {
+        // Simulate a pre-feature database: seeded, then the
+        // rotating profiles removed and the version rewound.
+        // (open_with_modules on :memory: cannot be reopened, so
+        // drive the same steps the version gate runs.)
+        let conn = open(":memory:").unwrap();
+        conn.execute(
+            "UPDATE profiles SET buyin_cents=12345 WHERE name='NLHE $100 Re-Entry'",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM profiles WHERE name LIKE '%Event Credit'", [])
+            .unwrap();
+        insert_event_credit_profiles(&conn).unwrap();
+        let profiles = list_profiles(&conn).unwrap();
+        assert_eq!(
+            profiles
+                .iter()
+                .filter(|p| p.settings.event_credit_cents == 500)
+                .count(),
+            3
+        );
+        // Saved profiles are untouched by the addition.
+        assert_eq!(
+            profiles
+                .iter()
+                .find(|p| p.name == "NLHE $100 Re-Entry")
+                .unwrap()
+                .settings
+                .buyin_cents,
+            12_345
+        );
+        // Idempotent by name: a second run adds nothing, and a
+        // deleted preset is only re-added by an explicit call —
+        // the user_version gate means startup never re-runs it.
+        insert_event_credit_profiles(&conn).unwrap();
+        assert_eq!(list_profiles(&conn).unwrap().len(), profiles.len());
     }
 
     #[test]

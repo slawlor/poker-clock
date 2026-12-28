@@ -21,7 +21,7 @@ type PromoBoard = { name: string, prize_cents: number, available: number, end: n
 type PromoTournament = { name: string, created_at: number, game: string, buyin_cents: number, };
 type PromoBackup = { version: number, players: { [key in number]: string }, tournaments: { [key in number]: PromoTournament }, events: Array<PromoEvent>, };
 type PromoRequest = { revision: number, change: PromoAction, };
-type TournamentSummary = { id: number, name: string, game: string, scheduled_at: string, created_at: number, finished_at: number | null, status: string, season_id: number | null, profile_id: number | null, buyin_cents: number, bounty_cents: number, promo_cents: number, house_fee_cents: number, entries: number, players_remaining: number, };
+type TournamentSummary = { id: number, name: string, game: string, scheduled_at: string, created_at: number, finished_at: number | null, status: string, season_id: number | null, profile_id: number | null, buyin_cents: number, bounty_cents: number, promo_cents: number, house_fee_cents: number, event_credit_cents: number, entries: number, players_remaining: number, };
 type CastStart = { device: string, tournament_id?: number, tv?: boolean, promotions?: boolean, sound: boolean, voice: boolean, };
 type SettlementView = { source_kind: string, source_id: number, checklist_source_id: number, tournament_id: number | null, cash_session_ids: Array<number>, source_name: string, mode: string, host_player_id: number | null, absorb_residual: boolean, residual_cents: number, raw_residual_cents: number, warnings: Array<string>, nets: Array<JsonValue>, transfers: Array<SettlementTransfer>, generated: boolean, generated_at: number | null, stale: boolean, paid_count: number, persisted_paid_count: number, other_checklists: Array<JsonValue>, credit_enabled: boolean, roster: Array<JsonValue>, };
 type Player = { id: number, name: string, nickname: string, email: string, notes: string,
@@ -113,7 +113,15 @@ promo_cents: number,
  * the pool: finalize discards it and settle-up treats it as
  * residual. Absent in exports from before house fees existed.
  */
-house_fee_cents: number, rebuy_enabled: boolean, rebuy_cost_cents: number, rebuy_chips: number, rebuy_max: number, rebuy_until_level: number, reentry_enabled: boolean, reentry_cost_cents: number, reentry_chips: number, reentry_max: number, reentry_until_level: number, addon_enabled: boolean, addon_cost_cents: number, addon_chips: number, payout_structure: JsonValue, points_formula: JsonValue, };
+house_fee_cents: number,
+/**
+ * Portion of each buy-in / re-entry withheld as per-player
+ * event credit (toward a future main event) instead of the
+ * prize pool. 0 = off. Each funded entry accrues this amount
+ * to that player's event-credit balance. Absent in exports
+ * from before event credit existed.
+ */
+event_credit_cents: number, rebuy_enabled: boolean, rebuy_cost_cents: number, rebuy_chips: number, rebuy_max: number, rebuy_until_level: number, reentry_enabled: boolean, reentry_cost_cents: number, reentry_chips: number, reentry_max: number, reentry_until_level: number, addon_enabled: boolean, addon_cost_cents: number, addon_chips: number, payout_structure: JsonValue, points_formula: JsonValue, };
 type Profile = { id: number, name: string, notes: string, levels: Array<Level>, options: Options,
 /**
  * -1 closes at start, 0 is unlimited, positive values count play levels.
@@ -130,7 +138,15 @@ promo_cents: number,
  * the pool: finalize discards it and settle-up treats it as
  * residual. Absent in exports from before house fees existed.
  */
-house_fee_cents: number, rebuy_enabled: boolean, rebuy_cost_cents: number, rebuy_chips: number, rebuy_max: number, rebuy_until_level: number, reentry_enabled: boolean, reentry_cost_cents: number, reentry_chips: number, reentry_max: number, reentry_until_level: number, addon_enabled: boolean, addon_cost_cents: number, addon_chips: number, payout_structure: JsonValue, points_formula: JsonValue, };
+house_fee_cents: number,
+/**
+ * Portion of each buy-in / re-entry withheld as per-player
+ * event credit (toward a future main event) instead of the
+ * prize pool. 0 = off. Each funded entry accrues this amount
+ * to that player's event-credit balance. Absent in exports
+ * from before event credit existed.
+ */
+event_credit_cents: number, rebuy_enabled: boolean, rebuy_cost_cents: number, rebuy_chips: number, rebuy_max: number, rebuy_until_level: number, reentry_enabled: boolean, reentry_cost_cents: number, reentry_chips: number, reentry_max: number, reentry_until_level: number, addon_enabled: boolean, addon_cost_cents: number, addon_chips: number, payout_structure: JsonValue, points_formula: JsonValue, };
 type Season = { id: number, name: string, starts_on: string, ends_on: string, points_formula: JsonValue | null, best_n_results: number, };
 type Tournament = { id: number, profile_id: number | null, season_id: number | null, name: string, scheduled_at: string, status: string, current_level: number, level_ends_at: number | null, paused_remaining_secs: number | null,
 /**
@@ -163,13 +179,25 @@ promo_cents: number,
  * the pool: finalize discards it and settle-up treats it as
  * residual. Absent in exports from before house fees existed.
  */
-house_fee_cents: number, rebuy_enabled: boolean, rebuy_cost_cents: number, rebuy_chips: number, rebuy_max: number, rebuy_until_level: number, reentry_enabled: boolean, reentry_cost_cents: number, reentry_chips: number, reentry_max: number, reentry_until_level: number, addon_enabled: boolean, addon_cost_cents: number, addon_chips: number, payout_structure: JsonValue, points_formula: JsonValue, };
+house_fee_cents: number,
+/**
+ * Portion of each buy-in / re-entry withheld as per-player
+ * event credit (toward a future main event) instead of the
+ * prize pool. 0 = off. Each funded entry accrues this amount
+ * to that player's event-credit balance. Absent in exports
+ * from before event credit existed.
+ */
+event_credit_cents: number, rebuy_enabled: boolean, rebuy_cost_cents: number, rebuy_chips: number, rebuy_max: number, rebuy_until_level: number, reentry_enabled: boolean, reentry_cost_cents: number, reentry_chips: number, reentry_max: number, reentry_until_level: number, addon_enabled: boolean, addon_cost_cents: number, addon_chips: number, payout_structure: JsonValue, points_formula: JsonValue, };
 type BlindLevel = { play_level_no: number, level_no: number, small_blind: number, big_blind: number, ante: number, duration_secs: number, is_break: boolean, };
-type Participant = { player_id: number, name: string, nickname: string, alive: boolean, finish_position: number | null, payout_cents: number, bounty_cents: number, points: number, eliminated_by_player_id: number | null, seat: number, head_cents: number, chip_count: number, entries: number, spent_cents: number, reentries: number, rebuys: number, addons: number, surrenders: number, bounties_won: number, };
+type Participant = { player_id: number, name: string, nickname: string, alive: boolean, finish_position: number | null, payout_cents: number, bounty_cents: number, points: number, eliminated_by_player_id: number | null, seat: number, head_cents: number, chip_count: number, entries: number, spent_cents: number, reentries: number, rebuys: number, addons: number, surrenders: number, bounties_won: number,
+/**
+ * Event credit accrued by this player in this tournament.
+ */
+event_credit_cents: number, };
 type Payout = { place: number, amount_cents: number, };
 type MysteryDraw = { player_id: number, amount_cents: number, };
 type MysteryPool = { remaining: { [key in number]: number }, last: MysteryDraw | null, };
-type ClockState = { id: number, name: string, options: Options, arrival_revision: number, game: string, rotation: Rotation | null, status: string, scheduled_at: string, season_id: number | null, server_now: number, current_level: BlindLevel | null, next_level: BlindLevel | null, next_play_level: BlindLevel | null, current_play_level: number, hand_for_hand: boolean, clock_notice: string | null, branding_updated_at: number, h4h_hands: number, seconds_remaining: number, level_ends_at: number | null, players_remaining: number, unique_players: number, total_entries: number, buyins: number, reentries: number, surrenders: number, surrendered_bounty_cents: number, rebuys: number, addons: number, prize_pool_cents: number, mystery: MysteryPool | null, bounty_pool_cents: number, bounty_cents: number, promo_pool_cents: number, promo_cents: number, house_fee_pool_cents: number, house_fee_cents: number, buyin_cents: number, starting_stack: number, total_chips: number, average_stack: number, counted_chips: number, counted_players: number, payouts: Array<Payout>, places_paid: number, registration_open: boolean, registration_until_level: number, rebuy_open: boolean, reentry_open: boolean, reentry_enabled: boolean, addon_enabled: boolean, levels: Array<BlindLevel>, players: Array<Participant>, revision?: number, undo_token?: string, };
+type ClockState = { id: number, name: string, options: Options, arrival_revision: number, game: string, rotation: Rotation | null, status: string, scheduled_at: string, season_id: number | null, server_now: number, current_level: BlindLevel | null, next_level: BlindLevel | null, next_play_level: BlindLevel | null, current_play_level: number, hand_for_hand: boolean, clock_notice: string | null, branding_updated_at: number, h4h_hands: number, seconds_remaining: number, level_ends_at: number | null, players_remaining: number, unique_players: number, total_entries: number, buyins: number, reentries: number, surrenders: number, surrendered_bounty_cents: number, rebuys: number, addons: number, prize_pool_cents: number, mystery: MysteryPool | null, bounty_pool_cents: number, bounty_cents: number, promo_pool_cents: number, promo_cents: number, house_fee_pool_cents: number, house_fee_cents: number, event_credit_pool_cents: number, event_credit_cents: number, buyin_cents: number, starting_stack: number, total_chips: number, average_stack: number, counted_chips: number, counted_players: number, payouts: Array<Payout>, places_paid: number, registration_open: boolean, registration_until_level: number, rebuy_open: boolean, reentry_open: boolean, reentry_enabled: boolean, addon_enabled: boolean, levels: Array<BlindLevel>, players: Array<Participant>, revision?: number, undo_token?: string, };
 type CashPlayer = { player_id: number, name: string, nickname: string, active: boolean, seat_status: string | null, seat_no: number | null, waitlist_pos: number | null, in_cents: number, out_cents: number, adjustment_cents: number, net_cents: number, entry_count: number, voided_entry_count: number, seated_secs: number, hourly_cents: number | null, };
 type CashSessionInput = { name: string, notes: string, stakes_label: string, small_blind_cents: number, big_blind_cents: number, min_buyin_cents: number, max_buyin_cents: number, seats: number, season_id?: number | null, };
 type CashEntryInput = { player_id: number, kind: string, amount_cents: number, expected_amount_cents?: number, revision?: number, chips: number | null, note: string, confirm: boolean, };

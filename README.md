@@ -82,7 +82,11 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
   profile editor) duplicates a template and opens the copy for tweaking. Editing a profile never
   changes a tournament already created from it (settings are snapshotted).
   Seeded templates include the regular $100/$120 re-entry and bounty
-  formats plus **Christmas Progressive Bounty**: $100 = $37 prize pool +
+  formats, rotating **$50/$100/$150 Event Credit** formats ($5 of
+  every buy-in and re-entry withheld as per-player credit toward a
+  future main event, 15-minute levels, no mini-breaks; existing
+  databases gain these three profiles once on upgrade, saved
+  profiles untouched) plus **Christmas Progressive Bounty**: $100 = $37 prize pool +
   $24 progressive bounty + $24 Twelve Hands + $10 Three Kings + $5
   promotions (the $39 of promo slices ride in the promo portion), 25,000
   stack, 18-minute levels, no antes.
@@ -112,11 +116,17 @@ backups, troubleshooting and the CLI reference, chapter by chapter. The same man
   linear — set per profile or overridden per season, plus participation
   points and optional "best N results count". Tie-breakers: wins, top-3
   finishes, total won.
-- **Money math**: prize pool carves the bounty, promo and house-fee
-  portions out of buy-ins and re-entries (rebuys/add-ons count in
-  full), so a re-entry must cost at least the bounty + promo +
-  house fee it funds; the promo and house-fee slices leave the pool
-  and are discarded at finalize exactly as displayed; auto payout table
+- **Money math**: prize pool carves the bounty, promo, house-fee
+  and event-credit portions out of buy-ins and re-entries
+  (rebuys/add-ons count in full and accrue no credit), so a
+  re-entry must cost at least the bounty + promo + house fee +
+  event credit it funds; the promo, house-fee and event-credit
+  slices leave the pool and are discarded at finalize exactly as
+  displayed. Event credit accrues per funded entry to that
+  player's balance under **Admin → Event credit** (balances,
+  per-entry audit trail, redemptions and adjustments; a balance
+  never goes below zero), separate from the optional host credit
+  ledger — it is restricted credit, never cash on deposit; auto payout table
   (~top 15% paid) or custom percentages, with paid places capped at the
   number of unique players so re-entries can't create places nobody can
   finish in; payouts rounded to whole dollars with the remainder to 1st
@@ -810,15 +820,15 @@ resolved to the real file, so the instance lock, secret and WAL
 sidecars always sit next to the actual database. Databases from
 older versions are upgraded in place on startup (new columns are added
 with defaults; existing profiles/tournaments keep working, with a $0
-promo and house-fee portion until edited; older exports import
-with a $0 house fee).
+promo, house-fee and event-credit portion until edited; older
+exports import with $0 house fee and event credit).
 
 ## Tournament setup and late registration
 
 In **Admin → Tournaments**, choose a profile first. Expand **Blind structure**
 to edit small and big blinds, antes and minutes, move rows, or add breaks.
 **Apply to all except breaks** sets the play duration in one step. The
-buy-in, stack, bounty, promo, house fee and extra entry settings are also editable.
+buy-in, stack, bounty, promo, house fee, event credit and extra entry settings are also editable.
 Choosing another profile resets these edits. Creating the event saves a
 separate copy. For recurring changes, use **Admin → Profiles**.
 

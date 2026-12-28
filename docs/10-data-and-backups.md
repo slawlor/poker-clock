@@ -223,7 +223,7 @@ data**, pick **What to include**, then **Download JSON**:
 
 | Choice | Scope | Contents |
 | --- | --- | --- |
-| All data | `all` | Records for enabled modules listed here, excluding the separate game night records described above — players (including payment handles), seasons, templates, tournaments with full history, club logo, custom sound library, cash-game sessions (seats and ledger entries), settle-up checklists with their paid marks, and — with the credit module enabled — credit settings, accounts and transactions. A disabled module's data is omitted |
+| All data | `all` | Records for enabled modules listed here, excluding the separate game night records described above — players (including payment handles), seasons, templates, tournaments with full history (including per-entry event-credit accruals) and event-credit redemptions/adjustments, club logo, custom sound library, cash-game sessions (seats and ledger entries), settle-up checklists with their paid marks, and — with the credit module enabled — credit settings, accounts and transactions. A disabled module's data is omitted |
 | Players, including inactive players | `players` | The roster (plus credit data when the module is enabled). Tournament history travels with tournament records, not here |
 | Tournament templates | `profiles` | All templates, or pick one |
 | Season settings | `seasons` | All seasons' settings, or pick one. Settings only — for standings, export a season with its tournaments |

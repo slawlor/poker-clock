@@ -12,6 +12,7 @@ function rulesSummary(p: Profile) {
   if (p.bounty_cents > 0) bits.push(money(p.bounty_cents) + " bounty");
   if (p.promo_cents > 0) bits.push(money(p.promo_cents) + " promo");
   if (p.house_fee_cents > 0) bits.push(money(p.house_fee_cents) + " house fee");
+  if (p.event_credit_cents > 0) bits.push(money(p.event_credit_cents) + " event credit per entry");
   if (p.reentry_enabled) bits.push("re-entry " + money(p.reentry_cost_cents) +
     (p.reentry_max ? " ×" + p.reentry_max : "") +
     (p.reentry_until_level ? " thru L" + p.reentry_until_level : ""));

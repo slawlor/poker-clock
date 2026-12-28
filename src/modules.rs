@@ -192,6 +192,12 @@ fn is_tournaments_path(path: &str) -> bool {
         || path == "/api/profiles"
         || path.starts_with("/api/profiles/")
         || path.starts_with("/api/structure/")
+        // Event credit accrues from tournament entries, so its
+        // ledger gates with tournaments — not with the optional
+        // host credit module. The per-profile amount is the toggle.
+        || path == "/admin/event-credit"
+        || path == "/api/event-credit"
+        || path.starts_with("/api/event-credit/")
 }
 
 #[cfg(test)]
@@ -249,6 +255,9 @@ mod tests {
             "/api/tournaments/3/state",
             "/api/profiles/2",
             "/api/structure/plan",
+            "/admin/event-credit",
+            "/api/event-credit",
+            "/api/event-credit/players/3",
             "/admin/cash",
             "/api/cash/sessions",
             // Settle-up gates per source: cash settle with cash,
