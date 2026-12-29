@@ -218,7 +218,7 @@ Manifest templates for Homebrew, winget, and Scoop live in [`packaging/`](https:
 
 ## Build from source
 
-Requires Rust `1.100.0` (matching `Cargo.toml`):
+Requires Rust `1.100.1` (matching `Cargo.toml`):
 
 ```sh
 cargo run --release
