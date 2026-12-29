@@ -699,7 +699,7 @@ function render() {
         <td>${l.is_break ? "☕" : "L" + l.play_level_no}</td>
         <td>${l.is_break ? "Break" : blindsText(l)}</td>
         <td class="num">${durationText(l.duration_secs)}</td>
-        <td>${live && l.level_no > lvl.level_no ? `<button class="small" onclick="editLevel(${l.level_no})">Edit</button>` : ""}</td>
+        <td>${live && lvl && l.level_no > lvl.level_no ? `<button class="small" onclick="editLevel(${l.level_no})">Edit</button>` : ""}</td>
       </tr>`).join("")}</table>`;
 
   tick();

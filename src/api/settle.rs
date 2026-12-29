@@ -2091,6 +2091,9 @@ fn record_credit(
 }
 
 fn recap_text(conn: &Connection, source: &Source, options: &Options) -> Result<String, ApiError> {
+    let mut normalized = options.clone();
+    validate_options(conn, source, &mut normalized, false)?;
+    let options = &normalized;
     let view = settle_view(conn, false, source, options)?;
     let host_name = view["roster"]
         .as_array()

@@ -25,7 +25,7 @@ async function loadTv() {
     const items = [];
     for (const t of d.live || []) {
         const level = t.current_level
-            ? "Level " + t.current_level.level_no + " · " + blindsText(t.current_level)
+            ? (t.current_level.is_break ? "Break" : "Level " + t.current_level.play_level_no + " · " + blindsText(t.current_level))
             : "Not started";
         items.push(tvItem(t, `${level} · ${t.players_remaining} players left`));
     }

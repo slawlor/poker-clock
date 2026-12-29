@@ -124,9 +124,7 @@ async function load() {
           <div>
             <span class="big">${esc(t.name)}</span>
             <span class="badge ${esc(t.status)}">${t.hand_for_hand ? "hand for hand" : esc(t.status)}</span>
-            <div class="muted">${esc(t.game)} · Level ${t.current_level ? t.current_level.play_level_no : "—"}
-              · ${blindsText(t.current_level)}
-              ${t.current_level && t.current_level.ante > 0 ? "· ante " + chips(t.current_level.ante) : ""}</div>
+            <div class="muted">${esc(t.game)} · ${t.current_level ? (t.current_level.is_break ? "Break" : "Level " + t.current_level.play_level_no + " · " + blindsText(t.current_level)) : "—"}</div>
           </div>
           <div class="hero-clock" data-countdown="${t.id}">${mmss(t.seconds_remaining)}</div>
         </div>

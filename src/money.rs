@@ -415,27 +415,6 @@ pub struct Pools {
     pub event_credit: i64,
 }
 
-/// Prize pool, bounty pool, promo-jackpot, house-fee and
-/// event-credit totals from entry aggregates. Bounty, promo,
-/// house-fee and event-credit portions are carved
-/// out of each buy-in / re-entry only (rebuys and add-ons contribute
-/// their full amount to the prize pool).
-/// Example: "$70+$25/$5 Bounty" — of each $100 entry, $70 is prize
-/// pool, $25 bounty, $5 Promotions Jackpot; a $100 buy-in with a $10
-/// house fee and no other slice puts $90 in the prize pool.
-///
-/// `surrendered_bounty_cents` is the total head value given up by
-/// surrender-and-re-entries, disposed of per the tournament option:
-/// `PrizePool` moves it from the bounty pool to the prize pool,
-/// `Winner` leaves both pools untouched (the winner collects it as
-/// unclaimed at finalize), and `Removed` shrinks the bounty pool.
-///
-/// The prize pool is deliberately not clamped at zero: config validation
-/// requires every entry (buy-in and re-entry/surrender alike) to fund its
-/// bounty, promo, house-fee and event-credit carve-out, so a negative
-/// prize pool can only come from a legacy/imported config. Surfacing it
-/// (and refusing to finalize) beats silently inventing
-/// bounty/promo/house/event-credit money.
 /// Per-funded-entry carve-out slices, in cents. Everything in a
 /// buy-in/re-entry that is not prize pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -465,6 +444,27 @@ impl Slices {
     }
 }
 
+/// Prize pool, bounty pool, promo-jackpot, house-fee and
+/// event-credit totals from entry aggregates. Bounty, promo,
+/// house-fee and event-credit portions are carved
+/// out of each buy-in / re-entry only (rebuys and add-ons contribute
+/// their full amount to the prize pool).
+/// Example: "$70+$25/$5 Bounty" — of each $100 entry, $70 is prize
+/// pool, $25 bounty, $5 Promotions Jackpot; a $100 buy-in with a $10
+/// house fee and no other slice puts $90 in the prize pool.
+///
+/// `surrendered_bounty_cents` is the total head value given up by
+/// surrender-and-re-entries, disposed of per the tournament option:
+/// `PrizePool` moves it from the bounty pool to the prize pool,
+/// `Winner` leaves both pools untouched (the winner collects it as
+/// unclaimed at finalize), and `Removed` shrinks the bounty pool.
+///
+/// The prize pool is deliberately not clamped at zero: config validation
+/// requires every entry (buy-in and re-entry/surrender alike) to fund its
+/// bounty, promo, house-fee and event-credit carve-out, so a negative
+/// prize pool can only come from a legacy/imported config. Surfacing it
+/// (and refusing to finalize) beats silently inventing
+/// bounty/promo/house/event-credit money.
 pub fn pools(
     total_entry_amount_cents: i64,
     buyins_and_reentries: i64,

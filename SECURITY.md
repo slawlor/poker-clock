@@ -1,49 +1,19 @@
 # Security
 
-poker-clock is a LAN tool: one binary on the host's machine, screens
-and phones on the same network, an admin PIN, and an optional
-self-signed TLS certificate that devices are asked to trust. Treat
-anyone who can reach the port as able to see tournament state; the
-PIN gates admin actions, not viewing.
+Poker Clock is a LAN tool: one binary on the host machine, shared screens and phones on the same network, an optional admin PIN, and optional self-signed TLS. Anyone who can reach the server can view public tournament state; the PIN protects admin actions and private player/financial records.
 
 ## Reporting a vulnerability
 
-Please report privately — GitHub private vulnerability reporting on
-this repository if available, otherwise email the maintainer (see
-the commit history) — rather than opening a public issue. Include
-the version, how the server was run (plain HTTP or `--tls`), and
-steps to reproduce.
+Report security issues privately via GitHub private vulnerability reporting on this repository (or email the maintainer in git history) rather than opening a public issue. Include the version, how the server was started (HTTP or `--tls`), and reproduction steps.
 
 ## Dependency advisories
 
-CI runs `cargo audit --deny warnings` on every push and pull request
-and weekly on a schedule; Dependabot proposes cargo, GitHub Actions
-and Docker base-image updates weekly. Accepted advisories are
-recorded, with the reason and a review-by date, in
-`.cargo/audit.toml`; CI fails once that date passes (or once the
-lockfile contains the fixed version), so an ignore cannot quietly
-become permanent.
+CI runs `cargo audit --deny warnings` on every push, PR, and weekly schedule; Dependabot proposes weekly Cargo, GitHub Actions, and Docker updates. Accepted advisories are tracked with rationale and expiry dates in `.cargo/audit.toml`, and CI fails once an expiry passes or a fix lands.
 
-### Known accepted advisory: RUSTSEC-2026-0459 (as of Dec 2026)
+### Known accepted advisory: RUSTSEC-2026-0459 (Dec 2026)
 
-The bundled SQLite (3.53.2, via rusqlite 0.40.2 / libsqlite3-sys
-0.38.2) is in the range affected by CVE-2026-119375: opening a
-database whose sibling `-wal` file has a different page size can
-return uninitialized page-cache memory through ordinary queries.
-The fix is libsqlite3-sys 0.39.0 / rusqlite 0.41 (SQLite 3.54.0).
+Bundled SQLite 3.53.2 (`rusqlite 0.40.2` / `libsqlite3-sys 0.38.2`) is affected by CVE-2026-119375: opening a database paired with a crafted `-wal` file of a different page size can expose uninitialized page-cache memory. Fixed in `rusqlite 0.41` (`libsqlite3-sys 0.39.0`, SQLite 3.54.0).
 
-Adopting it is currently blocked upstream:
-tower-sessions-rusqlite-store 0.15.0 (the latest release, used for
-admin sessions) requires rusqlite `^0.40.2` and tokio-rusqlite
-`^0.8.0`, which in turn requires rusqlite `^0.40.1`. There is no
-compatible release to bump to yet; when one appears, Dependabot
-should surface it and the ignore entry in `.cargo/audit.toml` must
-be removed in the same change.
+Upgrade is blocked upstream until `tower-sessions-rusqlite-store` (`0.15.0`) and `tokio-rusqlite` (`0.8.0`) support `rusqlite 0.41`. When available, upgrade and remove the ignore entry from `.cargo/audit.toml`.
 
-Practical exposure is narrow: it needs the operator to open a
-crafted database+WAL pair supplied by someone else (for example
-restoring an untrusted backup or sharing a writable data
-directory). The app otherwise opens only its own database. Until
-the bump lands, do not restore database files from untrusted
-sources, and keep the data directory writable only by the account
-running the server.
+Risk is narrow — exploiting it requires opening an untrusted database + WAL pair. Until upgraded, never restore untrusted SQLite files and keep the data directory writable only by the server account.

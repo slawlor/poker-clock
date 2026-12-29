@@ -792,6 +792,9 @@ pub fn parse_statement(
     let mut running = derived_prior;
     let mut txns = Vec::new();
     if derived_prior != 0 {
+        if !(-limits::MAX_AMOUNT_CENTS..=limits::MAX_AMOUNT_CENTS).contains(&derived_prior) {
+            return Err("Prior balance is out of range".into());
+        }
         let at = rows.first().ok_or("A nonzero balance needs dated transactions. Use a dated opening balance in starter data.")?.0.saturating_sub(1).max(0);
         txns.push(CreditTxn {
             id: 0,

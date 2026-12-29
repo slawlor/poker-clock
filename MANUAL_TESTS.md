@@ -1,154 +1,73 @@
 # Manual tests before releasing
 
-Run through this on a build of current `main` (head data is fine) before
-tagging a release. Automated tests cover the math; this list covers what
-only a person with a browser, a phone and a TV can check. Tick each box;
-note anything odd next to it rather than fixing on the spot.
-
-Setup: fresh database, plus one run against a copy of a real database if
-available. Have a second device (phone) and a Chromecast / Google TV on
-the same LAN.
+Run through this checklist on a build of current `main` before tagging a release. Automated tests cover the math; this list covers browser, phone, and TV behaviour. Use a fresh database (plus a copy of a real one if available), a phone, and a Chromecast / Google TV on the same LAN.
 
 ## Modules
 
-- [ ] Default start: tournaments, cash, seasons, casting on; credit off
-      (no Credit nav/admin card). Startup banner and `config check` agree.
-- [ ] `--credit` (or `CREDIT_ENABLED=true`, or `[modules] credit = true`)
-      turns credit on; `--no-cash` hides cash UI and `/api/cash/...` 404s.
-- [ ] Precedence: flag beats env beats config file beats default, for one
-      module each way.
-- [ ] `--no-tournaments`: cash-only deployment works; seasons and casting
-      warn at startup and serve as off; mixed-night UI hidden. Dashboard
-      shows the cash-games card; player pages show no tournament history;
-      a clock that was running is not advanced while the module is off.
-- [ ] `--no-seasons`: New Tournament form still creates (no season
-      picker); player points are hidden/zero.
-- [ ] Empty/typo'd module env (`CASH_ENABLED=`, `CASH_ENABLED=banana`)
-      with `--no-cash` starts fine; typo'd env with no flag fails loudly.
-- [ ] Disable then re-enable a module: existing data is still there.
+- [ ] Default start: tournaments, cash, seasons, casting on; credit off (no Credit nav or card). Startup banner and `config check` agree.
+- [ ] `--credit` / `CREDIT_ENABLED=true` / `[modules] credit = true` enables credit; `--no-cash` hides cash UI and 404s `/api/cash/...`.
+- [ ] Precedence: flag > env > config > default.
+- [ ] `--no-tournaments`: cash-only mode works; seasons and casting warn and serve as off; dashboard shows cash card; player pages hide tournament history; running clocks do not advance.
+- [ ] `--no-seasons`: New Tournament form omits season picker; points read zero.
+- [ ] Empty/invalid module env (`CASH_ENABLED=`, `CASH_ENABLED=banana`) with `--no-cash` starts; invalid env with no flag fails loudly.
+- [ ] Disable then re-enable a module: existing data returns intact.
 
 ## Cash games
 
-- [ ] Open a session with stakes and a buy-in range; seat players, add one
-      to the waitlist, admit them when a seat frees.
-- [ ] Buy-in, top-up and cash-out by chip count; an out-of-range buy-in
-      asks for confirmation before recording — as do a top-up above
-      the max, a repeat buy-in taking total-in past the max, an edit
-      past the range, and a cash-out larger than the money on table.
-- [ ] Edit a ledger entry; totals and nets follow, and the ledger
-      shows the original amount it was first recorded with.
-- [ ] Close with chips unaccounted for: balancing warning shows the
-      mismatch and closing requires acknowledging it. Close with
-      players still seated / a balancing chip count: the warning
-      names them and the settle-up residual, the balancing card
-      said "not settle-ready", and after closing nobody lists as
-      seated. Everyone cashed out individually: settle-ready, no
-      confirmation needed.
-- [ ] Reopen a closed session: previous chip count gone from
-      balancing, nobody seated, elapsed/seated time does not jump
-      by the time spent closed.
-- [ ] Session timer ticks while open and freezes at close; seated time
-      excludes waitlist time; hourly rate looks sane (blank under
-      15 minutes seated).
-- [ ] Player page (admin) shows cash history; public view does not.
-- [ ] Link the session to a season; season page shows cash nets to admin
-      only. CSV exports open cleanly in a spreadsheet (accented
-      names intact); summary voided-entry count is its own column.
+- [ ] Open a session with stakes and buy-in range; seat players, waitlist one, and admit when a chair opens.
+- [ ] Record buy-in, top-up, and cash-out (with chip count). Confirm warnings trigger for out-of-range buy-in, top-up over max, cumulative buy-ins over max, edit past range, and cash-out exceeding money on table.
+- [ ] Edit an entry: totals update and the ledger shows the original amount and change history.
+- [ ] Close with unaccounted chips or seated players: warning names discrepancy / seated players / residual; balancing shows **Cash-outs pending** until everyone cashes out (**Cashed out** closes without confirmation), and nobody stays seated after close.
+- [ ] Reopen closed session: prior close count cleared, nobody seated, elapsed and seated timers exclude the closed gap.
+- [ ] Session timer ticks live and freezes at close; seated time skips waitlist; hourly rate is blank under 15 minutes seated.
+- [ ] Player page and linked season page show cash figures to admins only. Ledger/Summary CSVs open cleanly in Excel (UTF-8 BOM, separate voided count column).
+
+## Event credit
+
+- [ ] Create a tournament from a rotating `$50/$100/$150 Event Credit` profile, register players, and record a re-entry. Verify credit appears as **pending** under **Admin → Event credit** and cannot be redeemed yet.
+- [ ] Finalize the tournament: pending credit vests into redeemable balances. Record a redemption and a negative manual adjustment; verify **Redeemed** and **Adjustments** columns separate them accurately and balances cannot go below zero.
+- [ ] Cancelling an unfinished tournament voids its pending credit. Deleting a finished tournament whose vested credit was redeemed is refused until cured with a positive adjustment.
+- [ ] On deferred settle-up over withheld event credit, plain **Fewest transfers** requires picking a host and routes the withheld credit to them.
 
 ## Settle-up
 
-- [ ] Known example (e.g. nets +50 / −30 / −20) produces the minimised
-      transfers you expect, in both minimised and host-is-bank modes.
-      Debtors 30/30/40 vs creditors 60/40 takes 3 transfers, not 4.
-- [ ] Non-zero residual (promo/house slice, chips on table) is shown, not
-      hidden, in every mode; host-absorb and host-bank state what the
-      host takes on, in the panel and the recap.
-- [ ] Generate checklist, mark transfers paid, regenerate unchanged: paid
-      marks survive. Change a net and regenerate: confirmation before any
-      paid mark is dropped, and marking from the stale checklist is refused.
-- [ ] Switch mode/host/absorb after marking paid: the panel surfaces the
-      saved checklist's marks, saving asks to replace it, and identical
-      transfers keep their marks. The same debt cannot be paid twice.
-- [ ] Everyone square: saving an empty checklist shows as saved, and it
-      goes stale when a later entry creates a transfer.
-- [ ] Payment handles (Admin → Players): PayPal.Me link carries the amount;
-      Interac shows instruction text. Handles never appear on public pages.
-- [ ] Text recap copies (including over plain HTTP), email draft and
-      download all carry the same transfers.
-- [ ] With credit on: "Record in credit ledger" posts once, never twice,
-      cannot be unmarked as paid, and obeys the credit limit (warn
-      confirms, block refuses). Regenerating over a recorded transfer
-      that changed reverses its ledger entries instead of duplicating.
+- [ ] Known example (+50 / −30 / −20) and counterexample (debtors 30/30/40 vs creditors 60/40 → 3 transfers, not 4) produce expected transfers in minimised and host-is-bank modes.
+- [ ] Nonzero residuals display clearly in every mode; host-absorb and host-bank state the host's adjustment in panel and recap.
+- [ ] Generate checklist, mark paid, regenerate unchanged: marks survive. Change a net: stale checklist blocks marking until regenerated (with confirmation before dropping marks).
+- [ ] Switching mode/host/absorb surfaces overlapping marks and asks before replacing; identical transfers keep their marks.
+- [ ] Empty (all-square) checklist saves and goes stale if nets later move.
+- [ ] Roster payment handles render PayPal.Me amount links and Interac instructions (never shown publicly). Recap copy (including plain HTTP), email draft, and `.txt` download match.
+- [ ] With credit on: **Record in credit ledger** posts once, cannot be unmarked as paid, obeys credit limit, and reverses cleanly if replaced.
 
 ## Mixed night
 
-- [ ] Link a cash session to a tournament from the control room; combined
-      nets table matches tournament net + cash net per player. Link a
-      second session: combined nets aggregate both sessions with the
-      tournament counted once, one combined panel/checklist for the night.
-- [ ] Bust a player and seat them in cash in one tap (buy-in prompt;
-      waitlist if full). Winner can take a seat after finalize.
-- [ ] Combined settle-up unlocks only after finalize. Generating the
-      combined checklist replaces cash-only/tournament-only ones (and
-      vice versa) with confirmation when marks exist; each panel
-      surfaces the others' paid/recorded state.
-- [ ] Unlink and relink: session and ledger survive; the combined
-      checklist stays with the tournament (stale until regenerated).
-      Editing a linked session cannot move it straight to another
-      tournament — unlink first.
+- [ ] Link one then two cash sessions to a tournament: combined nets count the tournament once across all linked sessions.
+- [ ] Bust a player and tap **Seat in cash** (buy-in prompt; waitlist when full). Winner can take a cash seat after finalize.
+- [ ] Combined settle-up unlocks at finalize and replaces overlapping single-game checklists with confirmation.
+- [ ] Unlink/relink preserves session, ledger, and tournament-keyed checklist. Direct relink to a second tournament is blocked until unlinked.
 
-## Casting
+## Casting & TV
 
-- [ ] Admin cast picker discovers the Chromecast/Google TV by name;
-      audio-only devices are listed but not selectable.
-- [ ] Cast a live tournament clock: DashCast launches and the clock renders
-      full-screen and stays live (timer, level changes).
-- [ ] Re-cast to the same device (e.g. after a level break): page refreshes
-      rather than showing the stale clock. Stop casting returns TV to idle.
-- [ ] Cast the `/tv` kiosk; scan its QR with a phone and land on the `/tv`
-      picker itself, then pick a tournament and land on its clock.
-- [ ] Clock sounds/announcements audible on the TV if expected; if not,
-      note it as a known limitation.
+- [ ] Cast picker discovers Chromecast / Google TV with IP:port; audio-only devices cannot be selected.
+- [ ] Cast a live clock, re-cast to reload, stop casting, and cast `/tv` and `/promotions`.
+- [ ] Verify Sound on TV and Voice on TV options behave as expected (note receiver hardware limitations if any).
 
-## House fee and seat lookup
+## House fee & seat lookup
 
-- [ ] Set a house fee in a profile: split line, pool totals and finalize
-      payouts reconcile (payouts + bounties = collected − promo − house).
-      Fee larger than buy-in minus bounty/promo is rejected.
-- [ ] Seat-lookup QR on the clock scans to `/seat/...`; searching a name
-      shows table/seat, busted players show finish, no PIN needed, and no
-      money/email data is exposed. Toggling the QR off hides the code only.
-
-## Rebrand sanity
-
-- [ ] Header, dashboard, admin home, `/help` titles and PWA install name
-      read "Poker Clock — home game manager"; phone header stays compact.
-- [ ] Note for later: dashboard/admin screenshots still show the old header.
+- [ ] Set a house fee on a profile: buy-in split, pools, and finalize reconcile (`payouts + bounties = collected − promo − house − credit`); excessive fees are rejected.
+- [ ] Scan the clock's **Find your seat** QR to `/seat/<id>`: search by name/nickname, tap to see the oval table map with your seat highlighted, verify no PIN is needed and no private data appears. Toggling QR off hides only the code.
 
 ## Regression spot-checks
 
-- [ ] Tournament end to end: create from profile, seat, run clock through a
-      break, bust players, finalize, payouts and standings look right.
-- [ ] Credit module on: deposit/borrow/repay and a statement still work.
-- [ ] Backup, then restore into a fresh directory; data intact.
-- [ ] Export all data, import into a fresh database: tournaments, cash,
-      settlements (paid marks included) and links round-trip; importing
-      with a module off skips that section with a note, not an error.
-- [ ] Stale re-import: export, then edit/void a cash entry, mark a
-      transfer paid and close the session; re-importing the old file
-      adds nothing and notes the kept-local rows — no duplicate
-      entries, seats, sessions or checklist transfers.
-- [ ] Tournament-scope export of a finished tournament whose
-      host-is-bank host did not play: the checklist and the host
-      travel; with credit on but a scope that omits the ledger, the
-      imported transfers arrive unrecorded and can be recorded.
-- [ ] Cash-only (`--no-tournaments`) import of an all-data file:
-      players and cash land, tournament sections are named as
-      skipped.
+- [ ] Full tournament flow: create from profile, seat, run through a break, verify blind schedule scrolls naturally on the control room page, bust, finalize, mark cash payouts, check standings.
+- [ ] Credit module on: deposit/borrow/repay, statement download/copy, void.
+- [ ] `poker-clock backup` then `restore` into a fresh directory.
+- [ ] Export All data → import into fresh DB (round-trips tournaments, cash, checklists, event credit); stale re-import creates no duplicates; disabled modules skip cleanly.
+- [ ] Cash-only (`--no-tournaments`) import of an all-data file imports players and cash while skipping tournament sections.
 
 ## Release gate
 
-- [ ] Every box above checked (or the exception written down and accepted).
-- [ ] Maintainer manual audit sign-off: __________  Date: __________
+- [ ] Every box above checked (or exception noted and accepted).
+- [ ] Maintainer sign-off: __________  Date: __________
 
-Only then tag the release.
+Tag the release only after sign-off.

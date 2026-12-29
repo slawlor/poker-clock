@@ -1,114 +1,100 @@
 # Promotions and game night tools
 
+Run shared promotion funds, reconcile the physical cash drawer, manage game-night invites and mixed-game rotations, calculate pots, and share recaps.
+
 ## Promotions
 
-Open **Admin → Promotions**. Nothing is collected or published automatically. Create a fund with your rules. A blank prize allows variable awards. The reserve stays in the fund. Use an opening contribution for money you already hold. Do not count historical promo totals again.
+Open **Admin → Promotions**. Nothing is collected or published automatically. Create a fund with rules, optional fixed prize (blank = variable awards), and optional reserve (held back from awards). Use **Contribute** for money already on hand.
 
-For a tournament with $5 set aside per entry, use **Allocate tournament promo money** and put $3 toward high hand and $2 toward a jackpot. Each eligible entry contributes exactly once. Run this again after late registrations, re-entries or surrenders. The next allocation covers only new entries. Rebuys and add-ons are excluded. The clock shows the event contribution total. The TV board shows published funds.
-
-For cash games, collect promotion money **outside the chips in play** and enter a contribution with its source. Do not remove chips from a pot or use player adjustments to fund a promotion. A splash pot is a manual prize paid separately to the winner.
+- **Tournaments:** Use **Allocate tournament promo money** to split each tournament's per-entry promo slice across funds (e.g. $3 high hand + $2 jackpot). Re-run after late entries, re-entries, or surrenders — each eligible entry allocates once (rebuys and add-ons excluded).
+- **Cash games:** Collect promotion money **outside chips in play** and record a manual contribution. Do not pull chips from pots or use player adjustments to fund promotions.
 
 ### Example for a Friday high hand
 
-Create **Friday best hand** with a $25 prize, a $0 reserve and a first
-deadline 30 minutes from now. Set the interval to 30 minutes. Record a
-$100 opening balance. At table 1, Maya shows aces full of kings.
-Choose Maya, enter `AS AH AD KS KH`, and select **Post verified hand**.
+Create **Friday best hand** ($25 prize, $0 reserve, 30-minute interval, first deadline 30 minutes out) and add a $100 opening contribution. At table 1, Maya shows aces full of kings — choose Maya, enter `AS AH AD KS KH`, and click **Post verified hand**.
 
 ![Host view with the $100 fund and Maya’s full house at table 1](screenshots/promotions.png)
 
-If the hand holds, review round 1 after the deadline. Confirming a $25
-award leaves $75 available and $25 due. Hand over $25 and mark it paid.
-Now $75 remains and nothing is due. A tie split between two players pays
-$12.50 each.
+After the deadline, review and confirm the $25 award ($75 available, $25 due). Hand over $25 and mark it paid ($75 available, $0 due). A two-way tie splits $12.50 each.
 
 ### Verify a winner
 
-- **High hand.** Leave the deadline empty for a single contest. Otherwise choose a first deadline in your browser's local time and a repeat interval. Server deadlines keep running during breaks. If the timer rolls over while you enter the cards, the host screen rejects the late claim. Clear the cards before starting a new claim. API clients must include the zero-based `round` in a claim on a timed fund for the same check; a claim without it is rejected rather than landing in whichever round is current. Enter the best five cards with spaces, for example `AS KS QS JS TS`. C, D, H and S represent clubs, diamonds, hearts and spades. The host checks the board, hole cards, eligibility and any special game rules before submitting. The server ranks submitted hands, compares kickers and handles a low ace. Ties split or go to the first claim according to setup. Review completed rounds manually. Money stays in the fund until awarded.
-- **Bad beat.** Verify the qualifying hands, game, number dealt in and minimum pot. Select loser, winner and other eligible players. The first two shares round down to cents. The remaining cents go to the other selected players in order, or to the loser when those percentages total 100.
-- **Draws.** Add players manually or load seats, participants or full hours from one cash session. Review the list and draw one winner. The numbers next to names are ticket weights. The server makes the draw and records the entrants, ticket weights and winner in the journal, so every draw — including a redraw — stays in the history. Awarding the prize links it to that draw, and the award must pay the recorded winner. Other prizes use the selected recipients and a host-entered reason. The app does not monitor live hands.
+- **High hand:** Leave the deadline blank for a single contest, or set a first deadline and repeat interval (server timers keep running during breaks). Enter the best five cards separated by spaces (`AS KS QS JS TS`; suits `C/D/H/S`). The host verifies table/game eligibility; the server ranks hands, kickers, and low-ace straights. Late claims after a round rollover are rejected (clear cards before starting a new claim; API callers must send zero-based `round` on timed funds).
+- **Bad beat:** Verify eligibility at the table, then select loser, winner, and remaining table-share players. Loser and winner shares round down to cents; remaining cents go to the table share (or loser when loser + winner = 100%).
+- **Draws:** Add players manually or load seated/visited/hourly weights from a cash session, then draw. The server chooses the winner and records entrants, ticket weights, and winner in the journal (including redraws). Awarding links to that draw and must pay its winner.
 
-**Review award** shows the exact payouts. Confirming reserves money without paying it. Mark each share paid after handing out cash. The available balance carries forward. These payments never touch player credit, standings or cash game hourly rates. In the journal reverse a mistaken mark only after recovering actual cash or verifying that no payment occurred. Reverse dependent actions first.
+**Review award** previews exact shares; confirming reserves funds without marking them paid. Mark each share paid after handing over cash. Payments never affect credit, standings, or cash hourly rates. Reverse mistaken entries in the journal only after verifying cash (reverse dependent events first).
 
-Use **Roll balance into another fund** to carry the entire balance, including the reserve, into a different open fund. This moves no physical cash. Pay any outstanding awards from the original fund. Check the journal before archiving because reversals require both funds to remain open.
+Use **Roll balance into another fund** to move a fund's full balance (including reserve) into another open fund (moves no physical cash; keep both funds open while reversals may be needed).
 
 ### TV and data
 
-Choose **Publish on TV** to show the fund name, prize or available amount, leading cards, tables and countdown at `/promotions`. Neither the roster nor the private journal appears there. Choose Promotion board in the admin Cast picker. Leave sensitive details out of fund names.
+Click **Publish on TV** to display the fund name, prize/available balance, leading cards, table, and countdown at `/promotions` (cycles published funds every 12 seconds; also selectable in the Admin Cast picker). Roster details and the private journal never appear on `/promotions`.
 
 ![Public board showing the hand, table, countdown and $25 prize](screenshots/promotion-board.png)
 
-In Swagger, read `GET /api/promotions` and use the number of events as `revision` on `POST /api/promotions`. Preview an action with `?preview=true` (draws cannot be previewed, since an unrecorded draw could be silently redrawn; `preview` and restore's `apply` accept only `true` or `false`). Refresh after conflicts. The dedicated promotion JSON export is separate from the general data file. Preview and restore only into an empty journal with matching player IDs, names and tournament records. For active allocations, versions 2 and 3 verify the tournament ID, name, creation time, game and buy-in in addition to the entry count and promo fee. If an older version 1 file includes active allocations, upgrade the original server and export again. Files without active allocations still work. A journal that records draws exports as version 3; draw-free journals still export as version 2, and older files still restore. Restoring leaves public displays off. Use a SQLite backup for a complete copy.
+- **API:** Read `GET /api/promotions` and send `book.events.length` as `revision` on `POST /api/promotions`. Preview non-draw actions with `?preview=true` (`preview` and restore `apply` accept only `true`/`false`).
+- **Export / Restore:** Promotions have their own JSON export/restore (separate from **Admin → Import & export**). Restore requires an empty journal and matching players and linked tournaments (v3 includes recorded draws; v2/v3 verify tournament metadata; re-export v1 files with active allocations after upgrading). Restoring resets public TV visibility to off. Use `poker-clock backup` to preserve everything together.
 
 ## Cash count
 
-**Cash games → Count chips by denomination** multiplies each value by its quantity. Use **Fill cash-out** to copy the amount and chip count to a new cash-out. Verify the player, then press Record. The quick buy-in and top-up buttons also fill amounts without posting. **Change history** lists edits and voids made since this version was installed.
+- **Count chips by denomination** (Cash games): Multiply denominations by quantities, then click **Fill cash-out** (verify player, then click Record) or **Use for table count**. Quick buy-in/top-up buttons prefill amounts without posting. **Change history** tracks edits and voids.
+- **Reconcile cash drawer** (**Cash games → Reconcile cash drawer**): Select only cash-paid sessions, cash-paid tournaments (includes rebuys/re-entries/add-ons minus marked cash payouts), and external promo contributions/payments that moved cash through this drawer (never double-count tournament promo allocations). Use **Other** with a note for signed corrections.
 
-**Cash games → Reconcile cash drawer** uses whole sessions and tournaments. Select only games paid in cash. Cash entries count buy-ins and top-ups less cash-outs. Tournament collections include rebuys, re-entries and add-ons. Only prizes and bounties marked paid are subtracted. Do not add promo allocations twice. Select external promo contributions and paid awards only when they moved money through this drawer. Use Other for signed corrections and explain them.
+Review and save to keep a standalone snapshot (latest 50 shown; included in SQLite backups). If any source changes before saving, preview again.
 
-Save a reviewed count to keep a snapshot. If a source amount changes, review again. Snapshots do not post money or close sessions. The latest 50 are displayed. The SQLite backup includes all snapshots and corrections.
-
-For example, start with a $100 float. Three $100 buy-ins bring the
-expected drawer to $400. Leave an opening promotion balance held
-elsewhere unchecked. After a $217 cash-out from this drawer, the next
-count using the same opening float should show $183.
+Example: Start with a $100 float. Three $100 buy-ins bring the expected drawer to $400. After paying a $217 cash-out from the drawer, the next count with the same float expects $183.
 
 ![Friday drawer review with $100 opening cash, $300 collected and a balanced $400 count](screenshots/drawer.png)
 
 ## Schedule a game
 
-Open **Admin → Game night**. Pick a local start time, add invitation details and select guests. Set **Weekly games including first** to make up to 52 dates. Each copy keeps the local start time across daylight saving changes in the browser's time zone. Copies start with everyone invited, no tournament link and publishing off. Edit each date independently. Use **Copy lineup for next week** to make one more date from an existing night.
+Open **Admin → Game night**. Set a start time, invitation notes, and guests. Use **Weekly games including first** (up to 52 dates) to schedule recurring nights (preserving local clock time across DST changes), or **Copy lineup for next week** from an existing night.
 
-Use **Prepare invitation**, review the text and share it in your usual chat. Record replies in the guest list and save. The host manages replies. No messages go out automatically and RSVPs never create registrations, seats or buy-ins.
+Click **Prepare invitation** to generate text for your group chat, and track replies in the guest list. Nothing is sent automatically, and RSVPs never create registrations, seats, or buy-ins.
 
 ![Two guests confirmed, one tentative and one invited for an eight-hand mixed rotation](screenshots/game-night.png)
 
 ### Mixed games
 
-Enter one game per line. Add short rules to the name if useful. Select **Publish games** and save to enable the TV link at `/rotation/<night-id>`. Only the current game, next game and timing information are public. A linked tournament also shows the rotation on the clock and in the control room. It keeps its configured blinds and antes.
+List one game per line, check **Publish games**, and save to expose `/rotation/<night-id>` (public, shows current game, next game, and timer only). Linking a tournament also shows the rotation on its clock and control room without changing blinds.
 
-- Use **Next game** for a manual change or **Orbit complete** when the button comes back.
-- In hands mode tap **Hand dealt** for each hand. Use **Undo hand** to correct a tap.
-- Minutes run from the scheduled start, including pauses. The dedicated TV page follows wall time even before a linked tournament is running.
-- Level mode follows play levels and skips breaks. Link the night to a tournament first. Schedule repeating dates in another mode and link them individually.
+- **Manual / Orbit:** Click **Next game** or **Orbit complete**.
+- **Hands:** Tap **Hand dealt** / **Undo hand**.
+- **Minutes:** Runs from scheduled start time (wall clock, including pauses).
+- **Level:** Follows tournament play levels, skipping breaks (requires a linked tournament; schedule repeats in another mode first).
 
-Previous and next shift the rotation without resetting the hand counter or timer. To stop displaying the games, clear publishing and save.
+Previous/next arrows shift the active game without resetting counters or timers.
 
 ### Pot calculators
 
-Use dollars or chips consistently. For a pot-limit raise, include all bets already on the table in the current pot. With 150 in the pot, 50 to call and 20 already bet this street, you can add 250 for a total of 270. Enter the stack behind to cap the amount.
+Client-side helpers (never modify game records; use dollars or chips consistently):
 
-For side pots, enter total contributions for the hand, including blinds and folded bets. Mark folds. With 100, 75, 50 and a folded 25 the main pot is 175, the side pot is 50, and 25 goes back uncalled. The tools run locally and never change game records.
+- **Pot-limit raise:** Include all bets currently on the table in the pot. Example: 150 pot, 50 to call, 20 already in this street → max add 250 (raise to 270), capped by optional stack behind.
+- **Side pots:** Enter each player's total contribution for the hand (including blinds and folded bets) and tick **Folded**. Example: 100, 75, 50, folded 25 → Main pot 175, Side pot 50, Return uncalled 25.
 
 ![Pot-limit calculation and side pots with a folded player and a $25 uncalled return](screenshots/pot-tools.png)
 
 ### Share results
 
-Save the night and finalize any linked tournament. Choose the published promotion balances or awards to include, then **Prepare recap**. The next scheduled night stays private unless you check the box to include its name and date. Check the dates, names and prize amounts before sharing. Edit the text freely. Use Copy or the device share sheet. On browsers that restrict clipboard access, select and copy the text manually.
+Save the night and finalize any linked tournament, select any published promotion balances or awards (and optionally the next scheduled date), then click **Prepare recap**. Edit freely and copy or share.
 
-In Swagger use `GET /api/nights` and `POST /api/nights`. Create with a null ID and revision zero. Supply Unix seconds for the start and any additional dates in `repeats`. Edit with the saved ID, current revision and empty repeats. A conflict requires a refresh. Only the published rotation is available through `GET /api/nights/{id}/rotation`.
+- **API:** `GET /api/nights` and `POST /api/nights` (create with `id: null, revision: 0`, optional `repeats` in Unix seconds; edit with saved `id`, current `revision`, empty `repeats`). Public display reads `GET /api/nights/{id}/rotation`.
 
 ## Try the API on a disposable server
 
-Start the [local test server](10-data-and-backups.md#rest-api-and-swagger-ui)
-on port 3100 with `--ephemeral` and no PIN. The following shell commands
-use curl and jq. The preview reads the Swagger example for a $25 high
-hand. It requires an empty journal and leaves it empty.
+Start a local throwaway server (`poker-clock run --no-config --ephemeral --bind 127.0.0.1 --port 3100 --no-mdns`; see [REST API and Swagger UI](10-data-and-backups.md#rest-api-and-swagger-ui)), then run:
 
 ```sh
 BASE=http://127.0.0.1:3100
+# Preview the Swagger high-hand example without writing (expects prize_cents=2500, events=0):
 curl -fsS "$BASE/api/openapi.json" |
   jq '.components.schemas.PromoRequest.example' |
   curl -fsS --json @- "$BASE/api/promotions?preview=true" |
   jq '.book.funds[0].rules | {name, prize_cents}'
 curl -fsS "$BASE/api/promotions" | jq '.book.events | length'
-```
 
-Expect `prize_cents` to be `2500` and the saved event count to be `0`.
-To create a private game night starting in one hour, run the next block
-in the same shell. This writes one plan and sends no invitations.
-
-```sh
+# Create a private game night starting in one hour:
 jq -n '{revision:0, repeats:[], night:{
   label:"Friday mix", starts_at:((now|floor)+3600),
   invitation:"Bring chips and a snack", guests:[], published:false,
@@ -118,5 +104,7 @@ jq -n '{revision:0, repeats:[], night:{
 curl -fsS "$BASE/api/nights" | jq '.nights[0] | {id,revision,night}'
 ```
 
-Only publish game descriptions you want visible on the LAN. Stop the
-test server to discard these records.
+Stop the server to discard the test data.
+
+---
+[← Manual home](README.md) · [Previous: Cash games](13-cash-games.md)
