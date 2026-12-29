@@ -10,7 +10,8 @@ Download releases from [GitHub Releases](https://github.com/slawlor/poker-clock/
 
 | Option | Best for | What you get |
 | --- | --- | --- |
-| **Native installer** (`.msi`, `.pkg`, `.deb`, `.rpm`) | Always-on machines and standard installs | Binary in the OS standard path, man page and shell completions (Linux/macOS), and service support. |
+| **Homebrew** (macOS / Linux) | macOS and Linux users with Homebrew | Single command, automatic upgrades, no macOS Gatekeeper prompt. |
+| **Native installer** (`.msi`, `.deb`, `.rpm`) | Always-on Windows/Linux machines and standard installs | Binary in the OS standard path, man page and shell completions (Linux), and service support. |
 | **Archive** (`.tar.gz`, `.zip`) | Trying it out or portable laptop runs | Standalone binary with no OS registration. Extract anywhere writable and run. |
 | **Docker image** | Home servers, NAS, Raspberry Pi | Published multi-arch GHCR image (`amd64` / `arm64`), or build locally. |
 
@@ -27,7 +28,6 @@ Replace `<version>` with the release version you downloaded.
 | Platform | File |
 | --- | --- |
 | Windows x86_64 | `poker-clock-<version>-windows-x86_64.msi` |
-| macOS universal (Apple silicon + Intel) | `poker-clock-<version>-macos-universal.pkg` |
 | Debian / Ubuntu amd64 | `poker-clock_<version>-1_amd64.deb` |
 | Debian / Ubuntu arm64 | `poker-clock_<version>-1_arm64.deb` |
 | Fedora / RHEL x86_64 | `poker-clock-<version>-1.x86_64.rpm` |
@@ -53,36 +53,15 @@ Uninstalling removes the service and firewall rules, while keeping your config, 
 
 Set an admin PIN before exposing the server to your LAN: see [The admin PIN](03-configuration.md#the-admin-pin).
 
-### macOS / Linux (Homebrew — recommended on macOS)
+### macOS / Linux (Homebrew)
 
-Installing via Homebrew avoids macOS Gatekeeper prompts:
+Installing via Homebrew is the recommended method on macOS and avoids Gatekeeper prompts:
 
 ```sh
 brew install slawlor/poker-clock/poker-clock
 ```
 
-Upgrade later with `brew upgrade poker-clock`.
-
-### macOS (pkg)
-
-1. Download and verify the `.pkg`.
-2. Open the `.pkg`. On macOS 15 (Sequoia) and later, Gatekeeper will show a warning that the package could not be verified free of malware with only **Done** and **Move to Trash** — click **Done**, then open **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway**, and confirm. (On older macOS versions, Right-click → **Open** → **Open** works directly.)
-3. Complete the installer (requires an administrator password).
-
-Alternatively, install from Terminal without the Gatekeeper dialog:
-
-```sh
-sudo installer -pkg ~/Downloads/poker-clock-<version>-macos-universal.pkg -target /
-```
-
-Or clear the download quarantine attribute and launch the GUI installer:
-
-```sh
-xattr -d com.apple.quarantine ~/Downloads/poker-clock-<version>-macos-universal.pkg
-open ~/Downloads/poker-clock-<version>-macos-universal.pkg
-```
-
-Installs the universal binary to `/usr/local/bin/poker-clock`, plus man page, shell completions, and docs under `/usr/local/share/doc/poker-clock/`. It does not register a service automatically:
+It does not register a service automatically:
 
 ```sh
 poker-clock run                                 # run on demand
@@ -90,16 +69,7 @@ poker-clock service install                     # start at login (LaunchAgent)
 sudo poker-clock service install --system       # start at boot (LaunchDaemon)
 ```
 
-Grant macOS **Local Network** permission if prompted so LAN access and `pokerclock.local` work.
-
-Uninstall:
-
-```sh
-sudo /usr/local/share/doc/poker-clock/uninstall.sh          # keeps config/data/logs
-sudo /usr/local/share/doc/poker-clock/uninstall.sh --purge  # also deletes config/data/logs
-```
-
-> **Warning:** `--purge` deletes your database. Back up first if you want to keep your records.
+Grant macOS **Local Network** permission if prompted so LAN access and `pokerclock.local` work. Upgrade later with `brew upgrade poker-clock`.
 
 ### Debian / Ubuntu (deb)
 
@@ -188,7 +158,7 @@ docker build -t poker-clock .
 ## Unsigned downloads: the click-through
 
 - **Windows SmartScreen:** Click **More info → Run anyway**.
-- **macOS Gatekeeper:** Double-click the `.pkg` (or binary), click **Done** on the malware-verification warning (not **Move to Trash**), then go to **System Settings → Privacy & Security → Security** and click **Open Anyway**. From Terminal, you can also clear the quarantine flag with `xattr -d com.apple.quarantine <file>` (or install a `.pkg` directly via `sudo installer -pkg <file> -target /`).
+- **macOS Gatekeeper (direct `.tar.gz` downloads):** If macOS blocks a browser-downloaded binary, click **Done** on the warning (not **Move to Trash**), then go to **System Settings → Privacy & Security → Security** and click **Open Anyway** — or clear the quarantine flag from Terminal with `xattr -d com.apple.quarantine ./poker-clock`. Installing via Homebrew (`brew install slawlor/poker-clock/poker-clock`) avoids this prompt completely.
 
 ## Verifying downloads
 
@@ -228,8 +198,9 @@ Admin checks GitHub Releases at most once a day and shows a dismissible banner w
 
 Take a backup first (`poker-clock backup`), then update:
 
+- **Homebrew:** Run `brew upgrade poker-clock`.
 - **Archive:** Replace the binary and keep using the same database path.
-- **Installer:** Run the new `.msi`, `.pkg`, `.deb`, or `.rpm` over the existing install; config and data are preserved.
+- **Installer:** Run the new `.msi`, `.deb`, or `.rpm` over the existing install; config and data are preserved.
 - **Manual service:** Replace the binary, then re-run `poker-clock service install` (keeps your config and restarts the service).
 - **Docker:** Pull the new tag (or bump the tag in `docker-compose.yml`) and recreate the container against the same volume.
 
@@ -237,7 +208,7 @@ Check the installed version with `poker-clock version`.
 
 ## Package managers
 
-Manifest templates for Homebrew, winget, and Scoop live in [`packaging/`](https://github.com/slawlor/poker-clock/blob/main/packaging/README.md) but are **not published to those channels yet**. Use an installer, archive, or Docker image for now.
+Homebrew is published via the [`slawlor/homebrew-poker-clock`](https://github.com/slawlor/homebrew-poker-clock) tap. Manifest templates for winget and Scoop live in [`packaging/`](https://github.com/slawlor/poker-clock/blob/main/packaging/README.md) but are **not published to those channels yet**.
 
 ## Build from source
 

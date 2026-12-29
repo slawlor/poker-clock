@@ -38,7 +38,7 @@
 #   to `network_mode: host` (and drop the ports: mapping).
 services:
   poker-clock:
-    image: ghcr.io/slawlor/poker-clock:0.10.1
+    image: ghcr.io/slawlor/poker-clock:0.10.2
     # build: .
     container_name: poker-clock
     restart: unless-stopped

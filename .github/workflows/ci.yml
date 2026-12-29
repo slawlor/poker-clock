@@ -35,7 +35,7 @@ concurrency:
 #   RUST_TOOLCHAIN / Cargo.toml rust-version, NFPM_VERSION + hashes,
 #   CARGO_WIX_VERSION, cargo-audit version, cosign-release +
 #   COSIGN_SHA256, node version, fedora digest, runner labels
-#   (ubuntu-24.04 / macos-15 / macos-15-intel pinned; windows-latest floats because
+#   (ubuntu-24.04 / macos-15 pinned; windows-latest floats because
 #   the .msi build needs the WiX v3 preinstalled on that image).
 env:
   RUST_TOOLCHAIN: '1.100.1'
@@ -222,7 +222,7 @@ jobs:
     # the manifest digest.
     name: Docker publish (GHCR)
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, frontend, audit, docker, service-smoke, distribution, signing-dry-run, binaries, macos-pkg]
+    needs: [build, frontend, audit, docker, service-smoke, distribution, signing-dry-run, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -310,11 +310,6 @@ jobs:
             runner: ubuntu-24.04
             binary: target/debug/poker-clock
             smoke: bash .github/test-service-linux.sh target/debug/poker-clock
-          # Reserve scarce Apple Silicon runners for the native arm64 build.
-          - name: macos launchd
-            runner: macos-15-intel
-            binary: target/debug/poker-clock
-            smoke: bash .github/test-service-macos.sh target/debug/poker-clock
           - name: windows service
             runner: windows-latest
             binary: target/debug/poker-clock.exe
@@ -420,11 +415,13 @@ jobs:
     # Release archives + native installers per platform, built and
     # smoke-tested on every PR (installers must be verifiable
     # without cutting a release): .deb/.rpm on Linux, .msi on
-    # Windows; the macOS .pkg is assembled in macos-pkg from the
-    # two macOS binaries. On tags, release uploads everything.
-    # Each platform also uploads its own SHA-256 fragment; the
-    # release job verifies the downloaded files against the
-    # fragments and an exact allowlist before signing anything.
+    # Windows; macOS builds both arm64 + x86_64 tarballs (for
+    # Homebrew and direct downloads) and runs the launchd smoke
+    # test on a single macos-15 runner. On tags, release uploads
+    # everything. Each platform also uploads its own SHA-256
+    # fragment; the release job verifies the downloaded files
+    # against the fragments and an exact allowlist before signing
+    # anything.
     name: Package ${{ matrix.platform }}
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.runner }}
@@ -445,12 +442,11 @@ jobs:
             nfpm_sha256: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde
           - platform: windows-x86_64
             runner: windows-latest
-          # Hosted arm64 jobs can expire without acquiring a runner.
-          # Cross-build on Intel for CI, keep native execution on release tags.
-          - platform: macos-arm64
-            runner: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-15' || 'macos-15-intel' }}
-          - platform: macos-x86_64
-            runner: macos-15-intel
+          # Single Apple Silicon runner builds native arm64, cross-compiles
+          # x86_64, and runs macOS clippy + launchd smoke tests to avoid
+          # hosted macOS runner capacity exhaustion.
+          - platform: macos
+            runner: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -458,6 +454,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: ${{ runner.os == 'macOS' && 'clippy' || '' }}
       # No cache restore in the job whose output gets signed and
       # published on a tag: a poisoned cache saved from main must
       # not be linkable into a release build. PR/main runs still
@@ -467,41 +464,43 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: ${{ matrix.platform }}
+      - name: Clippy on macOS (warnings are errors)
+        if: runner.os == 'macOS'
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build optimized executable
         shell: bash
         run: |
-          if [[ "${{ matrix.platform }}" == macos-arm64 && "$RUNNER_ARCH" == X64 ]]; then
-            rustup target add aarch64-apple-darwin
-            cargo build --release --locked --target aarch64-apple-darwin
-            mkdir -p target/release
-            cp target/aarch64-apple-darwin/release/poker-clock target/release/
-          else
-            cargo build --release --locked
+          cargo build --release --locked
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            rustup target add x86_64-apple-darwin
+            cargo build --release --locked --target x86_64-apple-darwin
           fi
-      - name: Verify macOS architecture and native version
+      - name: Verify macOS architectures, version, and launchd service
         if: runner.os == 'macOS'
         run: |
-          binary=target/release/poker-clock
-          test "macos-$(lipo -archs "$binary")" = "${{ matrix.platform }}"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [[ "${{ matrix.platform }}" == "macos-$(uname -m)" ]]; then
-            test "$("$binary" --version)" = "poker-clock $version"
-          else
-            test "$GITHUB_REF_TYPE" != tag
-            test "${{ matrix.platform }}" = macos-arm64
-            codesign --verify --strict "$binary"
-          fi
+          arm64_bin=target/release/poker-clock
+          x86_64_bin=target/x86_64-apple-darwin/release/poker-clock
+          test "$(lipo -archs "$arm64_bin")" = "arm64"
+          test "$("$arm64_bin" --version)" = "poker-clock $version"
+          test "$(lipo -archs "$x86_64_bin")" = "x86_64"
+          file "$x86_64_bin" | grep -q "Mach-O 64-bit executable x86_64"
+          bash .github/test-service-macos.sh "$arm64_bin"
       - name: Package executable, README and license
         shell: bash
         run: |
           mkdir -p dist
-          name="poker-clock-${{ matrix.platform }}"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             cp target/release/poker-clock.exe .
-            7z a "dist/$name.zip" poker-clock.exe README.md LICENSE
+            7z a "dist/poker-clock-${{ matrix.platform }}.zip" poker-clock.exe README.md LICENSE
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            cp target/release/poker-clock .
+            tar -czf "dist/poker-clock-macos-arm64.tar.gz" poker-clock README.md LICENSE
+            cp target/x86_64-apple-darwin/release/poker-clock .
+            tar -czf "dist/poker-clock-macos-x86_64.tar.gz" poker-clock README.md LICENSE
           else
             cp target/release/poker-clock .
-            tar -czf "dist/$name.tar.gz" poker-clock README.md LICENSE
+            tar -czf "dist/poker-clock-${{ matrix.platform }}.tar.gz" poker-clock README.md LICENSE
           fi
 
       # --- Linux: .deb + .rpm via nfpm, real install cycles ---
@@ -573,69 +572,6 @@ jobs:
           path: checksums/*
           if-no-files-found: error
 
-  macos-pkg:
-    # Universal binary (lipo of the two macOS release builds) in an
-    # unsigned .pkg, smoke-tested with a real install on the runner.
-    # The incoming tarballs are verified against the checksum
-    # fragments the binaries jobs emitted before anything is
-    # extracted from them.
-    name: Package macos-universal (.pkg)
-    if: github.event_name != 'schedule'
-    needs: binaries
-    # lipo can assemble both slices on either host. The installer test
-    # verifies both architectures and runs the Intel slice here.
-    runs-on: macos-15-intel
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: poker-clock-macos-arm64
-          path: incoming/arm64
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: poker-clock-macos-x86_64
-          path: incoming/x86_64
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: checksums-macos-arm64
-          path: incoming/checksums-arm64
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: checksums-macos-x86_64
-          path: incoming/checksums-x86_64
-      - name: Verify incoming tarballs against checksum fragments
-        run: |
-          (cd incoming/arm64 && shasum -a 256 -c ../checksums-arm64/SHA256SUMS-macos-arm64.txt)
-          (cd incoming/x86_64 && shasum -a 256 -c ../checksums-x86_64/SHA256SUMS-macos-x86_64.txt)
-      - name: Build universal .pkg
-        run: |
-          mkdir -p dist extracted/arm64 extracted/x86_64
-          tar -xzf incoming/arm64/poker-clock-macos-arm64.tar.gz -C extracted/arm64
-          tar -xzf incoming/x86_64/poker-clock-macos-x86_64.tar.gz -C extracted/x86_64
-          bash packaging/build-macos-pkg.sh \
-            extracted/arm64/poker-clock extracted/x86_64/poker-clock dist
-      - name: .pkg install/run/healthcheck/uninstall/purge cycle
-        run: bash .github/test-installer-macos.sh dist
-      - name: Checksum fragment for the .pkg
-        run: |
-          mkdir -p checksums
-          (cd dist && shasum -a 256 -- * > ../checksums/SHA256SUMS-macos-universal.txt)
-          cat checksums/SHA256SUMS-macos-universal.txt
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: poker-clock-macos-universal
-          path: dist/*
-          if-no-files-found: error
-          compression-level: 0
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: checksums-macos-universal
-          path: checksums/*
-          if-no-files-found: error
-
   release:
     # Publishes exactly the allowlisted files, verified against the
     # per-job checksum fragments, and refuses to touch a release
@@ -645,7 +581,7 @@ jobs:
     # partial release by hand, deliberately.
     name: Publish tagged binaries and installers
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, frontend, audit, docker, docker-publish, service-smoke, distribution, signing-dry-run, binaries, macos-pkg]
+    needs: [build, frontend, audit, docker, docker-publish, service-smoke, distribution, signing-dry-run, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -698,7 +634,6 @@ jobs:
               "poker-clock-macos-arm64.tar.gz",
               "poker-clock-macos-x86_64.tar.gz",
               f"poker-clock-{version}-windows-x86_64.msi",
-              f"poker-clock-{version}-macos-universal.pkg",
               f"poker-clock_{version}-1_amd64.deb",
               f"poker-clock_{version}-1_arm64.deb",
               f"poker-clock-{version}-1.x86_64.rpm",

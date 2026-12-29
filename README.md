@@ -68,15 +68,15 @@ ADMIN_PIN=123456 ./target/release/poker-clock run
 Pull the multi-arch image (`linux/amd64`, `linux/arm64`) or use [`docker-compose.yml`](docker-compose.yml):
 
 ```sh
-docker pull ghcr.io/slawlor/poker-clock:0.10.1
+docker pull ghcr.io/slawlor/poker-clock:0.10.2
 
 # Persistent game (named volume)
 docker run --rm --name poker-clock -p 3000:3000 \
   -e ADMIN_PIN=123456 -v poker-clock-data:/data \
-  ghcr.io/slawlor/poker-clock:0.10.1
+  ghcr.io/slawlor/poker-clock:0.10.2
 
 # Ephemeral demo (in-memory DB, discarded on exit)
-docker run --rm -p 3000:3000 ghcr.io/slawlor/poker-clock:0.10.1 --ephemeral
+docker run --rm -p 3000:3000 ghcr.io/slawlor/poker-clock:0.10.2 --ephemeral
 ```
 
 The container runs as UID/GID `10001:10001` with `/data/poker-clock.db`. See [Installation → Docker](docs/01-installation.md#docker) for Compose, host mounts, and networking notes.
@@ -89,7 +89,7 @@ On macOS (recommended, no Gatekeeper prompt) and Linux with Homebrew:
 brew install slawlor/poker-clock/poker-clock
 ```
 
-Native installers are also published for Windows (`.msi`), macOS (universal `.pkg`), Debian/Ubuntu (`.deb`), and Fedora/RHEL (`.rpm`). Downloads are unsigned — verify `SHA256SUMS` (and `SHA256SUMS.sigstore.json` with `cosign`) before clicking through OS prompts. See [Installation](docs/01-installation.md#verifying-downloads).
+Native installers are also published for Windows (`.msi`), Debian/Ubuntu (`.deb`), and Fedora/RHEL (`.rpm`). Downloads are unsigned — verify `SHA256SUMS` (and `SHA256SUMS.sigstore.json` with `cosign`) before clicking through OS prompts. See [Installation](docs/01-installation.md#verifying-downloads).
 
 To start Poker Clock automatically at login or boot on Linux (systemd), macOS (launchd), or Windows (SCM):
 

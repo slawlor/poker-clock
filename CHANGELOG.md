@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.10.2 — 2026-12-29
+
+- Drop unsigned macOS `.pkg` installer in favor of the Homebrew tap
+  (`brew install slawlor/poker-clock/poker-clock`) and `.tar.gz`
+  archives; consolidate macOS CI builds and `launchd` smoke tests
+  onto a single `macos-15` runner.
+
 ## v0.10.1 — 2026-12-29
 
 - Add Homebrew tap distribution (`brew install slawlor/poker-clock/poker-clock`)
