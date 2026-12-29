@@ -56,8 +56,21 @@ Set an admin PIN before exposing the server to your LAN: see [The admin PIN](03-
 ### macOS (pkg)
 
 1. Download and verify the `.pkg`.
-2. Right-click (or Control-click) the `.pkg` → **Open** → **Open**. If blocked, allow it under **System Settings → Privacy & Security** and reopen the `.pkg`.
+2. Open the `.pkg`. On macOS 15 (Sequoia) and later, Gatekeeper will show a warning that the package could not be verified free of malware with only **Done** and **Move to Trash** — click **Done**, then open **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway**, and confirm. (On older macOS versions, Right-click → **Open** → **Open** works directly.)
 3. Complete the installer (requires an administrator password).
+
+Alternatively, install from Terminal without the Gatekeeper dialog:
+
+```sh
+sudo installer -pkg ~/Downloads/poker-clock-<version>-macos-universal.pkg -target /
+```
+
+Or clear the download quarantine attribute and launch the GUI installer:
+
+```sh
+xattr -d com.apple.quarantine ~/Downloads/poker-clock-<version>-macos-universal.pkg
+open ~/Downloads/poker-clock-<version>-macos-universal.pkg
+```
 
 Installs the universal binary to `/usr/local/bin/poker-clock`, plus man page, shell completions, and docs under `/usr/local/share/doc/poker-clock/`. It does not register a service automatically:
 
@@ -165,7 +178,7 @@ docker build -t poker-clock .
 ## Unsigned downloads: the click-through
 
 - **Windows SmartScreen:** Click **More info → Run anyway**.
-- **macOS Gatekeeper:** Right-click the `.pkg` (or binary) → **Open → Open**. If blocked without an Open button, open **System Settings → Privacy & Security**, click **Open Anyway**, then reopen the file.
+- **macOS Gatekeeper:** Double-click the `.pkg` (or binary), click **Done** on the malware-verification warning (not **Move to Trash**), then go to **System Settings → Privacy & Security → Security** and click **Open Anyway**. From Terminal, you can also clear the quarantine flag with `xattr -d com.apple.quarantine <file>` (or install a `.pkg` directly via `sudo installer -pkg <file> -target /`).
 
 ## Verifying downloads
 
