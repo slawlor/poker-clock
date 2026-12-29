@@ -169,8 +169,16 @@ const SCREENSHOTS: &[(&str, &[u8])] = &[
         include_bytes!("../docs/screenshots/dashboard.png"),
     ),
     (
+        "event-credit.png",
+        include_bytes!("../docs/screenshots/event-credit.png"),
+    ),
+    (
         "import-preview.png",
         include_bytes!("../docs/screenshots/import-preview.png"),
+    ),
+    (
+        "seat-table.png",
+        include_bytes!("../docs/screenshots/seat-table.png"),
     ),
     (
         "tournament-setup.png",
@@ -570,17 +578,10 @@ fn page_shell(title: &str, current: Option<usize>, body: &str) -> String {
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="/">♠ Poker Clock <span class="brand-tagline">— home game manager</span></a>
+  <a class="brand" href="/"><span class="logo-fallback" aria-hidden="true" style="margin-right:0">♠</span> Poker Clock <span class="badge">Manual</span></a>
   <nav>
-    <a href="/">Dashboard</a>
-    <a href="/admin/tournaments">Tournaments</a>
-    <a href="/admin/players">Players</a>
-    <a href="/admin/profiles">Profiles</a>
-    <a href="/admin/seasons">Seasons</a>
-    <a href="/admin/sounds">Sounds</a>
-    <a href="/admin/data">Data</a>
+    <a href="/">← Back to app</a>
     <a href="/admin">Admin</a>
-    <a href="/help" style="color:var(--text);font-weight:700">Help</a>
   </nav>
 </header>
 <main>

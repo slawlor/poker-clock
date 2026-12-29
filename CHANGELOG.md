@@ -2,6 +2,14 @@
 
 ## v0.10.0 — 2026-12-28
 
+- Redesigned navigation shell: replaced the wrapping top link bar
+  with a grouped left sidebar on desktop (Dashboard / Game night,
+  Games, Club, Setup, plus pinned TV picker and Help footer) and
+  a single-row mobile header with a slide-over drawer. Simplified
+  the `/help` header, prevented import-preview table headers from
+  splitting mid-word, and refreshed all manual screenshots
+  (including Find-your-seat table and Event credit views).
+
 - Audit fixes across backend, UI, and documentation: restore
   `/admin/event-credit` script loading (with coverage across all
   app pages), let the control-room blind schedule scroll with the

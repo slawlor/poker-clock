@@ -1,6 +1,6 @@
 import type {} from "../models";
 const el:Document["getElementById"]=document.getElementById.bind(document);
-el("nav").innerHTML=nav("Cash");
+el("nav").innerHTML=nav("Drawer");
 el("drawer-name").value=localDate();
 const path="/api/cash/drawer";
 let reviewed:DrawerCount, generation=0;
