@@ -2,7 +2,7 @@
 # for readers; the digest decides what is pulled). The build image
 # matches the pinned Rust toolchain in Cargo.toml/ci.yml; bump the
 # tag and digest together when the toolchain pin moves.
-FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked \
     && cp target/release/poker-clock /poker-clock
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN groupadd --gid 10001 poker && useradd --uid 10001 --gid poker --no-create-home poker \
     && install -d -o poker -g poker /data
 COPY --from=build /poker-clock /usr/local/bin/poker-clock
