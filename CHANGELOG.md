@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.10.1 — 2026-12-29
+
+- Add Homebrew tap distribution (`brew install slawlor/poker-clock/poker-clock`)
+  with automated formula publishing on release tags.
+- Update macOS installation docs with macOS 15 (Sequoia)+ Gatekeeper
+  click-through and Terminal installer commands.
+
 ## v0.10.0 — 2026-12-28
 
 - Redesigned navigation shell: replaced the wrapping top link bar

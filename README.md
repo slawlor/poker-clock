@@ -68,15 +68,15 @@ ADMIN_PIN=123456 ./target/release/poker-clock run
 Pull the multi-arch image (`linux/amd64`, `linux/arm64`) or use [`docker-compose.yml`](docker-compose.yml):
 
 ```sh
-docker pull ghcr.io/slawlor/poker-clock:0.10.0
+docker pull ghcr.io/slawlor/poker-clock:0.10.1
 
 # Persistent game (named volume)
 docker run --rm --name poker-clock -p 3000:3000 \
   -e ADMIN_PIN=123456 -v poker-clock-data:/data \
-  ghcr.io/slawlor/poker-clock:0.10.0
+  ghcr.io/slawlor/poker-clock:0.10.1
 
 # Ephemeral demo (in-memory DB, discarded on exit)
-docker run --rm -p 3000:3000 ghcr.io/slawlor/poker-clock:0.10.0 --ephemeral
+docker run --rm -p 3000:3000 ghcr.io/slawlor/poker-clock:0.10.1 --ephemeral
 ```
 
 The container runs as UID/GID `10001:10001` with `/data/poker-clock.db`. See [Installation → Docker](docs/01-installation.md#docker) for Compose, host mounts, and networking notes.
