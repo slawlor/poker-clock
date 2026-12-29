@@ -1,46 +1,29 @@
 # Package-manager manifests
 
-CI renders the `.in` templates with the SHA-256 digests from the same
-build. Download the `distribution-manifests` artifact from the successful
-**release tag** run. PR and branch runs have their own builds and hashes.
-Only use the tag run for publication.
+CI renders the `.in` templates using SHA-256 digests from the same build. Download the `distribution-manifests` artifact from a passing **release tag** run (never from a PR or branch run).
 
-To reproduce the manifests from a release, check out its tag, verify the
-Sigstore signature on `SHA256SUMS` as described in the README, then run
+To reproduce locally from a release tag, verify `SHA256SUMS.sigstore.json` with `cosign` (see [Installation](../docs/01-installation.md#verifying-downloads)), then run:
 
 ```sh
 python3 .github/check-supply-chain.py --checksums SHA256SUMS
 ```
 
-The output is under `target/distribution/`. Verify the published archives
-against the signed checksums before submitting to external channels.
-These submissions remain separate from the GitHub release.
+Rendered files land under `target/distribution/`.
 
-## Homebrew (macOS/Linux)
+## Homebrew (macOS / Linux)
 
-`homebrew/poker-clock.rb` — installs the release tarball binary.
+`homebrew/poker-clock.rb` installs the release tarball binary.
 
-One-time: create a GitHub repo named `homebrew-poker-clock` and
-copy the formula to `Formula/poker-clock.rb` in it. Users then:
+One-time setup: create a `homebrew-poker-clock` repo and place the formula at `Formula/poker-clock.rb` (update it each release):
 
 ```sh
 brew tap slawlor/poker-clock
 brew install poker-clock
 ```
 
-Per release, replace the tap copy with the generated formula.
-
 ## winget (Windows)
 
-The rendered output lands in
-`target/distribution/winget/manifests/s/SeanLawlor/PokerClock/<version>/`
-— the exact directory layout `microsoft/winget-pkgs` expects, using
-the Windows archive. The templates in `winget/` carry `@VERSION@`
-placeholders; CI substitutes the Cargo.toml version when rendering,
-so a release bump never edits them.
-
-Validate the generated directory with WinGet and submit it to
-`microsoft/winget-pkgs` or use `wingetcreate submit`. Users then run
+Rendered manifests land at `target/distribution/winget/manifests/s/SeanLawlor/PokerClock/<version>/` (using `@VERSION@` from `Cargo.toml`). Validate with `winget validate` and submit to `microsoft/winget-pkgs` (or via `wingetcreate submit`):
 
 ```powershell
 winget install SeanLawlor.PokerClock
@@ -48,13 +31,7 @@ winget install SeanLawlor.PokerClock
 
 ## Scoop (Windows)
 
-`scoop/poker-clock.json` — installs the Windows zip; `checkver`
-+ `autoupdate` let Scoop track new GitHub releases, with the hash
-read from the release `SHA256SUMS`.
-
-One-time: create a bucket repo (e.g. `scoop-poker-clock`) with
-this file at `bucket/poker-clock.json`, hash filled in. Users
-then:
+`scoop/poker-clock.json` installs the Windows zip with `checkver` and `autoupdate` wired to `SHA256SUMS`. One-time setup: create a `scoop-poker-clock` bucket repo and place the file at `bucket/poker-clock.json`:
 
 ```powershell
 scoop bucket add poker-clock https://github.com/slawlor/scoop-poker-clock

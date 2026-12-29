@@ -754,8 +754,7 @@ function tickCountdown() {
             bannerClass = "danger";
         }
         else if (mood === "break") {
-            bannerText = "☕ Break — back at " +
-                clockTime(t.options, serverNowMs + remaining * 1000);
+            bannerText = t.status === "running" ? "☕ Break — back at " + clockTime(t.options, serverNowMs + remaining * 1000) : "☕ Break (paused)";
             bannerClass = "info";
         }
         else if (mood === "bubble") {

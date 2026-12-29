@@ -8384,3 +8384,47 @@ fn qr_svg_refuses_public_ip_host() {
         assert_eq!(status, expected, "Host {host}");
     }
 }
+
+#[test]
+fn settle_recap_normalizes_host_bank_with_absorb_flag() {
+    // Regression: recap_text used unnormalized options when
+    // mode=host_bank&absorb_residual=true was passed, printing
+    // "absorbed by" instead of "stays with ... as bank".
+    let s = Server::start(None);
+    let players = s.add_players(&["Ann", "Ben"]);
+    let (ann, ben) = (players[0], players[1]);
+    let tid = s.post(
+        "/api/tournaments",
+        json!({
+            "profile_id": s.profile_id("NLHE $100 Event Credit"),
+            "name": "Recap test",
+            "promo_cents": 500,
+        }),
+    )["tournament"]["id"]
+        .as_i64()
+        .unwrap();
+    for p in [ann, ben] {
+        s.post(
+            &format!("/api/tournaments/{tid}/register"),
+            json!({"player_id": p}),
+        );
+    }
+    s.clock(tid, json!({"action": "start"}));
+    s.bust(tid, ben, ann);
+    s.post(&format!("/api/tournaments/{tid}/finalize"), json!({}));
+
+    let (status, _, bytes) = s.raw(
+        "GET",
+        &format!("/api/tournaments/{tid}/settle.txt?mode=host_bank&host_player_id={ann}&absorb_residual=true"),
+        None,
+        "text/plain",
+    );
+    let body = String::from_utf8(bytes).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Mode: host is the bank"), "{body}");
+    assert!(body.contains("stays with Ann as bank"), "{body}");
+    assert!(
+        !body.contains("absorbed by Ann"),
+        "host_bank must not print absorb wording: {body}"
+    );
+}

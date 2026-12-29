@@ -157,10 +157,41 @@ fn sound_json(sound: &SoundRow) -> Value {
 
 pub async fn list(State(state): State<AppState>) -> ApiResult {
     let conn = state.lock_db();
-    let sounds = list_sounds(&conn).map_err(internal)?;
-    let total: usize = sounds.iter().map(|s| s.data.len()).sum();
+    // Query metadata + byte length only so listing never loads up to
+    // 24 MiB of audio blobs into memory under the global DB mutex.
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, content_type, LENGTH(data), created_at FROM sounds ORDER BY name, id",
+        )
+        .map_err(|e| internal(e.into()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?.max(0) as usize,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|e| internal(e.into()))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| internal(e.into()))?;
+    let total: usize = rows.iter().map(|s| s.3).sum();
+    let sounds: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, name, content_type, bytes, created_at)| {
+            json!({
+                "id": id,
+                "name": name,
+                "content_type": content_type,
+                "bytes": bytes,
+                "created_at": created_at,
+            })
+        })
+        .collect();
     Ok(Json(json!({
-        "sounds": sounds.iter().map(sound_json).collect::<Vec<_>>(),
+        "sounds": sounds,
         "total_bytes": total,
         "max_sounds": limits::MAX_SOUNDS,
         "max_sound_bytes": MAX_SOUND_BYTES,

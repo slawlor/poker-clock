@@ -92,7 +92,11 @@ pub async fn import(
     if !headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.split(';').next() == Some("application/json"))
+        .is_some_and(|s| {
+            s.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+        })
     {
         return Err(bad("Use application/json"));
     }
@@ -226,7 +230,8 @@ fn load(
                 "credit" => {
                     let (id, player, amount) =
                         ledger_entry(&tx, source, row, &mut credited).map_err(context)?;
-                    *changes.entry(player).or_insert(0i64) += amount;
+                    let total = changes.entry(player).or_insert(0i64);
+                    *total = total.saturating_add(amount);
                     id
                 }
                 _ => named_record(&tx, section, row, schemas, &mut names).map_err(context)?,

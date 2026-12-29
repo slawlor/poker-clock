@@ -180,7 +180,11 @@ pub(super) fn balance(conn: &Connection, id: i64, size: usize, draw: bool) -> ru
     let mut tables = vec![Vec::new(); count];
     let mut moving = Vec::new();
     for (pid, seat) in players {
-        if !draw && seat > 0 && seat <= count * size {
+        if !draw
+            && seat > 0
+            && seat <= count * size
+            && !tables[(seat - 1) / size].iter().any(|(_, s)| *s == seat)
+        {
             tables[(seat - 1) / size].push((pid, seat));
         } else {
             moving.push(pid)

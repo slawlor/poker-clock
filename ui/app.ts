@@ -1136,7 +1136,7 @@ function castDeviceLabel(device) {
 
 function castCurrentText(current) {
   if (!current) return "Not casting.";
-  const what = current.tournament_id ? "the clock" : "the TV picker";
+  const what = current.tournament_id ? "the clock" : current.url?.includes("/promotions") ? "the promotion board" : "the TV picker";
   const endpoint = castEndpoint(current.host, current.port);
   return `Casting ${what} to ${current.device_name}${endpoint ? ` (${endpoint})` : ""}.`;
 }
@@ -1179,7 +1179,7 @@ async function renderCastPicker(el: HTMLElement, opts: {tournamentId?: CastStart
   async function loadTournaments() {
     if (opts.tournamentId) return;
     const d = await api("/api/tournaments");
-    const open = (d.tournaments || []).filter(t => t.status !== "finished");
+    const open = (d.tournaments || []).filter(t => t.status !== "finished" && t.status !== "cancelled");
     $("-tournament").innerHTML =
       open.map(t => `<option value="${t.id}">${esc(t.name)} (${esc(t.status)})</option>`).join("") +
       `<option value="promotions">Promotion board</option><option value="tv">TV picker (/tv) — choose on the TV</option>`;

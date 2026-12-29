@@ -102,7 +102,7 @@ api("/api/dashboard").then(d => {
     ? "Nothing running."
     : d.live.map(t => `<p><b>${esc(t.name)}</b>
         <span class="badge ${esc(t.status)}">${esc(t.status)}</span>
-        <span class="muted">Level ${t.current_level ? t.current_level.level_no : "—"} · ${blindsText(t.current_level)} · ${t.players_remaining} left</span><br>
+        <span class="muted">${t.current_level ? (t.current_level.is_break ? "Break" : "Level " + t.current_level.play_level_no + " · " + blindsText(t.current_level)) : "—"} · ${t.players_remaining} left</span><br>
         <a class="btn small primary" href="/admin/tournaments/${t.id}">Control room</a>
         <a class="btn small" href="/clock/${t.id}">Clock display</a></p>`).join("");
 }).catch(e => showError(document.getElementById("live"), e));

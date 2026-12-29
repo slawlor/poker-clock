@@ -519,7 +519,9 @@ pub fn load(source: ConfigSource, overrides: &Overrides) -> Result<Loaded, Strin
                 .collect();
             if !sensitive.is_empty() {
                 extra_warnings.push(format!(
-                    "WARNING: using {} from the current directory; it sets {} —                      only run poker-clock in directories you trust, or pass                      --config <path> / --no-config",
+                    "WARNING: using {} from the current directory; it sets {} — \
+                     only run poker-clock in directories you trust, or pass \
+                     --config <path> / --no-config",
                     path.display(),
                     sensitive.join(", ")
                 ));
@@ -869,7 +871,8 @@ pub fn validate(
     }
     if !settings.log_stderr && settings.log_file.is_none() {
         warnings.push(
-            "logging.stderr is false but no logging.file is set;              log output will be discarded"
+            "logging.stderr is false but no logging.file is set; \
+             log output will be discarded"
                 .into(),
         );
     }

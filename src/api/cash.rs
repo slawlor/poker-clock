@@ -2006,12 +2006,19 @@ pub fn season_cash_view(conn: &Connection, season_id: i64) -> Result<Value, ApiE
             })
     });
 
-    let totals = totals_by_session(&load_all_entries(conn)?);
-    // Players per session in one pass over the per-player rows,
-    // not one scan of every player per session.
+    // Session totals and player counts in one pass over the
+    // already-loaded per-player rows (avoids scanning cash_entries
+    // a second time under the global DB mutex).
+    let mut totals: HashMap<i64, Totals> = HashMap::new();
     let mut player_counts: HashMap<i64, usize> = HashMap::new();
     for rows in by_player.values() {
         for row in rows {
+            let entry = totals.entry(row.session_id).or_default();
+            entry.in_cents = entry.in_cents.saturating_add(row.totals.in_cents);
+            entry.out_cents = entry.out_cents.saturating_add(row.totals.out_cents);
+            entry.adjustment_cents = entry
+                .adjustment_cents
+                .saturating_add(row.totals.adjustment_cents);
             *player_counts.entry(row.session_id).or_default() += 1;
         }
     }

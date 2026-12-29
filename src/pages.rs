@@ -258,3 +258,45 @@ async fn handle_ws(
 pub async fn health() -> Response {
     (StatusCode::OK, "ok").into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_app_page_loads_shared_app_script() {
+        let pages: [(&str, Html<&'static str>); 25] = [
+            ("index", index().await),
+            ("promotions", promotions().await),
+            ("admin_promotions", admin_promotions().await),
+            ("admin_nights", admin_nights().await),
+            ("rotation", rotation().await),
+            ("tv", tv().await),
+            ("clock", clock().await),
+            ("seat", seat().await),
+            ("structure_sheet", structure_sheet().await),
+            ("player", player().await),
+            ("season", season().await),
+            ("login", login().await),
+            ("admin_data", admin_data().await),
+            ("admin", admin_home().await),
+            ("admin_players", admin_players().await),
+            ("admin_profiles", admin_profiles().await),
+            ("admin_profile_edit", admin_profile_edit().await),
+            ("admin_seasons", admin_seasons().await),
+            ("admin_tournaments", admin_tournaments().await),
+            ("admin_control", admin_control().await),
+            ("admin_sounds", admin_sounds().await),
+            ("admin_credit", admin_credit().await),
+            ("admin_event_credit", admin_event_credit().await),
+            ("drawer", drawer().await),
+            ("admin_cash", admin_cash().await),
+        ];
+        for (name, Html(markup)) in pages {
+            assert!(
+                markup.contains("<script src=\"/static/app.js\"></script>"),
+                "{name}.html must include /static/app.js"
+            );
+        }
+    }
+}

@@ -525,7 +525,9 @@ pub fn restore(bundle: &Path, database_path: &str, force: bool) -> anyhow::Resul
         && (secret_dest.is_file() || std::fs::symlink_metadata(&secret_dest).is_ok());
     if secret_mismatch && !force {
         anyhow::bail!(
-            "the backup contains no PIN secret but {} exists; restoring              would leave a mismatched secret (sessions/PIN verifier).              Pass --force to restore anyway (the old secret will be removed)",
+            "the backup contains no PIN secret but {} exists; restoring \
+             would leave a mismatched secret (sessions/PIN verifier). \
+             Pass --force to restore anyway (the old secret will be removed)",
             secret_dest.display(),
         );
     }

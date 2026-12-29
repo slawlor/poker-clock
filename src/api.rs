@@ -1578,7 +1578,13 @@ pub async fn tournament_results_csv(
     let body = results_csv(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("tournament not found"))?;
-    Ok(csv_response(format!("{}-results.csv", slug(&t.name)), body))
+    let base = slug(&t.name);
+    let base = if base.is_empty() {
+        format!("tournament-{id}")
+    } else {
+        base
+    };
+    Ok(csv_response(format!("{base}-results.csv"), body))
 }
 
 pub fn standings_csv(conn: &Connection, season_id: i64) -> anyhow::Result<Option<String>> {
@@ -1616,10 +1622,13 @@ pub async fn season_standings_csv(
     let body = standings_csv(&conn, id)
         .map_err(internal)?
         .ok_or_else(|| not_found("season not found"))?;
-    Ok(csv_response(
-        format!("{}-standings.csv", slug(&season.name)),
-        body,
-    ))
+    let base = slug(&season.name);
+    let base = if base.is_empty() {
+        format!("season-{id}")
+    } else {
+        base
+    };
+    Ok(csv_response(format!("{base}-standings.csv"), body))
 }
 
 // ---------------------------------------------------------------------------
@@ -2315,7 +2324,8 @@ fn refresh_chip_count(
     added_chips: i64,
 ) -> Result<(), ApiError> {
     conn.execute(
-        "UPDATE results SET chip_count=MIN(chip_count+?1, ?2)          WHERE tournament_id=?3 AND player_id=?4 AND chip_count>0",
+        "UPDATE results SET chip_count=MIN(chip_count+?1, ?2) \
+         WHERE tournament_id=?3 AND player_id=?4 AND chip_count>0",
         params![added_chips, limits::MAX_CHIPS, tournament_id, player_id],
     )
     .map_err(|e| internal(e.into()))?;
@@ -3030,7 +3040,7 @@ pub async fn set_finish(
         clear_deal(&conn, id)?;
         let n = conn
             .execute(
-                "UPDATE results SET finish_position=?1, alive=0, seat=0 WHERE tournament_id=?2 AND player_id=?3",
+                "UPDATE results SET finish_position=?1, alive=0, seat=0, chip_count=0 WHERE tournament_id=?2 AND player_id=?3",
                 params![position, id, player_id],
             )
             .map_err(|e| internal(e.into()))?;
@@ -3264,7 +3274,8 @@ fn finalize_in_tx(conn: &Connection, t: &db::Tournament) -> Result<(), ApiError>
         // adjusted bounty_pool already excludes them otherwise.
         let unclaimed = bounty_pool as i128 - events_total;
         let total = bounty_won.entry(winner).or_default();
-        *total = (*total as i128 + unclaimed) as i64;
+        *total = i64::try_from(*total as i128 + unclaimed)
+            .map_err(|_| conflict("bounty total is too large"))?;
     }
 
     // Bounty conservation, asserted for every bounty type like the

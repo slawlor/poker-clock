@@ -1884,7 +1884,9 @@ fn validate_archive(
         // fund them, and partial history is exactly how
         // redeemed credit gets resurrected.
         return Err(bad(
-            "The file declares its event credit history incomplete but              still contains event credit adjustments; import a complete              (all-data, tournament or season) export instead",
+            "The file declares its event credit history incomplete but \
+             still contains event credit adjustments; import a complete \
+             (all-data, tournament or season) export instead",
         ));
     }
     if modules.tournaments && !data.event_credit_adjustments.is_empty() {
@@ -5572,7 +5574,11 @@ pub async fn import(
     if !headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(';').next() == Some("application/json"))
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+        })
     {
         return Err(bad("Upload a JSON file"));
     }

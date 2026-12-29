@@ -214,11 +214,13 @@ pub async fn overview(State(state): State<AppState>) -> ApiResult {
                ON a.player_id = p.id \
              LEFT JOIN (SELECT player_id, \
                                SUM(MIN(MAX(amount_cents,-?1),?1)) AS adjusted, \
-                               -SUM(MIN(amount_cents,0)) AS redeemed \
+                               SUM(CASE WHEN kind='redeem' \
+                                        THEN -MIN(MAX(amount_cents,-?1),0) \
+                                        ELSE 0 END) AS redeemed \
                         FROM event_credit_adjustments GROUP BY player_id) j \
                ON j.player_id = p.id \
              WHERE COALESCE(a.accrued,0) != 0 OR COALESCE(a.pending,0) != 0 \
-                OR COALESCE(a.cancelled,0) != 0 OR COALESCE(j.adjusted,0) != 0 \
+                OR COALESCE(a.cancelled,0) != 0 OR j.player_id IS NOT NULL \
              ORDER BY p.name",
         )
         .map_err(|e| internal(e.into()))?;
@@ -303,7 +305,7 @@ pub async fn player_detail(State(state): State<AppState>, Path(id): Path<i64>) -
             "SELECT e.id, e.tournament_id, t.name, e.kind, e.event_credit_cents, \
                     e.created_at, t.status \
              FROM entries e JOIN tournaments t ON t.id = e.tournament_id \
-             WHERE e.player_id=?1 AND e.event_credit_cents != 0 \
+             WHERE e.player_id=?1 AND e.event_credit_cents > 0 \
              ORDER BY e.id",
         )
         .map_err(|e| internal(e.into()))?;
@@ -595,5 +597,42 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cured["balance_cents"], 0);
+    }
+
+    #[tokio::test]
+    async fn overview_separates_redemptions_from_negative_adjustments_and_keeps_zero_net() {
+        let app = AppState::builder()
+            .db(db::open(":memory:").unwrap())
+            .build();
+        {
+            let conn = app.lock_db();
+            conn.execute_batch(
+                "INSERT INTO players (id, name, created_at) VALUES (1,'Ann',1),(2,'Ben',1);
+                 INSERT INTO tournaments (id, name, status, buyin_cents, event_credit_cents, created_at)
+                     VALUES (1,'Weekly','finished',10000,500,1);
+                 INSERT INTO entries (tournament_id, player_id, kind, amount_cents, chips, event_credit_cents, created_at)
+                     VALUES (1,1,'buyin',10000,25000,2000,10);
+                 INSERT INTO event_credit_adjustments (player_id,kind,amount_cents,note,created_at) VALUES
+                     (1,'redeem',-500,'Main Event',20),
+                     (1,'adjustment',-300,'correction down',30),
+                     (1,'adjustment',200,'correction up',40),
+                     (2,'adjustment',500,'manual grant',20),
+                     (2,'redeem',-500,'spent grant',30);",
+            )
+            .unwrap();
+        }
+        let Json(body) = overview(State(app)).await.unwrap();
+        let players = body["players"].as_array().unwrap();
+        assert_eq!(players.len(), 2, "zero-net adjustment-only player kept");
+        let ann = &players[0];
+        assert_eq!(ann["name"], "Ann");
+        assert_eq!(ann["redeemed_cents"], 500, "only kind=redeem counts");
+        assert_eq!(ann["adjusted_cents"], -600);
+        assert_eq!(ann["balance_cents"], 1400);
+        let ben = &players[1];
+        assert_eq!(ben["name"], "Ben");
+        assert_eq!(ben["redeemed_cents"], 500);
+        assert_eq!(ben["adjusted_cents"], 0);
+        assert_eq!(ben["balance_cents"], 0);
     }
 }

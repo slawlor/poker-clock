@@ -715,8 +715,7 @@ function tickCountdown() {
       bannerText = "🤚 Hand for hand — clock paused · hand " + (t.h4h_hands + 1);
       bannerClass = "danger";
     } else if (mood === "break") {
-      bannerText = "☕ Break — back at " +
-        clockTime(t.options, serverNowMs + remaining * 1000);
+      bannerText = t.status === "running" ? "☕ Break — back at " + clockTime(t.options, serverNowMs + remaining * 1000) : "☕ Break (paused)";
       bannerClass = "info";
     } else if (mood === "bubble") {
       bannerText = `On the bubble — ${t.players_remaining} left · ${t.places_paid} paid`;

@@ -365,10 +365,13 @@ fn migrate(conn: &Connection, modules: crate::modules::Modules) -> Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_bounties_tournament ON bounty_events(tournament_id);
+        CREATE INDEX IF NOT EXISTS idx_bounties_hunter ON bounty_events(hunter_player_id);
         CREATE INDEX IF NOT EXISTS idx_entries_player_event ON entries(tournament_id,player_id);
+        CREATE INDEX IF NOT EXISTS idx_entries_player ON entries(player_id);
         CREATE INDEX IF NOT EXISTS idx_live_clocks ON tournaments(id) WHERE status IN ('running','paused');
         CREATE INDEX IF NOT EXISTS idx_finished_clocks ON tournaments(COALESCE(finished_at,created_at) DESC,id DESC) WHERE status='finished';
         CREATE INDEX IF NOT EXISTS idx_results_tournament ON results(tournament_id);
+        CREATE INDEX IF NOT EXISTS idx_results_player ON results(player_id);
         CREATE INDEX IF NOT EXISTS idx_tlevels_tournament ON tournament_levels(tournament_id);
         CREATE INDEX IF NOT EXISTS idx_plevels_profile ON profile_levels(profile_id);
         "#,

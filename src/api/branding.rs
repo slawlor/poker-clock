@@ -199,9 +199,13 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
+    let last_chunk = bytes.len() / 4;
+    for (chunk_idx, chunk) in bytes.chunks(4).enumerate() {
         let pad = chunk.iter().filter(|c| **c == b'=').count();
-        if pad > 2 {
+        if pad > 2 || (pad > 0 && chunk_idx + 1 != last_chunk) {
+            return None;
+        }
+        if chunk[2] == b'=' && chunk[3] != b'=' {
             return None;
         }
         let mut n: u32 = 0;
@@ -305,5 +309,7 @@ mod tests {
         assert_eq!(base64_decode("Zm9v\nYmFy").unwrap(), b"foobar");
         assert!(base64_decode("not!base64").is_none());
         assert!(base64_decode("abc").is_none());
+        assert!(base64_decode("AA=A").is_none());
+        assert!(base64_decode("AA==AAAA").is_none());
     }
 }

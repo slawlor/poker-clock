@@ -344,6 +344,9 @@ test("cast picker labels", () => {
   assert.equal(
     castCurrentText({ device_name: "Living Room TV", tournament_id: null, host: "192.168.1.50", port: 8009 }),
     "Casting the TV picker to Living Room TV (192.168.1.50:8009).");
+  assert.equal(
+    castCurrentText({ device_name: "Living Room TV", tournament_id: null, url: "http://192.168.1.10:3001/promotions?cast=1", host: "192.168.1.50", port: 8009 }),
+    "Casting the promotion board to Living Room TV (192.168.1.50:8009).");
 });
 
 test("Cast picker sends the selected TV audio settings for either target", async () => {

@@ -769,7 +769,8 @@ fn acquire_tls_setup_lock(tls_dir: &std::path::Path) -> anyhow::Result<std::fs::
             }
             Err(err) => {
                 anyhow::bail!(
-                    "another poker-clock instance is setting up TLS in {} ({err});                      try again shortly",
+                    "another poker-clock instance is setting up TLS in {} ({err}); \
+                     try again shortly",
                     tls_dir.display()
                 );
             }
@@ -858,7 +859,8 @@ fn register_mdns(
         Ok(advertiser) => Some(advertiser),
         Err(err) => {
             tracing::warn!(
-                "mDNS registration failed ({err});                  use the IP URLs above (--no-mdns silences this)"
+                "mDNS registration failed ({err}); \
+                 use the IP URLs above (--no-mdns silences this)"
             );
             None
         }
@@ -1058,7 +1060,8 @@ fn serve_entry(args: ServeArgs, run: Option<RunOpts>) -> anyhow::Result<u8> {
         }
         #[cfg(not(windows))]
         anyhow::bail!(
-            "--windows-service is only valid on Windows, when launched by the              Service Control Manager; use `poker-clock serve` in a console"
+            "--windows-service is only valid on Windows, when launched by the \
+             Service Control Manager; use `poker-clock serve` in a console"
         );
     }
     serve_blocking(args, run).map(|()| 0)
