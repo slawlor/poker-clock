@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## v0.10.0 — 2026-12-28
+
+- Audit fixes across backend, UI, and documentation: restore
+  `/admin/event-credit` script loading (with coverage across all
+  app pages), let the control-room blind schedule scroll with the
+  page, separate event-credit redemptions from negative manual
+  adjustments in the overview, normalize host-bank settle-up recap
+  wording, fix live level/break labels across Dashboard, Admin,
+  TV, Broadcast break banner, and Cast status, guard duplicate
+  seats during table balancing, tighten base64/CSV/import bounds,
+  avoid loading sound blobs on list, add player-lookup indexes,
+  and simplify all manuals.
+
+- Update Rust toolchain pin to `1.100.1` alongside Cargo, Docker,
+  and GitHub Actions dependency updates.
 
 - Event credit now vests at finalize: credit accrued in a
   scheduled or running tournament is *pending* (shown separately
