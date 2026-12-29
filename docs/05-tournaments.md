@@ -49,6 +49,8 @@ All seeded profiles allow re-entry through level 7 at full buy-in for a fresh st
 - To split promo slices into named funds (e.g. jackpot + high hand), use [Admin → Promotions](14-game-night.md#promotions).
 - **Event credit** accrues per buy-in and re-entry (including surrender-and-re-enter) under **Admin → Event credit**. Credit is **pending** while the tournament is scheduled or live, **vests** into the redeemable balance when finalized, and is **voided** if the tournament is cancelled. Positive manual adjustments vest immediately. Balances cannot go below zero; deleting a finished tournament is blocked if erasing its vested credit would push a player negative (record a correcting positive adjustment first). Event credit is separate from the optional host credit ledger.
 
+![Event credit overview showing vested balances, funded entries, redemptions and manual adjustments](screenshots/event-credit.png)
+
 ## Creating a tournament
 
 ![Tournament setup with a late registration cutoff, equal pot-limit blinds and a scheduled break](screenshots/tournament-setup.png)
@@ -144,6 +146,8 @@ To enable auto-balanced seating:
 2. Click **Draw random seats**. Buy-ins, busts, re-entries, and undos then keep tables balanced within one player (`T2 · S3` = Table 2, Seat 3).
 
 With seating on, the clock and dashboard show a **Find your seat** QR code linking to `/seat/<id>`. Players type their name or nickname and tap it to view an oval table map with their seat highlighted and tabs for all tables (public, read-only, entered players only, auto-refreshing). Hide the QR code via **Seat-lookup QR** in clock options (the link still works). See [Seat-lookup QR code](06-running-the-clock.md#seat-lookup-qr-code).
+
+![Find-your-seat oval table showing Blake highlighted at Table 2 Seat 8 with open seats and table tabs](screenshots/seat-table.png)
 
 ## Hand-for-hand, the bubble, and in the money
 

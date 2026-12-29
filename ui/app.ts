@@ -188,62 +188,152 @@ function loadFeatures() {
   return window.__featuresPromise;
 }
 
-// [href, label, module] — module null = core, always shown.
-const NAV_LINKS: [string,string,keyof typeof FEATURE_DEFAULTS | null][] = [
-  ["/", "Dashboard", null],
-  ["/admin/tournaments", "Tournaments", "tournaments"],
-  ["/admin/players", "Players", null],
-  ["/admin/profiles", "Profiles", "tournaments"],
-  ["/admin/seasons", "Seasons", "seasons"],
-  ["/admin/sounds", "Sounds", "tournaments"],
-  ["/admin/cash", "Cash", "cash"],
-  ["/admin/nights", "Game night", null],
-  ["/admin/promotions", "Promotions", null],
-  ["/admin/event-credit", "Event credit", "tournaments"],
-  ["/admin/credit", "Credit", "credit"],
-  ["/admin/data", "Data", null],
-  ["/admin", "Admin", null],
-  ["/help", "Help", null],
+// Grouped navigation for the left sidebar (desktop) and slide-over
+// drawer (mobile). `module: null` = core, always shown.
+type NavItem = {
+  href: string;
+  label: string;
+  icon: string;
+  module: keyof typeof FEATURE_DEFAULTS | null;
+  external?: boolean;
+};
+
+const NAV_ICONS: Record<string, string> = {
+  dashboard: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  night: '<rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/>',
+  tournaments: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5M9 2h6"/>',
+  cash: '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="3"/><path d="M6 12h.01M18 12h.01"/>',
+  promotions: '<polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.7 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2"/>',
+  drawer: '<path d="M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v7"/><path d="M2 13h6l2 3h4l2-3h6v5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/>',
+  players: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+  seasons: '<path d="M3 20h18M6 16v-5M12 16V8M18 16V4"/>',
+  event_credit: '<path d="M3 9a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 7v10"/>',
+  credit: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',
+  profiles: '<line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="10" cy="18" r="2"/>',
+  sounds: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9.5 9.5 0 0 1 0 14"/>',
+  data: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/>',
+  admin: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  tv: '<rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/>',
+  help: '<circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2.5-3 4M12 17.5h.01"/>',
+};
+
+const NAV_SECTIONS: { label: string; items: NavItem[] }[] = [
+  {
+    label: "",
+    items: [
+      { href: "/", label: "Dashboard", icon: "dashboard", module: null },
+      { href: "/admin/nights", label: "Game night", icon: "night", module: null },
+    ],
+  },
+  {
+    label: "Games",
+    items: [
+      { href: "/admin/tournaments", label: "Tournaments", icon: "tournaments", module: "tournaments" },
+      { href: "/admin/cash", label: "Cash", icon: "cash", module: "cash" },
+      { href: "/admin/promotions", label: "Promotions", icon: "promotions", module: null },
+      { href: "/admin/cash/drawer", label: "Drawer", icon: "drawer", module: "cash" },
+    ],
+  },
+  {
+    label: "Club",
+    items: [
+      { href: "/admin/players", label: "Players", icon: "players", module: null },
+      { href: "/admin/seasons", label: "Seasons", icon: "seasons", module: "seasons" },
+      { href: "/admin/event-credit", label: "Event credit", icon: "event_credit", module: "tournaments" },
+      { href: "/admin/credit", label: "Credit", icon: "credit", module: "credit" },
+    ],
+  },
+  {
+    label: "Setup",
+    items: [
+      { href: "/admin/profiles", label: "Profiles", icon: "profiles", module: "tournaments" },
+      { href: "/admin/sounds", label: "Sounds", icon: "sounds", module: "tournaments" },
+      { href: "/admin/data", label: "Data", icon: "data", module: null },
+      { href: "/admin", label: "Admin", icon: "admin", module: null },
+    ],
+  },
 ];
 
-function nav(active) {
+const NAV_FOOTER: NavItem[] = [
+  { href: "/tv", label: "TV picker", icon: "tv", module: "tournaments", external: true },
+  { href: "/help", label: "Help", icon: "help", module: null },
+];
+
+function navIcon(name: string) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${NAV_ICONS[name] || ""}</svg>`;
+}
+
+function toggleNav(open?: boolean) {
+  const next = typeof open === "boolean" ? open : !document.body.classList.contains("nav-open");
+  document.body.classList.toggle("nav-open", next);
+  const btn = document.querySelector(".app-menu-btn");
+  if (btn) btn.setAttribute("aria-expanded", next ? "true" : "false");
+}
+
+function applyNavFeatures(d: Features) {
+  const root = document.getElementById("app-sidebar");
+  if (!root) return;
+  for (const el of root.querySelectorAll<HTMLElement>("[data-module]")) {
+    const mod = el.dataset.module as keyof Features;
+    el.hidden = !d[mod];
+  }
+  for (const group of root.querySelectorAll<HTMLElement>(".sb-group")) {
+    group.hidden = !group.querySelector(".sb-link:not([hidden])");
+  }
+}
+
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape" && document.body?.classList?.contains("nav-open")) {
+    toggleNav(false);
+  }
+});
+
+function nav(active: string) {
   const features = window.__features;
-  // Before the switch is known, render the defaults (everything
-  // on except credit) and fix up in place when it arrives: drop
-  // links for disabled modules, splice in credit if enabled.
-  const visible = ([, , module]: typeof NAV_LINKS[number]) =>
+  const visible = (module: NavItem["module"]) =>
     !module || (features ? !!features[module] : module !== "credit");
   if (!features) {
-    loadFeatures().then(d => {
-      const navEl = document.querySelector("header.top nav");
-      if (!navEl) return;
-      for (const [href, label, module] of NAV_LINKS) {
-        if (!module) continue;
-        const existing = navEl.querySelector(`a[href="${href}"]`);
-        if (d[module] && !existing) {
-          const a = document.createElement("a");
-          a.href = href;
-          a.textContent = label;
-          if (label === active) a.style.cssText = "color:var(--text);font-weight:700";
-          // Insert in NAV_LINKS order: before the next link that
-          // is already present.
-          const after = NAV_LINKS.slice(NAV_LINKS.findIndex(l => l[0] === href) + 1)
-            .map(([h]) => navEl.querySelector(`a[href="${h}"]`))
-            .find(Boolean);
-          navEl.insertBefore(a, after || null);
-        } else if (!d[module] && existing) {
-          existing.remove();
-        }
-      }
-    });
+    loadFeatures().then(applyNavFeatures);
   }
-  const links = NAV_LINKS.filter(visible);
-  return `<header class="top">
-    <a class="brand" href="/">${logoImg()}<span class="logo-fallback" aria-hidden="true">♠</span> Poker Clock <span class="brand-tagline">— home game manager</span></a>
-    <nav>${links.map(([href, label]) =>
-      `<a href="${href}"${label === active ? ' style="color:var(--text);font-weight:700"' : ""}>${label}</a>`
-    ).join("")}</nav>
-  </header>`;
+  const renderLink = (item: NavItem) => {
+    const isActive = item.label === active;
+    const modAttr = item.module ? ` data-module="${item.module}"` : "";
+    const hiddenAttr = visible(item.module) ? "" : " hidden";
+    const extAttrs = item.external ? ' target="_blank" rel="noopener"' : "";
+    const activeAttrs = isActive ? ' aria-current="page"' : "";
+    const cls = isActive ? "sb-link active" : "sb-link";
+    const ext = item.external ? '<span class="sb-ext" aria-hidden="true">↗</span>' : "";
+    return `<a class="${cls}" href="${item.href}"${modAttr}${hiddenAttr}${extAttrs}${activeAttrs} onclick="toggleNav(false)">${navIcon(item.icon)}<span>${item.label}</span>${ext}</a>`;
+  };
+  const sections = NAV_SECTIONS.map(sec => {
+    const hasVisible = sec.items.some(i => visible(i.module));
+    const heading = sec.label ? `<div class="sb-label">${sec.label}</div>` : "";
+    return `<div class="sb-group"${hasVisible ? "" : " hidden"}>${heading}${sec.items.map(renderLink).join("")}</div>`;
+  }).join("");
+  const footer = NAV_FOOTER.map(renderLink).join("");
+  const pageBadge = active ? `<span class="app-page">${esc(active)}</span>` : "";
+  return `<div class="app-topbar">
+    <button type="button" class="app-menu-btn" aria-label="Open navigation" aria-controls="app-sidebar" aria-expanded="false" onclick="toggleNav()">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+    <a class="sb-brand" href="/">${logoImg()}<span class="logo-fallback" aria-hidden="true">♠</span><span>Poker Clock</span></a>
+    ${pageBadge}
+  </div>
+  <div class="app-backdrop" onclick="toggleNav(false)" aria-hidden="true"></div>
+  <aside id="app-sidebar" class="app-sidebar" aria-label="Primary navigation">
+    <div class="sb-head">
+      <a class="sb-brand" href="/" onclick="toggleNav(false)">
+        ${logoImg()}<span class="logo-fallback" aria-hidden="true">♠</span>
+        <span class="sb-titles">
+          <span class="sb-title">Poker Clock</span>
+          <span class="sb-sub">Home game manager</span>
+        </span>
+      </a>
+      <button type="button" class="sb-close" aria-label="Close navigation" onclick="toggleNav(false)">×</button>
+    </div>
+    <nav class="sb-nav">${sections}</nav>
+    <div class="sb-foot">${footer}</div>
+  </aside>`;
 }
 
 function errorMessage(error: unknown): string {

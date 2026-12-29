@@ -526,3 +526,20 @@ test("a confirmation arriving after switching players cannot resubmit", async ()
   vm.runInNewContext(appJs, context);
   await context.submitMoney("/txns", {amount_cents:123}, () => current);
 });
+
+test("sidebar nav renders grouped sections, active state and module gating", () => {
+  const ctx = {...sandbox, window: { ...sandbox.window, __features: {
+    tournaments: true, cash: true, credit: false, seasons: true, casting: true, mixed: true,
+  } }};
+  vm.runInNewContext(appJs, ctx);
+  const html = ctx.nav("Tournaments");
+  assert.match(html, /class="app-topbar"/);
+  assert.match(html, /class="app-menu-btn"[^>]*aria-controls="app-sidebar"/);
+  assert.match(html, /class="sb-link active" href="\/admin\/tournaments"[^>]*aria-current="page"/);
+  assert.match(html, /href="\/admin\/cash\/drawer"/);
+  assert.match(html, /href="\/admin\/credit"[^>]*hidden/);
+  ctx.window.__features.credit = true;
+  const withCredit = ctx.nav("Credit");
+  assert.match(withCredit, /class="sb-link active" href="\/admin\/credit"[^>]*aria-current="page"/);
+  assert.doesNotMatch(withCredit, /href="\/admin\/credit"[^>]*hidden/);
+});

@@ -1,6 +1,6 @@
 // Generated from ui/pages/drawer.ts by npm run build.
 const el = document.getElementById.bind(document);
-el("nav").innerHTML = nav("Cash");
+el("nav").innerHTML = nav("Drawer");
 el("drawer-name").value = localDate();
 const path = "/api/cash/drawer";
 let reviewed, generation = 0;
