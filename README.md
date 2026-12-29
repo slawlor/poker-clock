@@ -83,7 +83,13 @@ The container runs as UID/GID `10001:10001` with `/data/poker-clock.db`. See [In
 
 ### Installers & services
 
-Native installers are published for Windows (`.msi`), macOS (universal `.pkg`), Debian/Ubuntu (`.deb`), and Fedora/RHEL (`.rpm`). Downloads are unsigned — verify `SHA256SUMS` (and `SHA256SUMS.sigstore.json` with `cosign`) before clicking through OS prompts. See [Installation](docs/01-installation.md#verifying-downloads).
+On macOS (recommended, no Gatekeeper prompt) and Linux with Homebrew:
+
+```sh
+brew install slawlor/poker-clock/poker-clock
+```
+
+Native installers are also published for Windows (`.msi`), macOS (universal `.pkg`), Debian/Ubuntu (`.deb`), and Fedora/RHEL (`.rpm`). Downloads are unsigned — verify `SHA256SUMS` (and `SHA256SUMS.sigstore.json` with `cosign`) before clicking through OS prompts. See [Installation](docs/01-installation.md#verifying-downloads).
 
 To start Poker Clock automatically at login or boot on Linux (systemd), macOS (launchd), or Windows (SCM):
 

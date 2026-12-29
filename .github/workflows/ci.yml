@@ -752,3 +752,58 @@ jobs:
           for f in dist/*; do files+=("$f"); done
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes "${files[@]}"
+
+  homebrew-publish:
+    # Updates Formula/poker-clock.rb in slawlor/homebrew-poker-clock
+    # after the GitHub Release assets are live. Requires the
+    # HOMEBREW_TAP_TOKEN secret (fine-grained PAT with Contents:
+    # Read and write on slawlor/homebrew-poker-clock).
+    name: Publish Homebrew tap formula
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [distribution, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distribution-manifests
+          path: manifests
+      - name: Update Formula/poker-clock.rb in slawlor/homebrew-poker-clock
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          TAP_REPO: slawlor/homebrew-poker-clock
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not set; create a fine-grained PAT with Contents: Read and write on $TAP_REPO and add it as HOMEBREW_TAP_TOKEN."
+            exit 1
+          fi
+          formula=manifests/homebrew/poker-clock.rb
+          ruby -c "$formula"
+          version=${TAG#v}
+          grep -q "version \"$version\"" "$formula"
+
+          content=$(base64 -w0 "$formula")
+          sha=""
+          if existing=$(gh api "repos/$TAP_REPO/contents/Formula/poker-clock.rb" 2>/dev/null); then
+            sha=$(jq -r '.sha' <<<"$existing")
+            existing_content=$(jq -r '.content' <<<"$existing" | tr -d '\n')
+            if [[ "$existing_content" == "$content" ]]; then
+              echo "Formula/poker-clock.rb is already up to date for $TAG"
+              exit 0
+            fi
+          fi
+
+          args=(
+            -X PUT
+            -f "message=poker-clock $TAG"
+            -f "content=$content"
+            -f "branch=main"
+          )
+          if [[ -n "$sha" ]]; then
+            args+=(-f "sha=$sha")
+          fi
+          gh api "repos/$TAP_REPO/contents/Formula/poker-clock.rb" "${args[@]}" >/dev/null
+          echo "Updated $TAP_REPO Formula/poker-clock.rb to $TAG"

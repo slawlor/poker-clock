@@ -12,14 +12,13 @@ Rendered files land under `target/distribution/`.
 
 ## Homebrew (macOS / Linux)
 
-`homebrew/poker-clock.rb` installs the release tarball binary.
-
-One-time setup: create a `homebrew-poker-clock` repo and place the formula at `Formula/poker-clock.rb` (update it each release):
+`homebrew/poker-clock.rb` installs the release tarball binary via the [`slawlor/homebrew-poker-clock`](https://github.com/slawlor/homebrew-poker-clock) tap:
 
 ```sh
-brew tap slawlor/poker-clock
-brew install poker-clock
+brew install slawlor/poker-clock/poker-clock
 ```
+
+On every release tag (`v*`), the `homebrew-publish` job in `.github/workflows/ci.yml` automatically updates `Formula/poker-clock.rb` in `slawlor/homebrew-poker-clock` using the `HOMEBREW_TAP_TOKEN` repository secret (a fine-grained PAT with `Contents: Read and write` on `slawlor/homebrew-poker-clock`).
 
 ## winget (Windows)
 

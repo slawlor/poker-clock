@@ -53,6 +53,16 @@ Uninstalling removes the service and firewall rules, while keeping your config, 
 
 Set an admin PIN before exposing the server to your LAN: see [The admin PIN](03-configuration.md#the-admin-pin).
 
+### macOS / Linux (Homebrew — recommended on macOS)
+
+Installing via Homebrew avoids macOS Gatekeeper prompts:
+
+```sh
+brew install slawlor/poker-clock/poker-clock
+```
+
+Upgrade later with `brew upgrade poker-clock`.
+
 ### macOS (pkg)
 
 1. Download and verify the `.pkg`.
